@@ -1,0 +1,101 @@
+{
+  "version": 1,
+  "app": "OpenFieldService",
+  "repo": "clawnify/OpenFieldService",
+  "capturedAt": "2026-09-15",
+  "sourceBaseCommit": "48d255d3d6e161945dd8a109fe7331ea5310d08c",
+  "captureNotes": "Real TaskWindow captures on a separate local database, fictional example data. Includes calendar timezone fix from this branch. Dark capture activates the existing dark media rule via CSSOM; no UI content is replaced. Desktop capture is a 1440×960 emulated touch viewport.",
+  "screenshots": [
+    {
+      "id": "schedule",
+      "src": "screenshots/schedule.png",
+      "title": "Weekly dispatch",
+      "alt": "A Monday-to-Sunday schedule with customer visits, service types and assigned technicians.",
+      "route": "/schedule",
+      "theme": "light",
+      "width": 1440,
+      "height": 960,
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      }
+    },
+    {
+      "id": "schedule-dark",
+      "src": "screenshots/schedule-dark.png",
+      "title": "Weekly dispatch · Dark",
+      "alt": "A Monday-to-Sunday schedule with customer visits, service types and assigned technicians.",
+      "route": "/schedule",
+      "theme": "dark",
+      "width": 1440,
+      "height": 960,
+      "viewport": {
+        "width": 1440,
+        "height": 960
+      }
+    }
+  ],
+  "cover": {
+    "light": "schedule",
+    "dark": "schedule-dark",
+    "title": "OpenFieldService",
+    "subtitle": "Plan the work. Assign the right person. Keep every visit connected.",
+    "headline": "Your team.\nEvery visit.\nConnected."
+  },
+  "features": [
+    {
+      "id": "dispatch",
+      "title": "The right person.\nThe right place.",
+      "subtitle": "Assign a technician. See the day’s visits together.",
+      "eyebrow": "01 / DISPATCH",
+      "background": "#eef2ed",
+      "alt": "Conceptual floating daily schedule with a slightly overlapping technician assignment panel.",
+      "sources": [
+        "src/client/components/schedule-view.tsx"
+      ],
+      "kind": "conceptual-ui"
+    },
+    {
+      "id": "job-work",
+      "title": "Every step.\nEvery part.",
+      "subtitle": "Work through the checklist. Keep track of the materials used.",
+      "eyebrow": "02 / SERVICE VISITS",
+      "background": "#f3efe9",
+      "alt": "Conceptual floating job checklist with a slightly overlapping materials panel.",
+      "sources": [
+        "src/client/components/job-detail.tsx"
+      ],
+      "kind": "conceptual-ui"
+    },
+    {
+      "id": "equipment-history",
+      "title": "Every visit\nleaves a record.",
+      "subtitle": "See what happened last time. Schedule the next visit from the equipment record.",
+      "eyebrow": "03 / EQUIPMENT",
+      "background": "#eef0f6",
+      "alt": "Conceptual floating equipment service history with an overlapping schedule-job panel.",
+      "sources": [
+        "src/client/components/asset-detail.tsx"
+      ],
+      "kind": "conceptual-ui"
+    },
+    {
+      "id": "invoicing",
+      "title": "From service\nto invoice.",
+      "subtitle": "Bring the work, the parts and the total together.",
+      "eyebrow": "04 / INVOICING",
+      "background": "#f5eeed",
+      "alt": "Conceptual floating itemized invoice with an overlapping manual invoice-status panel.",
+      "sources": [
+        "src/client/components/invoice-detail.tsx"
+      ],
+      "kind": "conceptual-ui"
+    }
+  ],
+  "carousel": [
+    "dispatch",
+    "job-work",
+    "equipment-history",
+    "invoicing"
+  ]
+}

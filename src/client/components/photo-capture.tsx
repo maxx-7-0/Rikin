@@ -1,0 +1,179 @@
+import { useRef, useState } from "preact/hooks";
+import { Camera, CloudOff, Loader2, Trash2, X } from "lucide-preact";
+import type { JobPhoto, PhotoCategory } from "../types";
+import { compressImageFile } from "../utils/image-compress";
+
+const CATEGORY_OPTIONS: Array<{ value: PhotoCategory; label: string }> = [
+  { value: "before", label: "Before" },
+  { value: "after", label: "After" },
+  { value: "data_plate", label: "Data Plate" },
+  { value: "damage", label: "Damage" },
+];
+
+const CATEGORY_LABEL: Record<PhotoCategory, string> = {
+  before: "Before",
+  after: "After",
+  data_plate: "Data Plate",
+  damage: "Damage",
+};
+
+export function PhotoCapturePanel({
+  photos,
+  onUpload,
+  onDelete,
+  defaultCategory = "before",
+  compact = false,
+}: {
+  photos: JobPhoto[];
+  onUpload: (payload: {
+    data_url: string;
+    category: PhotoCategory;
+    caption?: string;
+    width?: number;
+    height?: number;
+  }) => Promise<void>;
+  onDelete?: (photoId: string) => Promise<void>;
+  defaultCategory?: PhotoCategory;
+  compact?: boolean;
+}) {
+  const [category, setCategory] = useState<PhotoCategory>(defaultCategory);
+  const [caption, setCaption] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [previewPhoto, setPreviewPhoto] = useState<JobPhoto | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const handleFileChange = async (e: Event) => {
+    const input = e.target as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const compressed = await compressImageFile(file);
+      await onUpload({
+        data_url: compressed.dataUrl,
+        category,
+        caption: caption.trim(),
+        width: compressed.width,
+        height: compressed.height,
+      });
+      setCaption("");
+    } catch (err) {
+      setError((err as Error).message || "Could not process photo");
+    } finally {
+      input.value = "";
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div class="photo-capture-panel">
+      <div class={`photo-capture-controls${compact ? " is-compact" : ""}`}>
+        <div class="photo-category-group" role="group" aria-label="Photo category">
+          {CATEGORY_OPTIONS.map((opt) => (
+            <button
+              key={opt.value}
+              type="button"
+              class={`btn btn-sm${category === opt.value ? " btn-primary" : ""}`}
+              onClick={() => setCategory(opt.value)}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+
+        <div class="photo-capture-row">
+          <input
+            type="text"
+            value={caption}
+            onInput={(e) => setCaption((e.target as HTMLInputElement).value)}
+            placeholder="Optional photo caption..."
+            maxLength={250}
+          />
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            capture="environment"
+            class="sr-only"
+            onChange={handleFileChange}
+          />
+          <button
+            type="button"
+            class="btn btn-primary photo-snap-btn"
+            disabled={busy}
+            onClick={() => fileInputRef.current?.click()}
+          >
+            {busy ? <Loader2 size={16} class="spin" /> : <Camera size={16} />}
+            <span>{busy ? "Compressing..." : "Capture Photo"}</span>
+          </button>
+        </div>
+        {error && <p class="equipment-error" role="alert">{error}</p>}
+      </div>
+
+      {photos.length === 0 ? (
+        <div class="text-muted photo-empty">No photos attached yet. Captures auto-compress to max 1600px.</div>
+      ) : (
+        <div class="photo-grid">
+          {photos.map((photo) => (
+            <div key={photo.id} class="photo-card">
+              <button
+                type="button"
+                class="photo-thumb-btn"
+                onClick={() => setPreviewPhoto(photo)}
+                title="View full photo"
+              >
+                <img src={photo.url} alt={photo.caption || CATEGORY_LABEL[photo.category]} loading="lazy" />
+              </button>
+              <div class="photo-card-footer">
+                <div class="photo-card-meta">
+                  <span class={`photo-cat-tag cat-${photo.category}`}>{CATEGORY_LABEL[photo.category]}</span>
+                  {photo.pending && (
+                    <span class="photo-pending-tag" title="Queued offline — syncs automatically when connected">
+                      <CloudOff size={11} /> Queued
+                    </span>
+                  )}
+                </div>
+                {onDelete && !photo.pending && (
+                  <button
+                    type="button"
+                    class="btn-icon"
+                    aria-label="Delete photo"
+                    onClick={() => void onDelete(photo.id)}
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                )}
+              </div>
+              {photo.caption && <div class="photo-card-caption">{photo.caption}</div>}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {previewPhoto && (
+        <div class="modal-overlay" onClick={() => setPreviewPhoto(null)}>
+          <div class="modal photo-lightbox" onClick={(e) => e.stopPropagation()}>
+            <div class="modal-header">
+              <h2>{CATEGORY_LABEL[previewPhoto.category]} Photo</h2>
+              <button type="button" class="btn-icon" aria-label="Close preview" onClick={() => setPreviewPhoto(null)}>
+                <X size={18} />
+              </button>
+            </div>
+            <img src={previewPhoto.url} alt={previewPhoto.caption || "Job photo"} class="photo-lightbox-img" />
+            <div class="photo-lightbox-meta">
+              <span>{previewPhoto.caption || "No caption"}</span>
+              {previewPhoto.width > 0 && (
+                <span class="text-muted tabular-nums">
+                  {previewPhoto.width}×{previewPhoto.height}
+                  {previewPhoto.size_bytes > 0 ? ` · ${Math.round(previewPhoto.size_bytes / 1024)} KB` : ""}
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

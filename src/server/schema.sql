@@ -67,6 +67,18 @@ CREATE TABLE IF NOT EXISTS job_notes (
   created_at TEXT DEFAULT (datetime('now'))
 );
 
+-- Immutable per-ticket edit audit log
+CREATE TABLE IF NOT EXISTS job_audit_log (
+  id TEXT PRIMARY KEY NOT NULL DEFAULT (lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-' || substr('89ab', abs(random() % 4) + 1, 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6)))) CHECK(length(id) = 36 AND substr(id, 9, 1) = '-' AND substr(id, 14, 1) = '-' AND substr(id, 19, 1) = '-' AND substr(id, 24, 1) = '-' AND length(replace(id, '-', '')) = 32 AND lower(replace(id, '-', '')) NOT GLOB '*[^0-9a-f]*'),
+  job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+  actor_name TEXT NOT NULL DEFAULT 'Dispatcher',
+  actor_role TEXT NOT NULL DEFAULT 'staff',
+  action TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  changes_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 -- Checklist items per job (inspection forms, task lists)
 CREATE TABLE IF NOT EXISTS job_checklist (
   id TEXT PRIMARY KEY NOT NULL DEFAULT (lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-' || substr('89ab', abs(random() % 4) + 1, 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6)))) CHECK(length(id) = 36 AND substr(id, 9, 1) = '-' AND substr(id, 14, 1) = '-' AND substr(id, 19, 1) = '-' AND substr(id, 24, 1) = '-' AND length(replace(id, '-', '')) = 32 AND lower(replace(id, '-', '')) NOT GLOB '*[^0-9a-f]*'),
@@ -139,6 +151,7 @@ CREATE INDEX IF NOT EXISTS idx_jobs_service_type ON jobs(service_type_id);
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
 CREATE INDEX IF NOT EXISTS idx_jobs_scheduled_date ON jobs(scheduled_date);
 CREATE INDEX IF NOT EXISTS idx_job_notes_job ON job_notes(job_id);
+CREATE INDEX IF NOT EXISTS idx_job_audit_log_job ON job_audit_log(job_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_customers_name ON customers(name);
 CREATE INDEX IF NOT EXISTS idx_job_checklist_job ON job_checklist(job_id);
 CREATE INDEX IF NOT EXISTS idx_job_materials_job ON job_materials(job_id);

@@ -1,28 +1,71 @@
 import { useState } from "preact/hooks";
 import { useApp } from "../context";
 import { CustomerEquipment } from "./customer-equipment";
+import { AddressAutocomplete } from "./address-autocomplete";
 import { StatusBadge } from "./status-badge";
-import { ArrowLeft, Trash2, Edit3, Save, X } from "lucide-preact";
+import { api } from "../api";
+import { ArrowLeft, Copy, Edit3, ExternalLink, Link2, Save, Trash2, X } from "lucide-preact";
 
 export function CustomerDetail() {
   const { selectedCustomer: customer, selectedCustomerJobs: jobs, navigate, updateCustomer, deleteCustomer, setError } = useApp();
   const [editing, setEditing] = useState(false);
-  const [form, setForm] = useState({ name: "", email: "", phone: "", address: "", city: "", state: "", zip: "", notes: "" });
+  const [saving, setSaving] = useState(false);
+  const [portalPath, setPortalPath] = useState<string | null>(null);
+  const [copiedPortal, setCopiedPortal] = useState(false);
+  const [form, setForm] = useState({
+    name: "",
+    email: "",
+    phone: "",
+    address: "",
+    city: "",
+    state: "",
+    zip: "",
+    notes: "",
+    lat: null as number | null,
+    lng: null as number | null,
+    place_id: "",
+  });
 
   if (!customer) return null;
 
+  const handlePortalLink = async () => {
+    try {
+      const res = await api<{ portal_url: string }>("POST", "/api/portal/tokens", { customer_id: customer.id });
+      setPortalPath(res.portal_url);
+      setCopiedPortal(false);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
+
   const startEdit = () => {
     setForm({
-      name: customer.name, email: customer.email, phone: customer.phone,
-      address: customer.address, city: customer.city, state: customer.state,
-      zip: customer.zip, notes: customer.notes,
+      name: customer.name,
+      email: customer.email,
+      phone: customer.phone,
+      address: customer.address,
+      city: customer.city,
+      state: customer.state,
+      zip: customer.zip,
+      notes: customer.notes,
+      lat: customer.lat ?? null,
+      lng: customer.lng ?? null,
+      place_id: customer.place_id || "",
     });
     setEditing(true);
   };
 
   const saveEdit = async () => {
-    await updateCustomer(customer.id, form);
-    setEditing(false);
+    if (saving) return;
+    setSaving(true);
+    try {
+      await updateCustomer(customer.id, form);
+      setEditing(false);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -34,17 +77,39 @@ export function CustomerDetail() {
         <div class="page-header-right">
           {editing ? (
             <>
-              <button class="btn" onClick={() => setEditing(false)}><X size={14} /> Cancel</button>
-              <button class="btn" onClick={saveEdit}><Save size={14} /> Save</button>
+              <button class="btn" disabled={saving} onClick={() => setEditing(false)}><X size={14} /> Cancel</button>
+              <button class="btn btn-primary" disabled={saving} onClick={() => void saveEdit()}><Save size={14} /> {saving ? "Saving..." : "Save Customer"}</button>
             </>
           ) : (
             <>
-              <button class="btn" onClick={startEdit}><Edit3 size={14} /> Edit</button>
+              <button class="btn" onClick={() => void handlePortalLink()}><Link2 size={14} /> Customer Portal</button>
+              <button class="btn btn-primary" onClick={startEdit}><Edit3 size={14} /> Edit Customer</button>
               <button class="btn btn-danger" onClick={() => deleteCustomer(customer.id).catch((err) => setError(err.message))}><Trash2 size={14} /> Delete</button>
             </>
           )}
         </div>
       </div>
+
+      {portalPath && (
+        <div class="portal-share-bar" role="status">
+          <Link2 size={15} />
+          <span>Customer Portal Link:</span>
+          <code>{window.location.origin}{portalPath}</code>
+          <button
+            type="button"
+            class="btn btn-sm"
+            onClick={() => {
+              navigator.clipboard?.writeText(`${window.location.origin}${portalPath}`).catch(() => {});
+              setCopiedPortal(true);
+            }}
+          >
+            <Copy size={13} /> {copiedPortal ? "Copied" : "Copy"}
+          </button>
+          <button type="button" class="btn btn-sm btn-primary" onClick={() => navigate(portalPath)}>
+            <ExternalLink size={13} /> Preview Portal
+          </button>
+        </div>
+      )}
 
       <div class="detail-layout">
         <div class="detail-main">
@@ -64,7 +129,22 @@ export function CustomerDetail() {
               </div>
               <div class="form-group full-width">
                 <label>Address</label>
-                <input type="text" value={form.address} onInput={(e) => setForm({ ...form, address: (e.target as HTMLInputElement).value })} />
+                <AddressAutocomplete
+                  value={form.address}
+                  coords={{ lat: form.lat, lng: form.lng }}
+                  placeholder="123 Main St"
+                  onChange={(val) => setForm({ ...form, address: val, lat: null, lng: null, place_id: "" })}
+                  onSelect={(res) => setForm({
+                    ...form,
+                    address: res.street || res.address,
+                    city: res.city || form.city,
+                    state: res.state || form.state,
+                    zip: res.zip || form.zip,
+                    lat: res.lat,
+                    lng: res.lng,
+                    place_id: res.place_id,
+                  })}
+                />
               </div>
               <div class="form-group">
                 <label>City</label>

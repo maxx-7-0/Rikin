@@ -25,6 +25,9 @@ const siteFields = z.object({
     try { new Intl.DateTimeFormat("en", { timeZone: value }); return true; } catch { return false; }
   }, "Use a valid timezone, such as Europe/Amsterdam").default("UTC"),
   access_instructions: z.string().trim().max(5000).default(""), safety_notes: z.string().trim().max(5000).default(""),
+  lat: z.number().nullable().optional(),
+  lng: z.number().nullable().optional(),
+  place_id: z.string().max(255).optional(),
 });
 const siteSchema = siteFields.extend({ id, customer_id: id, created_at: z.string(), updated_at: z.string() });
 type Site = z.infer<typeof siteSchema>;

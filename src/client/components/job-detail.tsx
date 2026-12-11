@@ -2,35 +2,143 @@ import { useState } from "preact/hooks";
 import { useApp } from "../context";
 import { JobEquipment } from "./asset-picker";
 import { StatusBadge, PriorityBadge } from "./status-badge";
-import { ArrowLeft, Trash2, Send, MapPin, Clock, DollarSign, User, Wrench, Plus, X, CheckSquare, Square, Package, FileText } from "lucide-preact";
+import { VoiceNoteInput } from "./voice-note-input";
+import { PhotoCapturePanel } from "./photo-capture";
+import { BarcodeScannerModal } from "./barcode-scanner-modal";
+import { SignaturePad } from "./signature-pad";
+import { EditJobModal } from "./edit-job-modal";
+import { EditCustomerModal } from "./edit-customer-modal";
+import { buildNativeNavigationUrl } from "../maps/google-loader";
+import { api } from "../api";
+import {
+  AlertTriangle,
+  ArrowLeft,
+  Camera,
+  CheckSquare,
+  Clock,
+  Copy,
+  DollarSign,
+  Edit3,
+  ExternalLink,
+  FileText,
+  History,
+  Link2,
+  MapPin,
+  Navigation,
+  Package,
+  PenTool,
+  Plus,
+  QrCode,
+  Smartphone,
+  Square,
+  Trash2,
+  User,
+  Wrench,
+  X,
+} from "lucide-preact";
 import type { JobStatus } from "../types";
 import { useConnectivity } from "../hooks/use-connectivity";
 
-const ALL_STATUSES: JobStatus[] = ["scheduled", "confirmed", "in_progress", "completed", "cancelled"];
+const ALL_STATUSES: JobStatus[] = [
+  "scheduled",
+  "confirmed",
+  "en_route",
+  "in_progress",
+  "parts_pending",
+  "completed",
+  "cancelled",
+];
+
+function fmtTimestamp(iso?: string | null): string {
+  if (!iso) return "—";
+  const norm = iso.includes("T") ? iso : iso.replace(" ", "T");
+  const withTz = /[zZ]|[+-]\d{2}:\d{2}$/.test(norm) ? norm : `${norm}Z`;
+  const ms = Date.parse(withTz);
+  if (Number.isNaN(ms)) return "—";
+  return new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
 
 export function JobDetail() {
   const {
-    selectedJob: job, navigate, updateJob, deleteJob,
-    addJobNote, deleteJobNote, technicianLookup, isAgent,
-    addChecklistItem, toggleChecklistItem, deleteChecklistItem,
-    addJobMaterial, deleteJobMaterial, materials, createInvoiceFromJob,
+    selectedJob: job,
+    navigate,
+    updateJob,
+    deleteJob,
+    addJobNote,
+    deleteJobNote,
+    technicianLookup,
+    isAgent,
+    addChecklistItem,
+    toggleChecklistItem,
+    deleteChecklistItem,
+    addJobMaterial,
+    deleteJobMaterial,
+    addJobPhoto,
+    deleteJobPhoto,
+    saveJobSignature,
+    clearJobSignature,
+    materials,
+    createInvoiceFromJob,
+    selectJob,
+    setError,
   } = useApp();
   const { readOnly, canEditOffline } = useConnectivity();
   const editDisabled = readOnly && !canEditOffline;
-  const [noteText, setNoteText] = useState("");
   const [checklistText, setChecklistText] = useState("");
   const [showAddMaterial, setShowAddMaterial] = useState(false);
   const [materialId, setMaterialId] = useState("");
   const [materialQty, setMaterialQty] = useState("1");
+  const [showScanner, setShowScanner] = useState(false);
+  const [portalPath, setPortalPath] = useState<string | null>(null);
+  const [copiedPortal, setCopiedPortal] = useState(false);
+  const [showRequestPart, setShowRequestPart] = useState(false);
+  const [reqPartName, setReqPartName] = useState("");
+  const [reqPartNum, setReqPartNum] = useState("");
+  const [reqPartQty, setReqPartQty] = useState("1");
+  const [showEditJob, setShowEditJob] = useState(false);
+  const [showEditCustomer, setShowEditCustomer] = useState(false);
 
   if (!job) return null;
 
-  const handleStatusChange = (status: JobStatus) => updateJob(job.id, { status });
+  const handleGeneratePortalLink = async () => {
+    try {
+      const res = await api<{ portal_url: string }>("POST", "/api/portal/tokens", {
+        customer_id: job.customer_id,
+        job_id: job.id,
+      });
+      setPortalPath(res.portal_url);
+      setCopiedPortal(false);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
 
-  const handleAddNote = async () => {
-    if (!noteText.trim()) return;
-    await addJobNote(job.id, noteText.trim());
-    setNoteText("");
+  const handleRequestPart = async () => {
+    if (!reqPartName.trim()) return;
+    try {
+      await api("POST", "/api/parts-orders", {
+        job_id: job.id,
+        part_name: reqPartName.trim(),
+        part_number: reqPartNum.trim() || undefined,
+        quantity: parseFloat(reqPartQty) || 1,
+      });
+      setReqPartName("");
+      setReqPartNum("");
+      setReqPartQty("1");
+      setShowRequestPart(false);
+      await selectJob(job.id);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
+
+  const handleStatusChange = (status: JobStatus) => {
+    const nowIso = new Date().toISOString();
+    const patch: Partial<typeof job> = { status };
+    if (status === "en_route" && !job.en_route_at) patch.en_route_at = nowIso;
+    if (status === "in_progress" && !job.started_at) patch.started_at = nowIso;
+    if (status === "completed" && !job.completed_at) patch.completed_at = nowIso;
+    return updateJob(job.id, patch);
   };
 
   const handleAddChecklist = async () => {
@@ -47,6 +155,8 @@ export function JobDetail() {
     setShowAddMaterial(false);
   };
 
+  const navUrl = buildNativeNavigationUrl(job.lat, job.lng, job.address);
+
   return (
     <div class="page">
       <div class="page-header">
@@ -54,6 +164,20 @@ export function JobDetail() {
           <ArrowLeft size={16} /> Back
         </button>
         <div class="page-header-right">
+          {navUrl && (
+            <a href={navUrl} target="_blank" rel="noopener noreferrer" class="btn">
+              <Navigation size={14} /> Navigate
+            </a>
+          )}
+          <button class="btn" disabled={readOnly} onClick={() => setShowEditJob(true)}>
+            <Edit3 size={14} /> Edit Ticket &amp; Schedule
+          </button>
+          <button class="btn" disabled={readOnly} onClick={() => void handleGeneratePortalLink()}>
+            <Link2 size={14} /> Customer Portal
+          </button>
+          <button class="btn" onClick={() => navigate(`/field/${job.id}`)}>
+            <Smartphone size={14} /> Field HUD
+          </button>
           <button class="btn btn-primary" disabled={readOnly} onClick={() => createInvoiceFromJob(job.id)}>
             <FileText size={14} /> Create Invoice
           </button>
@@ -63,11 +187,32 @@ export function JobDetail() {
         </div>
       </div>
 
+      {portalPath && (
+        <div class="portal-share-bar" role="status">
+          <Link2 size={15} />
+          <span>Customer Portal Link:</span>
+          <code>{window.location.origin}{portalPath}</code>
+          <button
+            type="button"
+            class="btn btn-sm"
+            onClick={() => {
+              navigator.clipboard?.writeText(`${window.location.origin}${portalPath}`).catch(() => {});
+              setCopiedPortal(true);
+            }}
+          >
+            <Copy size={13} /> {copiedPortal ? "Copied" : "Copy"}
+          </button>
+          <button type="button" class="btn btn-sm btn-primary" onClick={() => navigate(portalPath)}>
+            <ExternalLink size={13} /> Preview Portal
+          </button>
+        </div>
+      )}
+
       <div class="detail-layout">
         <div class="detail-main">
           <div class="detail-title-row">
             <span class="identifier-lg">{job.identifier}</span>
-            <StatusBadge status={job.status} />
+            <StatusBadge status={job.status} unassigned={!job.technician_id} />
             <PriorityBadge priority={job.priority} />
           </div>
 
@@ -121,9 +266,14 @@ export function JobDetail() {
           <section class="customer-context" aria-labelledby="customer-context-heading">
             <div class="customer-context-heading">
               <h3 id="customer-context-heading">Customer history</h3>
-              <button class="btn btn-sm" disabled={readOnly} onClick={() => navigate(`/customers/${job.customer_id}`)}>
-                Open customer
-              </button>
+              <div class="action-btns">
+                <button type="button" class="btn btn-sm" disabled={readOnly} onClick={() => setShowEditCustomer(true)}>
+                  <Edit3 size={13} /> Edit Customer
+                </button>
+                <button type="button" class="btn btn-sm" disabled={readOnly} onClick={() => navigate(`/customers/${job.customer_id}`)}>
+                  Open customer
+                </button>
+              </div>
             </div>
             <div class="customer-context-grid">
               <div class="customer-context-item">
@@ -151,6 +301,13 @@ export function JobDetail() {
             <div class="detail-section">
               <h3>Notes</h3>
               <p class="detail-notes">{job.notes}</p>
+            </div>
+          )}
+
+          {job.completion_notes && (
+            <div class="detail-section">
+              <h3>Completion Summary</h3>
+              <p class="detail-notes">{job.completion_notes}</p>
             </div>
           )}
 
@@ -205,7 +362,7 @@ export function JobDetail() {
                   <tbody>
                     {(job.job_materials || []).map((jm) => (
                       <tr key={jm.id} class="table-row">
-                        <td>{jm.material_name || "—"}</td>
+                        <td>{jm.material_name || "—"}{jm.material_sku ? ` (${jm.material_sku})` : ""}</td>
                         <td>{jm.quantity} {jm.material_unit}</td>
                         <td>${jm.unit_cost.toFixed(2)}</td>
                         <td class="text-bold">${(jm.quantity * jm.unit_cost).toFixed(2)}</td>
@@ -223,7 +380,7 @@ export function JobDetail() {
                 <select disabled={editDisabled} value={materialId} onChange={(e) => setMaterialId((e.target as HTMLSelectElement).value)} style={{ flex: 2 }}>
                   <option value="">Select material...</option>
                   {materials.map((m) => (
-                    <option key={m.id} value={m.id}>{m.name} (${m.unit_cost}/{m.unit})</option>
+                    <option key={m.id} value={m.id}>{m.name} {m.sku ? `(${m.sku}) ` : ""}(${m.unit_cost}/{m.unit})</option>
                   ))}
                 </select>
                 <input type="number" disabled={editDisabled} value={materialQty} onInput={(e) => setMaterialQty((e.target as HTMLInputElement).value)} style={{ width: 70 }} min="0.1" step="0.1" />
@@ -231,29 +388,80 @@ export function JobDetail() {
                 <button class="btn btn-sm" onClick={() => setShowAddMaterial(false)}>Cancel</button>
               </div>
             ) : (
-              <button class="btn btn-sm" disabled={editDisabled} onClick={() => setShowAddMaterial(true)}>
-                <Plus size={14} /> Add Material
-              </button>
+              <div class="action-btns">
+                <button class="btn btn-sm" disabled={editDisabled} onClick={() => setShowAddMaterial(true)}>
+                  <Plus size={14} /> Add Material
+                </button>
+                <button class="btn btn-sm" disabled={editDisabled} onClick={() => setShowScanner(true)}>
+                  <QrCode size={14} /> Scan Part SKU
+                </button>
+                <button class="btn btn-sm" disabled={readOnly} onClick={() => setShowRequestPart((v) => !v)}>
+                  <AlertTriangle size={14} /> Request Part
+                </button>
+              </div>
+            )}
+            {showRequestPart && (
+              <div class="note-input-row" style={{ marginTop: "10px", flexWrap: "wrap" }}>
+                <input
+                  type="text"
+                  placeholder="Out-of-stock part name..."
+                  value={reqPartName}
+                  onInput={(e) => setReqPartName((e.target as HTMLInputElement).value)}
+                  style={{ flex: 2, minWidth: "150px" }}
+                />
+                <input
+                  type="text"
+                  placeholder="OEM #"
+                  value={reqPartNum}
+                  onInput={(e) => setReqPartNum((e.target as HTMLInputElement).value)}
+                  style={{ width: "110px" }}
+                />
+                <input
+                  type="number"
+                  min="0.1"
+                  step="0.1"
+                  value={reqPartQty}
+                  onInput={(e) => setReqPartQty((e.target as HTMLInputElement).value)}
+                  style={{ width: "68px" }}
+                />
+                <button type="button" class="btn btn-sm btn-primary" onClick={() => void handleRequestPart()}>
+                  Queue &amp; Set Parts Pending
+                </button>
+                <button type="button" class="btn btn-sm" onClick={() => setShowRequestPart(false)}>
+                  Cancel
+                </button>
+              </div>
             )}
           </div>
 
-          {/* Activity / Notes */}
+          {/* Compressed Field Photos */}
           <div class="detail-section">
-            <h3>Activity</h3>
-            <div class="note-input-row">
-              <input
-                type="text"
-                disabled={editDisabled}
-                value={noteText}
-                onInput={(e) => setNoteText((e.target as HTMLInputElement).value)}
-                placeholder="Add a note..."
-                onKeyDown={(e) => e.key === "Enter" && handleAddNote()}
-              />
-              <button class="btn btn-sm" disabled={editDisabled} onClick={handleAddNote}>
-                <Send size={14} />
-              </button>
-            </div>
-            <div class="notes-list">
+            <h3><Camera size={16} style={{ verticalAlign: "text-bottom" }} /> Photos ({(job.photos || []).length})</h3>
+            <PhotoCapturePanel
+              photos={job.photos || []}
+              onUpload={(payload) => addJobPhoto(job.id, { ...payload, asset_id: job.asset_id })}
+              onDelete={(photoId) => deleteJobPhoto(photoId)}
+            />
+          </div>
+
+          {/* Customer Sign-Off & Signature */}
+          <div class="detail-section">
+            <h3><PenTool size={16} style={{ verticalAlign: "text-bottom" }} /> Customer Sign-Off &amp; Signature</h3>
+            <SignaturePad
+              signature={job.signature}
+              defaultSignerName={job.customer_name || ""}
+              disabled={editDisabled}
+              canClear={!readOnly}
+              onSave={(payload) => saveJobSignature(job.id, payload)}
+              onClear={() => clearJobSignature(job.id)}
+            />
+          </div>
+
+          {/* Activity / Voice Notes & Quick Chips */}
+          <div class="detail-section">
+            <h3>Activity & Voice Notes</h3>
+            <VoiceNoteInput onSubmitNote={(content) => addJobNote(job.id, content)} />
+            <div class="notes-list" style={{ marginTop: "12px" }}>
               {(job.job_notes || []).map((note) => (
                 <div key={note.id} class="note-item">
                   <div class="note-content">{note.content}</div>
@@ -269,6 +477,39 @@ export function JobDetail() {
               ))}
             </div>
           </div>
+
+          {/* Ticket Edit History Log */}
+          <div class="detail-section">
+            <h3><History size={16} style={{ verticalAlign: "text-bottom" }} /> Ticket Edit History ({(job.edit_history || []).length})</h3>
+            {(job.edit_history || []).length === 0 ? (
+              <p class="text-muted">No edits logged on this ticket yet. Future schedule, assignment, status, and detail changes will appear here.</p>
+            ) : (
+              <div class="ticket-history-list">
+                {(job.edit_history || []).map((entry) => (
+                  <div key={entry.id} class="ticket-history-item">
+                    <div class="ticket-history-head">
+                      <strong class="ticket-history-summary">{entry.summary}</strong>
+                      <span class="ticket-history-meta tabular-nums">
+                        {new Date(entry.created_at.includes("T") ? entry.created_at : `${entry.created_at.replace(" ", "T")}Z`).toLocaleString()} · {entry.actor_name} ({entry.actor_role})
+                      </span>
+                    </div>
+                    {entry.changes && entry.changes.length > 0 && (
+                      <div class="ticket-history-diffs">
+                        {entry.changes.map((chg, idx) => (
+                          <div key={`${entry.id}-${chg.field}-${idx}`} class="ticket-history-diff">
+                            <span class="ticket-history-field">{chg.label}</span>
+                            <span class="ticket-history-before">{chg.before}</span>
+                            <span class="ticket-history-arrow">→</span>
+                            <span class="ticket-history-after">{chg.after}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
 
         <div class="detail-sidebar">
@@ -282,7 +523,7 @@ export function JobDetail() {
                   class={`status-btn ${job.status === s ? "active" : ""}`}
                   onClick={() => handleStatusChange(s)}
                 >
-                  {s.replace("_", " ")}
+                  {s.replaceAll("_", " ")}
                 </button>
               ))}
             </div>
@@ -305,6 +546,16 @@ export function JobDetail() {
             </select>
           </div>
 
+          <div class="detail-sidebar-section">
+            <h4>Automatic Time Log</h4>
+            <dl class="time-log-list tabular-nums">
+              <div><dt>En Route</dt><dd>{fmtTimestamp(job.en_route_at)}</dd></div>
+              <div><dt>Started</dt><dd>{fmtTimestamp(job.started_at)}</dd></div>
+              <div><dt>Completed</dt><dd>{fmtTimestamp(job.completed_at)}</dd></div>
+              {job.drive_minutes ? <div><dt>Est. Drive</dt><dd>{job.drive_minutes} min</dd></div> : null}
+            </dl>
+          </div>
+
           {job.is_recurring === 1 && (
             <div class="detail-sidebar-section">
               <h4>Recurring</h4>
@@ -313,6 +564,26 @@ export function JobDetail() {
           )}
         </div>
       </div>
+
+      {showScanner && (
+        <BarcodeScannerModal
+          onClose={() => setShowScanner(false)}
+          onSelectAsset={(asset) => navigate(`/assets/${asset.id}`)}
+          onSelectMaterial={(mat) => void addJobMaterial(job.id, mat.id, 1)}
+        />
+      )}
+      {showEditJob && (
+        <EditJobModal
+          job={job}
+          onClose={() => setShowEditJob(false)}
+        />
+      )}
+      {showEditCustomer && (
+        <EditCustomerModal
+          customerId={job.customer_id}
+          onClose={() => setShowEditCustomer(false)}
+        />
+      )}
     </div>
   );
 }

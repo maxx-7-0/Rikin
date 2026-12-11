@@ -2,6 +2,25 @@ import { createApp, createRoute, z } from "@clawnify/app";
 import type { DBEnv } from "@clawnify/db";
 import { query, get, run } from "./db.js";
 import { equipmentApp } from "./equipment.js";
+import { fsmExtensionsApp, ensureFsmMigrations } from "./fsm-extensions.js";
+import {
+  ensureSuiteMigrations,
+  emitWebhookEvent,
+  deductTechnicianVanStock,
+  getWorkspaceSettings,
+  enforceRole,
+  seedJobChecklistFromServiceType,
+  getInvoicePaymentSummary,
+} from "./fsm-auth-webhooks.js";
+import { fsmSuiteApp } from "./fsm-suite.js";
+import {
+  buildJobFieldDiffs,
+  ensureIntakeAuditSchema,
+  fsmIntakeAuditApp,
+  listJobEditHistory,
+  recordJobAudit,
+  resolveActorFromContext,
+} from "./fsm-intake-audit.js";
 
 type Env = { Bindings: DBEnv };
 
@@ -13,10 +32,15 @@ const app = createApp<Env>({
   offline: {
     routes: [
       "/api/schedule",
+      "/api/dispatch",
       "/api/jobs",
       "/api/jobs/:id",
+      "/api/jobs/:id/photos",
       "/api/materials",
+      "/api/pricebook",
       "/api/technicians/all",
+      "/api/quick-notes",
+      "/api/timesheets",
       "/api/stats",
     ],
   },
@@ -29,11 +53,17 @@ app.use("*", async (c, next) => {
     if (column?.type !== "TEXT") return c.json({ error: "Database upgrade required: back up the database and apply the UUID migration before using this version." }, 503);
     uuidReady = true;
   }
+  await ensureFsmMigrations();
   await ensureSeeded();
+  await ensureSuiteMigrations();
+  await ensureIntakeAuditSchema();
   await next();
 });
 
 app.route("/", equipmentApp);
+app.route("/", fsmExtensionsApp);
+app.route("/", fsmSuiteApp);
+app.route("/", fsmIntakeAuditApp);
 
 // ── First-run data ─────────────────────────────────────────────────
 // A deploy applies `schema.sql` as DDL only — a seed INSERT there fails the
@@ -120,6 +150,10 @@ const CustomerSchema = z.object({
   state: z.string(),
   zip: z.string(),
   notes: z.string(),
+  lat: z.number().nullable().optional(),
+  lng: z.number().nullable().optional(),
+  place_id: z.string().nullable().optional(),
+  geocoded_at: z.string().nullable().optional(),
   job_count: z.number().int().optional(),
   created_at: z.string(),
   updated_at: z.string(),
@@ -143,6 +177,7 @@ const ServiceTypeSchema = z.object({
   default_duration: z.number().int(),
   default_price: z.number(),
   color: z.string(),
+  checklist_items: z.array(z.any()).optional(),
   created_at: z.string(),
 }).openapi("ServiceType");
 
@@ -167,6 +202,15 @@ const JobSchema = z.object({
   duration: z.number().int(),
   price: z.number(),
   address: z.string(),
+  lat: z.number().nullable().optional(),
+  lng: z.number().nullable().optional(),
+  place_id: z.string().nullable().optional(),
+  geocoded_at: z.string().nullable().optional(),
+  en_route_at: z.string().nullable().optional(),
+  started_at: z.string().nullable().optional(),
+  completed_at: z.string().nullable().optional(),
+  drive_minutes: z.number().int().nullable().optional(),
+  route_order: z.number().int().nullable().optional(),
   notes: z.string(),
   completion_notes: z.string(),
   is_recurring: z.number().int(),
@@ -178,12 +222,20 @@ const JobSchema = z.object({
   technician_color: z.string().nullable().optional(),
   service_type_name: z.string().nullable().optional(),
   service_type_color: z.string().nullable().optional(),
+  asset_name: z.string().nullable().optional(),
+  asset_serial_number: z.string().nullable().optional(),
+  site_name: z.string().nullable().optional(),
+  site_access_instructions: z.string().nullable().optional(),
+  site_safety_notes: z.string().nullable().optional(),
   customer_job_count: z.number().int().optional(),
   customer_lifetime_revenue: z.number().optional(),
   customer_last_service_id: z.string().uuid().nullable().optional(),
   customer_last_service_identifier: z.string().nullable().optional(),
   customer_last_service_date: z.string().nullable().optional(),
   job_notes: z.array(JobNoteSchema).optional(),
+  photos: z.array(z.any()).optional(),
+  signature: z.any().nullable().optional(),
+  edit_history: z.array(z.any()).optional(),
   created_at: z.string(),
   updated_at: z.string(),
 }).openapi("Job");
@@ -341,9 +393,15 @@ const getJob = createRoute({
 app.openapi(getJob, async (c) => {
   const { id } = c.req.valid("param");
   const job = await get<z.infer<typeof JobSchema>>(
-    `SELECT j.*, c.name as customer_name, c.phone as customer_phone,
+    `SELECT j.*,
+       COALESCE(j.lat, s.lat, c.lat) as lat,
+       COALESCE(j.lng, s.lng, c.lng) as lng,
+       COALESCE(NULLIF(j.place_id, ''), NULLIF(s.place_id, ''), c.place_id, '') as place_id,
+       c.name as customer_name, c.phone as customer_phone,
        t.name as technician_name, t.color as technician_color,
        st.name as service_type_name, st.color as service_type_color,
+       a.name as asset_name, a.serial_number as asset_serial_number,
+       s.name as site_name, s.access_instructions as site_access_instructions, s.safety_notes as site_safety_notes,
        (SELECT COUNT(*) FROM jobs customer_jobs WHERE customer_jobs.customer_id = j.customer_id) as customer_job_count,
        (SELECT COALESCE(SUM(customer_invoices.total), 0) FROM invoices customer_invoices
         WHERE customer_invoices.customer_id = j.customer_id AND customer_invoices.status = 'paid') as customer_lifetime_revenue,
@@ -354,6 +412,8 @@ app.openapi(getJob, async (c) => {
      LEFT JOIN customers c ON j.customer_id = c.id
      LEFT JOIN technicians t ON j.technician_id = t.id
      LEFT JOIN service_types st ON j.service_type_id = st.id
+     LEFT JOIN assets a ON j.asset_id = a.id
+     LEFT JOIN sites s ON a.site_id = s.id
      LEFT JOIN jobs last_service ON last_service.id = (
        SELECT previous_job.id
        FROM jobs previous_job
@@ -374,11 +434,21 @@ app.openapi(getJob, async (c) => {
     "SELECT * FROM job_checklist WHERE job_id = ? ORDER BY sort_order ASC", [id]
   );
   const jobMaterials = await query<Record<string, unknown>>(
-    `SELECT jm.*, m.name as material_name, m.unit as material_unit
+    `SELECT jm.*, m.name as material_name, m.unit as material_unit, COALESCE(m.sku, '') as material_sku
      FROM job_materials jm LEFT JOIN materials m ON jm.material_id = m.id
      WHERE jm.job_id = ? ORDER BY jm.rowid ASC`, [id]
   );
-  return c.json({ job: { ...job, job_notes: notes, checklist, job_materials: jobMaterials } }, 200);
+  const rawPhotos = await query<Record<string, unknown>>(
+    "SELECT id, job_id, asset_id, category, caption, mime_type, width, height, size_bytes, created_at FROM job_photos WHERE job_id = ? ORDER BY created_at DESC",
+    [id]
+  );
+  const photos = rawPhotos.map((p) => ({ ...p, url: `/api/photos/${p.id}/file` }));
+  const signature = await get<Record<string, unknown>>(
+    "SELECT id, job_id, signer_name, signature_data, mime_type, signed_at FROM job_signatures WHERE job_id = ?",
+    [id],
+  );
+  const editHistory = await listJobEditHistory(id);
+  return c.json({ job: { ...job, job_notes: notes, checklist, job_materials: jobMaterials, photos, signature: signature ?? null, edit_history: editHistory } }, 200);
 });
 
 const createJob = createRoute({
@@ -398,6 +468,9 @@ const createJob = createRoute({
         duration: z.number().int().optional(),
         price: z.number().optional(),
         address: z.string().optional(),
+        lat: z.number().nullable().optional(),
+        lng: z.number().nullable().optional(),
+        place_id: z.string().optional(),
         notes: z.string().optional(),
         is_recurring: z.number().int().optional(),
         recurrence_interval: z.string().optional(),
@@ -417,18 +490,31 @@ app.openapi(createJob, async (c) => {
   }
   const identifier = await nextIdentifier();
 
-  // Snapshot the equipment site's address; future site moves do not rewrite old jobs.
+  // Snapshot the equipment site's address and coordinates; future site moves do not rewrite old jobs.
   let address = data.address || "";
-  if (!address && data.asset_id != null) {
-    const site = await get<{ address: string }>("SELECT s.address FROM sites s JOIN assets a ON a.site_id = s.id WHERE a.id = ?", [data.asset_id]);
-    address = site?.address || "";
+  let lat: number | null = data.lat ?? null;
+  let lng: number | null = data.lng ?? null;
+  let placeId = data.place_id || "";
+
+  if ((!address || lat == null || lng == null) && data.asset_id != null) {
+    const site = await get<{ address: string; lat: number | null; lng: number | null; place_id: string | null }>(
+      "SELECT s.address, s.lat, s.lng, s.place_id FROM sites s JOIN assets a ON a.site_id = s.id WHERE a.id = ?",
+      [data.asset_id]
+    );
+    if (!address && site?.address) address = site.address;
+    if (lat == null && site?.lat != null) lat = site.lat;
+    if (lng == null && site?.lng != null) lng = site.lng;
+    if (!placeId && site?.place_id) placeId = site.place_id;
   }
-  if (!address) {
-    const cust = await get<{ address: string; city: string; state: string; zip: string }>(
-      "SELECT address, city, state, zip FROM customers WHERE id = ?", [data.customer_id]
+  if (!address || lat == null || lng == null) {
+    const cust = await get<{ address: string; city: string; state: string; zip: string; lat: number | null; lng: number | null; place_id: string | null }>(
+      "SELECT address, city, state, zip, lat, lng, place_id FROM customers WHERE id = ?", [data.customer_id]
     );
     if (cust) {
-      address = [cust.address, cust.city, cust.state, cust.zip].filter(Boolean).join(", ");
+      if (!address) address = [cust.address, cust.city, cust.state, cust.zip].filter(Boolean).join(", ");
+      if (lat == null && cust.lat != null) lat = cust.lat;
+      if (lng == null && cust.lng != null) lng = cust.lng;
+      if (!placeId && cust.place_id) placeId = cust.place_id;
     }
   }
 
@@ -447,8 +533,8 @@ app.openapi(createJob, async (c) => {
 
   await run(
     `INSERT INTO jobs (identifier, customer_id, asset_id, technician_id, service_type_id, status, priority,
-       scheduled_date, scheduled_time, duration, price, address, notes, is_recurring, recurrence_interval)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       scheduled_date, scheduled_time, duration, price, address, lat, lng, place_id, geocoded_at, notes, is_recurring, recurrence_interval)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       identifier,
       data.customer_id,
@@ -462,6 +548,10 @@ app.openapi(createJob, async (c) => {
       duration,
       price,
       address,
+      lat,
+      lng,
+      placeId,
+      lat != null && lng != null ? new Date().toISOString() : "",
       data.notes || "",
       data.is_recurring || 0,
       data.recurrence_interval || "",
@@ -479,6 +569,32 @@ app.openapi(createJob, async (c) => {
      WHERE j.identifier = ?`,
     [identifier]
   );
+  if (job) {
+    await seedJobChecklistFromServiceType(job.id, data.service_type_id);
+    const actor = await resolveActorFromContext(c);
+    await recordJobAudit({
+      jobId: job.id,
+      actorName: actor.actorName,
+      actorRole: actor.actorRole,
+      action: "created",
+      summary: `Ticket ${job.identifier} created`,
+      changes: [
+        { field: "scheduled_date", label: "Scheduled", before: "New", after: `${job.scheduled_date} at ${job.scheduled_time} (${job.duration} min)` },
+        ...(job.technician_name ? [{ field: "technician_id", label: "Technician", before: "Unassigned", after: job.technician_name }] : []),
+        ...(job.service_type_name ? [{ field: "service_type_id", label: "Service Type", before: "None", after: job.service_type_name }] : []),
+      ],
+    });
+    void emitWebhookEvent("job.scheduled", {
+      job_id: job.id,
+      identifier: job.identifier,
+      customer_id: job.customer_id,
+      customer_name: job.customer_name,
+      technician_name: job.technician_name,
+      scheduled_date: job.scheduled_date,
+      scheduled_time: job.scheduled_time,
+      address: job.address,
+    });
+  }
   return c.json(job!, 201);
 });
 
@@ -500,6 +616,14 @@ const updateJob = createRoute({
         duration: z.number().int().optional(),
         price: z.number().optional(),
         address: z.string().optional(),
+        lat: z.number().nullable().optional(),
+        lng: z.number().nullable().optional(),
+        place_id: z.string().optional(),
+        en_route_at: z.string().optional(),
+        started_at: z.string().optional(),
+        completed_at: z.string().optional(),
+        drive_minutes: z.number().int().optional(),
+        route_order: z.number().int().optional(),
         notes: z.string().optional(),
         completion_notes: z.string().optional(),
         is_recurring: z.number().int().optional(),
@@ -525,9 +649,27 @@ app.openapi(updateJob, async (c) => {
     return c.json({ error: "Equipment must belong to the job customer" }, 400);
   }
 
+  // Automatic Drive vs. Wrench time tracking on status transitions (preserves explicit offline timestamps)
+  const payload: Record<string, unknown> = { ...data };
+  const nowIso = new Date().toISOString();
+  if (payload.status === "en_route" && !payload.en_route_at && !existing.en_route_at) {
+    payload.en_route_at = nowIso;
+  }
+  if (payload.status === "in_progress" && !payload.started_at && !existing.started_at) {
+    payload.started_at = nowIso;
+  }
+  if (payload.status === "completed" && !payload.completed_at && !existing.completed_at) {
+    payload.completed_at = nowIso;
+  }
+  if (payload.lat != null && payload.lng != null) {
+    payload.geocoded_at = nowIso;
+  }
+
+  const diff = await buildJobFieldDiffs(existing, payload);
+
   const fields: string[] = [];
   const vals: unknown[] = [];
-  for (const [k, v] of Object.entries(data)) {
+  for (const [k, v] of Object.entries(payload)) {
     if (v !== undefined) {
       fields.push(`${k} = ?`);
       vals.push(v);
@@ -536,6 +678,40 @@ app.openapi(updateJob, async (c) => {
   if (fields.length > 0) {
     fields.push("updated_at = datetime('now')");
     await run(`UPDATE jobs SET ${fields.join(", ")} WHERE id = ?`, [...vals, id]);
+  }
+  if (diff.changes.length > 0) {
+    const actor = await resolveActorFromContext(c);
+    await recordJobAudit({
+      jobId: id,
+      actorName: actor.actorName,
+      actorRole: actor.actorRole,
+      action: diff.action,
+      summary: diff.summary,
+      changes: diff.changes,
+    });
+  }
+  // Fire event-driven lifecycle webhooks on status transitions
+  if (payload.status && payload.status !== existing.status) {
+    if (payload.status === "en_route") {
+      const etaMinutes = Number(payload.drive_minutes ?? existing.drive_minutes ?? 15) || 15;
+      void emitWebhookEvent("job.en_route", {
+        job_id: id,
+        identifier: existing.identifier,
+        customer_id: existing.customer_id,
+        technician_id: payload.technician_id ?? existing.technician_id,
+        eta_minutes: etaMinutes,
+        en_route_at: payload.en_route_at || existing.en_route_at || nowIso,
+      });
+    } else if (payload.status === "completed") {
+      void emitWebhookEvent("job.completed", {
+        job_id: id,
+        identifier: existing.identifier,
+        customer_id: existing.customer_id,
+        technician_id: payload.technician_id ?? existing.technician_id,
+        completed_at: payload.completed_at || existing.completed_at || nowIso,
+        completion_notes: payload.completion_notes ?? existing.completion_notes ?? "",
+      });
+    }
   }
   return c.json({ ok: true }, 200);
 });
@@ -696,6 +872,9 @@ const createCustomer = createRoute({
         state: z.string().optional(),
         zip: z.string().optional(),
         notes: z.string().optional(),
+        lat: z.number().nullable().optional(),
+        lng: z.number().nullable().optional(),
+        place_id: z.string().optional(),
       }) } },
     },
   },
@@ -706,10 +885,12 @@ const createCustomer = createRoute({
 
 app.openapi(createCustomer, async (c) => {
   const data = c.req.valid("json");
+  const hasGeo = data.lat != null && data.lng != null;
   const customer = await get<z.infer<typeof CustomerSchema>>(
-    "INSERT INTO customers (name, email, phone, address, city, state, zip, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
+    "INSERT INTO customers (name, email, phone, address, city, state, zip, notes, lat, lng, place_id, geocoded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
     [data.name, data.email || "", data.phone || "", data.address || "",
-    data.city || "", data.state || "", data.zip || "", data.notes || ""]
+    data.city || "", data.state || "", data.zip || "", data.notes || "",
+    data.lat ?? null, data.lng ?? null, data.place_id || "", hasGeo ? new Date().toISOString() : ""]
   );
   return c.json(customer!, 201);
 });
@@ -729,6 +910,9 @@ const updateCustomer = createRoute({
         state: z.string().optional(),
         zip: z.string().optional(),
         notes: z.string().optional(),
+        lat: z.number().nullable().optional(),
+        lng: z.number().nullable().optional(),
+        place_id: z.string().optional(),
       }) } },
     },
   },
@@ -740,9 +924,13 @@ const updateCustomer = createRoute({
 app.openapi(updateCustomer, async (c) => {
   const { id } = c.req.valid("param");
   const data = c.req.valid("json");
+  const payload: Record<string, unknown> = { ...data };
+  if (payload.lat != null && payload.lng != null) {
+    payload.geocoded_at = new Date().toISOString();
+  }
   const fields: string[] = [];
   const vals: unknown[] = [];
-  for (const [k, v] of Object.entries(data)) {
+  for (const [k, v] of Object.entries(payload)) {
     if (v !== undefined) {
       fields.push(`${k} = ?`);
       vals.push(v);
@@ -889,6 +1077,8 @@ const deleteTechnician = createRoute({
 });
 
 app.openapi(deleteTechnician, async (c) => {
+  const { errorResponse } = await enforceRole(c, ["admin"]);
+  if (errorResponse) return errorResponse as never;
   const { id } = c.req.valid("param");
   await run("DELETE FROM technicians WHERE id = ?", [id]);
   return c.json({ ok: true }, 200);
@@ -909,7 +1099,21 @@ const listServiceTypes = createRoute({
 
 app.openapi(listServiceTypes, async (c) => {
   const types = await query<z.infer<typeof ServiceTypeSchema>>("SELECT * FROM service_types ORDER BY name ASC");
-  return c.json({ service_types: types }, 200);
+  const items = await query<{ id: string; service_type_id: string; label: string; sort_order: number }>(
+    "SELECT id, service_type_id, label, sort_order FROM service_type_checklists ORDER BY sort_order ASC, created_at ASC",
+  );
+  const bySt = new Map<string, Array<{ id: string; service_type_id: string; label: string; sort_order: number }>>();
+  for (const it of items) {
+    const arr = bySt.get(it.service_type_id) || [];
+    arr.push(it);
+    bySt.set(it.service_type_id, arr);
+  }
+  return c.json(
+    {
+      service_types: types.map((t) => ({ ...t, checklist_items: bySt.get(t.id) || [] })),
+    },
+    200,
+  );
 });
 
 const createServiceType = createRoute({
@@ -932,6 +1136,8 @@ const createServiceType = createRoute({
 });
 
 app.openapi(createServiceType, async (c) => {
+  const { errorResponse } = await enforceRole(c, ["admin"]);
+  if (errorResponse) return errorResponse as never;
   const data = c.req.valid("json");
   const st = await get<z.infer<typeof ServiceTypeSchema>>(
     "INSERT INTO service_types (name, description, default_duration, default_price, color) VALUES (?, ?, ?, ?, ?) RETURNING *",
@@ -961,6 +1167,8 @@ const updateServiceType = createRoute({
 });
 
 app.openapi(updateServiceType, async (c) => {
+  const { errorResponse } = await enforceRole(c, ["admin"]);
+  if (errorResponse) return errorResponse as never;
   const { id } = c.req.valid("param");
   const data = c.req.valid("json");
   const fields: string[] = [];
@@ -987,6 +1195,8 @@ const deleteServiceType = createRoute({
 });
 
 app.openapi(deleteServiceType, async (c) => {
+  const { errorResponse } = await enforceRole(c, ["admin"]);
+  if (errorResponse) return errorResponse as never;
   const { id } = c.req.valid("param");
   await run("DELETE FROM service_types WHERE id = ?", [id]);
   return c.json({ ok: true }, 200);
@@ -1123,6 +1333,9 @@ const listMaterials = createRoute({
       content: { "application/json": { schema: z.object({ materials: z.array(z.object({
         id: z.string().uuid(),
         name: z.string(),
+        sku: z.string().optional(),
+        part_number: z.string().optional(),
+        reorder_point: z.number().optional(),
         unit: z.string(),
         unit_cost: z.number(),
         in_stock: z.number(),
@@ -1133,7 +1346,7 @@ const listMaterials = createRoute({
 });
 
 app.openapi(listMaterials, async (c) => {
-  const materials = await query<{ id: string; name: string; unit: string; unit_cost: number; in_stock: number; created_at: string }>("SELECT * FROM materials ORDER BY name ASC");
+  const materials = await query<{ id: string; name: string; sku?: string; part_number?: string; reorder_point?: number; unit: string; unit_cost: number; in_stock: number; created_at: string }>("SELECT * FROM materials ORDER BY name ASC");
   return c.json({ materials }, 200);
 });
 
@@ -1143,6 +1356,9 @@ const createMaterial = createRoute({
   request: {
     body: { content: { "application/json": { schema: z.object({
       name: z.string(),
+      sku: z.string().optional(),
+      part_number: z.string().optional(),
+      reorder_point: z.number().optional(),
       unit: z.string().optional(),
       unit_cost: z.number().optional(),
       in_stock: z.number().optional(),
@@ -1155,8 +1371,19 @@ const createMaterial = createRoute({
 
 app.openapi(createMaterial, async (c) => {
   const data = c.req.valid("json");
-  await run("INSERT INTO materials (name, unit, unit_cost, in_stock) VALUES (?, ?, ?, ?)",
-    [data.name, data.unit || "ea", data.unit_cost || 0, data.in_stock || 0]);
+  const created = await get<{ id: string }>(
+    "INSERT INTO materials (name, sku, part_number, reorder_point, unit, unit_cost, in_stock) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
+    [data.name, data.sku || "", data.part_number || "", data.reorder_point ?? 5, data.unit || "ea", data.unit_cost || 0, data.in_stock || 0],
+  );
+  if (created?.id && (data.in_stock || 0) > 0) {
+    const wh = await get<{ id: string }>("SELECT id FROM locations WHERE type = 'warehouse' ORDER BY created_at ASC LIMIT 1");
+    if (wh?.id) {
+      await run(
+        "INSERT OR IGNORE INTO location_stock (location_id, material_id, quantity) VALUES (?, ?, ?)",
+        [wh.id, created.id, data.in_stock || 0],
+      );
+    }
+  }
   return c.json({ ok: true }, 201);
 });
 
@@ -1167,6 +1394,9 @@ const updateMaterial = createRoute({
     params: IdParam,
     body: { content: { "application/json": { schema: z.object({
       name: z.string().optional(),
+      sku: z.string().optional(),
+      part_number: z.string().optional(),
+      reorder_point: z.number().optional(),
       unit: z.string().optional(),
       unit_cost: z.number().optional(),
       in_stock: z.number().optional(),
@@ -1199,6 +1429,8 @@ const deleteMaterial = createRoute({
 });
 
 app.openapi(deleteMaterial, async (c) => {
+  const { errorResponse } = await enforceRole(c, ["admin"]);
+  if (errorResponse) return errorResponse as never;
   const { id } = c.req.valid("param");
   await run("DELETE FROM materials WHERE id = ?", [id]);
   return c.json({ ok: true }, 200);
@@ -1225,13 +1457,24 @@ const addJobMaterial = createRoute({
 app.openapi(addJobMaterial, async (c) => {
   const { id } = c.req.valid("param");
   const data = c.req.valid("json");
-  let cost = data.unit_cost;
-  if (cost === undefined) {
-    const mat = await get<{ unit_cost: number }>("SELECT unit_cost FROM materials WHERE id = ?", [data.material_id]);
-    cost = mat?.unit_cost || 0;
-  }
+  const mat = await get<{ name: string; unit: string; unit_cost: number }>(
+    "SELECT name, unit, unit_cost FROM materials WHERE id = ?",
+    [data.material_id],
+  );
+  const cost = data.unit_cost !== undefined ? data.unit_cost : (mat?.unit_cost || 0);
   await run("INSERT INTO job_materials (job_id, material_id, quantity, unit_cost) VALUES (?, ?, ?, ?)",
     [id, data.material_id, data.quantity, cost]);
+  // Automatically deduct logged quantity from technician's assigned van stock (or Main Warehouse fallback)
+  await deductTechnicianVanStock(id, data.material_id, data.quantity);
+  const actor = await resolveActorFromContext(c);
+  await recordJobAudit({
+    jobId: id,
+    actorName: actor.actorName,
+    actorRole: actor.actorRole,
+    action: "material_added",
+    summary: `Added ${data.quantity} ${mat?.unit || "ea"} of ${mat?.name || "material"}`,
+    changes: [{ field: "materials", label: "Material Added", before: "—", after: `${data.quantity} ${mat?.unit || "ea"} × ${mat?.name || "Material"}` }],
+  });
   return c.json({ ok: true }, 201);
 });
 
@@ -1246,7 +1489,23 @@ const deleteJobMaterial = createRoute({
 
 app.openapi(deleteJobMaterial, async (c) => {
   const { id } = c.req.valid("param");
+  const existing = await get<{ job_id: string; quantity: number; material_name: string }>(
+    `SELECT jm.job_id, jm.quantity, COALESCE(m.name, 'Material') as material_name
+     FROM job_materials jm LEFT JOIN materials m ON m.id = jm.material_id WHERE jm.id = ?`,
+    [id],
+  );
   await run("DELETE FROM job_materials WHERE id = ?", [id]);
+  if (existing?.job_id) {
+    const actor = await resolveActorFromContext(c);
+    await recordJobAudit({
+      jobId: existing.job_id,
+      actorName: actor.actorName,
+      actorRole: actor.actorRole,
+      action: "material_removed",
+      summary: `Removed ${existing.quantity} × ${existing.material_name}`,
+      changes: [{ field: "materials", label: "Material Removed", before: `${existing.quantity} × ${existing.material_name}`, after: "Removed" }],
+    });
+  }
   return c.json({ ok: true }, 200);
 });
 
@@ -1302,7 +1561,16 @@ app.openapi(listInvoices, async (c) => {
      LIMIT ? OFFSET ?`,
     [...params, limit, offset]
   );
-  return c.json({ invoices, total: countRow?.count || 0 }, 200);
+  const enriched = [];
+  for (const inv of invoices) {
+    const summary = await getInvoicePaymentSummary(
+      String(inv.id),
+      Number(inv.total || 0),
+      String(inv.status || "draft"),
+    );
+    enriched.push({ ...inv, ...summary });
+  }
+  return c.json({ invoices: enriched, total: countRow?.count || 0 }, 200);
 });
 
 const getInvoice = createRoute({
@@ -1328,7 +1596,16 @@ app.openapi(getInvoice, async (c) => {
   const lines = await query<Record<string, unknown>>(
     "SELECT * FROM invoice_lines WHERE invoice_id = ? ORDER BY rowid ASC", [id]
   );
-  return c.json({ invoice: { ...invoice, lines } }, 200);
+  const payments = await query<Record<string, unknown>>(
+    "SELECT * FROM invoice_payments WHERE invoice_id = ? ORDER BY paid_date DESC, created_at DESC",
+    [id],
+  );
+  const summary = await getInvoicePaymentSummary(
+    id,
+    Number(invoice.total || 0),
+    String(invoice.status || "draft"),
+  );
+  return c.json({ invoice: { ...invoice, ...summary, lines, payments } }, 200);
 });
 
 const createInvoice = createRoute({
@@ -1356,21 +1633,25 @@ const createInvoice = createRoute({
 app.openapi(createInvoice, async (c) => {
   const data = c.req.valid("json");
   const identifier = await nextInvoiceIdentifier();
-  const taxRate = data.tax_rate || 0;
+  const ws = await getWorkspaceSettings();
+  const taxRate = data.tax_rate !== undefined ? data.tax_rate : ws.default_tax_rate;
+  const dueDate =
+    data.due_date ||
+    new Date(Date.now() + ws.default_payment_terms_days * 86400000).toISOString().split("T")[0];
 
   let subtotal = 0;
   for (const line of data.lines) {
     subtotal += line.quantity * line.unit_price;
   }
-  const taxAmount = subtotal * (taxRate / 100);
-  const total = subtotal + taxAmount;
+  const taxAmount = Math.round(subtotal * (taxRate / 100) * 100) / 100;
+  const total = Math.round((subtotal + taxAmount) * 100) / 100;
 
   await run(
     `INSERT INTO invoices (identifier, customer_id, job_id, status, subtotal, tax_rate, tax_amount, total, notes, due_date)
      VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?)`,
     [identifier, data.customer_id, data.job_id ?? null,
     subtotal, taxRate, taxAmount, total,
-    data.notes || "", data.due_date || ""]
+    data.notes || "", dueDate]
   );
 
   const invoice = await get<{ id: string }>("SELECT id FROM invoices WHERE identifier = ?", [identifier]);
@@ -1409,6 +1690,10 @@ const updateInvoice = createRoute({
 app.openapi(updateInvoice, async (c) => {
   const { id } = c.req.valid("param");
   const data = c.req.valid("json");
+  const existing = await get<{ identifier: string; customer_id: string; status: string; total: number; due_date: string }>(
+    "SELECT identifier, customer_id, status, total, due_date FROM invoices WHERE id = ?",
+    [id],
+  );
   const fields: string[] = [];
   const vals: unknown[] = [];
   for (const [k, v] of Object.entries(data)) {
@@ -1417,6 +1702,15 @@ app.openapi(updateInvoice, async (c) => {
   if (fields.length > 0) {
     fields.push("updated_at = datetime('now')");
     await run(`UPDATE invoices SET ${fields.join(", ")} WHERE id = ?`, [...vals, id]);
+  }
+  if (existing && data.status === "overdue" && existing.status !== "overdue") {
+    void emitWebhookEvent("invoice.overdue", {
+      invoice_id: id,
+      identifier: existing.identifier,
+      customer_id: existing.customer_id,
+      total: existing.total,
+      due_date: data.due_date || existing.due_date,
+    });
   }
   return c.json({ ok: true }, 200);
 });
@@ -1480,10 +1774,16 @@ app.openapi(invoiceFromJob, async (c) => {
     subtotal += lineTotal;
   }
 
+  const ws = await getWorkspaceSettings();
+  const taxRate = ws.default_tax_rate;
+  const taxAmount = Math.round(subtotal * (taxRate / 100) * 100) / 100;
+  const total = Math.round((subtotal + taxAmount) * 100) / 100;
+  const dueDate = new Date(Date.now() + ws.default_payment_terms_days * 86400000).toISOString().split("T")[0];
+
   await run(
     `INSERT INTO invoices (identifier, customer_id, job_id, status, subtotal, tax_rate, tax_amount, total, notes, due_date)
-     VALUES (?, ?, ?, 'draft', ?, 0, 0, ?, '', '')`,
-    [identifier, job.customer_id, job.id, subtotal, subtotal]
+     VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, '', ?)`,
+    [identifier, job.customer_id, job.id, subtotal, taxRate, taxAmount, total, dueDate]
   );
 
   const inv = await get<{ id: string }>("SELECT id FROM invoices WHERE identifier = ?", [identifier]);

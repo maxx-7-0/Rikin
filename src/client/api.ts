@@ -16,6 +16,16 @@ export class OfflineError extends Error {
   }
 }
 
+let inMemoryAuthToken: string | null = null;
+
+export function setAuthToken(token: string | null): void {
+  inMemoryAuthToken = token ? token.trim() : null;
+}
+
+export function getAuthToken(): string | null {
+  return inMemoryAuthToken;
+}
+
 export async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
   const upperMethod = method.toUpperCase();
   const canUseSavedData = isOfflineDataRequest(upperMethod, path);
@@ -23,9 +33,13 @@ export async function api<T>(method: string, path: string, body?: unknown): Prom
     throw new OfflineError("You're offline. Changes require a connection and were not saved.", "write");
   }
 
-  const opts: RequestInit = { method, headers: {} };
+  const headers: Record<string, string> = {};
+  if (inMemoryAuthToken) {
+    headers["Authorization"] = `Bearer ${inMemoryAuthToken}`;
+  }
+  const opts: RequestInit = { method, headers };
   if (body) {
-    (opts.headers as Record<string, string>)["Content-Type"] = "application/json";
+    headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
   }
   let r: Response;

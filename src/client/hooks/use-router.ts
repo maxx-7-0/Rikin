@@ -10,6 +10,9 @@ export interface RouteState {
 const VIEW_ROUTES: Record<string, View> = {
   "": "dashboard",
   "dashboard": "dashboard",
+  "dispatch": "dispatch",
+  "field": "field",
+  "timesheets": "timesheets",
   "schedule": "schedule",
   "jobs": "jobs",
   "customers": "customers",
@@ -18,6 +21,13 @@ const VIEW_ROUTES: Record<string, View> = {
   "services": "services",
   "invoices": "invoices",
   "materials": "materials",
+  "pricebook": "pricebook",
+  "quotes": "quotes",
+  "parts-queue": "parts-queue",
+  "recurring": "recurring",
+  "analytics": "analytics",
+  "portal": "portal",
+  "settings": "settings",
 };
 
 function parseRoute(path: string): RouteState {

@@ -49,10 +49,14 @@ export function isOfflineDataRequest(method: string, path: string): boolean {
   const pathname = new URL(path, "https://openfieldservice.local").pathname;
   return (
     pathname === "/api/schedule" ||
+    pathname === "/api/dispatch" ||
     pathname === "/api/jobs" ||
     /^\/api\/jobs\/[^/]+$/.test(pathname) ||
+    /^\/api\/jobs\/[^/]+\/photos$/.test(pathname) ||
     pathname === "/api/materials" ||
     pathname === "/api/technicians/all" ||
+    pathname === "/api/quick-notes" ||
+    pathname === "/api/timesheets" ||
     pathname === "/api/stats"
   );
 }
@@ -124,6 +128,7 @@ export function applyOutboxToJob(
     checklist: job.checklist ? job.checklist.map((item) => ({ ...item })) : [],
     job_notes: job.job_notes ? job.job_notes.map((n) => ({ ...n })) : [],
     job_materials: job.job_materials ? job.job_materials.map((jm) => ({ ...jm })) : [],
+    photos: job.photos ? job.photos.map((p) => ({ ...p })) : [],
   };
 
   for (const m of relevant) {
@@ -134,6 +139,10 @@ export function applyOutboxToJob(
       if (typeof body.status === "string") {
         next.status = body.status as JobStatus;
       }
+      if (typeof body.en_route_at === "string") next.en_route_at = body.en_route_at;
+      if (typeof body.started_at === "string") next.started_at = body.started_at;
+      if (typeof body.completed_at === "string") next.completed_at = body.completed_at;
+      if (typeof body.completion_notes === "string") next.completion_notes = body.completion_notes;
       if ("technician_id" in body) {
         const techId = typeof body.technician_id === "string" && body.technician_id ? body.technician_id : null;
         next.technician_id = techId;
@@ -147,6 +156,27 @@ export function applyOutboxToJob(
             next.technician_color = found.color;
           }
         }
+      }
+    } else if (m.method === "POST" && m.url === `/api/jobs/${job.id}/photos`) {
+      const dataUrl = typeof body.data_url === "string" ? body.data_url : "";
+      if (dataUrl) {
+        next.photos = [
+          {
+            id: `offline-photo-${m.id}`,
+            job_id: job.id,
+            asset_id: (body.asset_id as string | null) ?? job.asset_id,
+            category: ((body.category as string) || "before") as "before" | "after" | "data_plate" | "damage",
+            caption: typeof body.caption === "string" ? body.caption : "",
+            mime_type: "image/webp",
+            width: typeof body.width === "number" ? body.width : 0,
+            height: typeof body.height === "number" ? body.height : 0,
+            size_bytes: 0,
+            created_at: new Date(m.createdAt).toISOString(),
+            url: dataUrl,
+            pending: true,
+          },
+          ...(next.photos || []),
+        ];
       }
     } else if (m.method === "PUT" && m.url.startsWith("/api/checklist/")) {
       const itemId = m.url.slice("/api/checklist/".length);
@@ -184,6 +214,20 @@ export function applyOutboxToJob(
           },
           ...(next.job_notes || []),
         ];
+      }
+    } else if (m.method === "POST" && m.url === `/api/jobs/${job.id}/signature`) {
+      const signerName = typeof body.signer_name === "string" ? body.signer_name : "";
+      const sigData = typeof body.signature_data === "string" ? body.signature_data : "";
+      if (signerName && sigData) {
+        next.signature = {
+          id: `offline-sig-${m.id}`,
+          job_id: job.id,
+          signer_name: signerName,
+          signature_data: sigData,
+          mime_type: "image/png",
+          signed_at: typeof body.signed_at === "string" ? body.signed_at : new Date(m.createdAt).toISOString(),
+          pending: true,
+        };
       }
     } else if (m.method === "POST" && m.url === `/api/jobs/${job.id}/materials`) {
       const matId = typeof body.material_id === "string" ? body.material_id : "";

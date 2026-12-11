@@ -1,6 +1,7 @@
 import { useState } from "preact/hooks";
 import { useApp } from "../context";
 import { X } from "lucide-preact";
+import { AddressAutocomplete } from "./address-autocomplete";
 
 export function CreateCustomer({ onClose }: { onClose: () => void }) {
   const { addCustomer, setError } = useApp();
@@ -12,6 +13,9 @@ export function CreateCustomer({ onClose }: { onClose: () => void }) {
   const [city, setCity] = useState("");
   const [state, setState] = useState("");
   const [zip, setZip] = useState("");
+  const [lat, setLat] = useState<number | null>(null);
+  const [lng, setLng] = useState<number | null>(null);
+  const [placeId, setPlaceId] = useState("");
   const [notes, setNotes] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
@@ -20,7 +24,19 @@ export function CreateCustomer({ onClose }: { onClose: () => void }) {
     if (!name.trim()) { setError("Name is required"); return; }
     setSubmitting(true);
     try {
-      await addCustomer({ name: name.trim(), email, phone, address, city, state, zip, notes });
+      await addCustomer({
+        name: name.trim(),
+        email,
+        phone,
+        address,
+        city,
+        state,
+        zip,
+        notes,
+        lat,
+        lng,
+        place_id: placeId,
+      });
       onClose();
     } catch (err) {
       setError((err as Error).message);
@@ -52,7 +68,26 @@ export function CreateCustomer({ onClose }: { onClose: () => void }) {
             </div>
             <div class="form-group full-width">
               <label>Address</label>
-              <input type="text" value={address} onInput={(e) => setAddress((e.target as HTMLInputElement).value)} placeholder="123 Main St" />
+              <AddressAutocomplete
+                value={address}
+                coords={{ lat, lng }}
+                placeholder="123 Main St"
+                onChange={(val) => {
+                  setAddress(val);
+                  setLat(null);
+                  setLng(null);
+                  setPlaceId("");
+                }}
+                onSelect={(res) => {
+                  setAddress(res.street || res.address);
+                  if (res.city) setCity(res.city);
+                  if (res.state) setState(res.state);
+                  if (res.zip) setZip(res.zip);
+                  setLat(res.lat);
+                  setLng(res.lng);
+                  setPlaceId(res.place_id);
+                }}
+              />
             </div>
             <div class="form-group">
               <label>City</label>

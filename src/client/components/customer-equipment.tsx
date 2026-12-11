@@ -5,6 +5,19 @@ import type { Asset, Site } from "../types";
 import { AssetForm, SiteForm } from "./equipment-forms";
 import { Pagination } from "./pagination";
 
+function getWarrantyAlertLabel(asset: Asset): { text: string; expired: boolean } | null {
+  if (asset.status === "retired" || !asset.warranty_end) return null;
+  const endMs = Date.parse(`${asset.warranty_end}T00:00:00Z`);
+  if (Number.isNaN(endMs)) return null;
+  const todayStr = new Date().toISOString().split("T")[0];
+  const todayMs = Date.parse(`${todayStr}T00:00:00Z`);
+  const days = Math.round((endMs - todayMs) / 86400000);
+  if (days < -30 || days > 60) return null;
+  if (days < 0) return { text: `Warranty expired ${Math.abs(days)}d ago · ${asset.warranty_end}`, expired: true };
+  if (days === 0) return { text: `Warranty expires today · ${asset.warranty_end}`, expired: false };
+  return { text: `Warranty expires in ${days}d · ${asset.warranty_end}`, expired: false };
+}
+
 export function CustomerEquipment({ customerId }: { customerId: string }) {
   const { navigate } = useApp();
   const [sites, setSites] = useState<Site[]>([]);
@@ -48,9 +61,13 @@ export function CustomerEquipment({ customerId }: { customerId: string }) {
       {!loading && !sites.length && <p class="text-muted">Add a site to register equipment at this customer’s location.</p>}
       <label class="form-group equipment-search">Find equipment<input type="search" value={search} placeholder="Name, serial number, or model" onInput={(e) => { setSearch(e.currentTarget.value); setPage(1); }} /></label>
       {loading ? <p role="status">Loading equipment…</p> : <>
-        {assets.length === 0 ? <p class="text-muted">{search ? "No equipment matches your search." : "No equipment registered yet."}</p> : <div class="equipment-grid">{assets.map((asset) => <button key={asset.id} class="card equipment-card equipment-link" onClick={() => navigate(`/assets/${asset.id}`)}>
-          <strong>{asset.name}</strong><span>Serial: {asset.serial_number}</span><span>{asset.site_name}</span><span class="text-muted">{asset.status.replaceAll("_", " ")}</span>
-        </button>)}</div>}
+        {assets.length === 0 ? <p class="text-muted">{search ? "No equipment matches your search." : "No equipment registered yet."}</p> : <div class="equipment-grid">{assets.map((asset) => {
+          const warrantyAlert = getWarrantyAlertLabel(asset);
+          return <button key={asset.id} class="card equipment-card equipment-link" onClick={() => navigate(`/assets/${asset.id}`)}>
+            <strong>{asset.name}</strong><span>Serial: {asset.serial_number}</span><span>{asset.site_name}</span><span class="text-muted">{asset.status.replaceAll("_", " ")}</span>
+            {warrantyAlert && <span class={`warranty-status-text ${warrantyAlert.expired ? "is-expired" : "is-expiring"} tabular-nums`}>{warrantyAlert.text}</span>}
+          </button>;
+        })}</div>}
         <Pagination pag={{ page, total, limit: 50 }} setPage={setPage} />
       </>}
     </>}

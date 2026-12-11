@@ -2,13 +2,19 @@ import { createContext } from "preact";
 import { useContext } from "preact/hooks";
 import type {
   Job, Customer, Technician, ServiceType, Material, Invoice, Stats, PaginatedState,
-  CustomerLookup, TechnicianLookup, Priority,
+  CustomerLookup, TechnicianLookup, Priority, PhotoCategory, WorkspaceSettings,
+  AuthStatusState, PaymentMethod,
 } from "./types";
 
 export interface AppContextValue {
   navigate: (to: string) => void;
   isAgent: boolean;
   stats: Stats;
+  workspace: WorkspaceSettings;
+  refreshWorkspace: () => Promise<void>;
+  authStatus: AuthStatusState;
+  canAdminDelete: boolean;
+  openAuthModal: () => void;
 
   // Jobs
   jobs: Job[];
@@ -28,6 +34,9 @@ export interface AppContextValue {
     duration?: number;
     price?: number;
     address?: string;
+    lat?: number | null;
+    lng?: number | null;
+    place_id?: string;
     notes?: string;
     priority?: Priority;
     is_recurring?: number;
@@ -46,6 +55,16 @@ export interface AppContextValue {
   deleteChecklistItem: (itemId: string) => Promise<void>;
   addJobMaterial: (jobId: string, materialId: string, quantity: number) => Promise<void>;
   deleteJobMaterial: (id: string) => Promise<void>;
+  addJobPhoto: (
+    jobId: string,
+    payload: { data_url: string; category: PhotoCategory; caption?: string; asset_id?: string | null; width?: number; height?: number },
+  ) => Promise<void>;
+  deleteJobPhoto: (photoId: string) => Promise<void>;
+  saveJobSignature: (
+    jobId: string,
+    payload: { signer_name: string; signature_data: string; signed_at?: string },
+  ) => Promise<void>;
+  clearJobSignature: (jobId: string) => Promise<void>;
   createInvoiceFromJob: (jobId: string) => Promise<void>;
 
   // Customers
@@ -54,7 +73,7 @@ export interface AppContextValue {
   setCustomersPage: (page: number) => void;
   customersSearch: string;
   setCustomersSearch: (s: string) => void;
-  addCustomer: (data: Partial<Customer>) => Promise<void>;
+  addCustomer: (data: Partial<Customer>) => Promise<Customer>;
   updateCustomer: (id: string, data: Partial<Customer>) => Promise<void>;
   deleteCustomer: (id: string) => Promise<void>;
   selectedCustomer: Customer | null;
@@ -72,6 +91,8 @@ export interface AppContextValue {
   addServiceType: (data: Partial<ServiceType>) => Promise<void>;
   updateServiceType: (id: string, data: Partial<ServiceType>) => Promise<void>;
   deleteServiceType: (id: string) => Promise<void>;
+  addServiceTypeChecklistItem: (serviceTypeId: string, label: string) => Promise<void>;
+  deleteServiceTypeChecklistItem: (serviceTypeId: string, itemId: string) => Promise<void>;
 
   // Materials
   materials: Material[];
@@ -90,6 +111,11 @@ export interface AppContextValue {
   addInvoice: (data: { customer_id: string; job_id?: string | null; tax_rate?: number; notes?: string; due_date?: string; lines: { description: string; quantity: number; unit_price: number }[] }) => Promise<void>;
   updateInvoice: (id: string, data: Partial<Invoice>) => Promise<void>;
   deleteInvoice: (id: string) => Promise<void>;
+  addInvoicePayment: (
+    invoiceId: string,
+    payload: { amount: number; method: PaymentMethod; reference?: string; notes?: string; paid_date?: string },
+  ) => Promise<void>;
+  deleteInvoicePayment: (invoiceId: string, paymentId: string) => Promise<void>;
 
   // Schedule
   scheduleJobs: Job[];
@@ -105,6 +131,8 @@ export interface AppContextValue {
   liveDataLoaded: boolean;
   scheduleError: string | null;
   retryLoad: () => Promise<boolean>;
+  refresh: () => Promise<boolean>;
+  refreshAll: () => Promise<boolean>;
   error: string | null;
   setError: (msg: string | null) => void;
 }

@@ -1,15 +1,46 @@
+import { useEffect, useState } from "preact/hooks";
+import { api } from "../api";
 import { StatusBadge } from "./status-badge";
 import { OfflineUnavailable } from "./offline-unavailable";
 import { calendarDate } from "../calendar";
 import { useApp } from "../context";
 import { useConnectivity } from "../hooks/use-connectivity";
 import { isOfflineReadUnavailable } from "../offline";
-import { Briefcase, Users, CalendarCheck, DollarSign, Clock, CheckCircle, FileText, AlertCircle } from "lucide-preact";
+import type { WarrantyAlert } from "../types";
+import { Briefcase, Users, CalendarCheck, DollarSign, Clock, CheckCircle, FileText, AlertCircle, ShieldAlert } from "lucide-preact";
+
+function formatWarrantyCountdown(days: number): string {
+  if (days < 0) {
+    const ago = Math.abs(days);
+    return `Expired ${ago}d ago`;
+  }
+  if (days === 0) return "Expires today";
+  return `Expires in ${days}d`;
+}
 
 export function Dashboard() {
-  const { stats, navigate, jobs, scheduleJobs, liveDataLoaded } = useApp();
+  const { stats, navigate, jobs, scheduleJobs, liveDataLoaded, workspace } = useApp();
   const { readOnly } = useConnectivity();
   const offlineUnavailable = isOfflineReadUnavailable(liveDataLoaded, readOnly);
+  const [warrantyAlerts, setWarrantyAlerts] = useState<WarrantyAlert[]>([]);
+
+  useEffect(() => {
+    if (offlineUnavailable || !liveDataLoaded) {
+      setWarrantyAlerts([]);
+      return;
+    }
+    let active = true;
+    api<{ alerts: WarrantyAlert[] }>("GET", "/api/warranty-alerts?days=60")
+      .then((res) => {
+        if (active) setWarrantyAlerts(res.alerts || []);
+      })
+      .catch(() => {
+        if (active) setWarrantyAlerts([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [offlineUnavailable, liveDataLoaded]);
 
   const todayStr = calendarDate(new Date());
   const sourceJobs = liveDataLoaded ? jobs : scheduleJobs;
@@ -78,7 +109,10 @@ export function Dashboard() {
             <DollarSign size={20} />
           </div>
           <div class="stat-info">
-            <div class="stat-value">${stats.revenue.toLocaleString()}</div>
+            <div class="stat-value">
+              {workspace.currency_symbol || "$"}
+              {stats.revenue.toLocaleString()}
+            </div>
             <div class="stat-label">Revenue</div>
           </div>
         </div>
@@ -122,12 +156,12 @@ export function Dashboard() {
               <tbody>
                 {todayJobs.map((job) => (
                   <tr key={job.id} class="table-row clickable" onClick={() => navigate(`/jobs/${job.id}`)}>
-                    <td class="text-muted">{job.scheduled_time}</td>
+                    <td class="text-muted mono-num">{job.scheduled_time}</td>
                     <td><span class="identifier">{job.identifier}</span></td>
                     <td>{job.customer_name}</td>
                     <td>
                       {job.technician_name ? (
-                        <span class="tech-pill" style={{ borderColor: job.technician_color || "var(--text-muted)" }}>
+                        <span class="tech-inline">
                           <span class="tech-dot" style={{ background: job.technician_color || "var(--text-muted)" }} />
                           {job.technician_name}
                         </span>
@@ -144,6 +178,54 @@ export function Dashboard() {
             </table>
           </div>
         </div>
+      )}
+
+      {!offlineUnavailable && warrantyAlerts.length > 0 && (
+        <section class="section warranty-alerts-section" aria-label="Expiring Equipment Warranties">
+          <div class="warranty-alerts-head">
+            <div class="warranty-alerts-title">
+              <ShieldAlert size={16} />
+              <h2 class="section-title" style={{ marginBottom: 0 }}>
+                Expiring Equipment Warranties
+              </h2>
+            </div>
+            <span class="text-muted tabular-nums" style={{ fontSize: "12.5px" }}>
+              {warrantyAlerts.length} {warrantyAlerts.length === 1 ? "unit" : "units"} within 60 days
+            </span>
+          </div>
+
+          <div class="warranty-alerts-list">
+            {warrantyAlerts.map((alert) => (
+              <div key={alert.id} class="warranty-alert-row">
+                <div class="warranty-alert-main">
+                  <div class="warranty-alert-name">
+                    <strong>{alert.name}</strong>
+                    {alert.serial_number && (
+                      <span class="text-muted mono-num"> · SN {alert.serial_number}</span>
+                    )}
+                  </div>
+                  <div class="warranty-alert-meta">
+                    <span>{alert.customer_name}</span>
+                    <span> · </span>
+                    <span>{alert.site_name}</span>
+                    <span> · </span>
+                    <span class={`warranty-status-text ${alert.alert_state === "expired" ? "is-expired" : "is-expiring"} tabular-nums`}>
+                      {formatWarrantyCountdown(alert.days_remaining)} ({alert.warranty_end})
+                    </span>
+                  </div>
+                </div>
+                <div class="warranty-alert-actions">
+                  <button type="button" class="btn btn-sm" onClick={() => navigate(`/assets/${alert.id}`)}>
+                    Equipment
+                  </button>
+                  <button type="button" class="btn btn-sm" onClick={() => navigate("/quotes")}>
+                    Quotes
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
       )}
     </div>
   );

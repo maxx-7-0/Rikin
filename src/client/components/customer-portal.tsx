@@ -1,0 +1,458 @@
+import { useEffect, useState } from "preact/hooks";
+import { CalendarClock, CheckCircle2, Clock, CreditCard, FileText, MapPin, Printer, Star, User } from "lucide-preact";
+import { StatusBadge } from "./status-badge";
+import type { InvoiceStatus, JobStatus, QuoteRecord } from "../types";
+
+interface PortalJob {
+  id: string;
+  identifier: string;
+  status: JobStatus;
+  scheduled_date: string;
+  scheduled_time: string;
+  duration: number;
+  address: string;
+  drive_minutes?: number;
+  technician_name?: string | null;
+  service_type_name?: string | null;
+  signature?: {
+    id: string;
+    signer_name: string;
+    signature_data: string;
+    signed_at: string;
+  } | null;
+}
+
+interface PortalInvoice {
+  id: string;
+  identifier: string;
+  status: InvoiceStatus;
+  subtotal: number;
+  tax_rate: number;
+  tax_amount: number;
+  total: number;
+  amount_paid?: number;
+  balance_due?: number;
+  notes: string;
+  due_date: string;
+  paid_date: string;
+  created_at: string;
+  lines: Array<{ id: string; description: string; quantity: number; unit_price: number; total: number }>;
+}
+
+interface PortalBranding {
+  company_name: string;
+  company_tagline: string;
+  support_phone: string;
+  support_email: string;
+  currency_symbol: string;
+}
+
+interface PortalPayload {
+  stripe_enabled?: boolean;
+  branding?: PortalBranding;
+  customer: { id: string; name: string; address: string; city: string; state: string; zip: string };
+  focus_job_id: string | null;
+  jobs: PortalJob[];
+  quotes: QuoteRecord[];
+  invoices: PortalInvoice[];
+}
+
+export function CustomerPortalView({ token }: { token: string }) {
+  const [data, setData] = useState<PortalPayload | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [approvingId, setApprovingId] = useState<string | null>(null);
+  const [payingInvoiceId, setPayingInvoiceId] = useState<string | null>(null);
+  const [approvedBanner, setApprovedBanner] = useState<string | null>(null);
+  const [paymentNotice, setPaymentNotice] = useState<string | null>(null);
+  const [printInvoice, setPrintInvoice] = useState<PortalInvoice | null>(null);
+
+  const loadPortal = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/portal/${encodeURIComponent(token)}`);
+      const json = (await res.json()) as PortalPayload & { error?: string };
+      if (!res.ok) throw new Error(json.error || "Unable to load customer portal");
+      setData(json);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const paymentFlag = params.get("payment");
+    const sessionId = params.get("session_id");
+
+    const verifyThenLoad = async () => {
+      if (paymentFlag === "success" && sessionId) {
+        try {
+          const res = await fetch(
+            `/api/portal/${encodeURIComponent(token)}/checkout-status?session_id=${encodeURIComponent(sessionId)}`,
+          );
+          const verifyJson = (await res.json()) as { paid?: boolean; error?: string };
+          if (res.ok && verifyJson.paid) {
+            setApprovedBanner("Payment received! Thank you — your invoice balance has been updated.");
+          } else if (verifyJson.error) {
+            setPaymentNotice(verifyJson.error);
+          }
+        } catch {
+          setPaymentNotice("We received your return from Stripe Checkout. Balance will sync momentarily.");
+        }
+        window.history.replaceState({}, "", window.location.pathname);
+      } else if (paymentFlag === "cancelled") {
+        setPaymentNotice("Online payment was cancelled. You can pay the remaining balance anytime below.");
+        window.history.replaceState({}, "", window.location.pathname);
+      }
+      await loadPortal();
+    };
+
+    void verifyThenLoad();
+  }, [token]);
+
+  const handlePayBalance = async (inv: PortalInvoice) => {
+    setPayingInvoiceId(inv.id);
+    setPaymentNotice(null);
+    try {
+      const res = await fetch(
+        `/api/portal/${encodeURIComponent(token)}/invoices/${encodeURIComponent(inv.id)}/checkout`,
+        { method: "POST" },
+      );
+      const json = (await res.json()) as { checkout_url?: string; error?: string };
+      if (!res.ok || !json.checkout_url) {
+        throw new Error(json.error || "Unable to start online checkout.");
+      }
+      window.location.assign(json.checkout_url);
+    } catch (err) {
+      setPaymentNotice((err as Error).message);
+      setPayingInvoiceId(null);
+    }
+  };
+
+  const handleApproveOption = async (quoteId: string, optionId: string) => {
+    setApprovingId(optionId);
+    try {
+      const res = await fetch(`/api/portal/${encodeURIComponent(token)}/quotes/${encodeURIComponent(quoteId)}/approve`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ option_id: optionId }),
+      });
+      const json = (await res.json()) as { ok?: boolean; option_name?: string; total?: number; error?: string };
+      if (!res.ok) throw new Error(json.error || "Approval failed");
+      const cur = data?.branding?.currency_symbol || "$";
+      setApprovedBanner(`Thank you! "${json.option_name}" (${cur}${Number(json.total || 0).toFixed(2)}) has been approved.`);
+      await loadPortal();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setApprovingId(null);
+    }
+  };
+
+  const handlePrintInvoice = (inv: PortalInvoice) => {
+    setPrintInvoice(inv);
+    window.setTimeout(() => window.print(), 120);
+  };
+
+  if (loading) {
+    return (
+      <div class="portal-shell">
+        <div class="portal-container"><div class="loading-text">Loading your service portal...</div></div>
+      </div>
+    );
+  }
+
+  if (error || !data) {
+    return (
+      <div class="portal-shell">
+        <div class="portal-container">
+          <div class="empty-state">
+            <h2>Customer Link Unavailable</h2>
+            <p>{error || "This portal link is invalid or expired."}</p>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const brandName = data.branding?.company_name || "OpenFieldService";
+  const brandTagline = data.branding?.company_tagline || "Customer Portal";
+  const supportLine = [data.branding?.support_phone, data.branding?.support_email].filter(Boolean).join(" · ");
+  const cur = data.branding?.currency_symbol || "$";
+
+  return (
+    <div class="portal-shell">
+      <div class="portal-container">
+        <header class="portal-header no-print">
+          <div class="portal-brand">
+            <div class="sidebar-brand-icon"><CalendarClock size={18} /></div>
+            <div>
+              <h1>{brandName} · {brandTagline}</h1>
+              <p class="text-muted">
+                Prepared for <strong>{data.customer.name}</strong>
+                {supportLine && <> · {supportLine}</>}
+              </p>
+            </div>
+          </div>
+          <div class="portal-addr text-muted">
+            <MapPin size={14} /> {[data.customer.address, data.customer.city, data.customer.state, data.customer.zip].filter(Boolean).join(", ") || "Service Location"}
+          </div>
+        </header>
+
+        {approvedBanner && (
+          <div class="settings-saved-banner no-print" role="status">
+            <CheckCircle2 size={16} />
+            <span>{approvedBanner}</span>
+          </div>
+        )}
+
+        {paymentNotice && (
+          <div class="rbac-notice-strip no-print" role="status">
+            <span>{paymentNotice}</span>
+          </div>
+        )}
+
+        {/* Active & Upcoming Appointments */}
+        <section class="portal-section no-print">
+          <h2>Appointments &amp; Live Status</h2>
+          {data.jobs.length === 0 ? (
+            <p class="text-muted">No scheduled appointments on file.</p>
+          ) : (
+            <div class="portal-jobs-grid">
+              {data.jobs.map((job) => (
+                <div key={job.id} class={`portal-card${job.id === data.focus_job_id ? " is-highlighted" : ""}`}>
+                  <div class="portal-card-top">
+                    <strong>{job.identifier}</strong>
+                    <StatusBadge status={job.status} />
+                  </div>
+                  <div class="portal-job-title">{job.service_type_name || "Service Visit"}</div>
+                  <div class="portal-meta-row">
+                    <Clock size={14} /> {job.scheduled_date} · Arrival window {job.scheduled_time} ({job.duration} min)
+                  </div>
+                  <div class="portal-meta-row">
+                    <User size={14} /> Technician: <strong>{job.technician_name || "Assigning technician"}</strong>
+                  </div>
+                  {job.status === "en_route" && (
+                    <div class="portal-live-banner">
+                      Your technician is on the way{job.drive_minutes ? ` — estimated arrival ~${job.drive_minutes} min` : ""}.
+                    </div>
+                  )}
+                  {job.signature && (
+                    <div class="portal-signature-box">
+                      <div class="portal-signature-head">
+                        <CheckCircle2 size={14} /> Signed off by <strong>{job.signature.signer_name}</strong>
+                        {job.signature.signed_at && (
+                          <span class="text-muted"> · {new Date(job.signature.signed_at).toLocaleDateString()}</span>
+                        )}
+                      </div>
+                      <div class="signature-preview-img-wrap is-compact">
+                        <img
+                          src={job.signature.signature_data}
+                          alt={`Signature by ${job.signature.signer_name}`}
+                          class="signature-preview-img"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* Good-Better-Best Estimates */}
+        {data.quotes.length > 0 && (
+          <section class="portal-section no-print">
+            <h2>Estimates for Review</h2>
+            <div class="quotes-list">
+              {data.quotes.map((q) => (
+                <div key={q.id} class="portal-card">
+                  <div class="portal-card-top">
+                    <div>
+                      <strong>{q.title}</strong> <span class="text-muted">({q.identifier})</span>
+                    </div>
+                    <span class={`badge ${q.status === "approved" || q.status === "converted" ? "badge-success" : "badge-info"}`}>
+                      {q.status === "approved" || q.status === "converted" ? "Approved" : "Awaiting Selection"}
+                    </span>
+                  </div>
+                  <div class="gbb-options-grid" style={{ marginTop: 12 }}>
+                    {q.options.map((opt) => {
+                      const isChosen = opt.id === q.approved_option_id;
+                      return (
+                        <div key={opt.id} class={`gbb-option-card tier-${opt.tier}${opt.recommended ? " is-recommended" : ""}${isChosen ? " is-approved" : ""}`}>
+                          <div class="gbb-option-top">
+                            <span class="gbb-tier-label">{opt.tier.toUpperCase()}</span>
+                            {opt.recommended === 1 && <span class="gbb-rec-badge"><Star size={11} /> Recommended</span>}
+                            {isChosen && <span class="badge badge-success">Selected</span>}
+                          </div>
+                          <div class="gbb-option-name">{opt.name}</div>
+                          {opt.summary && <p class="gbb-option-summary">{opt.summary}</p>}
+                          <ul class="gbb-option-items">
+                            {opt.items.map((it) => (
+                              <li key={it.id}>
+                                <span>{it.quantity}× {it.description}</span>
+                                <span class="tabular-nums">{cur}{it.total.toFixed(2)}</span>
+                              </li>
+                            ))}
+                          </ul>
+                          <div class="gbb-option-footer">
+                            <div>
+                              <div class="gbb-option-price tabular-nums">{cur}{opt.total.toFixed(2)}</div>
+                              {opt.tax_amount > 0 && <small class="text-muted">Incl. {cur}{opt.tax_amount.toFixed(2)} tax</small>}
+                            </div>
+                            {!q.approved_option_id && (
+                              <button
+                                type="button"
+                                class="btn btn-primary btn-sm"
+                                disabled={approvingId === opt.id}
+                                onClick={() => void handleApproveOption(q.id, opt.id)}
+                              >
+                                <CheckCircle2 size={14} /> {approvingId === opt.id ? "Approving..." : "Approve Option"}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+
+        {/* Invoices & PDF Print View */}
+        <section class="portal-section no-print">
+          <h2>Invoices</h2>
+          {data.invoices.length === 0 ? (
+            <p class="text-muted">No invoices issued yet.</p>
+          ) : (
+            <div class="portal-invoices-list">
+              {data.invoices.map((inv) => {
+                const paid = inv.amount_paid ?? (inv.status === "paid" ? inv.total : 0);
+                const balance = inv.balance_due ?? Math.max(0, Number((inv.total - paid).toFixed(2)));
+                return (
+                <div key={inv.id} class="portal-card">
+                  <div class="portal-card-top">
+                    <div>
+                      <strong><FileText size={14} /> {inv.identifier}</strong>
+                      <span class="text-muted" style={{ marginLeft: 8 }}>
+                        {inv.due_date ? `Due ${inv.due_date}` : inv.created_at.slice(0, 10)}
+                      </span>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <StatusBadge status={inv.status} />
+                      <strong class="tabular-nums">{cur}{inv.total.toFixed(2)}</strong>
+                      {balance > 0 && (
+                        <span class="text-muted tabular-nums" style={{ fontSize: 12 }}>
+                          Paid {cur}{paid.toFixed(2)} · Balance <strong>{cur}{balance.toFixed(2)}</strong>
+                        </span>
+                      )}
+                      <button type="button" class="btn btn-sm" onClick={() => handlePrintInvoice(inv)}>
+                        <Printer size={14} /> PDF / Print
+                      </button>
+                      {data.stripe_enabled && balance > 0.005 && (
+                        <button
+                          type="button"
+                          class="btn btn-sm btn-primary"
+                          disabled={payingInvoiceId === inv.id}
+                          onClick={() => void handlePayBalance(inv)}
+                        >
+                          <CreditCard size={14} />{" "}
+                          {payingInvoiceId === inv.id
+                            ? "Opening Checkout..."
+                            : `Pay ${cur}${balance.toFixed(2)} Online`}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div class="table-scroll" style={{ marginTop: 10 }}>
+                    <table class="table">
+                      <thead>
+                        <tr><th>Description</th><th>Qty</th><th class="text-right">Unit Price</th><th class="text-right">Total</th></tr>
+                      </thead>
+                      <tbody>
+                        {inv.lines.map((line) => (
+                          <tr key={line.id}>
+                            <td>{line.description}</td>
+                            <td class="tabular-nums">{line.quantity}</td>
+                            <td class="text-right tabular-nums">{cur}{line.unit_price.toFixed(2)}</td>
+                            <td class="text-right tabular-nums">{cur}{line.total.toFixed(2)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                      <tfoot>
+                        <tr>
+                          <td colSpan={3} class="text-right text-muted">Amount Paid</td>
+                          <td class="text-right tabular-nums">{cur}{paid.toFixed(2)}</td>
+                        </tr>
+                        <tr>
+                          <td colSpan={3} class="text-right text-bold">Balance Due</td>
+                          <td class="text-right text-bold tabular-nums">{cur}{balance.toFixed(2)}</td>
+                        </tr>
+                      </tfoot>
+                    </table>
+                  </div>
+                </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {/* Dedicated Print/PDF Invoice Sheet */}
+        {printInvoice && (
+          <div class="portal-print-sheet">
+            <div class="portal-print-head">
+              <div>
+                <h1>INVOICE {printInvoice.identifier}</h1>
+                <p>{brandName}{supportLine ? ` · ${supportLine}` : ""}</p>
+              </div>
+              <div style={{ textAlign: "right" }}>
+                <div><strong>Bill To:</strong> {data.customer.name}</div>
+                <div>{[data.customer.address, data.customer.city, data.customer.state, data.customer.zip].filter(Boolean).join(", ")}</div>
+                <div>Status: {printInvoice.status.toUpperCase()}</div>
+                {printInvoice.due_date && <div>Due: {printInvoice.due_date}</div>}
+              </div>
+            </div>
+            <table class="table" style={{ marginTop: 16 }}>
+              <thead>
+                <tr><th>Description</th><th>Qty</th><th class="text-right">Unit Price</th><th class="text-right">Total</th></tr>
+              </thead>
+              <tbody>
+                {printInvoice.lines.map((line) => (
+                  <tr key={line.id}>
+                    <td>{line.description}</td>
+                    <td>{line.quantity}</td>
+                    <td class="text-right">{cur}{line.unit_price.toFixed(2)}</td>
+                    <td class="text-right">{cur}{line.total.toFixed(2)}</td>
+                  </tr>
+                ))}
+              </tbody>
+              <tfoot>
+                <tr><td colSpan={3} class="text-right">Subtotal</td><td class="text-right">{cur}{printInvoice.subtotal.toFixed(2)}</td></tr>
+                {printInvoice.tax_amount > 0 && (
+                  <tr><td colSpan={3} class="text-right">Tax ({printInvoice.tax_rate}%)</td><td class="text-right">{cur}{printInvoice.tax_amount.toFixed(2)}</td></tr>
+                )}
+                <tr><td colSpan={3} class="text-right text-bold">Total</td><td class="text-right text-bold">{cur}{printInvoice.total.toFixed(2)}</td></tr>
+                <tr>
+                  <td colSpan={3} class="text-right">Amount Paid</td>
+                  <td class="text-right">{cur}{(printInvoice.amount_paid ?? (printInvoice.status === "paid" ? printInvoice.total : 0)).toFixed(2)}</td>
+                </tr>
+                <tr>
+                  <td colSpan={3} class="text-right text-bold">Balance Due</td>
+                  <td class="text-right text-bold">
+                    {cur}{(printInvoice.balance_due ?? Math.max(0, printInvoice.total - (printInvoice.amount_paid ?? (printInvoice.status === "paid" ? printInvoice.total : 0)))).toFixed(2)}
+                  </td>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

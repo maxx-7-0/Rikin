@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { ComponentChildren } from "preact";
 import { api } from "../api";
+import { AddressAutocomplete } from "./address-autocomplete";
 import type { Asset, Site } from "../types";
 
 export function EquipmentDialog({ title, onClose, children, busy = false }: { title: string; onClose: () => void; children: ComponentChildren; busy?: boolean }) {
@@ -15,12 +16,23 @@ export function EquipmentDialog({ title, onClose, children, busy = false }: { ti
 export function SiteForm({ customerId, site, onSaved, onClose }: { customerId: string; site?: Site; onSaved: () => void; onClose: () => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [address, setAddress] = useState(site?.address || "");
+  const [lat, setLat] = useState<number | null>(site?.lat ?? null);
+  const [lng, setLng] = useState<number | null>(site?.lng ?? null);
+  const [placeId, setPlaceId] = useState(site?.place_id || "");
+
   const submit = async (event: Event) => {
     event.preventDefault();
-    const data = Object.fromEntries(new FormData(event.currentTarget as HTMLFormElement));
+    const raw = Object.fromEntries(new FormData(event.currentTarget as HTMLFormElement));
+    const payload: Record<string, unknown> = { ...raw, address };
+    if (lat != null && lng != null) {
+      payload.lat = lat;
+      payload.lng = lng;
+    }
+    if (placeId) payload.place_id = placeId;
     setBusy(true); setError("");
     try {
-      await api(site ? "PUT" : "POST", site ? `/api/sites/${site.id}` : `/api/customers/${customerId}/sites`, data);
+      await api(site ? "PUT" : "POST", site ? `/api/sites/${site.id}` : `/api/customers/${customerId}/sites`, payload);
       onSaved();
     } catch (err) { setError((err as Error).message); } finally { setBusy(false); }
   };
@@ -28,7 +40,27 @@ export function SiteForm({ customerId, site, onSaved, onClose }: { customerId: s
     <form onSubmit={submit}>
       <div class="form-grid">
         <label class="form-group full-width">Site name *<input name="name" defaultValue={site?.name} required maxLength={500} autoFocus /></label>
-        <label class="form-group full-width">Full address<input name="address" defaultValue={site?.address} maxLength={500} /></label>
+        <div class="form-group full-width">
+          <label>Full address</label>
+          <AddressAutocomplete
+            name="address"
+            value={address}
+            coords={{ lat, lng }}
+            placeholder="450 Industrial Pkwy, Austin, TX"
+            onChange={(val) => {
+              setAddress(val);
+              setLat(null);
+              setLng(null);
+              setPlaceId("");
+            }}
+            onSelect={(res) => {
+              setAddress(res.address);
+              setLat(res.lat);
+              setLng(res.lng);
+              setPlaceId(res.place_id);
+            }}
+          />
+        </div>
         <label class="form-group">Contact name<input name="contact_name" defaultValue={site?.contact_name} maxLength={500} /></label>
         <label class="form-group">Contact phone<input name="contact_phone" type="tel" defaultValue={site?.contact_phone} maxLength={500} /></label>
         <label class="form-group">Contact email<input name="contact_email" type="email" defaultValue={site?.contact_email} maxLength={254} /></label>

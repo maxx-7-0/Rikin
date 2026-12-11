@@ -1,0 +1,760 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
+import {
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  ExternalLink,
+  Loader2,
+  MapPin,
+  Navigation,
+  Plus,
+  Route,
+  Smartphone,
+  Sparkles,
+  X,
+} from "lucide-preact";
+import { api } from "../api";
+import { calendarDate } from "../calendar";
+import { useApp } from "../context";
+import type { Job, JobStatus, Technician } from "../types";
+import { DispatchMap, type RouteOverlay } from "./dispatch-map";
+import { StatusBadge, getDispatchStatusColor } from "./status-badge";
+import { CreateJob } from "./create-job";
+import { buildNativeNavigationUrl, notifyGmpQuotaExceeded } from "../maps/google-loader";
+
+const START_HOUR = 7;
+const END_HOUR = 19;
+const TOTAL_HOURS = END_HOUR - START_HOUR;
+const HOURS = Array.from({ length: TOTAL_HOURS }, (_, i) => START_HOUR + i);
+
+function timeToMinutes(hhmm: string): number {
+  const m = /^(\d{1,2}):(\d{2})/.exec(hhmm || "09:00");
+  if (!m) return 9 * 60;
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+
+function minutesToHHMM(mins: number): string {
+  const clamped = Math.max(START_HOUR * 60, Math.min((END_HOUR - 0.5) * 60, Math.round(mins / 15) * 15));
+  const h = Math.floor(clamped / 60);
+  const m = clamped % 60;
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+}
+
+function estimateDriveFallback(a: Job, b: Job): number | null {
+  if (b.drive_minutes && b.drive_minutes > 0) return b.drive_minutes;
+  if (a.lat == null || a.lng == null || b.lat == null || b.lng == null) return null;
+  const R = 6371;
+  const toRad = (d: number) => (d * Math.PI) / 180;
+  const dLat = toRad(b.lat - a.lat);
+  const dLng = toRad(b.lng - a.lng);
+  const h =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.sin(dLng / 2) ** 2;
+  const km = 2 * R * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
+  return Math.max(3, Math.round(((km * 1.28) / 38) * 60 + 3));
+}
+
+function shiftDate(dateStr: string, deltaDays: number): string {
+  const d = new Date(`${dateStr}T12:00:00`);
+  d.setDate(d.getDate() + deltaDays);
+  return calendarDate(d);
+}
+
+const STATUS_OPTIONS: Array<{ value: JobStatus; label: string }> = [
+  { value: "scheduled", label: "Scheduled" },
+  { value: "confirmed", label: "Confirmed" },
+  { value: "en_route", label: "En Route" },
+  { value: "in_progress", label: "In Progress" },
+  { value: "parts_pending", label: "Parts Pending" },
+  { value: "completed", label: "Completed" },
+  { value: "cancelled", label: "Cancelled" },
+];
+
+export function DispatchBoard() {
+  const { navigate, updateJob, setError } = useApp();
+  const [date, setDate] = useState(() => calendarDate(new Date()));
+  const [jobs, setJobs] = useState<Job[]>([]);
+  const [technicians, setTechnicians] = useState<Technician[]>([]);
+  const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [optimizingTechId, setOptimizingTechId] = useState<string | null>(null);
+  const [geocodingMissing, setGeocodingMissing] = useState(false);
+  const [routeNotice, setRouteNotice] = useState<string | null>(null);
+  const [routeOverlays, setRouteOverlays] = useState<RouteOverlay[]>([]);
+  const [draggingJobId, setDraggingJobId] = useState<string | null>(null);
+  const [dropTargetTechId, setDropTargetTechId] = useState<string | null>(null);
+  const [showCreateJob, setShowCreateJob] = useState(false);
+
+  // Deduplicate lazy geocoding so existing addresses are geocoded at most once per session
+  const lazyGeocodedIdsRef = useRef<Set<string>>(new Set());
+
+  const loadDispatch = useCallback(async (targetDate: string) => {
+    setLoading(true);
+    try {
+      const data = await api<{ date: string; jobs: Job[]; technicians: Technician[] }>(
+        "GET",
+        `/api/dispatch?date=${targetDate}`,
+      );
+      setJobs(data.jobs || []);
+      setTechnicians(data.technicians || []);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  }, [setError]);
+
+  useEffect(() => {
+    setRouteOverlays([]);
+    setRouteNotice(null);
+    setSelectedJobId(null);
+    void loadDispatch(date);
+  }, [date, loadDispatch]);
+
+  // Lazily geocode up to 5 ungeocoded jobs with text addresses when a day is opened
+  useEffect(() => {
+    if (loading || !navigator.onLine) return;
+    const candidates = jobs
+      .filter((j) => (j.lat == null || j.lng == null) && j.address?.trim() && !lazyGeocodedIdsRef.current.has(j.id))
+      .slice(0, 5);
+    if (candidates.length === 0) return;
+
+    candidates.forEach((j) => lazyGeocodedIdsRef.current.add(j.id));
+    let cancelled = false;
+    void (async () => {
+      let updatedAny = false;
+      for (const job of candidates) {
+        if (cancelled) break;
+        try {
+          const res = await api<{ found: boolean; lat: number | null; lng: number | null; place_id: string; quotaExceeded?: boolean }>(
+            "POST",
+            "/api/geo/geocode",
+            { address: job.address, entityType: "job", entityId: job.id },
+          );
+          if (res.quotaExceeded) notifyGmpQuotaExceeded();
+          if (res.found && res.lat != null && res.lng != null) {
+            updatedAny = true;
+          }
+        } catch {
+          // Ignore transient failure
+        }
+      }
+      if (updatedAny && !cancelled) {
+        await loadDispatch(date);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [jobs, loading, date, loadDispatch]);
+
+  const filteredJobs = useMemo(() => {
+    if (statusFilter === "all") return jobs;
+    if (statusFilter === "unassigned") return jobs.filter((j) => !j.technician_id);
+    return jobs.filter((j) => j.status === statusFilter);
+  }, [jobs, statusFilter]);
+
+  const unassignedJobs = useMemo(
+    () => filteredJobs.filter((j) => !j.technician_id),
+    [filteredJobs],
+  );
+
+  const jobsByTech = useMemo(() => {
+    const map = new Map<string, Job[]>();
+    for (const tech of technicians) map.set(tech.id, []);
+    for (const job of filteredJobs) {
+      if (job.technician_id) {
+        const list = map.get(job.technician_id) || [];
+        list.push(job);
+        map.set(job.technician_id, list);
+      }
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) => timeToMinutes(a.scheduled_time) - timeToMinutes(b.scheduled_time));
+    }
+    return map;
+  }, [filteredJobs, technicians]);
+
+  const selectedJob = useMemo(
+    () => jobs.find((j) => j.id === selectedJobId) || null,
+    [jobs, selectedJobId],
+  );
+
+  const handleGeocodeAllMissing = async () => {
+    const missing = jobs.filter((j) => (j.lat == null || j.lng == null) && j.address?.trim());
+    if (missing.length === 0) return;
+    setGeocodingMissing(true);
+    try {
+      for (const job of missing.slice(0, 15)) {
+        const res = await api<{ quotaExceeded?: boolean }>("POST", "/api/geo/geocode", {
+          address: job.address,
+          entityType: "job",
+          entityId: job.id,
+          force: true,
+        });
+        if (res.quotaExceeded) notifyGmpQuotaExceeded();
+      }
+      await loadDispatch(date);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setGeocodingMissing(false);
+    }
+  };
+
+  const handleOptimizeRoute = async (tech: Technician) => {
+    setOptimizingTechId(tech.id);
+    setRouteNotice(null);
+    try {
+      const res = await api<{
+        ok: boolean;
+        provider: string;
+        quotaExceeded?: boolean;
+        total_drive_minutes: number;
+        saved_drive_minutes: number;
+        encoded_polyline?: string | null;
+        ordered_job_ids: string[];
+      }>("POST", "/api/dispatch/optimize", {
+        date,
+        technician_id: tech.id,
+      });
+      if (res.quotaExceeded) notifyGmpQuotaExceeded();
+
+      const fresh = await api<{ date: string; jobs: Job[]; technicians: Technician[] }>(
+        "GET",
+        `/api/dispatch?date=${date}`,
+      );
+      setJobs(fresh.jobs || []);
+      setTechnicians(fresh.technicians || []);
+
+      const orderedPoints = res.ordered_job_ids
+        .map((id) => fresh.jobs.find((j) => j.id === id))
+        .filter((j): j is Job => Boolean(j && j.lat != null && j.lng != null))
+        .map((j) => ({ lat: j.lat!, lng: j.lng! }));
+
+      setRouteOverlays((prev) => [
+        ...prev.filter((r) => r.technicianId !== tech.id),
+        {
+          technicianId: tech.id,
+          color: tech.color || "#2563eb",
+          encodedPolyline: res.encoded_polyline || null,
+          points: orderedPoints,
+        },
+      ]);
+
+      const engineLabel =
+        res.provider === "google"
+          ? "Google Routes"
+          : res.provider === "osrm"
+            ? "OpenStreetMap Routing"
+            : "Local Distance Matrix";
+      setRouteNotice(
+        `${tech.name}: optimized via ${engineLabel} (${res.total_drive_minutes}m total drive${
+          res.saved_drive_minutes > 0 ? `, saved ${res.saved_drive_minutes}m` : ""
+        }).`,
+      );
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setOptimizingTechId(null);
+    }
+  };
+
+  const handleDropOnTimeline = async (
+    e: DragEvent,
+    targetTechId: string | null,
+    trackEl: HTMLElement | null,
+  ) => {
+    e.preventDefault();
+    const jobId = e.dataTransfer?.getData("text/plain") || draggingJobId;
+    setDraggingJobId(null);
+    setDropTargetTechId(null);
+    if (!jobId) return;
+
+    const patch: Partial<Job> = { technician_id: targetTechId };
+    if (trackEl && targetTechId) {
+      const rect = trackEl.getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+      const dropMinutes = START_HOUR * 60 + ratio * TOTAL_HOURS * 60;
+      patch.scheduled_time = minutesToHHMM(dropMinutes);
+    }
+
+    // Optimistic local update
+    const tech = technicians.find((t) => t.id === targetTechId);
+    setJobs((prev) =>
+      prev.map((j) =>
+        j.id === jobId
+          ? {
+              ...j,
+              ...patch,
+              technician_name: tech?.name ?? null,
+              technician_color: tech?.color ?? null,
+            }
+          : j,
+      ),
+    );
+    try {
+      await updateJob(jobId, patch);
+      await loadDispatch(date);
+    } catch (err) {
+      setError((err as Error).message);
+      await loadDispatch(date);
+    }
+  };
+
+  const handleQuickPatch = async (jobId: string, patch: Partial<Job>) => {
+    try {
+      await updateJob(jobId, patch);
+      await loadDispatch(date);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
+
+  const unpinnedCount = jobs.filter((j) => (j.lat == null || j.lng == null) && j.address?.trim()).length;
+
+  return (
+    <div class="dispatch-page">
+      <div class="dispatch-header">
+        <div class="dispatch-header-left">
+          <h1>Dispatch Board</h1>
+          <div class="dispatch-date-controls">
+            <button
+              type="button"
+              class="btn btn-sm"
+              aria-label="Previous day"
+              onClick={() => setDate((d) => shiftDate(d, -1))}
+            >
+              <ChevronLeft size={15} />
+            </button>
+            <input
+              type="date"
+              class="dispatch-date-input"
+              value={date}
+              onChange={(e) => setDate((e.target as HTMLInputElement).value)}
+            />
+            <button
+              type="button"
+              class="btn btn-sm"
+              aria-label="Next day"
+              onClick={() => setDate((d) => shiftDate(d, 1))}
+            >
+              <ChevronRight size={15} />
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm"
+              onClick={() => setDate(calendarDate(new Date()))}
+            >
+              Today
+            </button>
+          </div>
+        </div>
+
+        <div class="dispatch-header-actions">
+          <select
+            class="filter-select"
+            aria-label="Filter dispatch status"
+            value={statusFilter}
+            onChange={(e) => setStatusFilter((e.target as HTMLSelectElement).value)}
+          >
+            <option value="all">All Statuses ({jobs.length})</option>
+            <option value="unassigned">Unassigned ({jobs.filter((j) => !j.technician_id).length})</option>
+            {STATUS_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+
+          {unpinnedCount > 0 && (
+            <button
+              type="button"
+              class="btn btn-sm"
+              onClick={() => void handleGeocodeAllMissing()}
+              disabled={geocodingMissing}
+            >
+              {geocodingMissing ? <Loader2 size={14} class="spin" /> : <MapPin size={14} />}
+              <span>Geocode ({unpinnedCount})</span>
+            </button>
+          )}
+
+          <button type="button" class="btn btn-primary btn-sm" onClick={() => setShowCreateJob(true)}>
+            <Plus size={14} /> New Job
+          </button>
+        </div>
+      </div>
+
+      {/* Compact color-key legend */}
+      <div class="dispatch-legend">
+        {[
+          { key: "unassigned", label: "Unassigned", color: "#64748b" },
+          { key: "scheduled", label: "Scheduled", color: "#2563eb" },
+          { key: "en_route", label: "En Route", color: "#7c3aed" },
+          { key: "in_progress", label: "In Progress", color: "#d97706" },
+          { key: "parts_pending", label: "Parts Pending", color: "#dc2626" },
+          { key: "completed", label: "Completed", color: "#16a34a" },
+        ].map((item) => (
+          <span key={item.key} class="dispatch-legend-item">
+            <span class="dispatch-legend-dot" style={{ background: item.color }} />
+            {item.label}
+          </span>
+        ))}
+        {routeNotice && (
+          <span class="dispatch-route-notice">
+            <Sparkles size={13} /> {routeNotice}
+          </span>
+        )}
+      </div>
+
+      {/* Split-screen workspace: Gantt Timeline + Live Interactive Map */}
+      <div class="dispatch-split">
+        {/* LEFT: Drag-and-Drop Technician Timeline */}
+        <div class="dispatch-timeline-pane">
+          {/* Unassigned Queue Lane */}
+          <div
+            class={`dispatch-unassigned-lane${dropTargetTechId === "__unassigned__" ? " is-drop-target" : ""}`}
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDropTargetTechId("__unassigned__");
+            }}
+            onDragLeave={() => setDropTargetTechId(null)}
+            onDrop={(e) => void handleDropOnTimeline(e, null, null)}
+          >
+            <div class="dispatch-unassigned-header">
+              <strong>Unassigned Queue</strong>
+              <span class="text-muted tabular-nums">{unassignedJobs.length} job{unassignedJobs.length === 1 ? "" : "s"}</span>
+            </div>
+            {unassignedJobs.length === 0 ? (
+              <div class="dispatch-unassigned-empty">All jobs for this day are assigned. Drag a job here to unassign.</div>
+            ) : (
+              <div class="dispatch-unassigned-list">
+                {unassignedJobs.map((job) => (
+                  <div
+                    key={job.id}
+                    draggable
+                    onDragStart={(e) => {
+                      setDraggingJobId(job.id);
+                      e.dataTransfer?.setData("text/plain", job.id);
+                    }}
+                    onDragEnd={() => {
+                      setDraggingJobId(null);
+                      setDropTargetTechId(null);
+                    }}
+                    onClick={() => setSelectedJobId(job.id)}
+                    class={`dispatch-unassigned-card${selectedJobId === job.id ? " is-selected" : ""}`}
+                    style={{ borderLeftColor: getDispatchStatusColor(job.status, null) }}
+                  >
+                    <div class="dispatch-card-top">
+                      <strong>{job.identifier}</strong>
+                      <span class="tabular-nums">{job.scheduled_time}</span>
+                    </div>
+                    <div class="dispatch-card-customer">{job.customer_name}</div>
+                    <div class="dispatch-card-meta">{job.service_type_name || "Service"} · {job.duration}m</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Gantt Header Hours */}
+          <div class="dispatch-gantt-scroll">
+            <div class="dispatch-gantt-head">
+              <div class="dispatch-tech-col-head">Technician</div>
+              <div class="dispatch-hours-grid">
+                {HOURS.map((h) => (
+                  <div key={h} class="dispatch-hour-cell tabular-nums">
+                    {h === 12 ? "12p" : h > 12 ? `${h - 12}p` : `${h}a`}
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {loading ? (
+              <div class="empty-state">Loading dispatch board...</div>
+            ) : technicians.length === 0 ? (
+              <div class="empty-state">No active technicians found. Add a technician to begin dispatching.</div>
+            ) : (
+              technicians.map((tech) => {
+                const techJobs = jobsByTech.get(tech.id) || [];
+                const totalMins = techJobs.reduce((acc, j) => acc + (j.duration || 60), 0);
+                const isDropTarget = dropTargetTechId === tech.id;
+
+                return (
+                  <div key={tech.id} class={`dispatch-gantt-row${isDropTarget ? " is-drop-target" : ""}`}>
+                    <div class="dispatch-tech-rail">
+                      <div class="dispatch-tech-identity">
+                        <span class="tech-dot" style={{ background: tech.color }} />
+                        <div>
+                          <div class="dispatch-tech-name">{tech.name}</div>
+                          <div class="dispatch-tech-meta tabular-nums">
+                            {techJobs.length} stop{techJobs.length === 1 ? "" : "s"} · {(totalMins / 60).toFixed(1)}h
+                          </div>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        class="btn btn-sm dispatch-optimize-btn"
+                        disabled={techJobs.length < 2 || optimizingTechId === tech.id}
+                        onClick={() => void handleOptimizeRoute(tech)}
+                        title="Reorder stops to minimize drive time and add travel buffers"
+                      >
+                        {optimizingTechId === tech.id ? (
+                          <Loader2 size={13} class="spin" />
+                        ) : (
+                          <Route size={13} />
+                        )}
+                        <span>{optimizingTechId === tech.id ? "Optimizing..." : "Optimize Route"}</span>
+                      </button>
+                    </div>
+
+                    <div
+                      class="dispatch-track"
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        setDropTargetTechId(tech.id);
+                      }}
+                      onDragLeave={() => setDropTargetTechId(null)}
+                      onDrop={(e) => void handleDropOnTimeline(e, tech.id, e.currentTarget as HTMLElement)}
+                    >
+                      <div class="dispatch-track-grid">
+                        {HOURS.map((h) => (
+                          <div key={h} class="dispatch-track-col" />
+                        ))}
+                      </div>
+
+                      {techJobs.map((job, idx) => {
+                        const startMin = timeToMinutes(job.scheduled_time);
+                        const dur = Math.max(30, job.duration || 60);
+                        const leftPct = Math.max(
+                          0,
+                          Math.min(96, ((startMin - START_HOUR * 60) / (TOTAL_HOURS * 60)) * 100),
+                        );
+                        const widthPct = Math.max(
+                          6,
+                          Math.min(100 - leftPct, (dur / (TOTAL_HOURS * 60)) * 100),
+                        );
+                        const statusColor = getDispatchStatusColor(job.status, job.technician_id);
+                        const prevJob = idx > 0 ? techJobs[idx - 1] : null;
+                        const driveMins = prevJob ? estimateDriveFallback(prevJob, job) : null;
+                        const driveWidthPct =
+                          driveMins != null ? Math.min(leftPct, (driveMins / (TOTAL_HOURS * 60)) * 100) : 0;
+
+                        return (
+                          <div key={job.id}>
+                            {driveMins != null && driveMins > 0 && driveWidthPct > 0.5 && (
+                              <div
+                                class="dispatch-drive-buffer tabular-nums"
+                                style={{
+                                  left: `${Math.max(0, leftPct - driveWidthPct)}%`,
+                                  width: `${Math.max(3.5, driveWidthPct)}%`,
+                                }}
+                                title={`Estimated ${driveMins} min drive from ${prevJob?.identifier}`}
+                              >
+                                {driveMins}m
+                              </div>
+                            )}
+                            <div
+                              draggable
+                              onDragStart={(e) => {
+                                setDraggingJobId(job.id);
+                                e.dataTransfer?.setData("text/plain", job.id);
+                              }}
+                              onDragEnd={() => {
+                                setDraggingJobId(null);
+                                setDropTargetTechId(null);
+                              }}
+                              onClick={() => setSelectedJobId(job.id)}
+                              class={`dispatch-block${selectedJobId === job.id ? " is-selected" : ""}`}
+                              style={{
+                                left: `${leftPct}%`,
+                                width: `${widthPct}%`,
+                                background: statusColor,
+                              }}
+                              title={`${job.identifier} · ${job.customer_name} (${job.scheduled_time}, ${dur}m)`}
+                            >
+                              <div class="dispatch-block-title">
+                                {job.route_order ? `#${job.route_order} ` : ""}
+                                {job.customer_name || job.identifier}
+                              </div>
+                              <div class="dispatch-block-sub tabular-nums">
+                                {job.scheduled_time} · {job.service_type_name || job.identifier}
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+
+        {/* RIGHT: Live Interactive Map + Quick-Action Popover */}
+        <div class="dispatch-map-pane">
+          <DispatchMap
+            jobs={filteredJobs}
+            selectedJobId={selectedJobId}
+            routeOverlays={routeOverlays}
+            onSelectJob={(job) => setSelectedJobId(job.id)}
+          />
+
+          {selectedJob && (
+            <div class="dispatch-popover" role="dialog" aria-label={`Quick actions for ${selectedJob.identifier}`}>
+              <div class="dispatch-popover-head">
+                <div>
+                  <div class="dispatch-popover-id">
+                    <strong>{selectedJob.identifier}</strong>
+                    <StatusBadge status={selectedJob.status} unassigned={!selectedJob.technician_id} />
+                  </div>
+                  <div class="dispatch-popover-customer">{selectedJob.customer_name}</div>
+                </div>
+                <button
+                  type="button"
+                  class="btn-icon"
+                  aria-label="Close popover"
+                  onClick={() => setSelectedJobId(null)}
+                >
+                  <X size={16} />
+                </button>
+              </div>
+
+              <div class="dispatch-popover-meta">
+                <div>
+                  <MapPin size={13} /> {selectedJob.address || "No address on file"}
+                </div>
+                <div class="tabular-nums">
+                  <Clock size={13} /> {selectedJob.scheduled_date} · {selectedJob.scheduled_time} ({selectedJob.duration} min)
+                  {selectedJob.drive_minutes ? ` · ${selectedJob.drive_minutes}m drive` : ""}
+                </div>
+              </div>
+
+              <div class="dispatch-popover-controls">
+                <label class="dispatch-popover-field">
+                  <span>Technician</span>
+                  <select
+                    value={selectedJob.technician_id || ""}
+                    onChange={(e) =>
+                      void handleQuickPatch(selectedJob.id, {
+                        technician_id: (e.target as HTMLSelectElement).value || null,
+                      })
+                    }
+                  >
+                    <option value="">Unassigned</option>
+                    {technicians.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label class="dispatch-popover-field">
+                  <span>Status</span>
+                  <select
+                    value={selectedJob.status}
+                    onChange={(e) =>
+                      void handleQuickPatch(selectedJob.id, {
+                        status: (e.target as HTMLSelectElement).value as JobStatus,
+                      })
+                    }
+                  >
+                    {STATUS_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label class="dispatch-popover-field">
+                  <span>Scheduled Date</span>
+                  <input
+                    type="date"
+                    value={selectedJob.scheduled_date || date}
+                    onChange={(e) =>
+                      void handleQuickPatch(selectedJob.id, {
+                        scheduled_date: (e.target as HTMLInputElement).value,
+                      })
+                    }
+                  />
+                </label>
+
+                <label class="dispatch-popover-field">
+                  <span>Arrival Time</span>
+                  <input
+                    type="time"
+                    value={selectedJob.scheduled_time || "09:00"}
+                    onChange={(e) =>
+                      void handleQuickPatch(selectedJob.id, {
+                        scheduled_time: (e.target as HTMLInputElement).value,
+                      })
+                    }
+                  />
+                </label>
+
+                <label class="dispatch-popover-field">
+                  <span>Duration (min)</span>
+                  <input
+                    type="number"
+                    min={15}
+                    max={480}
+                    step={15}
+                    value={selectedJob.duration}
+                    onChange={(e) =>
+                      void handleQuickPatch(selectedJob.id, {
+                        duration: Number((e.target as HTMLInputElement).value) || 60,
+                      })
+                    }
+                  />
+                </label>
+              </div>
+
+              <div class="dispatch-popover-footer">
+                {(() => {
+                  const navUrl = buildNativeNavigationUrl(selectedJob.lat, selectedJob.lng, selectedJob.address);
+                  return navUrl ? (
+                    <a
+                      href={navUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="btn btn-sm"
+                    >
+                      <Navigation size={13} /> Navigate
+                    </a>
+                  ) : null;
+                })()}
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  onClick={() => navigate(`/field/${selectedJob.id}`)}
+                >
+                  <Smartphone size={13} /> Field HUD
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-primary btn-sm"
+                  onClick={() => navigate(`/jobs/${selectedJob.id}`)}
+                >
+                  <ExternalLink size={13} /> Edit Ticket
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {showCreateJob && (
+        <CreateJob
+          initialDate={date}
+          onClose={() => setShowCreateJob(false)}
+          onCreated={() => void loadDispatch(date)}
+        />
+      )}
+    </div>
+  );
+}

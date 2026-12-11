@@ -19,12 +19,40 @@ import {
 } from "../offline";
 import type {
   Job, Customer, Technician, ServiceType, Material, Invoice, Stats, PaginatedState,
-  CustomerLookup, TechnicianLookup, Priority,
+  CustomerLookup, TechnicianLookup, Priority, PhotoCategory, WorkspaceSettings,
+  AuthStatusState, PaymentMethod,
 } from "../types";
 import type { AppContextValue } from "../context";
 
-export function useAppState(isAgent: boolean, navigate: (to: string) => void): AppContextValue {
+const DEFAULT_AUTH: AuthStatusState = {
+  rbacEnabled: false,
+  envAdminConfigured: false,
+  needsAdminSetup: true,
+  authenticated: false,
+  user: null,
+};
+
+const DEFAULT_WORKSPACE: WorkspaceSettings = {
+  company_name: "OpenFieldService",
+  company_tagline: "Field Service Operations",
+  support_phone: "",
+  support_email: "",
+  default_tax_rate: 8.25,
+  default_payment_terms_days: 14,
+  currency_symbol: "$",
+  job_prefix: "JOB",
+  invoice_prefix: "INV",
+  quote_prefix: "QUO",
+};
+
+export function useAppState(
+  isAgent: boolean,
+  navigate: (to: string) => void,
+  authStatus: AuthStatusState = DEFAULT_AUTH,
+  openAuthModal: () => void = () => {},
+): AppContextValue {
   const [stats, setStats] = useState<Stats>({ jobs: 0, customers: 0, technicians: 0, service_types: 0, today_jobs: 0, upcoming_jobs: 0, completed_jobs: 0, revenue: 0, invoices_outstanding: 0, invoices_overdue: 0 });
+  const [workspace, setWorkspace] = useState<WorkspaceSettings>(DEFAULT_WORKSPACE);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [liveDataLoaded, setLiveDataLoaded] = useState(false);
@@ -95,6 +123,11 @@ export function useAppState(isAgent: boolean, navigate: (to: string) => void): A
   const fetchStats = useCallback(async () => {
     const data = await api<Stats>("GET", "/api/stats");
     setStats(data);
+  }, []);
+
+  const fetchWorkspace = useCallback(async () => {
+    const data = await api<WorkspaceSettings>("GET", "/api/settings/workspace");
+    if (data && data.company_name) setWorkspace(data);
   }, []);
 
   const fetchJobs = useCallback(async (pag: PaginatedState, search: string, status: string) => {
@@ -188,6 +221,7 @@ export function useAppState(isAgent: boolean, navigate: (to: string) => void): A
         fetchMaterials(),
         fetchInvoices(invoicesQueryRef.current.pag, invoicesQueryRef.current.status),
         fetchLookups(),
+        fetchWorkspace().catch(() => undefined),
       ]);
       const anyLiveSucceeded = liveResults.some((r) => r.status === "fulfilled");
       if (anyLiveSucceeded) {
@@ -205,7 +239,7 @@ export function useAppState(isAgent: boolean, navigate: (to: string) => void): A
     } finally {
       if (showSpinner) setLoading(false);
     }
-  }, [fetchSchedule, fetchStats, fetchJobs, fetchCustomers, fetchTechnicians, fetchServiceTypes, fetchMaterials, fetchInvoices, fetchLookups]);
+  }, [fetchSchedule, fetchStats, fetchJobs, fetchCustomers, fetchTechnicians, fetchServiceTypes, fetchMaterials, fetchInvoices, fetchLookups, fetchWorkspace]);
 
   const retryLoad = useCallback(async (): Promise<boolean> => {
     return loadAll(false);
@@ -307,7 +341,8 @@ export function useAppState(isAgent: boolean, navigate: (to: string) => void): A
   const addJob = useCallback(async (data: {
     customer_id: string; asset_id?: string | null; technician_id?: string | null; service_type_id?: string | null;
     scheduled_date: string; scheduled_time?: string; duration?: number; price?: number;
-    address?: string; notes?: string; priority?: Priority; is_recurring?: number; recurrence_interval?: string;
+    address?: string; lat?: number | null; lng?: number | null; place_id?: string;
+    notes?: string; priority?: Priority; is_recurring?: number; recurrence_interval?: string;
   }) => {
     const job = await api<Job>("POST", "/api/jobs", data);
     try {
@@ -368,10 +403,18 @@ export function useAppState(isAgent: boolean, navigate: (to: string) => void): A
   );
 
   const updateJob = useCallback(async (id: string, data: Partial<Job>) => {
-    const canQueue = Object.keys(data).every((k) => k === "status" || k === "technician_id");
+    const queueableKeys = new Set([
+      "status",
+      "technician_id",
+      "en_route_at",
+      "started_at",
+      "completed_at",
+      "completion_notes",
+    ]);
+    const canQueue = Object.keys(data).every((k) => queueableKeys.has(k));
     const refresh = async () => {
       await fetchJobs(jobsPag, jobsSearch, jobsStatusFilter);
-      if (selectedJob && selectedJob.id === id) {
+      if (selectedJobIdRef.current === id) {
         const res = await api<{ job: Job }>("GET", `/api/jobs/${id}`);
         setSelectedJob(res.job);
       }
@@ -383,10 +426,12 @@ export function useAppState(isAgent: boolean, navigate: (to: string) => void): A
       return;
     }
     const label = data.status
-      ? `Set job status to ${data.status.replace("_", " ")}`
-      : "technician_id" in data
-        ? "Update assigned technician"
-        : "Update job";
+      ? `Set job status to ${data.status.replaceAll("_", " ")}`
+      : "completion_notes" in data
+        ? "Save completion notes"
+        : "technician_id" in data
+          ? "Update assigned technician"
+          : "Update job";
     await enqueueIfOffline(
       { method: "PUT", url: `/api/jobs/${id}`, body: data, entityKey: `job:${id}`, label },
       () => api("PUT", `/api/jobs/${id}`, data).then(() => undefined),
@@ -500,6 +545,71 @@ export function useAppState(isAgent: boolean, navigate: (to: string) => void): A
     }
   }, [selectedJob]);
 
+  // ── Job Photos (Offline-First Queue) ──
+
+  const addJobPhoto = useCallback(async (
+    jobId: string,
+    payload: { data_url: string; category: PhotoCategory; caption?: string; asset_id?: string | null; width?: number; height?: number },
+  ) => {
+    await enqueueIfOffline(
+      {
+        method: "POST",
+        url: `/api/jobs/${jobId}/photos`,
+        body: payload,
+        entityKey: `job:${jobId}`,
+        label: `Upload ${payload.category.replace("_", " ")} photo`,
+      },
+      () => api("POST", `/api/jobs/${jobId}/photos`, payload).then(() => undefined),
+      async () => {
+        if (selectedJobIdRef.current === jobId) {
+          const res = await api<{ job: Job }>("GET", `/api/jobs/${jobId}`);
+          setSelectedJob(res.job);
+        }
+      },
+    );
+  }, [enqueueIfOffline]);
+
+  const deleteJobPhoto = useCallback(async (photoId: string) => {
+    if (photoId.startsWith("offline-")) return;
+    await api("DELETE", `/api/photos/${photoId}`);
+    if (selectedJob) {
+      const res = await api<{ job: Job }>("GET", `/api/jobs/${selectedJob.id}`);
+      setSelectedJob(res.job);
+    }
+  }, [selectedJob]);
+
+  // ── Customer Signature Capture (Offline-First Queue) ──
+
+  const saveJobSignature = useCallback(async (
+    jobId: string,
+    payload: { signer_name: string; signature_data: string; signed_at?: string },
+  ) => {
+    await enqueueIfOffline(
+      {
+        method: "POST",
+        url: `/api/jobs/${jobId}/signature`,
+        body: payload,
+        entityKey: `job:${jobId}`,
+        label: `Customer signature (${payload.signer_name})`,
+      },
+      () => api("POST", `/api/jobs/${jobId}/signature`, payload).then(() => undefined),
+      async () => {
+        if (selectedJobIdRef.current === jobId) {
+          const res = await api<{ job: Job }>("GET", `/api/jobs/${jobId}`);
+          setSelectedJob(res.job);
+        }
+      },
+    );
+  }, [enqueueIfOffline]);
+
+  const clearJobSignature = useCallback(async (jobId: string) => {
+    await api("DELETE", `/api/jobs/${jobId}/signature`);
+    if (selectedJobIdRef.current === jobId) {
+      const res = await api<{ job: Job }>("GET", `/api/jobs/${jobId}`);
+      setSelectedJob(res.job);
+    }
+  }, []);
+
   // ── Invoice from job ──
 
   const createInvoiceFromJob = useCallback(async (jobId: string) => {
@@ -514,9 +624,10 @@ export function useAppState(isAgent: boolean, navigate: (to: string) => void): A
   const setCustomersPage = useCallback((page: number) => setCustomersPag((p) => ({ ...p, page })), []);
 
   const addCustomer = useCallback(async (data: Partial<Customer>) => {
-    await api("POST", "/api/customers", data);
+    const created = await api<Customer>("POST", "/api/customers", data);
     await fetchCustomers(customersPag, customersSearch);
     await Promise.all([fetchStats(), fetchLookups()]);
+    return created;
   }, [customersPag, customersSearch, fetchCustomers, fetchStats, fetchLookups]);
 
   const updateCustomer = useCallback(async (id: string, data: Partial<Customer>) => {
@@ -528,7 +639,15 @@ export function useAppState(isAgent: boolean, navigate: (to: string) => void): A
       setSelectedCustomer(res.customer);
       setSelectedCustomerJobs(res.jobs);
     }
-  }, [customersPag, customersSearch, selectedCustomer, fetchCustomers, fetchLookups]);
+    if (selectedJobIdRef.current && selectedJob?.customer_id === id) {
+      const jobRes = await api<{ job: Job }>("GET", `/api/jobs/${selectedJobIdRef.current}`);
+      setSelectedJob(jobRes.job);
+    }
+    await Promise.all([
+      fetchJobs(jobsPag, jobsSearch, jobsStatusFilter),
+      fetchSchedule(scheduleStart, scheduleEnd),
+    ]).catch(() => undefined);
+  }, [customersPag, customersSearch, selectedCustomer, selectedJob?.customer_id, jobsPag, jobsSearch, jobsStatusFilter, scheduleStart, scheduleEnd, fetchCustomers, fetchLookups, fetchJobs, fetchSchedule]);
 
   const deleteCustomer = useCallback(async (id: string) => {
     await api("DELETE", `/api/customers/${id}`);
@@ -587,6 +706,16 @@ export function useAppState(isAgent: boolean, navigate: (to: string) => void): A
     await fetchStats();
   }, [fetchServiceTypes, fetchStats]);
 
+  const addServiceTypeChecklistItem = useCallback(async (serviceTypeId: string, label: string) => {
+    await api("POST", `/api/service-types/${serviceTypeId}/checklist`, { label });
+    await fetchServiceTypes();
+  }, [fetchServiceTypes]);
+
+  const deleteServiceTypeChecklistItem = useCallback(async (serviceTypeId: string, itemId: string) => {
+    await api("DELETE", `/api/service-types/${serviceTypeId}/checklist/${itemId}`);
+    await fetchServiceTypes();
+  }, [fetchServiceTypes]);
+
   // ── Materials CRUD ──
 
   const addMaterial = useCallback(async (data: Partial<Material>) => {
@@ -637,6 +766,29 @@ export function useAppState(isAgent: boolean, navigate: (to: string) => void): A
     setSelectedInvoice(res.invoice);
   }, []);
 
+  const addInvoicePayment = useCallback(async (
+    invoiceId: string,
+    payload: { amount: number; method: PaymentMethod; reference?: string; notes?: string; paid_date?: string },
+  ) => {
+    await api("POST", `/api/invoices/${invoiceId}/payments`, payload);
+    await fetchInvoices(invoicesPag, invoicesStatusFilter);
+    if (selectedInvoice && selectedInvoice.id === invoiceId) {
+      const res = await api<{ invoice: Invoice }>("GET", `/api/invoices/${invoiceId}`);
+      setSelectedInvoice(res.invoice);
+    }
+    await fetchStats();
+  }, [invoicesPag, invoicesStatusFilter, selectedInvoice, fetchInvoices, fetchStats]);
+
+  const deleteInvoicePayment = useCallback(async (invoiceId: string, paymentId: string) => {
+    await api("DELETE", `/api/invoice-payments/${paymentId}`);
+    await fetchInvoices(invoicesPag, invoicesStatusFilter);
+    if (selectedInvoice && selectedInvoice.id === invoiceId) {
+      const res = await api<{ invoice: Invoice }>("GET", `/api/invoices/${invoiceId}`);
+      setSelectedInvoice(res.invoice);
+    }
+    await fetchStats();
+  }, [invoicesPag, invoicesStatusFilter, selectedInvoice, fetchInvoices, fetchStats]);
+
   // ── Schedule ──
 
   const setScheduleRange = useCallback((start: string, end: string) => {
@@ -644,23 +796,29 @@ export function useAppState(isAgent: boolean, navigate: (to: string) => void): A
     setScheduleEnd(end);
   }, []);
 
+  const canAdminDelete = !authStatus.rbacEnabled || authStatus.user?.role === "admin";
+
   return {
-    navigate, isAgent, stats,
+    navigate, isAgent, stats, workspace, refreshWorkspace: fetchWorkspace,
+    authStatus, canAdminDelete, openAuthModal,
     jobs: effectiveJobs, jobsPag, setJobsPage, jobsSearch, setJobsSearch, jobsStatusFilter, setJobsStatusFilter,
     addJob, updateJob, deleteJob,
     selectedJob: effectiveSelectedJob, selectJob, addJobNote, deleteJobNote,
     addChecklistItem, toggleChecklistItem, deleteChecklistItem,
-    addJobMaterial, deleteJobMaterial, createInvoiceFromJob,
+    addJobMaterial, deleteJobMaterial, addJobPhoto, deleteJobPhoto,
+    saveJobSignature, clearJobSignature, createInvoiceFromJob,
     customers, customersPag, setCustomersPage, customersSearch, setCustomersSearch,
     addCustomer, updateCustomer, deleteCustomer,
     selectedCustomer, selectedCustomerJobs, selectCustomer,
     technicians, addTechnician, updateTechnician, deleteTechnician,
     serviceTypes, addServiceType, updateServiceType, deleteServiceType,
+    addServiceTypeChecklistItem, deleteServiceTypeChecklistItem,
     materials, addMaterial, updateMaterial, deleteMaterial,
     invoices, invoicesPag, setInvoicesPage, invoicesStatusFilter, setInvoicesStatusFilter,
     selectedInvoice, selectInvoice, addInvoice, updateInvoice, deleteInvoice,
+    addInvoicePayment, deleteInvoicePayment,
     scheduleJobs: effectiveScheduleJobs, scheduleStart, scheduleEnd, setScheduleRange,
     customerLookup, technicianLookup,
-    loading, liveDataLoaded, scheduleError, retryLoad, error, setError,
+    loading, liveDataLoaded, scheduleError, retryLoad, refresh: retryLoad, refreshAll: retryLoad, error, setError,
   };
 }

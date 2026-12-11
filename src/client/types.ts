@@ -1,8 +1,210 @@
-export type View = "assets" | "dashboard" | "schedule" | "jobs" | "customers" | "technicians" | "services" | "invoices" | "materials";
+export type View =
+  | "assets"
+  | "dashboard"
+  | "dispatch"
+  | "field"
+  | "timesheets"
+  | "schedule"
+  | "jobs"
+  | "customers"
+  | "technicians"
+  | "services"
+  | "invoices"
+  | "materials"
+  | "pricebook"
+  | "quotes"
+  | "parts-queue"
+  | "recurring"
+  | "analytics"
+  | "portal"
+  | "settings";
 
-export type JobStatus = "scheduled" | "confirmed" | "in_progress" | "completed" | "cancelled";
+export type StaffRole = "admin" | "dispatcher" | "technician";
+
+export interface StaffSessionUser {
+  userId: string;
+  name: string;
+  role: StaffRole;
+  technicianId: string | null;
+}
+
+export interface AuthStatusState {
+  rbacEnabled: boolean;
+  envAdminConfigured: boolean;
+  needsAdminSetup: boolean;
+  authenticated: boolean;
+  user: StaffSessionUser | null;
+}
+
+export interface WorkspaceSettings {
+  company_name: string;
+  company_tagline: string;
+  support_phone: string;
+  support_email: string;
+  default_tax_rate: number;
+  default_payment_terms_days: number;
+  currency_symbol: string;
+  job_prefix: string;
+  invoice_prefix: string;
+  quote_prefix: string;
+}
+
+export interface PricebookItem {
+  id: string;
+  code: string;
+  name: string;
+  description: string;
+  category: string;
+  labor_minutes: number;
+  labor_cost: number;
+  parts_cost: number;
+  unit_cost: number;
+  retail_price: number;
+  taxable: number;
+  margin_dollars: number;
+  margin_percent: number;
+}
+
+export interface QuoteOptionItem {
+  id: string;
+  option_id: string;
+  pricebook_item_id: string | null;
+  description: string;
+  quantity: number;
+  unit_cost?: number;
+  unit_price: number;
+  taxable: number;
+  total: number;
+}
+
+export interface QuoteOption {
+  id: string;
+  quote_id: string;
+  tier: "good" | "better" | "best";
+  name: string;
+  summary: string;
+  recommended: number;
+  subtotal: number;
+  tax_amount: number;
+  total: number;
+  total_cost?: number;
+  margin_percent?: number;
+  items: QuoteOptionItem[];
+}
+
+export interface QuoteRecord {
+  id: string;
+  identifier: string;
+  customer_id: string;
+  customer_name?: string;
+  customer_email?: string;
+  customer_phone?: string;
+  job_id: string | null;
+  job_identifier?: string | null;
+  asset_id: string | null;
+  title: string;
+  status: "draft" | "sent" | "approved" | "declined" | "converted";
+  approved_option_id: string | null;
+  converted_job_id: string | null;
+  converted_invoice_id: string | null;
+  invoice_identifier?: string | null;
+  tax_rate: number;
+  notes: string;
+  sent_at: string;
+  approved_at: string;
+  created_at: string;
+  options: QuoteOption[];
+}
+
+export interface StockLocation {
+  id: string;
+  name: string;
+  type: "warehouse" | "van";
+  technician_id: string | null;
+  technician_name?: string | null;
+  notes?: string;
+}
+
+export interface PartsOrder {
+  id: string;
+  job_id: string;
+  job_identifier?: string;
+  job_status?: string;
+  job_date?: string;
+  customer_name?: string;
+  material_id: string | null;
+  part_name: string;
+  part_number: string;
+  quantity: number;
+  technician_name?: string | null;
+  destination_location_name?: string | null;
+  status: "requested" | "ordered" | "received" | "cancelled";
+  supplier: string;
+  notes: string;
+  dispatch_notified: number;
+  requested_at: string;
+  ordered_at: string;
+  received_at: string;
+}
+
+export interface RecurringSchedule {
+  id: string;
+  customer_id: string;
+  customer_name?: string;
+  asset_id: string | null;
+  asset_name?: string | null;
+  service_type_id: string | null;
+  service_type_name?: string | null;
+  technician_id: string | null;
+  technician_name?: string | null;
+  title: string;
+  interval: "monthly" | "quarterly" | "biannual" | "annual";
+  next_due_date: string;
+  lead_days: number;
+  duration: number;
+  price: number;
+  address: string;
+  notes: string;
+  active: number;
+  last_generated_at: string;
+}
+
+export type JobStatus =
+  | "scheduled"
+  | "confirmed"
+  | "en_route"
+  | "in_progress"
+  | "parts_pending"
+  | "completed"
+  | "cancelled";
+
 export type Priority = "low" | "normal" | "high" | "urgent";
 export type InvoiceStatus = "draft" | "sent" | "paid" | "overdue" | "cancelled";
+export type PhotoCategory = "before" | "after" | "data_plate" | "damage";
+
+export interface JobPhoto {
+  id: string;
+  job_id: string | null;
+  asset_id: string | null;
+  category: PhotoCategory;
+  caption: string;
+  mime_type: string;
+  width: number;
+  height: number;
+  size_bytes: number;
+  created_at: string;
+  url: string;
+  pending?: boolean;
+}
+
+export interface QuickNotePreset {
+  id: string;
+  label: string;
+  content: string;
+  category: string;
+  sort_order: number;
+  created_at: string;
+}
 
 export interface Job {
   id: string;
@@ -18,6 +220,15 @@ export interface Job {
   duration: number;
   price: number;
   address: string;
+  lat?: number | null;
+  lng?: number | null;
+  place_id?: string | null;
+  geocoded_at?: string | null;
+  en_route_at?: string | null;
+  started_at?: string | null;
+  completed_at?: string | null;
+  drive_minutes?: number | null;
+  route_order?: number | null;
   notes: string;
   completion_notes: string;
   is_recurring: number;
@@ -29,6 +240,11 @@ export interface Job {
   technician_color?: string | null;
   service_type_name?: string | null;
   service_type_color?: string | null;
+  asset_name?: string | null;
+  asset_serial_number?: string | null;
+  site_name?: string | null;
+  site_access_instructions?: string | null;
+  site_safety_notes?: string | null;
   customer_job_count?: number;
   customer_lifetime_revenue?: number;
   customer_last_service_id?: string | null;
@@ -37,8 +253,67 @@ export interface Job {
   job_notes?: JobNote[];
   checklist?: ChecklistItem[];
   job_materials?: JobMaterial[];
+  photos?: JobPhoto[];
+  signature?: JobSignature | null;
+  edit_history?: JobEditHistoryEntry[];
   created_at: string;
   updated_at: string;
+}
+
+export interface JobEditChange {
+  field: string;
+  label: string;
+  before: string;
+  after: string;
+}
+
+export interface JobEditHistoryEntry {
+  id: string;
+  job_id: string;
+  actor_name: string;
+  actor_role: string;
+  action: string;
+  summary: string;
+  changes: JobEditChange[];
+  created_at: string;
+}
+
+export interface IntakeExtractedDocument {
+  customer: {
+    name: string;
+    phone: string;
+    email: string;
+    address: string;
+    city: string;
+    state: string;
+    zip: string;
+  };
+  unit: {
+    name: string;
+    manufacturer: string;
+    model: string;
+    serial_number: string;
+    site_name: string;
+    access_instructions: string;
+    warranty_end: string;
+  };
+  dispatch: {
+    complaint_or_notes: string;
+    service_type_hint: string;
+    priority: Priority;
+    preferred_date: string;
+    preferred_time: string;
+  };
+}
+
+export interface JobSignature {
+  id: string;
+  job_id: string;
+  signer_name: string;
+  signature_data: string;
+  mime_type?: string;
+  signed_at: string;
+  pending?: boolean;
 }
 
 export interface Customer {
@@ -51,6 +326,10 @@ export interface Customer {
   state: string;
   zip: string;
   notes: string;
+  lat?: number | null;
+  lng?: number | null;
+  place_id?: string | null;
+  geocoded_at?: string | null;
   job_count?: number;
   created_at: string;
   updated_at: string;
@@ -67,6 +346,13 @@ export interface Technician {
   created_at: string;
 }
 
+export interface ServiceTypeChecklistItem {
+  id: string;
+  service_type_id: string;
+  label: string;
+  sort_order: number;
+}
+
 export interface ServiceType {
   id: string;
   name: string;
@@ -74,6 +360,7 @@ export interface ServiceType {
   default_duration: number;
   default_price: number;
   color: string;
+  checklist_items?: ServiceTypeChecklistItem[];
   created_at: string;
 }
 
@@ -95,9 +382,12 @@ export interface ChecklistItem {
 export interface Material {
   id: string;
   name: string;
+  sku?: string;
+  part_number?: string;
   unit: string;
   unit_cost: number;
   in_stock: number;
+  reorder_point?: number;
   created_at: string;
 }
 
@@ -107,8 +397,23 @@ export interface JobMaterial {
   material_id: string;
   material_name?: string;
   material_unit?: string;
+  material_sku?: string;
   quantity: number;
   unit_cost: number;
+}
+
+export type PaymentMethod = "card" | "ach" | "check" | "cash" | "other";
+
+export interface InvoicePayment {
+  id: string;
+  invoice_id: string;
+  amount: number;
+  method: PaymentMethod;
+  reference: string;
+  notes: string;
+  paid_date: string;
+  created_by: string;
+  created_at: string;
 }
 
 export interface Invoice {
@@ -121,12 +426,15 @@ export interface Invoice {
   tax_rate: number;
   tax_amount: number;
   total: number;
+  amount_paid?: number;
+  balance_due?: number;
   notes: string;
   due_date: string;
   paid_date: string;
   customer_name?: string;
   job_identifier?: string;
   lines?: InvoiceLine[];
+  payments?: InvoicePayment[];
   created_at: string;
   updated_at: string;
 }
@@ -138,6 +446,14 @@ export interface InvoiceLine {
   quantity: number;
   unit_price: number;
   total: number;
+}
+
+export interface GlobalSearchResults {
+  jobs: Array<{ id: string; identifier: string; status: string; scheduled_date: string; address: string; customer_name?: string; service_type_name?: string }>;
+  customers: Array<{ id: string; name: string; phone: string; email: string; address: string; city: string }>;
+  assets: Array<{ id: string; name: string; serial_number: string; manufacturer: string; model: string; status: string; customer_name?: string; site_name?: string }>;
+  quotes: Array<{ id: string; identifier: string; title: string; status: string; customer_name?: string }>;
+  invoices: Array<{ id: string; identifier: string; status: string; total: number; due_date: string; customer_name?: string }>;
 }
 
 export interface Stats {
@@ -182,6 +498,9 @@ export interface Site {
   timezone: string;
   access_instructions: string;
   safety_notes: string;
+  lat?: number | null;
+  lng?: number | null;
+  place_id?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -216,3 +535,102 @@ export interface AssetHistory {
   details: string;
   created_at: string;
 }
+
+export interface TimesheetEntry {
+  id: string;
+  identifier: string;
+  scheduled_date: string;
+  scheduled_time: string;
+  status: JobStatus;
+  duration: number;
+  price: number;
+  technician_id: string | null;
+  technician_name: string | null;
+  technician_color: string | null;
+  customer_name: string | null;
+  service_type_name: string | null;
+  en_route_at: string;
+  started_at: string;
+  completed_at: string;
+  drive_minutes: number;
+  parts_cost: number;
+  actual_drive_minutes: number | null;
+  actual_wrench_minutes: number | null;
+  tracked_drive_minutes: number;
+  tracked_wrench_minutes: number;
+  gross_margin: number;
+}
+
+export interface TimesheetTechSummary {
+  technician_id: string | null;
+  technician_name: string;
+  technician_color: string;
+  jobs_count: number;
+  completed_count: number;
+  drive_minutes: number;
+  wrench_minutes: number;
+  total_minutes: number;
+  wrench_ratio: number;
+  parts_cost: number;
+  revenue: number;
+  gross_margin: number;
+}
+
+export type PurchaseOrderStatus = "draft" | "submitted" | "partial" | "received" | "cancelled";
+
+export interface PurchaseOrderItem {
+  id: string;
+  purchase_order_id: string;
+  material_id: string | null;
+  parts_order_id: string | null;
+  part_name: string;
+  part_number: string;
+  qty_ordered: number;
+  qty_received: number;
+  unit_cost: number;
+  total: number;
+  material_sku?: string | null;
+  material_unit?: string | null;
+  job_identifier?: string | null;
+  job_id?: string | null;
+}
+
+export interface PurchaseOrder {
+  id: string;
+  identifier: string;
+  vendor_name: string;
+  vendor_contact: string;
+  vendor_email: string;
+  destination_location_id: string | null;
+  destination_location_name?: string | null;
+  status: PurchaseOrderStatus;
+  expected_date: string;
+  subtotal: number;
+  tax_amount: number;
+  shipping_cost: number;
+  total: number;
+  notes: string;
+  created_by: string;
+  ordered_at: string;
+  received_at: string;
+  created_at: string;
+  updated_at: string;
+  items: PurchaseOrderItem[];
+}
+
+export interface WarrantyAlert {
+  id: string;
+  customer_id: string;
+  site_id: string;
+  name: string;
+  serial_number: string;
+  manufacturer: string;
+  model: string;
+  warranty_start: string;
+  warranty_end: string;
+  customer_name: string;
+  site_name: string;
+  days_remaining: number;
+  alert_state: "expired" | "expiring_soon";
+}
+

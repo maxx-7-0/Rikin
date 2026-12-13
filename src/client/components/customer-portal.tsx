@@ -1,7 +1,19 @@
-import { useEffect, useState } from "preact/hooks";
-import { CalendarClock, CheckCircle2, Clock, CreditCard, FileText, MapPin, Printer, Star, User } from "lucide-preact";
+import { useCallback, useEffect, useState } from "preact/hooks";
+import {
+  CalendarClock,
+  CheckCircle2,
+  Clock,
+  CreditCard,
+  FileText,
+  MapPin,
+  Printer,
+  Star,
+  Truck,
+  User,
+} from "lucide-preact";
 import { StatusBadge } from "./status-badge";
-import type { InvoiceStatus, JobStatus, QuoteRecord } from "../types";
+import { ServiceReportModal } from "./service-report-modal";
+import type { ChecklistItem, InvoiceStatus, JobPhoto, JobStatus, QuoteRecord } from "../types";
 
 interface PortalJob {
   id: string;
@@ -11,11 +23,30 @@ interface PortalJob {
   scheduled_time: string;
   duration: number;
   address: string;
+  en_route_at?: string | null;
+  started_at?: string | null;
+  completed_at?: string | null;
   drive_minutes?: number;
+  notes?: string;
+  completion_notes?: string;
   technician_name?: string | null;
   service_type_name?: string | null;
+  asset_name?: string | null;
+  asset_serial_number?: string | null;
+  asset_manufacturer?: string | null;
+  asset_model?: string | null;
+  checklist?: ChecklistItem[];
+  job_materials?: Array<{
+    id: string;
+    quantity: number;
+    material_name?: string;
+    material_unit?: string;
+    material_sku?: string;
+  }>;
+  photos?: JobPhoto[];
   signature?: {
     id: string;
+    job_id: string;
     signer_name: string;
     signature_data: string;
     signed_at: string;
@@ -66,21 +97,24 @@ export function CustomerPortalView({ token }: { token: string }) {
   const [approvedBanner, setApprovedBanner] = useState<string | null>(null);
   const [paymentNotice, setPaymentNotice] = useState<string | null>(null);
   const [printInvoice, setPrintInvoice] = useState<PortalInvoice | null>(null);
+  const [reportJob, setReportJob] = useState<PortalJob | null>(null);
 
-  const loadPortal = async () => {
-    setLoading(true);
-    setError(null);
+  const loadPortal = useCallback(async (silent = false) => {
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const res = await fetch(`/api/portal/${encodeURIComponent(token)}`);
       const json = (await res.json()) as PortalPayload & { error?: string };
       if (!res.ok) throw new Error(json.error || "Unable to load customer portal");
       setData(json);
     } catch (err) {
-      setError((err as Error).message);
+      if (!silent) setError((err as Error).message);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
-  };
+  }, [token]);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -111,7 +145,17 @@ export function CustomerPortalView({ token }: { token: string }) {
     };
 
     void verifyThenLoad();
-  }, [token]);
+  }, [token, loadPortal]);
+
+  // Live auto-refresh every 20s when a technician is actively En Route or On Site
+  useEffect(() => {
+    const hasLiveVisit = data?.jobs.some((j) => j.status === "en_route" || j.status === "in_progress");
+    if (!hasLiveVisit) return;
+    const id = window.setInterval(() => {
+      void loadPortal(true);
+    }, 20000);
+    return () => window.clearInterval(id);
+  }, [data?.jobs, loadPortal]);
 
   const handlePayBalance = async (inv: PortalInvoice) => {
     setPayingInvoiceId(inv.id);
@@ -182,6 +226,7 @@ export function CustomerPortalView({ token }: { token: string }) {
   const brandTagline = data.branding?.company_tagline || "Customer Portal";
   const supportLine = [data.branding?.support_phone, data.branding?.support_email].filter(Boolean).join(" · ");
   const cur = data.branding?.currency_symbol || "$";
+  const enRouteJob = data.jobs.find((j) => j.status === "en_route") || null;
 
   return (
     <div class="portal-shell">
@@ -201,6 +246,22 @@ export function CustomerPortalView({ token }: { token: string }) {
             <MapPin size={14} /> {[data.customer.address, data.customer.city, data.customer.state, data.customer.zip].filter(Boolean).join(", ") || "Service Location"}
           </div>
         </header>
+
+        {enRouteJob && (
+          <div class="portal-enroute-hero no-print" role="status">
+            <div class="portal-enroute-icon">
+              <Truck size={20} />
+            </div>
+            <div>
+              <strong>
+                {enRouteJob.technician_name || "Your technician"} is on the way for {enRouteJob.identifier}
+              </strong>
+              <div class="text-muted tabular-nums" style={{ fontSize: "13px" }}>
+                Estimated arrival ~{enRouteJob.drive_minutes || 15} min · {enRouteJob.address || "your service address"}
+              </div>
+            </div>
+          </div>
+        )}
 
         {approvedBanner && (
           <div class="settings-saved-banner no-print" role="status">
@@ -222,43 +283,62 @@ export function CustomerPortalView({ token }: { token: string }) {
             <p class="text-muted">No scheduled appointments on file.</p>
           ) : (
             <div class="portal-jobs-grid">
-              {data.jobs.map((job) => (
-                <div key={job.id} class={`portal-card${job.id === data.focus_job_id ? " is-highlighted" : ""}`}>
-                  <div class="portal-card-top">
-                    <strong>{job.identifier}</strong>
-                    <StatusBadge status={job.status} />
-                  </div>
-                  <div class="portal-job-title">{job.service_type_name || "Service Visit"}</div>
-                  <div class="portal-meta-row">
-                    <Clock size={14} /> {job.scheduled_date} · Arrival window {job.scheduled_time} ({job.duration} min)
-                  </div>
-                  <div class="portal-meta-row">
-                    <User size={14} /> Technician: <strong>{job.technician_name || "Assigning technician"}</strong>
-                  </div>
-                  {job.status === "en_route" && (
-                    <div class="portal-live-banner">
-                      Your technician is on the way{job.drive_minutes ? ` — estimated arrival ~${job.drive_minutes} min` : ""}.
-                    </div>
-                  )}
-                  {job.signature && (
-                    <div class="portal-signature-box">
-                      <div class="portal-signature-head">
-                        <CheckCircle2 size={14} /> Signed off by <strong>{job.signature.signer_name}</strong>
-                        {job.signature.signed_at && (
-                          <span class="text-muted"> · {new Date(job.signature.signed_at).toLocaleDateString()}</span>
+              {data.jobs.map((job) => {
+                const canViewReport =
+                  job.status === "completed" ||
+                  Boolean(job.signature) ||
+                  (job.photos?.length || 0) > 0 ||
+                  (job.checklist?.length || 0) > 0;
+                return (
+                  <div key={job.id} class={`portal-card${job.id === data.focus_job_id ? " is-highlighted" : ""}`}>
+                    <div class="portal-card-top">
+                      <strong>{job.identifier}</strong>
+                      <div class="action-btns">
+                        <StatusBadge status={job.status} />
+                        {canViewReport && (
+                          <button type="button" class="btn btn-sm" onClick={() => setReportJob(job)}>
+                            <Printer size={13} /> Service Report (PDF)
+                          </button>
                         )}
                       </div>
-                      <div class="signature-preview-img-wrap is-compact">
-                        <img
-                          src={job.signature.signature_data}
-                          alt={`Signature by ${job.signature.signer_name}`}
-                          class="signature-preview-img"
-                        />
-                      </div>
                     </div>
-                  )}
-                </div>
-              ))}
+                    <div class="portal-job-title">{job.service_type_name || "Service Visit"}</div>
+                    <div class="portal-meta-row">
+                      <Clock size={14} /> {job.scheduled_date} · Arrival window {job.scheduled_time} ({job.duration} min)
+                    </div>
+                    <div class="portal-meta-row">
+                      <User size={14} /> Technician: <strong>{job.technician_name || "Assigning technician"}</strong>
+                    </div>
+                    {job.status === "en_route" && (
+                      <div class="portal-live-banner">
+                        Your technician is on the way — estimated arrival ~{job.drive_minutes || 15} min.
+                      </div>
+                    )}
+                    {job.status === "in_progress" && (
+                      <div class="portal-live-banner">
+                        Technician has arrived on site and work is in progress.
+                      </div>
+                    )}
+                    {job.signature && (
+                      <div class="portal-signature-box">
+                        <div class="portal-signature-head">
+                          <CheckCircle2 size={14} /> Signed off by <strong>{job.signature.signer_name}</strong>
+                          {job.signature.signed_at && (
+                            <span class="text-muted"> · {new Date(job.signature.signed_at).toLocaleDateString()}</span>
+                          )}
+                        </div>
+                        <div class="signature-preview-img-wrap is-compact">
+                          <img
+                            src={job.signature.signature_data}
+                            alt={`Signature by ${job.signature.signer_name}`}
+                            class="signature-preview-img"
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
         </section>
@@ -451,6 +531,18 @@ export function CustomerPortalView({ token }: { token: string }) {
               </tfoot>
             </table>
           </div>
+        )}
+
+        {reportJob && (
+          <ServiceReportModal
+            job={{
+              ...reportJob,
+              customer_name: data.customer.name,
+            }}
+            branding={data.branding}
+            customerAddress={[data.customer.address, data.customer.city, data.customer.state, data.customer.zip].filter(Boolean).join(", ")}
+            onClose={() => setReportJob(null)}
+          />
         )}
       </div>
     </div>

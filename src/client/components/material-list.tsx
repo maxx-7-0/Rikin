@@ -1,19 +1,36 @@
+import { Fragment } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { useApp } from "../context";
 import { useConnectivity } from "../hooks/use-connectivity";
 import { isOfflineReadUnavailable } from "../offline";
 import { OfflineUnavailable } from "./offline-unavailable";
 import { BarcodeScannerModal } from "./barcode-scanner-modal";
+import { PartsBoxActionModal, PartsBoxesPanel } from "./parts-boxes-panel";
+import { QrLabelModal, type QrLabelTarget } from "./qr-label-modal";
+import {
+  formatUnitStatusLabel,
+  PartUnitDetailModal,
+  ReceiveUnitsModal,
+  RmaWorkflowModal,
+  unitStatusClass,
+} from "./part-unit-modals";
 import { api } from "../api";
-import type { StockLocation } from "../types";
+import type { Material, PartsBox, PartUnit, StockLocation } from "../types";
 import {
   AlertTriangle,
   ArrowRightLeft,
+  Box,
+  ChevronDown,
+  ChevronRight,
   ClipboardList,
+  Clock,
   Edit3,
   Lock,
+  PackagePlus,
   Plus,
   QrCode,
+  RotateCcw,
+  Search,
   Trash2,
   Truck,
   Warehouse,
@@ -22,15 +39,32 @@ import {
 
 interface StockMatrixItem {
   id: string;
+  part_code: string;
   name: string;
   sku: string;
   part_number: string;
+  supplier: string;
   unit: string;
   unit_cost: number;
   in_stock: number;
   reorder_point: number;
   by_location: Record<string, number>;
   low_stock: boolean;
+  with_tech_qty: number;
+  awaiting_return_qty: number;
+  total_units: number;
+  in_stock_units: number;
+  rma_open_units: number;
+  used_units: number;
+}
+
+type UnitFilterTab = "on_hand" | "with_tech" | "used" | "rma" | "all";
+
+function formatShortDate(raw?: string): string {
+  if (!raw) return "—";
+  const d = new Date(raw.includes("T") ? raw : `${raw.replace(" ", "T")}Z`);
+  if (Number.isNaN(d.getTime())) return raw.slice(0, 10);
+  return d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "2-digit" });
 }
 
 export function MaterialList() {
@@ -49,22 +83,46 @@ export function MaterialList() {
   } = useApp();
   const { readOnly } = useConnectivity();
 
+  const [activeView, setActiveView] = useState<"stock" | "boxes" | "rmas">("stock");
   const [locations, setLocations] = useState<StockLocation[]>([]);
   const [stockItems, setStockItems] = useState<StockMatrixItem[]>([]);
   const [assignedLocId, setAssignedLocId] = useState<string | null>(null);
   const [selectedLocId, setSelectedLocId] = useState<string>("all");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [matchedUnits, setMatchedUnits] = useState<PartUnit[]>([]);
 
+  // Expandable MPN -> individual P-xxxx units ledger state
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const [unitsByMaterial, setUnitsByMaterial] = useState<Record<string, PartUnit[]>>({});
+  const [loadingMaterialUnits, setLoadingMaterialUnits] = useState<Record<string, boolean>>({});
+  const [unitFilterByMaterial, setUnitFilterByMaterial] = useState<Record<string, UnitFilterTab>>({});
+
+  // Distributor RMA view state
+  const [rmaUnits, setRmaUnits] = useState<PartUnit[]>([]);
+  const [loadingRmas, setLoadingRmas] = useState(false);
+
+  // Modals
   const [showCreate, setShowCreate] = useState(false);
   const [showScanner, setShowScanner] = useState(false);
   const [showNewLoc, setShowNewLoc] = useState(false);
+  const [receiveModalMat, setReceiveModalMat] = useState<StockMatrixItem | null | "any">(null);
   const [transferModal, setTransferModal] = useState<{ item: StockMatrixItem } | null>(null);
+  const [qrTarget, setQrTarget] = useState<QrLabelTarget | null>(null);
+  const [scannedBox, setScannedBox] = useState<PartsBox | null>(null);
+  const [detailUnit, setDetailUnit] = useState<PartUnit | null>(null);
+  const [rmaModalState, setRmaModalState] = useState<{
+    unit: PartUnit;
+    action?: "request" | "mark_shipped" | "mark_credited" | "cancel";
+  } | null>(null);
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [editForm, setEditForm] = useState({
+    part_code: "",
     name: "",
     sku: "",
     part_number: "",
+    supplier: "",
     unit: "",
     unit_cost: 0,
     in_stock: 0,
@@ -74,6 +132,8 @@ export function MaterialList() {
     name: "",
     sku: "",
     part_number: "",
+    supplier: "",
+    distributor_invoice_number: "",
     unit: "ea",
     unit_cost: 0,
     in_stock: 0,
@@ -107,28 +167,95 @@ export function MaterialList() {
         setSelectedLocId(res.assigned_location_id);
       }
     } catch {
-      // Fallback gracefully to base materials list if offline
+      // Fallback gracefully if offline
     }
+  };
+
+  const loadUnitsForMaterial = async (materialId: string) => {
+    setLoadingMaterialUnits((prev) => ({ ...prev, [materialId]: true }));
+    try {
+      const res = await api<{ units: PartUnit[] }>(
+        "GET",
+        `/api/part-units?material_id=${encodeURIComponent(materialId)}`,
+      );
+      setUnitsByMaterial((prev) => ({ ...prev, [materialId]: res.units || [] }));
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setLoadingMaterialUnits((prev) => ({ ...prev, [materialId]: false }));
+    }
+  };
+
+  const loadRmaUnits = async () => {
+    setLoadingRmas(true);
+    try {
+      const res = await api<{ units: PartUnit[] }>("GET", "/api/part-units?rma_only=1");
+      setRmaUnits(res.units || []);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setLoadingRmas(false);
+    }
+  };
+
+  const refreshExpandedUnits = async (specificMaterialId?: string) => {
+    const ids = specificMaterialId
+      ? [specificMaterialId]
+      : Object.keys(expandedIds).filter((id) => expandedIds[id]);
+    await Promise.all(ids.map((id) => loadUnitsForMaterial(id)));
   };
 
   useEffect(() => {
     if (!readOnly) void loadStockMatrix();
   }, [materials.length, readOnly]);
 
+  useEffect(() => {
+    if (!readOnly && activeView === "rmas") {
+      void loadRmaUnits();
+    }
+  }, [activeView, readOnly]);
+
+  // Live P-xxxx / Distributor Invoice search across individual part units
+  useEffect(() => {
+    const q = searchQuery.trim();
+    if (readOnly || q.length < 2) {
+      setMatchedUnits([]);
+      return;
+    }
+    const timer = setTimeout(() => {
+      void api<{ units: PartUnit[] }>("GET", `/api/part-units?search=${encodeURIComponent(q)}`)
+        .then((res) => setMatchedUnits((res.units || []).slice(0, 10)))
+        .catch(() => setMatchedUnits([]));
+    }, 180);
+    return () => clearTimeout(timer);
+  }, [searchQuery, readOnly]);
+
+  const toggleExpandMaterial = (materialId: string) => {
+    const willExpand = !expandedIds[materialId];
+    setExpandedIds((prev) => ({ ...prev, [materialId]: willExpand }));
+    if (willExpand && !unitsByMaterial[materialId]) {
+      void loadUnitsForMaterial(materialId);
+    }
+  };
+
   const startEdit = (m: {
     id: string;
+    part_code?: string;
     name: string;
     sku?: string;
     part_number?: string;
+    supplier?: string;
     unit: string;
     unit_cost: number;
     in_stock: number;
     reorder_point?: number;
   }) => {
     setEditForm({
+      part_code: m.part_code || "",
       name: m.name,
       sku: m.sku || "",
       part_number: m.part_number || "",
+      supplier: m.supplier || "",
       unit: m.unit,
       unit_cost: m.unit_cost,
       in_stock: m.in_stock,
@@ -144,14 +271,46 @@ export function MaterialList() {
   };
 
   const handleCreate = async () => {
-    if (!newForm.name.trim()) {
-      setError("Name is required");
+    if (!newForm.name.trim() && !newForm.part_number.trim()) {
+      setError("Manufacturer Part Number or Part Name is required");
       return;
     }
-    await addMaterial(newForm);
-    setNewForm({ name: "", sku: "", part_number: "", unit: "ea", unit_cost: 0, in_stock: 0, reorder_point: 5 });
-    setShowCreate(false);
-    await loadStockMatrix();
+    try {
+      const res = await api<{ ok: boolean; material: Material; minted_units?: PartUnit[] }>(
+        "POST",
+        "/api/materials",
+        {
+          name: newForm.name.trim() || newForm.part_number.trim(),
+          part_number: newForm.part_number.trim(),
+          sku: newForm.sku.trim(),
+          supplier: newForm.supplier.trim(),
+          distributor_invoice_number: newForm.distributor_invoice_number.trim() || undefined,
+          unit: newForm.unit || "ea",
+          unit_cost: newForm.unit_cost,
+          in_stock: newForm.in_stock,
+          reorder_point: newForm.reorder_point,
+        },
+      );
+      setNewForm({
+        name: "",
+        sku: "",
+        part_number: "",
+        supplier: "",
+        distributor_invoice_number: "",
+        unit: "ea",
+        unit_cost: 0,
+        in_stock: 0,
+        reorder_point: 5,
+      });
+      setShowCreate(false);
+      await Promise.all([loadStockMatrix(), refresh()]);
+      if (res.minted_units && res.minted_units.length > 0 && res.material?.id) {
+        setExpandedIds((prev) => ({ ...prev, [res.material.id]: true }));
+        setUnitsByMaterial((prev) => ({ ...prev, [res.material.id]: res.minted_units! }));
+      }
+    } catch (err) {
+      setError((err as Error).message);
+    }
   };
 
   const handleCreateLocation = async (e: Event) => {
@@ -221,21 +380,42 @@ export function MaterialList() {
     );
   }
 
-  const displayItems: StockMatrixItem[] =
+  const allItems: StockMatrixItem[] =
     stockItems.length > 0
       ? stockItems
       : materials.map((m) => ({
           id: m.id,
+          part_code: m.part_code || "",
           name: m.name,
           sku: m.sku || "",
           part_number: m.part_number || "",
+          supplier: m.supplier || "",
           unit: m.unit,
           unit_cost: m.unit_cost,
           in_stock: m.in_stock,
           reorder_point: m.reorder_point ?? 5,
           by_location: {},
           low_stock: m.in_stock <= (m.reorder_point ?? 5),
+          with_tech_qty: m.with_tech_qty ?? 0,
+          awaiting_return_qty: m.awaiting_return_qty ?? 0,
+          total_units: m.total_units ?? 0,
+          in_stock_units: m.in_stock_units ?? 0,
+          rma_open_units: m.rma_open_units ?? 0,
+          used_units: m.used_units ?? 0,
         }));
+
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+  const matchedMaterialIdsFromUnits = new Set(matchedUnits.map((u) => u.material_id));
+  const displayItems = normalizedQuery
+    ? allItems.filter(
+        (m) =>
+          m.part_number.toLowerCase().includes(normalizedQuery) ||
+          m.name.toLowerCase().includes(normalizedQuery) ||
+          m.supplier.toLowerCase().includes(normalizedQuery) ||
+          m.sku.toLowerCase().includes(normalizedQuery) ||
+          matchedMaterialIdsFromUnits.has(m.id),
+      )
+    : allItems;
 
   const visibleLocations = assignedLocId
     ? locations.filter((l) => l.id === assignedLocId)
@@ -243,197 +423,431 @@ export function MaterialList() {
       ? locations
       : locations.filter((l) => l.id === selectedLocId);
 
-  const lowStockCount = displayItems.filter((i) => i.low_stock).length;
+  const lowStockCount = allItems.filter((i) => i.low_stock).length;
+  const totalWithTechUnconfirmed = allItems.reduce((acc, i) => acc + Number(i.with_tech_qty || 0), 0);
+  const totalOpenRmas = allItems.reduce((acc, i) => acc + Number(i.rma_open_units || 0), 0);
+
+  const filterUnitsForTab = (units: PartUnit[], tab: UnitFilterTab): PartUnit[] => {
+    switch (tab) {
+      case "on_hand":
+        return units.filter((u) => u.status === "in_stock");
+      case "with_tech":
+        return units.filter((u) => u.status === "with_tech" || u.status === "awaiting_return");
+      case "used":
+        return units.filter((u) => u.status === "used");
+      case "rma":
+        return units.filter((u) => u.status.startsWith("rma_"));
+      default:
+        return units;
+    }
+  };
+
+  const openRmaPendingCredit = rmaUnits
+    .filter((u) => u.status === "rma_pending" || u.status === "rma_returned")
+    .reduce((sum, u) => sum + Number(u.unit_cost || 0) * Number(u.quantity || 1), 0);
+  const totalRmaCredited = rmaUnits
+    .filter((u) => u.status === "rma_credited")
+    .reduce((sum, u) => sum + Number(u.rma_credit_amount || 0), 0);
+
+  const colSpanTotal = 6 + Math.min(4, visibleLocations.length);
 
   return (
     <div class="page">
       <div class="page-header">
         <div>
-          <h1>Materials &amp; Multi-Location Stock</h1>
+          <h1>Materials &amp; Serialized Part Inventory</h1>
           <p class="text-muted">
-            Warehouse &amp; technician van inventory with OEM part numbers, reorder thresholds, and automatic job deduction.
+            Cataloged by actual Manufacturer Part Number (MPN) with expandable <span class="mono-num">P-xxxx</span> physical units, distributor invoice provenance, job Parts Boxes (<span class="mono-num">BO-xxxx</span>), and vendor RMAs.
           </p>
         </div>
         <div class="page-header-right">
           <button type="button" class="btn" onClick={() => navigate("/parts-queue")}>
-            <ClipboardList size={15} /> Parts Order Queue
+            <ClipboardList size={15} /> POs &amp; Parts Queue
           </button>
           <button type="button" class="btn" disabled={readOnly} onClick={() => setShowScanner(true)}>
-            <QrCode size={15} /> Scan SKU
+            <QrCode size={15} /> Scan Unit / Box
           </button>
-          {!assignedLocId && (
+          {!assignedLocId && activeView === "stock" && (
             <button type="button" class="btn" disabled={readOnly} onClick={() => setShowNewLoc(true)}>
               <Truck size={15} /> Add Van / Warehouse
             </button>
           )}
-          <button type="button" class="btn btn-primary" disabled={readOnly} onClick={() => setShowCreate(true)}>
-            <Plus size={15} /> Add Material
+          <button
+            type="button"
+            class="btn btn-primary"
+            disabled={readOnly}
+            onClick={() => setReceiveModalMat("any")}
+          >
+            <PackagePlus size={15} /> Receive Units
           </button>
         </div>
       </div>
 
-      {/* Location Filter Tabs */}
-      {locations.length > 0 && (
-        <div class="suite-toolbar">
-          <div class="suite-filter-tabs" role="tablist">
-            {!assignedLocId && (
-              <button
-                type="button"
-                role="tab"
-                aria-selected={selectedLocId === "all"}
-                class={`suite-tab${selectedLocId === "all" ? " active" : ""}`}
-                onClick={() => setSelectedLocId("all")}
-              >
-                All Locations ({locations.length})
-              </button>
+      {/* Top View Switcher: Stock Matrix | Parts Boxes | Distributor RMAs */}
+      <div class="suite-toolbar" style={{ marginBottom: "12px" }}>
+        <div class="suite-filter-tabs" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeView === "stock"}
+            class={`suite-tab${activeView === "stock" ? " active" : ""}`}
+            onClick={() => setActiveView("stock")}
+          >
+            <Warehouse size={13} /> MPN Catalog &amp; Units ({allItems.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeView === "boxes"}
+            class={`suite-tab${activeView === "boxes" ? " active" : ""}`}
+            onClick={() => setActiveView("boxes")}
+          >
+            <Box size={13} /> Parts Boxes
+            {totalWithTechUnconfirmed > 0 && (
+              <span class="text-danger text-bold mono-num" style={{ marginLeft: "4px" }}>
+                · {totalWithTechUnconfirmed} unconfirmed
+              </span>
             )}
-            {locations
-              .filter((l) => !assignedLocId || l.id === assignedLocId)
-              .map((loc) => (
-                <button
-                  key={loc.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={selectedLocId === loc.id}
-                  class={`suite-tab${selectedLocId === loc.id ? " active" : ""}`}
-                  onClick={() => setSelectedLocId(loc.id)}
-                >
-                  {loc.type === "warehouse" ? <Warehouse size={13} /> : <Truck size={13} />} {loc.name}
-                </button>
-              ))}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeView === "rmas"}
+            class={`suite-tab${activeView === "rmas" ? " active" : ""}`}
+            onClick={() => setActiveView("rmas")}
+          >
+            <RotateCcw size={13} /> Distributor RMAs
+            {totalOpenRmas > 0 && (
+              <span class="unit-status-warn mono-num" style={{ marginLeft: "4px" }}>
+                · {totalOpenRmas} open
+              </span>
+            )}
+          </button>
+        </div>
+        {totalWithTechUnconfirmed > 0 && (
+          <div class="text-danger text-bold mono-num" style={{ fontSize: "12.5px" }}>
+            <AlertTriangle size={13} style={{ verticalAlign: "-2px", marginRight: "4px" }} />
+            {totalWithTechUnconfirmed} unit{totalWithTechUnconfirmed === 1 ? "" : "s"} with tech (unconfirmed)
           </div>
-          {lowStockCount > 0 && (
-            <div class="low-stock-pill">
-              <AlertTriangle size={13} /> {lowStockCount} at or below reorder point
+        )}
+      </div>
+
+      {activeView === "boxes" ? (
+        <PartsBoxesPanel
+          onChanged={async () => {
+            await Promise.all([loadStockMatrix(), refresh(), refreshExpandedUnits()]);
+          }}
+        />
+      ) : activeView === "rmas" ? (
+        <div class="rma-view-wrap">
+          <div class="rma-summary-strip">
+            <div class="rma-summary-metric">
+              <span class="text-muted">Open Vendor RMAs</span>
+              <strong class="mono-num">
+                {rmaUnits.filter((u) => u.status === "rma_pending" || u.status === "rma_returned").length}
+              </strong>
+            </div>
+            <div class="rma-summary-metric">
+              <span class="text-muted">Pending Credit Value</span>
+              <strong class="mono-num unit-status-warn">${openRmaPendingCredit.toFixed(2)}</strong>
+            </div>
+            <div class="rma-summary-metric">
+              <span class="text-muted">Credits Received</span>
+              <strong class="mono-num unit-status-stock">${totalRmaCredited.toFixed(2)}</strong>
+            </div>
+          </div>
+
+          {loadingRmas ? (
+            <div class="empty-state">Loading distributor RMAs…</div>
+          ) : rmaUnits.length === 0 ? (
+            <div class="empty-state">
+              <p>No distributor RMA returns tracked yet.</p>
+              <p class="text-muted" style={{ fontSize: "13px" }}>
+                Expand any MPN row in Inventory Stock and click <strong>RMA</strong> on an individual <span class="mono-num">P-xxxx</span> unit to track vendor returns and credit memos.
+              </p>
+            </div>
+          ) : (
+            <div class="table-scroll">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>Unit ID</th>
+                    <th>MPN &amp; Part</th>
+                    <th>Distributor &amp; Orig. Inv #</th>
+                    <th>RMA # &amp; Reason</th>
+                    <th>Status</th>
+                    <th class="text-right">Cost / Credit</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rmaUnits.map((u) => (
+                    <tr key={u.id} class="table-row">
+                      <td class="mono-num text-bold">{u.unit_code}</td>
+                      <td>
+                        <div class="mono-num text-bold">{u.part_number || "—"}</div>
+                        <div class="text-muted" style={{ fontSize: "12px" }}>{u.material_name}</div>
+                      </td>
+                      <td>
+                        <div>{u.rma_distributor || u.distributor_name || "—"}</div>
+                        <div class="mono-num text-muted" style={{ fontSize: "12px" }}>
+                          {u.distributor_invoice_number ? `Inv #${u.distributor_invoice_number}` : "No inv #"}
+                          {u.purchase_order_identifier ? ` · ${u.purchase_order_identifier}` : ""}
+                        </div>
+                      </td>
+                      <td>
+                        <div class="mono-num">{u.rma_number || "Pending RMA #"}</div>
+                        <div class="text-muted" style={{ fontSize: "12px" }}>{u.rma_reason || "—"}</div>
+                      </td>
+                      <td>
+                        <span class={unitStatusClass(u.status)}>{formatUnitStatusLabel(u.status)}</span>
+                        {u.rma_credit_memo && (
+                          <div class="mono-num text-muted" style={{ fontSize: "11.5px" }}>
+                            Memo {u.rma_credit_memo}
+                          </div>
+                        )}
+                      </td>
+                      <td class="text-right mono-num">
+                        <div>${Number(u.unit_cost || 0).toFixed(2)}</div>
+                        {u.status === "rma_credited" && (
+                          <div class="unit-status-stock" style={{ fontSize: "11.5px" }}>
+                            +${Number(u.rma_credit_amount || 0).toFixed(2)} credit
+                          </div>
+                        )}
+                      </td>
+                      <td>
+                        <div class="action-btns">
+                          {u.status === "rma_pending" && (
+                            <button
+                              type="button"
+                              class="btn btn-sm"
+                              onClick={() => setRmaModalState({ unit: u, action: "mark_shipped" })}
+                            >
+                              Mark Shipped
+                            </button>
+                          )}
+                          {(u.status === "rma_pending" || u.status === "rma_returned") && (
+                            <button
+                              type="button"
+                              class="btn btn-sm btn-primary"
+                              onClick={() => setRmaModalState({ unit: u, action: "mark_credited" })}
+                            >
+                              Record Credit
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            class="btn-icon"
+                            title="Unit History"
+                            onClick={() => setDetailUnit(u)}
+                          >
+                            <Clock size={14} />
+                          </button>
+                          <button
+                            type="button"
+                            class="btn-icon"
+                            title="Print QR Sticker"
+                            onClick={() => setQrTarget({ kind: "unit", unit: u })}
+                          >
+                            <QrCode size={14} />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           )}
         </div>
-      )}
-
-      <div class="table-scroll desktop-only-table">
-        {displayItems.length === 0 && !showCreate ? (
-          <div class="empty-state">
-            <p>No materials yet</p>
-            <button class="btn" onClick={() => setShowCreate(true)}>
-              Add your first material
-            </button>
-          </div>
-        ) : (
-          <table class="table">
-            <thead>
-              <tr>
-                <th>Part / Material</th>
-                <th>SKU / OEM #</th>
-                <th>Unit Cost</th>
-                <th>Reorder Pt</th>
-                {visibleLocations.slice(0, 4).map((loc) => (
-                  <th key={loc.id} class="text-right">{loc.name}</th>
-                ))}
-                <th class="text-right">Total Stock</th>
-                <th>Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {showCreate && (
-                <tr class="table-row">
-                  <td>
-                    <input
-                      type="text"
-                      value={newForm.name}
-                      onInput={(e) => setNewForm({ ...newForm, name: (e.target as HTMLInputElement).value })}
-                      class="inline-input"
-                      placeholder="Material name"
-                    />
-                  </td>
-                  <td>
-                    <div style={{ display: "flex", gap: "4px" }}>
-                      <input
-                        type="text"
-                        value={newForm.sku}
-                        onInput={(e) => setNewForm({ ...newForm, sku: (e.target as HTMLInputElement).value })}
-                        class="inline-input"
-                        placeholder="SKU"
-                        style={{ width: 85 }}
-                      />
-                      <input
-                        type="text"
-                        value={newForm.part_number}
-                        onInput={(e) => setNewForm({ ...newForm, part_number: (e.target as HTMLInputElement).value })}
-                        class="inline-input"
-                        placeholder="OEM #"
-                        style={{ width: 95 }}
-                      />
-                    </div>
-                  </td>
-                  <td>
-                    <input
-                      type="number"
-                      step="0.01"
-                      value={newForm.unit_cost}
-                      onInput={(e) => setNewForm({ ...newForm, unit_cost: parseFloat((e.target as HTMLInputElement).value) || 0 })}
-                      class="inline-input"
-                      style={{ width: 80 }}
-                    />
-                  </td>
-                  <td>
-                    <input
-                      type="number"
-                      min="0"
-                      value={newForm.reorder_point}
-                      onInput={(e) => setNewForm({ ...newForm, reorder_point: parseFloat((e.target as HTMLInputElement).value) || 0 })}
-                      class="inline-input"
-                      style={{ width: 65 }}
-                    />
-                  </td>
-                  {visibleLocations.slice(0, 4).map((loc) => (
-                    <td key={loc.id} class="text-right text-muted">—</td>
-                  ))}
-                  <td class="text-right">
-                    <input
-                      type="number"
-                      value={newForm.in_stock}
-                      onInput={(e) => setNewForm({ ...newForm, in_stock: parseFloat((e.target as HTMLInputElement).value) || 0 })}
-                      class="inline-input"
-                      style={{ width: 70 }}
-                    />
-                  </td>
-                  <td>
-                    <div class="action-btns">
-                      <button class="btn btn-sm btn-primary" onClick={handleCreate}>Add</button>
-                      <button class="btn btn-sm" onClick={() => setShowCreate(false)}>Cancel</button>
-                    </div>
-                  </td>
-                </tr>
+      ) : (
+        <>
+          {/* Search + Location Filter Toolbar */}
+          <div class="suite-toolbar" style={{ gap: "10px", flexWrap: "wrap" }}>
+            <div class="search-input-wrap" style={{ flex: "1 1 280px", maxWidth: "420px" }}>
+              <Search size={14} class="search-icon" />
+              <input
+                type="text"
+                class="search-input"
+                placeholder="Search MPN (ADH73150210), P-xxxx unit, distributor, or invoice #…"
+                value={searchQuery}
+                onInput={(e) => setSearchQuery((e.target as HTMLInputElement).value)}
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  class="btn-icon"
+                  aria-label="Clear search"
+                  onClick={() => setSearchQuery("")}
+                >
+                  <X size={13} />
+                </button>
               )}
-              {displayItems.map((m) => (
-                <tr key={m.id} class="table-row">
-                  {editingId === m.id ? (
-                    <>
+            </div>
+
+            {locations.length > 0 && (
+              <div class="suite-filter-tabs" role="tablist">
+                {!assignedLocId && (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={selectedLocId === "all"}
+                    class={`suite-tab${selectedLocId === "all" ? " active" : ""}`}
+                    onClick={() => setSelectedLocId("all")}
+                  >
+                    All Locations ({locations.length})
+                  </button>
+                )}
+                {locations
+                  .filter((l) => !assignedLocId || l.id === assignedLocId)
+                  .map((loc) => (
+                    <button
+                      key={loc.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={selectedLocId === loc.id}
+                      class={`suite-tab${selectedLocId === loc.id ? " active" : ""}`}
+                      onClick={() => setSelectedLocId(loc.id)}
+                    >
+                      {loc.type === "warehouse" ? <Warehouse size={13} /> : <Truck size={13} />} {loc.name}
+                    </button>
+                  ))}
+              </div>
+            )}
+
+            <div style={{ display: "flex", alignItems: "center", gap: "8px", marginLeft: "auto" }}>
+              {lowStockCount > 0 && (
+                <span class="text-danger mono-num" style={{ fontSize: "12px" }}>
+                  <AlertTriangle size={12} style={{ verticalAlign: "-1px", marginRight: "3px" }} />
+                  {lowStockCount} low stock
+                </span>
+              )}
+              <button
+                type="button"
+                class="btn btn-sm"
+                disabled={readOnly}
+                onClick={() => setShowCreate(true)}
+              >
+                <Plus size={13} /> New Catalog MPN
+              </button>
+            </div>
+          </div>
+
+          {/* Direct Unit Matches Strip when searching by P-xxxx or Distributor Invoice # */}
+          {normalizedQuery.length >= 2 && matchedUnits.length > 0 && (
+            <div class="unit-search-matches">
+              <div class="unit-search-matches-head">
+                <strong>Matching Individual Units ({matchedUnits.length})</strong>
+                <span class="text-muted" style={{ fontSize: "12px" }}>
+                  Click any <span class="mono-num">P-xxxx</span> unit for full provenance &amp; invoice history
+                </span>
+              </div>
+              <div class="unit-search-matches-list">
+                {matchedUnits.map((u) => (
+                  <div key={u.id} class="unit-search-match-row">
+                    <div>
+                      <button
+                        type="button"
+                        class="link-btn mono-num text-bold"
+                        onClick={() => setDetailUnit(u)}
+                      >
+                        {u.unit_code}
+                      </button>
+                      <span class="mono-num" style={{ marginLeft: "8px" }}>{u.part_number || u.material_name}</span>
+                      <span class="text-muted" style={{ fontSize: "12px", marginLeft: "8px" }}>
+                        {[
+                          u.distributor_name || "",
+                          u.distributor_invoice_number ? `Inv #${u.distributor_invoice_number}` : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </span>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                      <span class={unitStatusClass(u.status)} style={{ fontSize: "12px" }}>
+                        {formatUnitStatusLabel(u.status)}
+                      </span>
+                      <button
+                        type="button"
+                        class="btn-icon"
+                        title="Print QR Sticker"
+                        onClick={() => setQrTarget({ kind: "unit", unit: u })}
+                      >
+                        <QrCode size={13} />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div class="table-scroll desktop-only-table">
+            {displayItems.length === 0 && !showCreate ? (
+              <div class="empty-state">
+                <p>{normalizedQuery ? `No parts matching "${searchQuery}"` : "No catalog parts yet"}</p>
+                <button class="btn btn-primary" onClick={() => setReceiveModalMat("any")}>
+                  Receive your first parts
+                </button>
+              </div>
+            ) : (
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th style={{ width: "36px" }}></th>
+                    <th>Manufacturer Part # (MPN) &amp; Name</th>
+                    <th>Default Distributor / SKU</th>
+                    <th>Unit Cost</th>
+                    {visibleLocations.slice(0, 4).map((loc) => (
+                      <th key={loc.id} class="text-right">{loc.name}</th>
+                    ))}
+                    <th class="text-right">On Hand &amp; Custody</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {showCreate && (
+                    <tr class="table-row">
+                      <td></td>
                       <td>
-                        <input
-                          type="text"
-                          value={editForm.name}
-                          onInput={(e) => setEditForm({ ...editForm, name: (e.target as HTMLInputElement).value })}
-                          class="inline-input"
-                        />
-                      </td>
-                      <td>
-                        <div style={{ display: "flex", gap: "4px" }}>
+                        <div style={{ display: "flex", gap: "4px", flexDirection: "column" }}>
                           <input
                             type="text"
-                            value={editForm.sku}
-                            onInput={(e) => setEditForm({ ...editForm, sku: (e.target as HTMLInputElement).value })}
-                            class="inline-input"
-                            style={{ width: 85 }}
-                            placeholder="SKU"
+                            value={newForm.part_number}
+                            onInput={(e) => setNewForm({ ...newForm, part_number: (e.target as HTMLInputElement).value })}
+                            class="inline-input mono-num"
+                            placeholder="OEM MPN (e.g. ADH73150210) *"
                           />
                           <input
                             type="text"
-                            value={editForm.part_number}
-                            onInput={(e) => setEditForm({ ...editForm, part_number: (e.target as HTMLInputElement).value })}
+                            value={newForm.name}
+                            onInput={(e) => setNewForm({ ...newForm, name: (e.target as HTMLInputElement).value })}
                             class="inline-input"
-                            style={{ width: 95 }}
-                            placeholder="OEM #"
+                            placeholder="Part description *"
+                          />
+                        </div>
+                      </td>
+                      <td>
+                        <div style={{ display: "flex", gap: "4px", flexDirection: "column" }}>
+                          <input
+                            type="text"
+                            value={newForm.supplier}
+                            onInput={(e) => setNewForm({ ...newForm, supplier: (e.target as HTMLInputElement).value })}
+                            class="inline-input"
+                            placeholder="Source Distributor"
+                          />
+                          <input
+                            type="text"
+                            value={newForm.distributor_invoice_number}
+                            onInput={(e) =>
+                              setNewForm({
+                                ...newForm,
+                                distributor_invoice_number: (e.target as HTMLInputElement).value,
+                              })
+                            }
+                            class="inline-input mono-num"
+                            placeholder="Dist. Invoice # (if adding stock)"
+                            style={{ fontSize: "12px" }}
                           />
                         </div>
                       </td>
@@ -441,20 +855,12 @@ export function MaterialList() {
                         <input
                           type="number"
                           step="0.01"
-                          value={editForm.unit_cost}
-                          onInput={(e) => setEditForm({ ...editForm, unit_cost: parseFloat((e.target as HTMLInputElement).value) || 0 })}
+                          value={newForm.unit_cost}
+                          onInput={(e) =>
+                            setNewForm({ ...newForm, unit_cost: parseFloat((e.target as HTMLInputElement).value) || 0 })
+                          }
                           class="inline-input"
                           style={{ width: 80 }}
-                        />
-                      </td>
-                      <td>
-                        <input
-                          type="number"
-                          min="0"
-                          value={editForm.reorder_point}
-                          onInput={(e) => setEditForm({ ...editForm, reorder_point: parseFloat((e.target as HTMLInputElement).value) || 0 })}
-                          class="inline-input"
-                          style={{ width: 65 }}
                         />
                       </td>
                       {visibleLocations.slice(0, 4).map((loc) => (
@@ -463,177 +869,587 @@ export function MaterialList() {
                       <td class="text-right">
                         <input
                           type="number"
-                          value={editForm.in_stock}
-                          onInput={(e) => setEditForm({ ...editForm, in_stock: parseFloat((e.target as HTMLInputElement).value) || 0 })}
+                          min="0"
+                          value={newForm.in_stock}
+                          onInput={(e) =>
+                            setNewForm({ ...newForm, in_stock: parseFloat((e.target as HTMLInputElement).value) || 0 })
+                          }
                           class="inline-input"
                           style={{ width: 70 }}
+                          title="Initial qty received (mints P-xxxx units)"
                         />
                       </td>
                       <td>
                         <div class="action-btns">
-                          <button class="btn btn-sm btn-primary" onClick={() => void saveEdit(m.id)}>Save</button>
-                          <button class="btn btn-sm" onClick={() => setEditingId(null)}>Cancel</button>
+                          <button class="btn btn-sm btn-primary" onClick={() => void handleCreate()}>Add</button>
+                          <button class="btn btn-sm" onClick={() => setShowCreate(false)}>Cancel</button>
                         </div>
                       </td>
-                    </>
-                  ) : (
-                    <>
-                      <td>
-                        <div class="text-bold">{m.name}</div>
-                        <div class="text-muted" style={{ fontSize: "12px" }}>{m.unit}</div>
-                      </td>
-                      <td class="text-muted tabular-nums">
-                        <div>{m.sku || "—"}</div>
-                        {m.part_number && <div style={{ fontSize: "11px" }}>OEM {m.part_number}</div>}
-                      </td>
-                      <td class="tabular-nums">${m.unit_cost.toFixed(2)}</td>
-                      <td class="tabular-nums text-muted">{m.reorder_point}</td>
-                      {visibleLocations.slice(0, 4).map((loc) => {
-                        const qty = m.by_location[loc.id] ?? 0;
-                        return (
-                          <td key={loc.id} class="text-right tabular-nums">
-                            <input
-                              type="number"
-                              min="0"
-                              class="inline-input stock-qty-input"
-                              value={qty}
-                              aria-label={`${m.name} stock at ${loc.name}`}
-                              onBlur={(e) => {
-                                const next = parseFloat((e.target as HTMLInputElement).value);
-                                if (!Number.isNaN(next) && next !== qty) {
-                                  void handleLocationQtyUpdate(m.id, loc.id, next);
-                                }
-                              }}
-                            />
-                          </td>
-                        );
-                      })}
-                      <td class="text-right tabular-nums">
-                        <span class={m.low_stock ? "text-danger text-bold" : "text-bold"}>{m.in_stock}</span>
-                        {m.low_stock && <div class="stock-low-tag">Low</div>}
-                      </td>
-                      <td>
-                        <div class="action-btns">
-                          {locations.length >= 2 && !assignedLocId && (
-                            <button
-                              type="button"
-                              class="btn-icon"
-                              title="Transfer between Warehouse & Vans"
-                              onClick={() => {
-                                setTransferForm({
-                                  from_location_id: locations[0]?.id || "",
-                                  to_location_id: locations[1]?.id || "",
-                                  qty: "1",
-                                });
-                                setTransferModal({ item: m });
-                              }}
-                            >
-                              <ArrowRightLeft size={14} />
-                            </button>
-                          )}
-                          <button type="button" class="btn-icon" title="Edit part" onClick={() => startEdit(m)}>
-                            <Edit3 size={14} />
-                          </button>
-                          {!canAdminDelete ? (
-                            <button type="button" class="btn-icon" title="Admin PIN required to delete materials" onClick={openAuthModal}>
-                              <Lock size={14} />
-                            </button>
-                          ) : confirmDeleteId === m.id ? (
-                            <div class="inline-confirm-group">
-                              <button
-                                type="button"
-                                class="btn btn-sm btn-danger"
-                                onClick={() => {
-                                  void deleteMaterial(m.id)
-                                    .then(() => setConfirmDeleteId(null))
-                                    .catch((err) => setError((err as Error).message));
-                                }}
-                              >
-                                Confirm
-                              </button>
-                              <button type="button" class="btn btn-sm" onClick={() => setConfirmDeleteId(null)}>Cancel</button>
-                            </div>
-                          ) : (
-                            <button type="button" class="btn-icon danger" aria-label={`Delete ${m.name}`} onClick={() => setConfirmDeleteId(m.id)}>
-                              <Trash2 size={14} />
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                    </>
+                    </tr>
                   )}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-      </div>
+                  {displayItems.map((m) => {
+                    const isExpanded = Boolean(expandedIds[m.id]);
+                    const unitList = unitsByMaterial[m.id] || [];
+                    const activeUnitTab = unitFilterByMaterial[m.id] || "on_hand";
+                    const filteredUnits = filterUnitsForTab(unitList, activeUnitTab);
 
-      {/* Mobile Cards for Inventory */}
-      {displayItems.length > 0 && (
-        <div class="mobile-card-list">
-          {displayItems.map((m) => (
-            <div key={m.id} class="mobile-record-card">
-              <div class="mobile-card-top">
-                <div>
-                  <strong>{m.name}</strong>
-                  <div class="text-muted mono-num" style={{ fontSize: 12 }}>
-                    {[m.sku, m.part_number ? `OEM ${m.part_number}` : ""].filter(Boolean).join(" · ") || m.unit}
+                    return (
+                      <Fragment key={m.id}>
+                        <tr class={`table-row${isExpanded ? " is-expanded-parent" : ""}`}>
+                          {editingId === m.id ? (
+                            <>
+                              <td></td>
+                              <td>
+                                <div style={{ display: "flex", gap: "4px", flexDirection: "column" }}>
+                                  <input
+                                    type="text"
+                                    value={editForm.part_number}
+                                    onInput={(e) => setEditForm({ ...editForm, part_number: (e.target as HTMLInputElement).value })}
+                                    class="inline-input mono-num"
+                                    placeholder="Manufacturer Part # (MPN)"
+                                  />
+                                  <input
+                                    type="text"
+                                    value={editForm.name}
+                                    onInput={(e) => setEditForm({ ...editForm, name: (e.target as HTMLInputElement).value })}
+                                    class="inline-input"
+                                    placeholder="Part name"
+                                  />
+                                </div>
+                              </td>
+                              <td>
+                                <div style={{ display: "flex", gap: "4px", flexDirection: "column" }}>
+                                  <input
+                                    type="text"
+                                    value={editForm.supplier}
+                                    onInput={(e) => setEditForm({ ...editForm, supplier: (e.target as HTMLInputElement).value })}
+                                    class="inline-input"
+                                    placeholder="Default Distributor"
+                                  />
+                                  <input
+                                    type="text"
+                                    value={editForm.sku}
+                                    onInput={(e) => setEditForm({ ...editForm, sku: (e.target as HTMLInputElement).value })}
+                                    class="inline-input mono-num"
+                                    placeholder="SKU"
+                                  />
+                                </div>
+                              </td>
+                              <td>
+                                <input
+                                  type="number"
+                                  step="0.01"
+                                  value={editForm.unit_cost}
+                                  onInput={(e) =>
+                                    setEditForm({ ...editForm, unit_cost: parseFloat((e.target as HTMLInputElement).value) || 0 })
+                                  }
+                                  class="inline-input"
+                                  style={{ width: 80 }}
+                                />
+                              </td>
+                              {visibleLocations.slice(0, 4).map((loc) => (
+                                <td key={loc.id} class="text-right text-muted">—</td>
+                              ))}
+                              <td class="text-right">
+                                <input
+                                  type="number"
+                                  value={editForm.reorder_point}
+                                  onInput={(e) =>
+                                    setEditForm({ ...editForm, reorder_point: parseFloat((e.target as HTMLInputElement).value) || 0 })
+                                  }
+                                  class="inline-input"
+                                  style={{ width: 64 }}
+                                  title="Reorder point"
+                                />
+                              </td>
+                              <td>
+                                <div class="action-btns">
+                                  <button class="btn btn-sm btn-primary" onClick={() => void saveEdit(m.id)}>Save</button>
+                                  <button class="btn btn-sm" onClick={() => setEditingId(null)}>Cancel</button>
+                                </div>
+                              </td>
+                            </>
+                          ) : (
+                            <>
+                              <td>
+                                <button
+                                  type="button"
+                                  class="btn-icon mpn-chevron-btn"
+                                  aria-expanded={isExpanded}
+                                  aria-label={`Expand individual P-xxxx units for ${m.part_number || m.name}`}
+                                  title="Expand individual P-xxxx units & distributor invoices"
+                                  onClick={() => toggleExpandMaterial(m.id)}
+                                >
+                                  {isExpanded ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+                                </button>
+                              </td>
+                              <td>
+                                <div
+                                  class="mpn-title-clickable"
+                                  onClick={() => toggleExpandMaterial(m.id)}
+                                >
+                                  {m.part_number ? (
+                                    <>
+                                      <span class="mpn-code mono-num">{m.part_number}</span>
+                                      <div class="mpn-desc">{m.name}</div>
+                                    </>
+                                  ) : (
+                                    <div class="text-bold">{m.name}</div>
+                                  )}
+                                  <div class="text-muted" style={{ fontSize: "11.5px", marginTop: "2px" }}>
+                                    {m.total_units > 0
+                                      ? `${m.total_units} tracked P-unit${m.total_units === 1 ? "" : "s"} · ${m.unit}`
+                                      : `${m.unit} · Click to inspect units`}
+                                  </div>
+                                </div>
+                              </td>
+                              <td class="text-muted">
+                                <div>{m.supplier || "—"}</div>
+                                {m.sku && <div class="mono-num" style={{ fontSize: "11.5px" }}>SKU {m.sku}</div>}
+                              </td>
+                              <td class="tabular-nums">${m.unit_cost.toFixed(2)}</td>
+                              {visibleLocations.slice(0, 4).map((loc) => {
+                                const qty = m.by_location[loc.id] ?? 0;
+                                return (
+                                  <td key={loc.id} class="text-right tabular-nums">
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      class="inline-input stock-qty-input"
+                                      value={qty}
+                                      aria-label={`${m.name} stock at ${loc.name}`}
+                                      onBlur={(e) => {
+                                        const next = parseFloat((e.target as HTMLInputElement).value);
+                                        if (!Number.isNaN(next) && next !== qty) {
+                                          void handleLocationQtyUpdate(m.id, loc.id, next);
+                                        }
+                                      }}
+                                    />
+                                  </td>
+                                );
+                              })}
+                              <td class="text-right tabular-nums">
+                                <span class={m.low_stock ? "text-danger text-bold" : "text-bold"}>
+                                  {m.in_stock}
+                                </span>{" "}
+                                <span class="text-muted" style={{ fontSize: "11.5px" }}>{m.unit}</span>
+                                {m.low_stock && <div class="stock-low-tag">Below reorder ({m.reorder_point})</div>}
+                                {m.with_tech_qty > 0 && (
+                                  <div class="text-danger text-bold mono-num" style={{ fontSize: "11px", marginTop: "2px" }}>
+                                    {m.with_tech_qty} with tech (unconfirmed)
+                                  </div>
+                                )}
+                                {m.awaiting_return_qty > 0 && (
+                                  <div class="text-danger mono-num" style={{ fontSize: "11px" }}>
+                                    {m.awaiting_return_qty} awaiting re-shelf
+                                  </div>
+                                )}
+                                {m.rma_open_units > 0 && (
+                                  <div class="unit-status-warn mono-num" style={{ fontSize: "11px" }}>
+                                    {m.rma_open_units} open RMA
+                                  </div>
+                                )}
+                              </td>
+                              <td>
+                                <div class="action-btns">
+                                  <button
+                                    type="button"
+                                    class="btn-icon"
+                                    title="Receive Units & Generate P-xxxx IDs"
+                                    disabled={readOnly}
+                                    onClick={() => setReceiveModalMat(m)}
+                                  >
+                                    <PackagePlus size={14} />
+                                  </button>
+                                  {locations.length >= 2 && !assignedLocId && (
+                                    <button
+                                      type="button"
+                                      class="btn-icon"
+                                      title="Transfer between Warehouse & Vans"
+                                      onClick={() => {
+                                        setTransferForm({
+                                          from_location_id: locations[0]?.id || "",
+                                          to_location_id: locations[1]?.id || "",
+                                          qty: "1",
+                                        });
+                                        setTransferModal({ item: m });
+                                      }}
+                                    >
+                                      <ArrowRightLeft size={14} />
+                                    </button>
+                                  )}
+                                  <button type="button" class="btn-icon" title="Edit catalog MPN" onClick={() => startEdit(m)}>
+                                    <Edit3 size={14} />
+                                  </button>
+                                  {!canAdminDelete ? (
+                                    <button type="button" class="btn-icon" title="Admin PIN required" onClick={openAuthModal}>
+                                      <Lock size={14} />
+                                    </button>
+                                  ) : confirmDeleteId === m.id ? (
+                                    <div class="inline-confirm-group">
+                                      <button
+                                        type="button"
+                                        class="btn btn-sm btn-danger"
+                                        onClick={() => {
+                                          void deleteMaterial(m.id)
+                                            .then(() => setConfirmDeleteId(null))
+                                            .catch((err) => setError((err as Error).message));
+                                        }}
+                                      >
+                                        Confirm
+                                      </button>
+                                      <button type="button" class="btn btn-sm" onClick={() => setConfirmDeleteId(null)}>Cancel</button>
+                                    </div>
+                                  ) : (
+                                    <button type="button" class="btn-icon danger" aria-label={`Delete ${m.name}`} onClick={() => setConfirmDeleteId(m.id)}>
+                                      <Trash2 size={14} />
+                                    </button>
+                                  )}
+                                </div>
+                              </td>
+                            </>
+                          )}
+                        </tr>
+
+                        {/* Expanded Indented P-xxxx Unit Ledger */}
+                        {isExpanded && (
+                          <tr class="mpn-expand-row">
+                            <td colSpan={colSpanTotal}>
+                              <div class="unit-ledger-wrap">
+                                <div class="unit-ledger-toolbar">
+                                  <div class="unit-ledger-tabs">
+                                    {(
+                                      [
+                                        ["on_hand", `On Hand (${unitList.filter((u) => u.status === "in_stock").length})`],
+                                        [
+                                          "with_tech",
+                                          `With Tech (${unitList.filter((u) => u.status === "with_tech" || u.status === "awaiting_return").length})`,
+                                        ],
+                                        ["used", `Used (${unitList.filter((u) => u.status === "used").length})`],
+                                        ["rma", `RMAs (${unitList.filter((u) => u.status.startsWith("rma_")).length})`],
+                                        ["all", `All (${unitList.length})`],
+                                      ] as Array<[UnitFilterTab, string]>
+                                    ).map(([tabKey, tabLabel]) => (
+                                      <button
+                                        key={tabKey}
+                                        type="button"
+                                        class={`unit-ledger-tab${activeUnitTab === tabKey ? " active" : ""}`}
+                                        onClick={() =>
+                                          setUnitFilterByMaterial((prev) => ({ ...prev, [m.id]: tabKey }))
+                                        }
+                                      >
+                                        {tabLabel}
+                                      </button>
+                                    ))}
+                                  </div>
+
+                                  <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+                                    {filteredUnits.length > 0 && (
+                                      <button
+                                        type="button"
+                                        class="btn btn-sm"
+                                        onClick={() =>
+                                          setQrTarget({
+                                            kind: "unit_batch",
+                                            units: filteredUnits,
+                                            title: `${m.part_number || m.name} · ${filteredUnits.length} Unit Labels`,
+                                          })
+                                        }
+                                      >
+                                        <QrCode size={13} /> Print Labels ({filteredUnits.length})
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      class="btn btn-sm btn-primary"
+                                      disabled={readOnly}
+                                      onClick={() => setReceiveModalMat(m)}
+                                    >
+                                      <PackagePlus size={13} /> + Receive Units
+                                    </button>
+                                  </div>
+                                </div>
+
+                                {loadingMaterialUnits[m.id] ? (
+                                  <div class="text-muted" style={{ padding: "12px 4px", fontSize: "12.5px" }}>
+                                    Loading serialized units…
+                                  </div>
+                                ) : filteredUnits.length === 0 ? (
+                                  <div class="text-muted" style={{ padding: "12px 4px", fontSize: "12.5px" }}>
+                                    No <span class="mono-num">P-xxxx</span> units in this status bucket.
+                                  </div>
+                                ) : (
+                                  <table class="unit-ledger-table">
+                                    <thead>
+                                      <tr>
+                                        <th>Unit ID</th>
+                                        <th>Source Distributor &amp; Invoice #</th>
+                                        <th>Status &amp; Custody</th>
+                                        <th>Location / Job</th>
+                                        <th class="text-right">Cost &amp; Received</th>
+                                        <th class="text-right">Actions</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody>
+                                      {filteredUnits.map((u) => (
+                                        <tr key={u.id}>
+                                          <td class="mono-num text-bold">
+                                            <button
+                                              type="button"
+                                              class="link-btn mono-num text-bold"
+                                              onClick={() => setDetailUnit(u)}
+                                            >
+                                              {u.unit_code}
+                                            </button>
+                                            {u.quantity !== 1 && (
+                                              <span class="text-muted" style={{ fontSize: "11px", marginLeft: "4px" }}>
+                                                ({u.quantity} {m.unit})
+                                              </span>
+                                            )}
+                                          </td>
+                                          <td>
+                                            <div>{u.distributor_name || "—"}</div>
+                                            <div class="mono-num text-muted" style={{ fontSize: "11.5px" }}>
+                                              {[
+                                                u.distributor_invoice_number
+                                                  ? `Inv #${u.distributor_invoice_number}`
+                                                  : "No invoice #",
+                                                u.purchase_order_identifier || "",
+                                              ]
+                                                .filter(Boolean)
+                                                .join(" · ")}
+                                            </div>
+                                          </td>
+                                          <td>
+                                            <span class={unitStatusClass(u.status)}>
+                                              {formatUnitStatusLabel(u.status)}
+                                            </span>
+                                            {u.rma_number && (
+                                              <div class="mono-num text-muted" style={{ fontSize: "11px" }}>
+                                                RMA {u.rma_number}
+                                              </div>
+                                            )}
+                                          </td>
+                                          <td class="text-muted" style={{ fontSize: "12px" }}>
+                                            {u.box_identifier ? (
+                                              <span class="mono-num">Box {u.box_identifier}</span>
+                                            ) : u.job_identifier ? (
+                                              <button
+                                                type="button"
+                                                class="link-btn mono-num"
+                                                onClick={() => u.job_id && navigate(`/jobs/${u.job_id}`)}
+                                              >
+                                                {u.job_identifier}
+                                                {u.customer_name ? ` · ${u.customer_name}` : ""}
+                                              </button>
+                                            ) : (
+                                              u.location_name || "Main Warehouse"
+                                            )}
+                                          </td>
+                                          <td class="text-right mono-num" style={{ fontSize: "12px" }}>
+                                            <div>${Number(u.unit_cost || 0).toFixed(2)}</div>
+                                            <div class="text-muted">{formatShortDate(u.received_at)}</div>
+                                          </td>
+                                          <td class="text-right">
+                                            <div class="action-btns" style={{ justifyContent: "flex-end" }}>
+                                              <button
+                                                type="button"
+                                                class="btn-icon"
+                                                title="Print P-xxxx QR Label"
+                                                onClick={() => setQrTarget({ kind: "unit", unit: u })}
+                                              >
+                                                <QrCode size={13} />
+                                              </button>
+                                              <button
+                                                type="button"
+                                                class="btn-icon"
+                                                title="Provenance History"
+                                                onClick={() => setDetailUnit(u)}
+                                              >
+                                                <Clock size={13} />
+                                              </button>
+                                              {["in_stock", "awaiting_return", "used", "rma_pending", "rma_returned"].includes(
+                                                u.status,
+                                              ) && (
+                                                <button
+                                                  type="button"
+                                                  class="btn btn-sm"
+                                                  onClick={() => setRmaModalState({ unit: u })}
+                                                >
+                                                  <RotateCcw size={12} /> RMA
+                                                </button>
+                                              )}
+                                            </div>
+                                          </td>
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                      </Fragment>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
+          </div>
+
+          {/* Mobile Cards for Inventory */}
+          {displayItems.length > 0 && (
+            <div class="mobile-card-list">
+              {displayItems.map((m) => (
+                <div key={m.id} class="mobile-record-card">
+                  <div class="mobile-card-top">
+                    <div>
+                      <strong class="mono-num">{m.part_number || m.name}</strong>
+                      {m.part_number && <div style={{ fontSize: 13 }}>{m.name}</div>}
+                      <div class="text-muted" style={{ fontSize: 12 }}>
+                        {[m.supplier || "", m.total_units ? `${m.total_units} P-units` : ""].filter(Boolean).join(" · ")}
+                      </div>
+                    </div>
+                    <div class="text-right">
+                      <strong class={m.low_stock ? "text-danger mono-num" : "mono-num"}>{m.in_stock} {m.unit}</strong>
+                      <div class="text-muted mono-num" style={{ fontSize: 12 }}>${m.unit_cost.toFixed(2)}</div>
+                      {m.with_tech_qty > 0 && (
+                        <div class="text-danger text-bold mono-num" style={{ fontSize: 11 }}>
+                          {m.with_tech_qty} with tech
+                        </div>
+                      )}
+                    </div>
                   </div>
-                </div>
-                <div class="text-right">
-                  <strong class={m.low_stock ? "text-danger mono-num" : "mono-num"}>{m.in_stock} {m.unit}</strong>
-                  <div class="text-muted mono-num" style={{ fontSize: 12 }}>${m.unit_cost.toFixed(2)}</div>
-                </div>
-              </div>
-              <div class="mobile-card-actions">
-                {locations.length >= 2 && !assignedLocId && (
-                  <button
-                    type="button"
-                    class="btn btn-sm"
-                    onClick={() => {
-                      setTransferForm({
-                        from_location_id: locations[0]?.id || "",
-                        to_location_id: locations[1]?.id || "",
-                        qty: "1",
-                      });
-                      setTransferModal({ item: m });
-                    }}
-                  >
-                    <ArrowRightLeft size={13} /> Transfer
-                  </button>
-                )}
-                <button type="button" class="btn btn-sm" onClick={() => startEdit(m)}>
-                  <Edit3 size={13} /> Edit
-                </button>
-                {!canAdminDelete ? (
-                  <button type="button" class="btn-icon" title="Admin PIN required" onClick={openAuthModal}>
-                    <Lock size={14} />
-                  </button>
-                ) : confirmDeleteId === m.id ? (
-                  <div class="inline-confirm-group">
+                  <div class="mobile-card-actions">
                     <button
                       type="button"
-                      class="btn btn-sm btn-danger"
-                      onClick={() => {
-                        void deleteMaterial(m.id)
-                          .then(() => setConfirmDeleteId(null))
-                          .catch((err) => setError((err as Error).message));
-                      }}
+                      class="btn btn-sm btn-primary"
+                      disabled={readOnly}
+                      onClick={() => setReceiveModalMat(m)}
                     >
-                      Confirm
+                      <PackagePlus size={13} /> Receive Units
                     </button>
-                    <button type="button" class="btn btn-sm" onClick={() => setConfirmDeleteId(null)}>Cancel</button>
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      onClick={() => toggleExpandMaterial(m.id)}
+                    >
+                      {expandedIds[m.id] ? "Hide Units" : `Units (${m.total_units})`}
+                    </button>
+                    <button type="button" class="btn btn-sm" onClick={() => startEdit(m)}>
+                      <Edit3 size={13} /> Edit
+                    </button>
                   </div>
-                ) : (
-                  <button type="button" class="btn-icon danger" onClick={() => setConfirmDeleteId(m.id)}>
-                    <Trash2 size={14} />
-                  </button>
-                )}
-              </div>
+                  {expandedIds[m.id] && (
+                    <div style={{ marginTop: "10px", borderTop: "1px solid var(--border)", paddingTop: "8px" }}>
+                      {(unitsByMaterial[m.id] || []).length === 0 ? (
+                        <div class="text-muted" style={{ fontSize: "12px" }}>No tracked units yet.</div>
+                      ) : (
+                        (unitsByMaterial[m.id] || []).map((u) => (
+                          <div
+                            key={u.id}
+                            style={{
+                              display: "flex",
+                              justifyContent: "space-between",
+                              alignItems: "center",
+                              padding: "6px 0",
+                              borderBottom: "1px solid var(--border)",
+                            }}
+                          >
+                            <div>
+                              <button
+                                type="button"
+                                class="link-btn mono-num text-bold"
+                                onClick={() => setDetailUnit(u)}
+                              >
+                                {u.unit_code}
+                              </button>
+                              <div class="text-muted" style={{ fontSize: "11.5px" }}>
+                                {u.distributor_name || "—"}
+                                {u.distributor_invoice_number ? ` · Inv #${u.distributor_invoice_number}` : ""}
+                              </div>
+                              <div class={unitStatusClass(u.status)} style={{ fontSize: "11.5px" }}>
+                                {formatUnitStatusLabel(u.status)}
+                              </div>
+                            </div>
+                            <div style={{ display: "flex", gap: "6px" }}>
+                              <button
+                                type="button"
+                                class="btn-icon"
+                                onClick={() => setQrTarget({ kind: "unit", unit: u })}
+                              >
+                                <QrCode size={14} />
+                              </button>
+                              <button
+                                type="button"
+                                class="btn btn-sm"
+                                onClick={() => setRmaModalState({ unit: u })}
+                              >
+                                RMA
+                              </button>
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  )}
+                </div>
+              ))}
             </div>
-          ))}
-        </div>
+          )}
+        </>
+      )}
+
+      {/* Receive Units Modal */}
+      {receiveModalMat && (
+        <ReceiveUnitsModal
+          materials={allItems}
+          locations={locations}
+          presetMaterial={receiveModalMat === "any" ? null : receiveModalMat}
+          onClose={() => setReceiveModalMat(null)}
+          onReceived={async (minted) => {
+            await Promise.all([loadStockMatrix(), refresh()]);
+            const targetMatId = minted[0]?.material_id;
+            if (targetMatId) {
+              setExpandedIds((prev) => ({ ...prev, [targetMatId]: true }));
+              await loadUnitsForMaterial(targetMatId);
+            }
+          }}
+          onPrintBatch={(units, title) => setQrTarget({ kind: "unit_batch", units, title })}
+        />
+      )}
+
+      {/* Individual Unit Detail & Provenance Modal */}
+      {detailUnit && (
+        <PartUnitDetailModal
+          unitId={detailUnit.id}
+          initialUnit={detailUnit}
+          onClose={() => setDetailUnit(null)}
+          onPrintLabel={(u) => setQrTarget({ kind: "unit", unit: u })}
+          onOpenRma={(u) => {
+            setDetailUnit(null);
+            setRmaModalState({ unit: u });
+          }}
+          onNavigateJob={(jobId) => navigate(`/jobs/${jobId}`)}
+        />
+      )}
+
+      {/* Distributor RMA Modal */}
+      {rmaModalState && (
+        <RmaWorkflowModal
+          unit={rmaModalState.unit}
+          defaultAction={rmaModalState.action}
+          onClose={() => setRmaModalState(null)}
+          onUpdated={async (updated) => {
+            await Promise.all([
+              loadStockMatrix(),
+              refresh(),
+              refreshExpandedUnits(updated.material_id),
+              activeView === "rmas" ? loadRmaUnits() : Promise.resolve(),
+            ]);
+          }}
+        />
       )}
 
       {/* Add Location Modal */}
@@ -699,7 +1515,7 @@ export function MaterialList() {
         <div class="modal-overlay" onClick={() => setTransferModal(null)}>
           <div class="modal" onClick={(e) => e.stopPropagation()}>
             <div class="modal-header">
-              <h2>Transfer Stock — {transferModal.item.name}</h2>
+              <h2>Transfer Stock — {transferModal.item.part_number || transferModal.item.name}</h2>
               <button type="button" class="btn-icon" onClick={() => setTransferModal(null)} aria-label="Close">
                 <X size={16} />
               </button>
@@ -763,9 +1579,28 @@ export function MaterialList() {
         <BarcodeScannerModal
           onClose={() => setShowScanner(false)}
           onSelectAsset={(asset) => navigate(`/assets/${asset.id}`)}
-          onSelectMaterial={(mat) => startEdit(mat)}
+          onSelectMaterial={(mat) => {
+            setActiveView("stock");
+            setExpandedIds((prev) => ({ ...prev, [mat.id]: true }));
+            void loadUnitsForMaterial(mat.id);
+          }}
+          onSelectBox={(box) => setScannedBox(box)}
+          onInspectUnit={(unit) => setDetailUnit(unit)}
         />
       )}
+
+      {scannedBox && (
+        <PartsBoxActionModal
+          box={scannedBox}
+          locations={locations}
+          onClose={() => setScannedBox(null)}
+          onCompleted={async () => {
+            await Promise.all([loadStockMatrix(), refresh(), refreshExpandedUnits()]);
+          }}
+        />
+      )}
+
+      {qrTarget && <QrLabelModal target={qrTarget} onClose={() => setQrTarget(null)} />}
     </div>
   );
 }

@@ -6,14 +6,16 @@ import {
   PackageCheck,
   Plus,
   Printer,
+  QrCode,
   Send,
   Trash2,
   X,
 } from "lucide-preact";
 import { api } from "../api";
 import { useApp } from "../context";
-import type { Material, PurchaseOrder, PurchaseOrderStatus, StockLocation } from "../types";
+import type { Material, PartUnit, PurchaseOrder, PurchaseOrderStatus, StockLocation } from "../types";
 import { ConfirmDeleteModal } from "./confirm-delete-modal";
+import { QrLabelModal } from "./qr-label-modal";
 
 export interface DraftPoLine {
   material_id: string;
@@ -91,8 +93,11 @@ export function PurchaseOrdersPanel({
   // Receive Stock modal state
   const [receiveTarget, setReceiveTarget] = useState<PurchaseOrder | null>(null);
   const [receiveLocationId, setReceiveLocationId] = useState("");
+  const [receiveInvoiceNo, setReceiveInvoiceNo] = useState("");
   const [receiveQtys, setReceiveQtys] = useState<Record<string, string>>({});
   const [receivingBusy, setReceivingBusy] = useState(false);
+  const [recentlyMinted, setRecentlyMinted] = useState<{ units: PartUnit[]; title: string } | null>(null);
+  const [printBatchUnits, setPrintBatchUnits] = useState<{ units: PartUnit[]; title: string } | null>(null);
 
   // Print PO sheet & Admin delete confirmation
   const [printPo, setPrintPo] = useState<PurchaseOrder | null>(null);
@@ -248,6 +253,7 @@ export function PurchaseOrdersPanel({
     }
     setReceiveQtys(initial);
     setReceiveLocationId(po.destination_location_id || defaultWarehouseId);
+    setReceiveInvoiceNo(po.vendor_invoice_number || "");
     setReceiveTarget(po);
   };
 
@@ -268,20 +274,29 @@ export function PurchaseOrdersPanel({
 
     setReceivingBusy(true);
     setBanner(null);
+    setRecentlyMinted(null);
     try {
-      const res = await api<{ purchase_order: PurchaseOrder }>(
+      const res = await api<{ purchase_order: PurchaseOrder; minted_units?: PartUnit[] }>(
         "POST",
         `/api/purchase-orders/${receiveTarget.id}/receive`,
         {
           location_id: receiveLocationId || null,
+          vendor_invoice_number: receiveInvoiceNo.trim() || undefined,
           lines: payloadLines,
         },
       );
       setReceiveTarget(null);
+      const minted = res.minted_units || [];
+      if (minted.length > 0) {
+        setRecentlyMinted({
+          units: minted,
+          title: `${res.purchase_order.identifier} · ${minted.length} Received P-Unit Label${minted.length === 1 ? "" : "s"}`,
+        });
+      }
       setBanner(
         res.purchase_order.status === "received"
-          ? `${res.purchase_order.identifier} fully received into ${res.purchase_order.destination_location_name || "inventory"}. Linked Parts Pending alerts updated.`
-          : `Partial receipt recorded for ${res.purchase_order.identifier}.`,
+          ? `${res.purchase_order.identifier} fully received (${minted.length} P-unit${minted.length === 1 ? "" : "s"} generated)${receiveInvoiceNo.trim() ? ` · Dist. Inv #${receiveInvoiceNo.trim()}` : ""}.`
+          : `Partial receipt recorded for ${res.purchase_order.identifier} (${minted.length} P-unit${minted.length === 1 ? "" : "s"} generated).`,
       );
       await Promise.all([loadPurchaseOrders(statusFilter), onAfterStockChange()]);
     } catch (err) {
@@ -322,9 +337,20 @@ export function PurchaseOrdersPanel({
   return (
     <div>
       {banner && (
-        <div class="settings-saved-banner" role="status">
-          <CheckCircle2 size={16} />
-          <span>{banner}</span>
+        <div class="settings-saved-banner" role="status" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "8px" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+            <CheckCircle2 size={16} />
+            <span>{banner}</span>
+          </div>
+          {recentlyMinted && recentlyMinted.units.length > 0 && (
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              onClick={() => setPrintBatchUnits(recentlyMinted)}
+            >
+              <QrCode size={13} /> Print {recentlyMinted.units.length} P-xxxx QR Label{recentlyMinted.units.length === 1 ? "" : "s"}
+            </button>
+          )}
         </div>
       )}
 
@@ -407,9 +433,14 @@ export function PurchaseOrdersPanel({
                       </td>
                       <td>
                         <div class="text-bold">{po.vendor_name}</div>
+                        {po.vendor_invoice_number && (
+                          <div class="mono-num text-muted" style={{ fontSize: "11.5px" }}>
+                            Dist. Inv #{po.vendor_invoice_number}
+                          </div>
+                        )}
                         <div class="text-muted" style={{ fontSize: "12px" }}>
                           {po.items.length} {po.items.length === 1 ? "line" : "lines"}
-                          {po.items[0] ? ` · ${po.items[0].part_name}` : ""}
+                          {po.items[0] ? ` · ${po.items[0].part_number || po.items[0].part_name}` : ""}
                           {po.items.length > 1 ? ` +${po.items.length - 1} more` : ""}
                         </div>
                         {po.items.some((it) => it.job_identifier) && (
@@ -788,18 +819,30 @@ export function PurchaseOrdersPanel({
               </button>
             </div>
             <form class="modal-body" onSubmit={(e) => void handleConfirmReceive(e)}>
-              <div class="form-group">
-                <label>Stock Into Warehouse / Van</label>
-                <select
-                  value={receiveLocationId}
-                  onChange={(e) => setReceiveLocationId((e.target as HTMLSelectElement).value)}
-                >
-                  {locations.map((loc) => (
-                    <option key={loc.id} value={loc.id}>
-                      {loc.name}
-                    </option>
-                  ))}
-                </select>
+              <div class="form-grid" style={{ marginBottom: "12px" }}>
+                <div class="form-group">
+                  <label>Stock Into Warehouse / Van</label>
+                  <select
+                    value={receiveLocationId}
+                    onChange={(e) => setReceiveLocationId((e.target as HTMLSelectElement).value)}
+                  >
+                    {locations.map((loc) => (
+                      <option key={loc.id} value={loc.id}>
+                        {loc.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label>Distributor Invoice #</label>
+                  <input
+                    type="text"
+                    class="mono-num"
+                    placeholder="e.g. MAR-849201 (stamped on all P-xxxx units)"
+                    value={receiveInvoiceNo}
+                    onInput={(e) => setReceiveInvoiceNo((e.target as HTMLInputElement).value)}
+                  />
+                </div>
               </div>
 
               <div class="po-lines-header">
@@ -950,6 +993,13 @@ export function PurchaseOrdersPanel({
           busy={deletingBusy}
           onConfirm={handleDeletePo}
           onCancel={() => !deletingBusy && setDeleteTarget(null)}
+        />
+      )}
+
+      {printBatchUnits && (
+        <QrLabelModal
+          target={{ kind: "unit_batch", units: printBatchUnits.units, title: printBatchUnits.title }}
+          onClose={() => setPrintBatchUnits(null)}
         />
       )}
     </div>

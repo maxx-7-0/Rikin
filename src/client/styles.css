@@ -4513,3 +4513,1125 @@ button.stat-card:hover { background: var(--surface-sunken); box-shadow: var(--sh
   }
 }
 
+/* ── Parts Boxes / Job Kits & Red Unconfirmed Status ─────────────────── */
+.parts-boxes-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+.parts-boxes-toolbar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.parts-boxes-heading {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 14px;
+}
+.parts-boxes-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 360px), 1fr));
+  gap: 12px;
+}
+.parts-box-card {
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 13px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.parts-box-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.parts-box-title-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 14px;
+}
+.parts-box-meta-line {
+  font-size: 12px;
+  margin-top: 2px;
+}
+.parts-box-red-alert {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--danger-tint);
+  color: var(--danger);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.parts-box-items-table {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 8px;
+}
+.parts-box-item-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+}
+.parts-box-item-counts {
+  font-size: 12px;
+  white-space: nowrap;
+}
+.box-pack-line-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.box-pack-line-row select {
+  flex: 1;
+  min-width: 0;
+}
+.box-checkoff-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.box-checkoff-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-sunken);
+}
+.box-checkoff-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+.box-checkoff-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.box-qty-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.box-qty-field input {
+  width: 72px;
+  text-align: right;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--card-bg);
+  color: var(--text);
+}
+.box-qty-summary {
+  min-width: 78px;
+  font-size: 12.5px;
+}
+
+/* ── QR Code Labels Modal ────────────────────────────────────────────── */
+.qr-modal {
+  max-width: 680px;
+  width: 96%;
+}
+.qr-label-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 186px;
+  gap: 18px;
+  align-items: start;
+  padding: 18px;
+  border: 2px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: #ffffff;
+  color: #0f172a;
+}
+.qr-label-code {
+  display: inline-block;
+  font-size: 20px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  padding: 3px 8px;
+  border-radius: 4px;
+  background: #0f172a;
+  color: #ffffff;
+  margin-bottom: 8px;
+}
+.qr-label-title {
+  margin: 0 0 6px;
+  font-size: 17px;
+  font-weight: 700;
+  color: #0f172a;
+}
+.qr-label-sub {
+  font-size: 12.5px;
+  color: #475569;
+  margin-bottom: 10px;
+}
+.qr-label-facts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 14px;
+  margin: 10px 0 0;
+}
+.qr-label-facts dt {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #64748b;
+  font-weight: 600;
+}
+.qr-label-facts dd {
+  margin: 1px 0 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: #0f172a;
+  overflow-wrap: anywhere;
+}
+.qr-box-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  margin-top: 6px;
+}
+.qr-box-table th,
+.qr-box-table td {
+  padding: 5px 6px;
+  border-bottom: 1px solid #e2e8f0;
+  text-align: left;
+  color: #0f172a;
+  vertical-align: top;
+}
+.qr-box-table th {
+  font-size: 10.5px;
+  text-transform: uppercase;
+  color: #64748b;
+  border-bottom-color: #cbd5e1;
+}
+.qr-label-note {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: #475569;
+}
+.qr-label-codebox {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 10px;
+  border: 1px solid #cbd5e1;
+  border-radius: var(--radius-sm);
+  background: #ffffff;
+}
+.qr-svg-frame svg {
+  display: block;
+  width: 164px;
+  height: 164px;
+}
+.qr-scan-caption {
+  font-size: 12px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+/* ── Before/After Service Report PDF Modal ───────────────────────────── */
+.service-report-modal {
+  max-width: 900px;
+  width: 96%;
+}
+.service-report-scroll {
+  max-height: 78vh;
+  overflow-y: auto;
+  background: var(--surface-sunken);
+}
+.service-report-sheet {
+  background: #ffffff;
+  color: #0f172a;
+  border: 1px solid #cbd5e1;
+  border-radius: var(--radius-sm);
+  padding: 24px 26px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.sr-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding-bottom: 14px;
+  border-bottom: 2px solid #0f172a;
+}
+.sr-brand {
+  font-size: 20px;
+  font-weight: 800;
+  color: #0f172a;
+}
+.sr-tagline {
+  font-size: 13px;
+  color: #475569;
+}
+.sr-support {
+  font-size: 12px;
+  color: #64748b;
+  margin-top: 2px;
+}
+.sr-header-right {
+  text-align: right;
+}
+.sr-doc-type {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: #64748b;
+}
+.sr-doc-id {
+  font-size: 20px;
+  font-weight: 800;
+  color: #0f172a;
+}
+.sr-doc-status {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #2563eb;
+}
+.sr-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.sr-meta-block {
+  padding: 10px 12px;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  background: #f8fafc;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.sr-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #64748b;
+  margin-bottom: 3px;
+}
+.sr-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sr-section h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  color: #0f172a;
+  padding-bottom: 4px;
+  border-bottom: 1px solid #e2e8f0;
+}
+.sr-note {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: #1e293b;
+}
+.sr-compare-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.sr-compare-col {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sr-compare-head {
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #2563eb;
+}
+.sr-compare-head.is-after {
+  color: #15803d;
+}
+.sr-photo-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sr-photo-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.sr-other-photos,
+.sr-other-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sr-photo-card {
+  margin: 0;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  overflow: hidden;
+  background: #f8fafc;
+  break-inside: avoid;
+}
+.sr-photo-card img {
+  display: block;
+  width: 100%;
+  max-height: 220px;
+  object-fit: cover;
+}
+.sr-photo-card figcaption {
+  padding: 5px 8px;
+  font-size: 11.5px;
+  color: #334155;
+}
+.sr-photo-empty {
+  padding: 14px;
+  border: 1px dashed #cbd5e1;
+  border-radius: 6px;
+  font-size: 12px;
+  color: #64748b;
+}
+.sr-two-col {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 14px;
+}
+.sr-checklist {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12.5px;
+}
+.sr-checklist li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.sr-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+.sr-table th,
+.sr-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid #e2e8f0;
+  text-align: left;
+}
+.sr-table th {
+  font-size: 11px;
+  text-transform: uppercase;
+  color: #64748b;
+}
+.sr-signature-box {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  background: #f8fafc;
+  break-inside: avoid;
+}
+.sr-signature-img {
+  max-height: 76px;
+  max-width: 240px;
+  object-fit: contain;
+}
+.sr-signature-meta {
+  font-size: 12.5px;
+  color: #334155;
+}
+
+/* ── Customer Portal En-Route Tracking Banner ────────────────────────── */
+.portal-enroute-hero {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 16px;
+  border-radius: var(--radius);
+  border: 1px solid var(--accent);
+  background: var(--accent-tint);
+  color: var(--text);
+}
+.portal-enroute-icon {
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius-sm);
+  background: var(--accent);
+  color: var(--on-accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+/* ── Dispatch Drag Preview & Schedule Conflict Warnings ──────────────── */
+.dispatch-drop-guide {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--accent);
+  z-index: 6;
+  pointer-events: none;
+}
+.dispatch-drop-time {
+  position: absolute;
+  top: 2px;
+  left: 4px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 10.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.dispatch-conflict-banner {
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(220, 38, 38, 0.45);
+  background: var(--danger-tint);
+  color: var(--danger);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.dispatch-conflict-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+}
+.dispatch-conflict-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.dispatch-conflict-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 12.5px;
+}
+.dispatch-block.is-conflict-overlap {
+  box-shadow: 0 0 0 2px #dc2626, 0 2px 6px rgba(220, 38, 38, 0.35);
+}
+.dispatch-block.is-conflict-travel {
+  box-shadow: 0 0 0 2px #d97706, 0 2px 6px rgba(217, 119, 6, 0.3);
+}
+
+@media (max-width: 640px) {
+  .qr-label-card {
+    grid-template-columns: 1fr;
+  }
+  .qr-label-facts,
+  .sr-meta-grid,
+  .sr-compare-grid,
+  .sr-photo-grid-3 {
+    grid-template-columns: 1fr;
+  }
+  .service-report-sheet {
+    padding: 14px;
+  }
+  .box-pack-line-row {
+    flex-wrap: wrap;
+  }
+  .box-pack-line-row select {
+    flex-basis: 100%;
+  }
+}
+
+@media print {
+  body:has(.qr-print-sheet) .sidebar,
+  body:has(.qr-print-sheet) .mobile-topbar,
+  body:has(.qr-print-sheet) .page > :not(.modal-overlay),
+  body:has(.service-report-sheet) .sidebar,
+  body:has(.service-report-sheet) .mobile-topbar,
+  body:has(.service-report-sheet) .page > :not(.modal-overlay),
+  body:has(.service-report-sheet) .field-hud-page > :not(.modal-overlay),
+  body:has(.service-report-sheet) .portal-container > :not(.modal-overlay) {
+    display: none !important;
+  }
+  body:has(.qr-print-sheet) .layout,
+  body:has(.qr-print-sheet) .main-content,
+  body:has(.service-report-sheet) .layout,
+  body:has(.service-report-sheet) .main-content {
+    display: block !important;
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+  body:has(.qr-print-sheet) .modal-overlay,
+  body:has(.service-report-sheet) .modal-overlay {
+    position: static !important;
+    background: transparent !important;
+    padding: 0 !important;
+    backdrop-filter: none !important;
+  }
+  body:has(.qr-print-sheet) .modal,
+  body:has(.service-report-sheet) .modal {
+    box-shadow: none !important;
+    border: 0 !important;
+    max-width: none !important;
+    width: 100% !important;
+    max-height: none !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+  }
+  body:has(.qr-print-sheet) .modal-body,
+  body:has(.service-report-sheet) .modal-body,
+  body:has(.service-report-sheet) .service-report-scroll {
+    padding: 0 !important;
+    overflow: visible !important;
+    max-height: none !important;
+    background: #ffffff !important;
+  }
+  body:has(.service-report-sheet) .service-report-sheet {
+    border: 0 !important;
+    padding: 0 !important;
+  }
+  body:has(.qr-print-sheet) .qr-batch-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    gap: 10px !important;
+  }
+  body:has(.qr-print-sheet) .qr-label-card {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+}
+
+/* ── Serialized Part Units (P-xxxx), Expandable MPN Ledger & Distributor RMAs ── */
+
+.search-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 260px;
+  max-width: 440px;
+}
+.search-icon {
+  position: absolute;
+  left: 10px;
+  color: var(--text-muted);
+  pointer-events: none;
+}
+.search-input {
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 10px 6px 32px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--card-bg);
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 13px;
+}
+.search-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.unit-search-matches {
+  margin-bottom: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--card-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.unit-search-matches-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+.unit-search-matches-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.unit-search-match-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--surface-sunken);
+  font-size: 13px;
+}
+
+.is-expanded-parent td {
+  background: var(--surface-sunken);
+  border-bottom-color: transparent;
+}
+.mpn-chevron-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.mpn-chevron-btn:hover {
+  color: var(--text);
+  background: var(--card-bg);
+  border-color: var(--border);
+}
+.mpn-title-clickable {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: none;
+  border: 0;
+  padding: 0;
+  text-align: left;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.mpn-title-clickable:hover .mpn-code {
+  color: var(--accent);
+}
+.mpn-code {
+  font-family: var(--font-mono);
+  font-weight: 700;
+  font-size: 13px;
+  color: var(--text);
+  letter-spacing: -0.01em;
+}
+.mpn-desc {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.mpn-expand-row td {
+  padding: 0 !important;
+  background: var(--surface-sunken);
+}
+.unit-ledger-wrap {
+  padding: 12px 16px 14px 36px;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.unit-ledger-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.unit-ledger-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.unit-ledger-tab {
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--card-bg);
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 600;
+  font-family: var(--font);
+  cursor: pointer;
+}
+.unit-ledger-tab:hover {
+  color: var(--text);
+}
+.unit-ledger-tab.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+.unit-ledger-table {
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  font-size: 12.5px;
+}
+.unit-ledger-table th,
+.unit-ledger-table td {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  text-align: left;
+  vertical-align: middle;
+}
+.unit-ledger-table th {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  background: var(--surface-sunken);
+}
+.unit-ledger-table tr:last-child td {
+  border-bottom: 0;
+}
+
+/* Unit status typography (zero-pill, high contrast) */
+.unit-status-stock {
+  color: var(--success);
+  font-weight: 600;
+}
+.unit-status-danger {
+  color: var(--danger);
+  font-weight: 700;
+}
+.unit-status-warn {
+  color: var(--warning);
+  font-weight: 600;
+}
+.unit-status-muted {
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+/* Distributor RMAs View */
+.rma-view-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.rma-summary-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px;
+}
+.rma-summary-metric {
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--card-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.rma-summary-metric span {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.rma-summary-metric strong {
+  font-size: 20px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Part Unit Intake, RMA & Detail Modals */
+.intake-success-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.intake-success-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--success-tint);
+  color: var(--success);
+  font-size: 13.5px;
+}
+.minted-units-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+.minted-unit-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-sunken);
+  font-size: 13px;
+}
+
+.rma-unit-context {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-sunken);
+  font-size: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-bottom: 12px;
+}
+
+.unit-provenance-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-sunken);
+}
+.unit-prov-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+}
+.unit-prov-label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.rma-detail-strip {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--warning-tint);
+  color: var(--text);
+  font-size: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.unit-timeline-section {
+  margin-top: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.unit-timeline-section h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+.unit-timeline {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.unit-timeline-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--card-bg);
+  font-size: 12.5px;
+}
+.unit-timeline-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  margin-top: 5px;
+  flex-shrink: 0;
+}
+.unit-timeline-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.unit-timeline-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Parts Box Exact P-xxxx Unit Picker */
+.box-unit-scan-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 10px;
+}
+.box-unit-scan-row input {
+  flex: 1;
+  min-width: 0;
+}
+.box-unit-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 290px;
+  overflow-y: auto;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-sunken);
+}
+.box-unit-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.box-unit-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  padding: 2px 4px;
+}
+.box-unit-group-items {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.box-unit-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--card-bg);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s;
+}
+.box-unit-option:hover {
+  border-color: var(--accent);
+}
+.box-unit-option.is-selected {
+  border-color: var(--accent);
+  background: var(--accent-tint);
+}
+
+/* Batch P-xxxx QR Sticker Grid */
+.qr-batch-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.qr-label-card.is-compact {
+  grid-template-columns: minmax(0, 1fr) 126px;
+  padding: 12px;
+  gap: 10px;
+}
+.qr-unit-mpn {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 700;
+  color: #0f172a;
+  margin-top: 2px;
+}
+.qr-label-title-sm {
+  font-size: 13px;
+  font-weight: 600;
+  color: #334155;
+  margin-top: 2px;
+  line-height: 1.3;
+}
+.qr-label-facts.is-compact {
+  margin-top: 6px;
+  gap: 5px 10px;
+}
+.qr-label-facts.is-compact dt {
+  font-size: 9.5px;
+}
+.qr-label-facts.is-compact dd {
+  font-size: 11.5px;
+}
+.qr-svg-frame.is-compact svg {
+  width: 104px;
+  height: 104px;
+}
+
+@media (max-width: 720px) {
+  .unit-ledger-wrap {
+    padding: 10px 10px 12px 14px;
+  }
+  .qr-batch-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+
+

@@ -1567,12 +1567,82 @@ fsmExtensionsApp.openapi(
 
     const materials = await query<Record<string, unknown>>(
       `SELECT * FROM materials
-       WHERE lower(COALESCE(sku, '')) = lower(?) OR COALESCE(sku, '') LIKE ? OR name LIKE ?
-       ORDER BY CASE WHEN lower(COALESCE(sku, '')) = lower(?) THEN 0 ELSE 1 END, name ASC
+       WHERE lower(COALESCE(part_code, '')) = lower(?)
+          OR lower(COALESCE(sku, '')) = lower(?)
+          OR lower(COALESCE(part_number, '')) = lower(?)
+          OR COALESCE(part_code, '') LIKE ?
+          OR COALESCE(sku, '') LIKE ?
+          OR COALESCE(part_number, '') LIKE ?
+          OR name LIKE ?
+       ORDER BY CASE
+         WHEN lower(COALESCE(part_code, '')) = lower(?) THEN 0
+         WHEN lower(COALESCE(sku, '')) = lower(?) THEN 1
+         WHEN lower(COALESCE(part_number, '')) = lower(?) THEN 2
+         ELSE 3
+       END, name ASC
+       LIMIT 10`,
+      [code, code, code, like, like, like, like, code, code, code],
+    );
+
+    const boxRows = await query<Record<string, unknown>>(
+      `SELECT pb.*, j.identifier AS job_identifier, c.name AS customer_name, t.name AS technician_name
+       FROM parts_boxes pb
+       LEFT JOIN jobs j ON j.id = pb.job_id
+       LEFT JOIN customers c ON c.id = j.customer_id
+       LEFT JOIN technicians t ON t.id = COALESCE(pb.technician_id, j.technician_id)
+       WHERE lower(pb.identifier) = lower(?) OR pb.identifier LIKE ? OR pb.title LIKE ?
+       ORDER BY CASE WHEN lower(pb.identifier) = lower(?) THEN 0 ELSE 1 END, pb.created_at DESC
        LIMIT 10`,
       [code, like, like, code],
     );
 
-    return c.json({ code, assets, materials }, 200);
+    const partsBoxes = [];
+    for (const box of boxRows) {
+      const boxItems = await query<Record<string, unknown>>(
+        `SELECT pbi.*, COALESCE(m.unit, 'ea') AS unit
+         FROM parts_box_items pbi
+         LEFT JOIN materials m ON m.id = pbi.material_id
+         WHERE pbi.box_id = ?
+         ORDER BY pbi.rowid ASC`,
+        [box.id],
+      );
+      partsBoxes.push({ ...box, items: boxItems });
+    }
+
+    const partUnits = await query<Record<string, unknown>>(
+      `SELECT pu.*,
+         m.name AS material_name,
+         m.unit AS material_unit,
+         l.name AS location_name,
+         pb.identifier AS box_identifier,
+         j.identifier AS job_identifier,
+         c.name AS customer_name,
+         po.identifier AS purchase_order_identifier
+       FROM part_units pu
+       JOIN materials m ON m.id = pu.material_id
+       LEFT JOIN locations l ON l.id = pu.location_id
+       LEFT JOIN parts_boxes pb ON pb.id = pu.current_box_id
+       LEFT JOIN jobs j ON j.id = pu.job_id
+       LEFT JOIN customers c ON c.id = j.customer_id
+       LEFT JOIN purchase_orders po ON po.id = pu.purchase_order_id
+       WHERE lower(pu.unit_code) = lower(?)
+          OR lower(pu.part_number) = lower(?)
+          OR lower(pu.distributor_invoice_number) = lower(?)
+          OR lower(pu.rma_number) = lower(?)
+          OR pu.unit_code LIKE ?
+          OR pu.part_number LIKE ?
+          OR pu.distributor_invoice_number LIKE ?
+          OR m.name LIKE ?
+       ORDER BY CASE
+         WHEN lower(pu.unit_code) = lower(?) THEN 0
+         WHEN lower(pu.distributor_invoice_number) = lower(?) THEN 1
+         WHEN lower(pu.part_number) = lower(?) THEN 2
+         ELSE 3
+       END, pu.unit_code ASC
+       LIMIT 15`,
+      [code, code, code, code, like, like, like, like, code, code, code],
+    );
+
+    return c.json({ code, assets, materials, parts_boxes: partsBoxes, part_units: partUnits }, 200);
   },
 );

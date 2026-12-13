@@ -12,7 +12,7 @@ import {
   seedJobChecklistFromServiceType,
   getInvoicePaymentSummary,
 } from "./fsm-auth-webhooks.js";
-import { fsmSuiteApp } from "./fsm-suite.js";
+import { fsmSuiteApp, getOrCreatePortalToken } from "./fsm-suite.js";
 import {
   buildJobFieldDiffs,
   ensureIntakeAuditSchema,
@@ -21,6 +21,19 @@ import {
   recordJobAudit,
   resolveActorFromContext,
 } from "./fsm-intake-audit.js";
+import {
+  ensurePartsBoxesSchema,
+  fsmPartsBoxesApp,
+  getUnconfirmedBoxQuantitiesMap,
+  listPartsBoxesForJob,
+  nextPartCode,
+} from "./fsm-parts-boxes.js";
+import {
+  ensurePartUnitsSchema,
+  fsmPartUnitsApp,
+  getPartUnitSummaryMap,
+  mintPartUnits,
+} from "./fsm-part-units.js";
 
 type Env = { Bindings: DBEnv };
 
@@ -57,6 +70,8 @@ app.use("*", async (c, next) => {
   await ensureSeeded();
   await ensureSuiteMigrations();
   await ensureIntakeAuditSchema();
+  await ensurePartsBoxesSchema();
+  await ensurePartUnitsSchema();
   await next();
 });
 
@@ -64,6 +79,8 @@ app.route("/", equipmentApp);
 app.route("/", fsmExtensionsApp);
 app.route("/", fsmSuiteApp);
 app.route("/", fsmIntakeAuditApp);
+app.route("/", fsmPartsBoxesApp);
+app.route("/", fsmPartUnitsApp);
 
 // ── First-run data ─────────────────────────────────────────────────
 // A deploy applies `schema.sql` as DDL only — a seed INSERT there fails the
@@ -224,6 +241,8 @@ const JobSchema = z.object({
   service_type_color: z.string().nullable().optional(),
   asset_name: z.string().nullable().optional(),
   asset_serial_number: z.string().nullable().optional(),
+  asset_manufacturer: z.string().nullable().optional(),
+  asset_model: z.string().nullable().optional(),
   site_name: z.string().nullable().optional(),
   site_access_instructions: z.string().nullable().optional(),
   site_safety_notes: z.string().nullable().optional(),
@@ -232,10 +251,12 @@ const JobSchema = z.object({
   customer_last_service_id: z.string().uuid().nullable().optional(),
   customer_last_service_identifier: z.string().nullable().optional(),
   customer_last_service_date: z.string().nullable().optional(),
+  portal_url: z.string().nullable().optional(),
   job_notes: z.array(JobNoteSchema).optional(),
   photos: z.array(z.any()).optional(),
   signature: z.any().nullable().optional(),
   edit_history: z.array(z.any()).optional(),
+  parts_boxes: z.array(z.any()).optional(),
   created_at: z.string(),
   updated_at: z.string(),
 }).openapi("Job");
@@ -401,6 +422,7 @@ app.openapi(getJob, async (c) => {
        t.name as technician_name, t.color as technician_color,
        st.name as service_type_name, st.color as service_type_color,
        a.name as asset_name, a.serial_number as asset_serial_number,
+       a.manufacturer as asset_manufacturer, a.model as asset_model,
        s.name as site_name, s.access_instructions as site_access_instructions, s.safety_notes as site_safety_notes,
        (SELECT COUNT(*) FROM jobs customer_jobs WHERE customer_jobs.customer_id = j.customer_id) as customer_job_count,
        (SELECT COALESCE(SUM(customer_invoices.total), 0) FROM invoices customer_invoices
@@ -434,7 +456,8 @@ app.openapi(getJob, async (c) => {
     "SELECT * FROM job_checklist WHERE job_id = ? ORDER BY sort_order ASC", [id]
   );
   const jobMaterials = await query<Record<string, unknown>>(
-    `SELECT jm.*, m.name as material_name, m.unit as material_unit, COALESCE(m.sku, '') as material_sku
+    `SELECT jm.*, m.name as material_name, m.unit as material_unit, COALESCE(m.sku, '') as material_sku,
+       COALESCE(m.part_number, '') as material_part_number, COALESCE(jm.unit_code, '') as unit_code
      FROM job_materials jm LEFT JOIN materials m ON jm.material_id = m.id
      WHERE jm.job_id = ? ORDER BY jm.rowid ASC`, [id]
   );
@@ -448,7 +471,25 @@ app.openapi(getJob, async (c) => {
     [id],
   );
   const editHistory = await listJobEditHistory(id);
-  return c.json({ job: { ...job, job_notes: notes, checklist, job_materials: jobMaterials, photos, signature: signature ?? null, edit_history: editHistory } }, 200);
+  const partsBoxes = await listPartsBoxesForJob(id);
+  const portalTokenRow = await get<{ token: string }>(
+    "SELECT token FROM portal_tokens WHERE customer_id = ? AND job_id = ? AND revoked = 0 ORDER BY created_at DESC LIMIT 1",
+    [job.customer_id, id],
+  );
+  const portalUrl = portalTokenRow?.token ? `/portal/${portalTokenRow.token}` : null;
+  return c.json({
+    job: {
+      ...job,
+      portal_url: portalUrl,
+      job_notes: notes,
+      checklist,
+      job_materials: jobMaterials,
+      photos,
+      signature: signature ?? null,
+      edit_history: editHistory,
+      parts_boxes: partsBoxes,
+    },
+  }, 200);
 });
 
 const createJob = createRoute({
@@ -690,16 +731,54 @@ app.openapi(updateJob, async (c) => {
       changes: diff.changes,
     });
   }
-  // Fire event-driven lifecycle webhooks on status transitions
+  // Fire event-driven lifecycle webhooks + automated "On My Way" customer alert on status transitions
   if (payload.status && payload.status !== existing.status) {
     if (payload.status === "en_route") {
       const etaMinutes = Number(payload.drive_minutes ?? existing.drive_minutes ?? 15) || 15;
+      const techId = (payload.technician_id ?? existing.technician_id) as string | null;
+      const cust = await get<{ name: string; phone: string; email: string }>(
+        "SELECT name, phone, email FROM customers WHERE id = ?",
+        [existing.customer_id],
+      );
+      const tech = techId
+        ? await get<{ name: string }>("SELECT name FROM technicians WHERE id = ?", [techId])
+        : null;
+      const ws = await getWorkspaceSettings();
+      const portalToken = await getOrCreatePortalToken(String(existing.customer_id), id);
+      const portalUrl = `/portal/${portalToken}`;
+      const techLabel = tech?.name || "Your technician";
+      const custLabel = cust?.name || "there";
+      const messageText = `${ws.company_name}: Hi ${custLabel}, ${techLabel} is on the way for ${existing.identifier} (ETA ~${etaMinutes} min). Live tracking: ${portalUrl}`;
+
+      const actor = await resolveActorFromContext(c);
+      await recordJobAudit({
+        jobId: id,
+        actorName: actor.actorName,
+        actorRole: actor.actorRole,
+        action: "en_route_alert",
+        summary: `Automated "On My Way" customer alert triggered (ETA ~${etaMinutes}m)`,
+        changes: [
+          {
+            field: "customer_alert",
+            label: "On-My-Way Link",
+            before: "Not sent",
+            after: portalUrl,
+          },
+        ],
+      });
+
       void emitWebhookEvent("job.en_route", {
         job_id: id,
         identifier: existing.identifier,
         customer_id: existing.customer_id,
-        technician_id: payload.technician_id ?? existing.technician_id,
+        customer_name: cust?.name || "",
+        customer_phone: cust?.phone || "",
+        customer_email: cust?.email || "",
+        technician_id: techId,
+        technician_name: tech?.name || "",
         eta_minutes: etaMinutes,
+        portal_url: portalUrl,
+        message_text: messageText,
         en_route_at: payload.en_route_at || existing.en_route_at || nowIso,
       });
     } else if (payload.status === "completed") {
@@ -1330,23 +1409,35 @@ const listMaterials = createRoute({
   responses: {
     200: {
       description: "All materials",
-      content: { "application/json": { schema: z.object({ materials: z.array(z.object({
-        id: z.string().uuid(),
-        name: z.string(),
-        sku: z.string().optional(),
-        part_number: z.string().optional(),
-        reorder_point: z.number().optional(),
-        unit: z.string(),
-        unit_cost: z.number(),
-        in_stock: z.number(),
-        created_at: z.string(),
-      })) }) } },
+      content: { "application/json": { schema: z.any() } },
     },
   },
 });
 
 app.openapi(listMaterials, async (c) => {
-  const materials = await query<{ id: string; name: string; sku?: string; part_number?: string; reorder_point?: number; unit: string; unit_cost: number; in_stock: number; created_at: string }>("SELECT * FROM materials ORDER BY name ASC");
+  const rows = await query<Record<string, unknown>>("SELECT * FROM materials ORDER BY CASE WHEN COALESCE(part_number, '') != '' THEN 0 ELSE 1 END, name ASC");
+  const boxQtyMap = await getUnconfirmedBoxQuantitiesMap();
+  const unitSummaryMap = await getPartUnitSummaryMap();
+  const materials = rows.map((m) => {
+    const id = String(m.id);
+    const boxSummary = boxQtyMap.get(id);
+    const unitSummary = unitSummaryMap.get(id);
+    const withTechQty = Math.max(boxSummary?.with_tech_qty ?? 0, (unitSummary?.with_tech_units ?? 0) + (unitSummary?.awaiting_return_units ?? 0));
+    const awaitingReturnQty = Math.max(boxSummary?.awaiting_return_qty ?? 0, unitSummary?.awaiting_return_units ?? 0);
+    return {
+      ...m,
+      part_code: String(m.part_code || ""),
+      part_number: String(m.part_number || ""),
+      supplier: String(m.supplier || ""),
+      with_tech_qty: withTechQty,
+      awaiting_return_qty: awaitingReturnQty,
+      active_box_refs: boxSummary?.active_boxes ?? [],
+      total_units: unitSummary?.total_units ?? 0,
+      in_stock_units: unitSummary?.in_stock_units ?? 0,
+      rma_open_units: unitSummary?.rma_open_units ?? 0,
+      used_units: unitSummary?.used_units ?? 0,
+    };
+  });
   return c.json({ materials }, 200);
 });
 
@@ -1355,9 +1446,13 @@ const createMaterial = createRoute({
   path: "/api/materials",
   request: {
     body: { content: { "application/json": { schema: z.object({
+      part_code: z.string().optional(),
       name: z.string(),
       sku: z.string().optional(),
       part_number: z.string().optional(),
+      supplier: z.string().optional(),
+      distributor_invoice_number: z.string().optional(),
+      location_id: z.string().uuid().nullable().optional(),
       reorder_point: z.number().optional(),
       unit: z.string().optional(),
       unit_cost: z.number().optional(),
@@ -1365,26 +1460,42 @@ const createMaterial = createRoute({
     }) } } },
   },
   responses: {
-    201: { description: "Created", content: { "application/json": { schema: OkSchema } } },
+    201: { description: "Created", content: { "application/json": { schema: z.any() } } },
   },
 });
 
 app.openapi(createMaterial, async (c) => {
   const data = c.req.valid("json");
-  const created = await get<{ id: string }>(
-    "INSERT INTO materials (name, sku, part_number, reorder_point, unit, unit_cost, in_stock) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
-    [data.name, data.sku || "", data.part_number || "", data.reorder_point ?? 5, data.unit || "ea", data.unit_cost || 0, data.in_stock || 0],
+  const partCode = data.part_code?.trim() || await nextPartCode();
+  const created = await get<Record<string, unknown>>(
+    "INSERT INTO materials (part_code, name, sku, part_number, supplier, reorder_point, unit, unit_cost, in_stock) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
+    [partCode, data.name, data.sku || "", data.part_number || "", data.supplier || "", data.reorder_point ?? 5, data.unit || "ea", data.unit_cost || 0, data.in_stock || 0],
   );
+  let mintedUnits: Array<Record<string, unknown>> = [];
   if (created?.id && (data.in_stock || 0) > 0) {
-    const wh = await get<{ id: string }>("SELECT id FROM locations WHERE type = 'warehouse' ORDER BY created_at ASC LIMIT 1");
-    if (wh?.id) {
+    let targetLocId = data.location_id ?? null;
+    if (!targetLocId) {
+      const wh = await get<{ id: string }>("SELECT id FROM locations WHERE type = 'warehouse' ORDER BY created_at ASC LIMIT 1");
+      targetLocId = wh?.id ?? null;
+    }
+    if (targetLocId) {
       await run(
         "INSERT OR IGNORE INTO location_stock (location_id, material_id, quantity) VALUES (?, ?, ?)",
-        [wh.id, created.id, data.in_stock || 0],
+        [targetLocId, created.id, data.in_stock || 0],
       );
     }
+    const actor = await resolveActorFromContext(c);
+    mintedUnits = await mintPartUnits({
+      materialId: String(created.id),
+      qty: Number(data.in_stock || 0),
+      distributorName: data.supplier || "",
+      distributorInvoiceNumber: data.distributor_invoice_number || "",
+      unitCost: data.unit_cost || 0,
+      locationId: targetLocId,
+      actorName: actor.actorName,
+    });
   }
-  return c.json({ ok: true }, 201);
+  return c.json({ ok: true, material: created, minted_units: mintedUnits }, 201);
 });
 
 const updateMaterial = createRoute({
@@ -1393,9 +1504,11 @@ const updateMaterial = createRoute({
   request: {
     params: IdParam,
     body: { content: { "application/json": { schema: z.object({
+      part_code: z.string().optional(),
       name: z.string().optional(),
       sku: z.string().optional(),
       part_number: z.string().optional(),
+      supplier: z.string().optional(),
       reorder_point: z.number().optional(),
       unit: z.string().optional(),
       unit_cost: z.number().optional(),

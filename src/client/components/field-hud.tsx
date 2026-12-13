@@ -19,18 +19,21 @@ import {
   AlertTriangle,
   FileSpreadsheet,
   PenTool,
+  Printer,
 } from "lucide-preact";
 import { api } from "../api";
 import { calendarDate } from "../calendar";
 import { useApp } from "../context";
 import { useConnectivity } from "../hooks/use-connectivity";
-import type { Asset, Job, JobStatus, Material } from "../types";
+import type { Asset, Job, JobStatus, Material, PartsBox, StockLocation } from "../types";
 import { StatusBadge } from "./status-badge";
 import { VoiceNoteInput } from "./voice-note-input";
 import { PhotoCapturePanel } from "./photo-capture";
 import { BarcodeScannerModal } from "./barcode-scanner-modal";
 import { PWAInstallButton } from "./pwa-install-button";
 import { SignaturePad } from "./signature-pad";
+import { ServiceReportModal } from "./service-report-modal";
+import { PartsBoxesPanel, PartsBoxActionModal } from "./parts-boxes-panel";
 import { buildNativeNavigationUrl } from "../maps/google-loader";
 
 const STORAGE_TECH_KEY = "openfieldservice:field-tech-id";
@@ -74,6 +77,7 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
     deleteJobPhoto,
     saveJobSignature,
     clearJobSignature,
+    workspace,
     setError,
   } = useApp();
   const { readOnly, canEditOffline } = useConnectivity();
@@ -104,6 +108,9 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
   const [reqPartNotes, setReqPartNotes] = useState("");
   const [submittingPartReq, setSubmittingPartReq] = useState(false);
   const [loadingPacket, setLoadingPacket] = useState(false);
+  const [showServiceReport, setShowServiceReport] = useState(false);
+  const [scannedBox, setScannedBox] = useState<PartsBox | null>(null);
+  const [boxLocations, setBoxLocations] = useState<StockLocation[]>([]);
 
   const photoSectionRef = useRef<HTMLDivElement>(null);
 
@@ -249,6 +256,16 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
     } else {
       navigate("/materials");
     }
+  };
+
+  const handleScannerBox = async (box: PartsBox) => {
+    try {
+      const locRes = await api<{ locations: StockLocation[] }>("GET", "/api/inventory/locations");
+      setBoxLocations(locRes.locations || []);
+    } catch {
+      setBoxLocations([]);
+    }
+    setScannedBox(box);
   };
 
   // Compute live Drive & Wrench times for active job
@@ -570,6 +587,13 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                 <button
                   type="button"
                   class="btn btn-sm"
+                  onClick={() => setShowServiceReport(true)}
+                >
+                  <Printer size={14} /> Service Report (PDF)
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm"
                   onClick={() => navigate("/quotes")}
                 >
                   <FileSpreadsheet size={14} /> Estimates
@@ -766,6 +790,11 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                 </form>
               </section>
 
+              {/* Parts Boxes Assigned */}
+              <section class="field-section-card">
+                <PartsBoxesPanel jobId={activeJob.id} compact onChanged={() => selectJob(activeJob.id)} />
+              </section>
+
               {/* Parts Logged */}
               <section class="field-section-card">
                 <div class="field-section-head">
@@ -781,8 +810,11 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                     {(activeJob.job_materials || []).map((jm) => (
                       <div key={jm.id} class="field-part-item">
                         <div>
-                          <strong>{jm.material_name || "Material"}</strong>
-                          {jm.material_sku && <span class="text-muted"> · {jm.material_sku}</span>}
+                          {jm.unit_code && <span class="mono-num text-bold">{jm.unit_code} · </span>}
+                          <strong>{jm.material_part_number || jm.material_name || "Material"}</strong>
+                          {jm.material_part_number && jm.material_name && (
+                            <span class="text-muted"> · {jm.material_name}</span>
+                          )}
                         </div>
                         <span class="tabular-nums">
                           {jm.quantity} {jm.material_unit} · ${(jm.quantity * jm.unit_cost).toFixed(2)}
@@ -847,6 +879,35 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
           onClose={() => setShowScanner(false)}
           onSelectAsset={handleScannerAsset}
           onSelectMaterial={(mat) => void handleScannerMaterial(mat)}
+          onSelectUnit={
+            activeJob
+              ? async (unit) => {
+                  try {
+                    await api("POST", `/api/part-units/${unit.id}/use`, { job_id: activeJob.id });
+                    await selectJob(activeJob.id);
+                  } catch (err) {
+                    setError((err as Error).message);
+                  }
+                }
+              : undefined
+          }
+          onSelectBox={(box) => void handleScannerBox(box)}
+          onBoxUpdated={activeJob ? () => selectJob(activeJob.id) : undefined}
+        />
+      )}
+      {scannedBox && (
+        <PartsBoxActionModal
+          box={scannedBox}
+          locations={boxLocations}
+          onClose={() => setScannedBox(null)}
+          onCompleted={activeJob ? () => selectJob(activeJob.id) : async () => {}}
+        />
+      )}
+      {showServiceReport && activeJob && (
+        <ServiceReportModal
+          job={activeJob}
+          branding={workspace}
+          onClose={() => setShowServiceReport(false)}
         />
       )}
     </div>

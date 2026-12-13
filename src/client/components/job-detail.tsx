@@ -28,6 +28,7 @@ import {
   Package,
   PenTool,
   Plus,
+  Printer,
   QrCode,
   Smartphone,
   Square,
@@ -36,7 +37,9 @@ import {
   Wrench,
   X,
 } from "lucide-preact";
-import type { JobStatus } from "../types";
+import { ServiceReportModal } from "./service-report-modal";
+import { PartsBoxesPanel, PartsBoxActionModal } from "./parts-boxes-panel";
+import type { JobStatus, PartsBox, StockLocation } from "../types";
 import { useConnectivity } from "../hooks/use-connectivity";
 
 const ALL_STATUSES: JobStatus[] = [
@@ -78,6 +81,7 @@ export function JobDetail() {
     saveJobSignature,
     clearJobSignature,
     materials,
+    workspace,
     createInvoiceFromJob,
     selectJob,
     setError,
@@ -97,8 +101,23 @@ export function JobDetail() {
   const [reqPartQty, setReqPartQty] = useState("1");
   const [showEditJob, setShowEditJob] = useState(false);
   const [showEditCustomer, setShowEditCustomer] = useState(false);
+  const [showServiceReport, setShowServiceReport] = useState(false);
+  const [scannedBox, setScannedBox] = useState<PartsBox | null>(null);
+  const [boxLocations, setBoxLocations] = useState<StockLocation[]>([]);
 
   if (!job) return null;
+
+  const effectivePortalPath = portalPath || (job.status === "en_route" ? job.portal_url || null : null);
+
+  const handleSelectScannedBox = async (box: PartsBox) => {
+    try {
+      const locRes = await api<{ locations: StockLocation[] }>("GET", "/api/inventory/locations");
+      setBoxLocations(locRes.locations || []);
+    } catch {
+      setBoxLocations([]);
+    }
+    setScannedBox(box);
+  };
 
   const handleGeneratePortalLink = async () => {
     try {
@@ -132,13 +151,14 @@ export function JobDetail() {
     }
   };
 
-  const handleStatusChange = (status: JobStatus) => {
+  const handleStatusChange = async (status: JobStatus) => {
     const nowIso = new Date().toISOString();
     const patch: Partial<typeof job> = { status };
     if (status === "en_route" && !job.en_route_at) patch.en_route_at = nowIso;
     if (status === "in_progress" && !job.started_at) patch.started_at = nowIso;
     if (status === "completed" && !job.completed_at) patch.completed_at = nowIso;
-    return updateJob(job.id, patch);
+    await updateJob(job.id, patch);
+    await selectJob(job.id);
   };
 
   const handleAddChecklist = async () => {
@@ -169,6 +189,9 @@ export function JobDetail() {
               <Navigation size={14} /> Navigate
             </a>
           )}
+          <button class="btn" onClick={() => setShowServiceReport(true)}>
+            <Printer size={14} /> Service Report (PDF)
+          </button>
           <button class="btn" disabled={readOnly} onClick={() => setShowEditJob(true)}>
             <Edit3 size={14} /> Edit Ticket &amp; Schedule
           </button>
@@ -187,22 +210,26 @@ export function JobDetail() {
         </div>
       </div>
 
-      {portalPath && (
+      {effectivePortalPath && (
         <div class="portal-share-bar" role="status">
           <Link2 size={15} />
-          <span>Customer Portal Link:</span>
-          <code>{window.location.origin}{portalPath}</code>
+          <span>
+            {job.status === "en_route"
+              ? "On-My-Way Customer Tracking Active:"
+              : "Customer Portal Link:"}
+          </span>
+          <code>{window.location.origin}{effectivePortalPath}</code>
           <button
             type="button"
             class="btn btn-sm"
             onClick={() => {
-              navigator.clipboard?.writeText(`${window.location.origin}${portalPath}`).catch(() => {});
+              navigator.clipboard?.writeText(`${window.location.origin}${effectivePortalPath}`).catch(() => {});
               setCopiedPortal(true);
             }}
           >
             <Copy size={13} /> {copiedPortal ? "Copied" : "Copy"}
           </button>
-          <button type="button" class="btn btn-sm btn-primary" onClick={() => navigate(portalPath)}>
+          <button type="button" class="btn btn-sm btn-primary" onClick={() => navigate(effectivePortalPath)}>
             <ExternalLink size={13} /> Preview Portal
           </button>
         </div>
@@ -350,9 +377,10 @@ export function JobDetail() {
             </div>
           </div>
 
-          {/* Materials Used */}
+          {/* Materials & Parts Boxes */}
           <div class="detail-section">
-            <h3><Package size={16} style={{ verticalAlign: "text-bottom" }} /> Materials Used</h3>
+            <h3><Package size={16} style={{ verticalAlign: "text-bottom" }} /> Materials Used &amp; Assigned Parts Boxes</h3>
+            <PartsBoxesPanel jobId={job.id} compact onChanged={() => selectJob(job.id)} />
             {(job.job_materials || []).length > 0 && (
               <div class="table-scroll" style={{ marginBottom: 12 }}>
                 <table class="table">
@@ -362,7 +390,11 @@ export function JobDetail() {
                   <tbody>
                     {(job.job_materials || []).map((jm) => (
                       <tr key={jm.id} class="table-row">
-                        <td>{jm.material_name || "—"}{jm.material_sku ? ` (${jm.material_sku})` : ""}</td>
+                        <td>
+                          {jm.unit_code && <span class="mono-num text-bold">{jm.unit_code} · </span>}
+                          {jm.material_part_number && <span class="mono-num">{jm.material_part_number} · </span>}
+                          {jm.material_name || "—"}
+                        </td>
                         <td>{jm.quantity} {jm.material_unit}</td>
                         <td>${jm.unit_cost.toFixed(2)}</td>
                         <td class="text-bold">${(jm.quantity * jm.unit_cost).toFixed(2)}</td>
@@ -570,6 +602,31 @@ export function JobDetail() {
           onClose={() => setShowScanner(false)}
           onSelectAsset={(asset) => navigate(`/assets/${asset.id}`)}
           onSelectMaterial={(mat) => void addJobMaterial(job.id, mat.id, 1)}
+          onSelectUnit={async (unit) => {
+            try {
+              await api("POST", `/api/part-units/${unit.id}/use`, { job_id: job.id });
+              await selectJob(job.id);
+            } catch (err) {
+              setError((err as Error).message);
+            }
+          }}
+          onSelectBox={(box) => void handleSelectScannedBox(box)}
+          onBoxUpdated={() => selectJob(job.id)}
+        />
+      )}
+      {scannedBox && (
+        <PartsBoxActionModal
+          box={scannedBox}
+          locations={boxLocations}
+          onClose={() => setScannedBox(null)}
+          onCompleted={() => selectJob(job.id)}
+        />
+      )}
+      {showServiceReport && (
+        <ServiceReportModal
+          job={job}
+          branding={workspace}
+          onClose={() => setShowServiceReport(false)}
         />
       )}
       {showEditJob && (

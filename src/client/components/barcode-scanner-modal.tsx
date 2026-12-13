@@ -1,22 +1,35 @@
 import { useEffect, useId, useRef, useState } from "preact/hooks";
-import { Camera, Package, QrCode, Search, Wrench, X } from "lucide-preact";
+import { Box, Camera, Clock, Package, QrCode, Search, Tag, Wrench, X } from "lucide-preact";
 import { api } from "../api";
-import type { Asset, Material } from "../types";
+import type { Asset, Material, PartsBox, PartUnit, StockLocation } from "../types";
+import { PartsBoxActionModal } from "./parts-boxes-panel";
+import { formatUnitStatusLabel, PartUnitDetailModal, RmaWorkflowModal, unitStatusClass } from "./part-unit-modals";
+import { QrLabelModal } from "./qr-label-modal";
 
 interface ScanResult {
   code: string;
   assets: Asset[];
   materials: Material[];
+  parts_boxes?: PartsBox[];
+  part_units?: PartUnit[];
 }
 
 export function BarcodeScannerModal({
   onClose,
   onSelectAsset,
   onSelectMaterial,
+  onSelectBox,
+  onSelectUnit,
+  onInspectUnit,
+  onBoxUpdated,
 }: {
   onClose: () => void;
   onSelectAsset?: (asset: Asset) => void;
   onSelectMaterial?: (material: Material) => void;
+  onSelectBox?: (box: PartsBox) => void;
+  onSelectUnit?: (unit: PartUnit) => Promise<void> | void;
+  onInspectUnit?: (unit: PartUnit) => void;
+  onBoxUpdated?: () => Promise<void> | void;
 }) {
   const readerDomId = `qr-reader-${useId().replace(/[^a-zA-Z0-9]/g, "")}`;
   const [manualCode, setManualCode] = useState("");
@@ -24,6 +37,11 @@ export function BarcodeScannerModal({
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [searching, setSearching] = useState(false);
   const [result, setResult] = useState<ScanResult | null>(null);
+  const [activeBoxModal, setActiveBoxModal] = useState<PartsBox | null>(null);
+  const [detailUnit, setDetailUnit] = useState<PartUnit | null>(null);
+  const [rmaUnit, setRmaUnit] = useState<PartUnit | null>(null);
+  const [labelUnit, setLabelUnit] = useState<PartUnit | null>(null);
+  const [locations, setLocations] = useState<StockLocation[]>([]);
   const scannerRef = useRef<{ stop: () => Promise<void>; clear: () => void } | null>(null);
 
   const stopCamera = async () => {
@@ -66,6 +84,22 @@ export function BarcodeScannerModal({
     }
   };
 
+  const openBoxWorkflow = async (box: PartsBox) => {
+    void stopCamera();
+    if (onSelectBox) {
+      onSelectBox(box);
+      onClose();
+      return;
+    }
+    try {
+      const locRes = await api<{ locations: StockLocation[] }>("GET", "/api/inventory/locations");
+      setLocations(locRes.locations || []);
+    } catch {
+      setLocations([]);
+    }
+    setActiveBoxModal(box);
+  };
+
   const startCamera = async () => {
     setCameraError(null);
     setCameraActive(true);
@@ -88,8 +122,8 @@ export function BarcodeScannerModal({
       setCameraActive(false);
       setCameraError(
         err instanceof Error && err.message
-          ? `Camera unavailable (${err.message}). Enter a serial number or SKU manually below.`
-          : "Camera unavailable in this browser. Enter a serial number or SKU manually below.",
+          ? `Camera unavailable (${err.message}). Enter a P-xxxx unit ID, BO-xxxx box ID, MPN, or serial # below.`
+          : "Camera unavailable in this browser. Enter a P-xxxx unit ID, BO-xxxx box ID, MPN, or serial # below.",
       );
     }
   };
@@ -99,13 +133,62 @@ export function BarcodeScannerModal({
     void lookupCode(manualCode);
   };
 
+  if (activeBoxModal) {
+    return (
+      <PartsBoxActionModal
+        box={activeBoxModal}
+        locations={locations}
+        onClose={() => setActiveBoxModal(null)}
+        onCompleted={async () => {
+          if (onBoxUpdated) await onBoxUpdated();
+          if (manualCode) await lookupCode(manualCode);
+        }}
+      />
+    );
+  }
+
+  if (labelUnit) {
+    return <QrLabelModal target={{ kind: "unit", unit: labelUnit }} onClose={() => setLabelUnit(null)} />;
+  }
+
+  if (rmaUnit) {
+    return (
+      <RmaWorkflowModal
+        unit={rmaUnit}
+        onClose={() => setRmaUnit(null)}
+        onUpdated={async () => {
+          if (onBoxUpdated) await onBoxUpdated();
+          if (manualCode) await lookupCode(manualCode);
+        }}
+      />
+    );
+  }
+
+  if (detailUnit) {
+    return (
+      <PartUnitDetailModal
+        unitId={detailUnit.id}
+        initialUnit={detailUnit}
+        onClose={() => setDetailUnit(null)}
+        onPrintLabel={(u) => setLabelUnit(u)}
+        onOpenRma={(u) => {
+          setDetailUnit(null);
+          setRmaUnit(u);
+        }}
+      />
+    );
+  }
+
+  const boxes = result?.parts_boxes || [];
+  const partUnits = result?.part_units || [];
+
   return (
     <div class="modal-overlay" onClick={onClose}>
       <div class="modal scanner-modal" onClick={(e) => e.stopPropagation()}>
         <div class="modal-header">
           <h2>
             <QrCode size={18} style={{ verticalAlign: "-3px", marginRight: "6px" }} />
-            Scan Equipment or Part SKU
+            Scan Part Unit (P), Box (BO), or Equipment QR
           </h2>
           <button
             type="button"
@@ -141,7 +224,7 @@ export function BarcodeScannerModal({
               type="text"
               value={manualCode}
               onInput={(e) => setManualCode((e.target as HTMLInputElement).value)}
-              placeholder="Or enter serial number / SKU (e.g. FLT-1001)..."
+              placeholder="Enter P-0001, BO-0001, MPN (ADH73150210), Dist. Inv #, or Serial #..."
               autoFocus
             />
             <button type="submit" class="btn btn-primary" disabled={!manualCode.trim() || searching}>
@@ -151,10 +234,116 @@ export function BarcodeScannerModal({
 
           {result && (
             <div class="scanner-results">
-              {result.assets.length === 0 && result.materials.length === 0 ? (
-                <div class="empty-state">No equipment serial or material SKU matched "{result.code}".</div>
+              {partUnits.length === 0 && result.assets.length === 0 && result.materials.length === 0 && boxes.length === 0 ? (
+                <div class="empty-state">No part unit, box, catalog MPN, or equipment matched "{result.code}".</div>
               ) : (
                 <>
+                  {partUnits.length > 0 && (
+                    <div class="scanner-result-group">
+                      <div class="scanner-group-title">
+                        <Tag size={14} /> Tracked Part Units ({partUnits.length})
+                      </div>
+                      {partUnits.map((u) => {
+                        const usable = ["in_stock", "with_tech", "awaiting_return"].includes(u.status);
+                        return (
+                          <div key={u.id} class="scanner-result-row">
+                            <div>
+                              <strong class="mono-num">{u.unit_code}</strong>
+                              {u.part_number ? <span class="mono-num"> · {u.part_number}</span> : null}
+                              <span> · {u.material_name}</span>
+                              <div class="text-muted tabular-nums" style={{ fontSize: "12px" }}>
+                                {[
+                                  u.distributor_name || "",
+                                  u.distributor_invoice_number ? `Inv #${u.distributor_invoice_number}` : "",
+                                  u.box_identifier ? `Box ${u.box_identifier}` : u.location_name || "",
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · ")}
+                              </div>
+                              <div class={unitStatusClass(u.status)} style={{ fontSize: "11.5px" }}>
+                                {formatUnitStatusLabel(u.status)}
+                                {u.job_identifier ? ` · ${u.job_identifier}` : ""}
+                              </div>
+                            </div>
+                            <div class="action-btns">
+                              {onSelectUnit && usable && (
+                                <button
+                                  type="button"
+                                  class="btn btn-primary btn-sm"
+                                  onClick={async () => {
+                                    void stopCamera();
+                                    await onSelectUnit(u);
+                                    onClose();
+                                  }}
+                                >
+                                  Use Unit
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                class="btn btn-sm"
+                                onClick={() => {
+                                  void stopCamera();
+                                  if (onInspectUnit) {
+                                    onInspectUnit(u);
+                                    onClose();
+                                  } else {
+                                    setDetailUnit(u);
+                                  }
+                                }}
+                              >
+                                <Clock size={12} /> History / RMA
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {boxes.length > 0 && (
+                    <div class="scanner-result-group">
+                      <div class="scanner-group-title">
+                        <Box size={14} /> Parts Boxes ({boxes.length})
+                      </div>
+                      {boxes.map((box) => {
+                        const unconfirmed = box.items.reduce(
+                          (acc, it) =>
+                            acc + Math.max(0, Number(it.qty_packed) - Number(it.qty_used) - Number(it.qty_returned)),
+                          0,
+                        );
+                        return (
+                          <div key={box.id} class="scanner-result-row">
+                            <div>
+                              <strong class="mono-num">{box.identifier}</strong> · {box.title || "Parts Box"}
+                              <div class="text-muted tabular-nums">
+                                {[
+                                  box.job_identifier ? `Job ${box.job_identifier}` : "Unassigned",
+                                  box.technician_name || "",
+                                  `${box.items.length} line item${box.items.length === 1 ? "" : "s"}`,
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · ")}
+                              </div>
+                              {unconfirmed > 0 && (
+                                <div class="text-danger text-bold mono-num" style={{ fontSize: "11.5px" }}>
+                                  {unconfirmed} unconfirmed / awaiting return
+                                </div>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              class="btn btn-primary btn-sm"
+                              onClick={() => void openBoxWorkflow(box)}
+                            >
+                              Checkoff / Return
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
                   {result.assets.length > 0 && (
                     <div class="scanner-result-group">
                       <div class="scanner-group-title">
@@ -189,14 +378,23 @@ export function BarcodeScannerModal({
                   {result.materials.length > 0 && (
                     <div class="scanner-result-group">
                       <div class="scanner-group-title">
-                        <Package size={14} /> Inventory Parts / SKUs ({result.materials.length})
+                        <Package size={14} /> Catalog MPNs ({result.materials.length})
                       </div>
                       {result.materials.map((mat) => (
                         <div key={mat.id} class="scanner-result-row">
                           <div>
-                            <strong>{mat.name}</strong>
+                            <strong>
+                              {mat.part_number ? <span class="mono-num">{mat.part_number} · </span> : null}
+                              {mat.name}
+                            </strong>
                             <div class="text-muted tabular-nums">
-                              {mat.sku ? `SKU: ${mat.sku} · ` : ""}${mat.unit_cost.toFixed(2)}/{mat.unit} · {mat.in_stock} in stock
+                              {[
+                                mat.supplier || "",
+                                `$${mat.unit_cost.toFixed(2)}/${mat.unit}`,
+                                `${mat.in_stock} in stock`,
+                              ]
+                                .filter(Boolean)
+                                .join(" · ")}
                             </div>
                           </div>
                           {onSelectMaterial && (
@@ -209,7 +407,7 @@ export function BarcodeScannerModal({
                                 onClose();
                               }}
                             >
-                              Use Part
+                              Use Catalog
                             </button>
                           )}
                         </div>

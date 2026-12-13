@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
+  AlertTriangle,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -84,6 +85,7 @@ export function DispatchBoard() {
   const [routeOverlays, setRouteOverlays] = useState<RouteOverlay[]>([]);
   const [draggingJobId, setDraggingJobId] = useState<string | null>(null);
   const [dropTargetTechId, setDropTargetTechId] = useState<string | null>(null);
+  const [dropPreview, setDropPreview] = useState<{ techId: string; time: string; leftPct: number } | null>(null);
   const [showCreateJob, setShowCreateJob] = useState(false);
 
   // Deduplicate lazy geocoding so existing addresses are geocoded at most once per session
@@ -176,6 +178,77 @@ export function DispatchBoard() {
     }
     return map;
   }, [filteredJobs, technicians]);
+
+  const { jobConflictMap, conflicts } = useMemo(() => {
+    const jobConflictMap = new Map<string, { kind: "overlap" | "travel"; message: string }>();
+    const conflicts: Array<{
+      key: string;
+      kind: "overlap" | "travel";
+      techName: string;
+      prevJob: Job;
+      currJob: Job;
+      message: string;
+      suggestedTime: string;
+    }> = [];
+
+    for (const tech of technicians) {
+      const list = (jobsByTech.get(tech.id) || []).filter((j) => j.status !== "cancelled");
+      for (let i = 1; i < list.length; i++) {
+        const prev = list[i - 1];
+        const curr = list[i];
+        const prevStart = timeToMinutes(prev.scheduled_time);
+        const prevDur = Math.max(30, prev.duration || 60);
+        const prevEnd = prevStart + prevDur;
+        const currStart = timeToMinutes(curr.scheduled_time);
+        const currDur = Math.max(30, curr.duration || 60);
+        const drive = estimateDriveFallback(prev, curr) ?? 0;
+
+        let kind: "overlap" | "travel" | null = null;
+        let msg = "";
+        if (prevEnd > currStart) {
+          kind = "overlap";
+          msg = `${prevEnd - currStart}m overlap (${prev.identifier} ends ${minutesToHHMM(prevEnd)}, ${curr.identifier} starts ${curr.scheduled_time})`;
+        } else if (drive > 0 && currStart - prevEnd < drive) {
+          kind = "travel";
+          msg = `Tight travel buffer: ${currStart - prevEnd}m gap vs ~${drive}m drive (${prev.identifier} -> ${curr.identifier})`;
+        }
+
+        if (kind) {
+          jobConflictMap.set(curr.id, { kind, message: msg });
+          if (!jobConflictMap.has(prev.id)) {
+            jobConflictMap.set(prev.id, { kind, message: msg });
+          }
+
+          // Find earliest clean 15-min slot on this tech's lane after prevEnd + drive
+          const others = list
+            .filter((j) => j.id !== curr.id)
+            .map((j) => ({
+              start: timeToMinutes(j.scheduled_time),
+              end: timeToMinutes(j.scheduled_time) + Math.max(30, j.duration || 60),
+            }));
+          let candidate = Math.ceil((prevEnd + drive) / 15) * 15;
+          const maxMin = (END_HOUR - 0.5) * 60;
+          while (candidate <= maxMin) {
+            const collides = others.some((o) => candidate < o.end && candidate + currDur > o.start);
+            if (!collides) break;
+            candidate += 15;
+          }
+
+          conflicts.push({
+            key: `${prev.id}-${curr.id}`,
+            kind,
+            techName: tech.name,
+            prevJob: prev,
+            currJob: curr,
+            message: msg,
+            suggestedTime: minutesToHHMM(Math.min(maxMin, candidate)),
+          });
+        }
+      }
+    }
+
+    return { jobConflictMap, conflicts };
+  }, [jobsByTech, technicians]);
 
   const selectedJob = useMemo(
     () => jobs.find((j) => j.id === selectedJobId) || null,
@@ -271,6 +344,7 @@ export function DispatchBoard() {
     const jobId = e.dataTransfer?.getData("text/plain") || draggingJobId;
     setDraggingJobId(null);
     setDropTargetTechId(null);
+    setDropPreview(null);
     if (!jobId) return;
 
     const patch: Partial<Job> = { technician_id: targetTechId };
@@ -409,6 +483,33 @@ export function DispatchBoard() {
         )}
       </div>
 
+      {conflicts.length > 0 && (
+        <div class="dispatch-conflict-banner" role="alert">
+          <div class="dispatch-conflict-head">
+            <AlertTriangle size={15} />
+            <strong>
+              {conflicts.length} Schedule {conflicts.length === 1 ? "Conflict" : "Conflicts"} Detected
+            </strong>
+          </div>
+          <div class="dispatch-conflict-list">
+            {conflicts.map((c) => (
+              <div key={c.key} class="dispatch-conflict-item">
+                <span>
+                  <strong>{c.techName}</strong> · <span class="mono-num">{c.message}</span>
+                </span>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  onClick={() => void handleQuickPatch(c.currJob.id, { scheduled_time: c.suggestedTime })}
+                >
+                  Shift {c.currJob.identifier} → {c.suggestedTime}
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Split-screen workspace: Gantt Timeline + Live Interactive Map */}
       <div class="dispatch-split">
         {/* LEFT: Drag-and-Drop Technician Timeline */}
@@ -442,6 +543,7 @@ export function DispatchBoard() {
                     onDragEnd={() => {
                       setDraggingJobId(null);
                       setDropTargetTechId(null);
+                      setDropPreview(null);
                     }}
                     onClick={() => setSelectedJobId(job.id)}
                     class={`dispatch-unassigned-card${selectedJobId === job.id ? " is-selected" : ""}`}
@@ -515,8 +617,20 @@ export function DispatchBoard() {
                       onDragOver={(e) => {
                         e.preventDefault();
                         setDropTargetTechId(tech.id);
+                        const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                        const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                        const snappedTime = minutesToHHMM(START_HOUR * 60 + ratio * TOTAL_HOURS * 60);
+                        const snappedMins = timeToMinutes(snappedTime);
+                        const snappedPct = Math.max(
+                          0,
+                          Math.min(98, ((snappedMins - START_HOUR * 60) / (TOTAL_HOURS * 60)) * 100),
+                        );
+                        setDropPreview({ techId: tech.id, time: snappedTime, leftPct: snappedPct });
                       }}
-                      onDragLeave={() => setDropTargetTechId(null)}
+                      onDragLeave={() => {
+                        setDropTargetTechId(null);
+                        setDropPreview(null);
+                      }}
                       onDrop={(e) => void handleDropOnTimeline(e, tech.id, e.currentTarget as HTMLElement)}
                     >
                       <div class="dispatch-track-grid">
@@ -524,6 +638,12 @@ export function DispatchBoard() {
                           <div key={h} class="dispatch-track-col" />
                         ))}
                       </div>
+
+                      {dropPreview?.techId === tech.id && (
+                        <div class="dispatch-drop-guide" style={{ left: `${dropPreview.leftPct}%` }}>
+                          <span class="dispatch-drop-time mono-num">{dropPreview.time}</span>
+                        </div>
+                      )}
 
                       {techJobs.map((job, idx) => {
                         const startMin = timeToMinutes(job.scheduled_time);
@@ -541,6 +661,13 @@ export function DispatchBoard() {
                         const driveMins = prevJob ? estimateDriveFallback(prevJob, job) : null;
                         const driveWidthPct =
                           driveMins != null ? Math.min(leftPct, (driveMins / (TOTAL_HOURS * 60)) * 100) : 0;
+                        const conflict = jobConflictMap.get(job.id);
+                        const conflictCls =
+                          conflict?.kind === "overlap"
+                            ? " is-conflict-overlap"
+                            : conflict?.kind === "travel"
+                              ? " is-conflict-travel"
+                              : "";
 
                         return (
                           <div key={job.id}>
@@ -565,17 +692,25 @@ export function DispatchBoard() {
                               onDragEnd={() => {
                                 setDraggingJobId(null);
                                 setDropTargetTechId(null);
+                                setDropPreview(null);
                               }}
                               onClick={() => setSelectedJobId(job.id)}
-                              class={`dispatch-block${selectedJobId === job.id ? " is-selected" : ""}`}
+                              class={`dispatch-block${selectedJobId === job.id ? " is-selected" : ""}${conflictCls}`}
                               style={{
                                 left: `${leftPct}%`,
                                 width: `${widthPct}%`,
                                 background: statusColor,
                               }}
-                              title={`${job.identifier} · ${job.customer_name} (${job.scheduled_time}, ${dur}m)`}
+                              title={
+                                conflict
+                                  ? `${job.identifier} · ${conflict.message}`
+                                  : `${job.identifier} · ${job.customer_name} (${job.scheduled_time}, ${dur}m)`
+                              }
                             >
                               <div class="dispatch-block-title">
+                                {conflict && (
+                                  <AlertTriangle size={11} style={{ verticalAlign: "-1px", marginRight: "4px" }} />
+                                )}
                                 {job.route_order ? `#${job.route_order} ` : ""}
                                 {job.customer_name || job.identifier}
                               </div>

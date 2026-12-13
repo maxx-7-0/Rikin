@@ -91,7 +91,12 @@ CREATE TABLE IF NOT EXISTS job_checklist (
 -- Materials / inventory used on jobs
 CREATE TABLE IF NOT EXISTS materials (
   id TEXT PRIMARY KEY NOT NULL DEFAULT (lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-' || substr('89ab', abs(random() % 4) + 1, 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6)))) CHECK(length(id) = 36 AND substr(id, 9, 1) = '-' AND substr(id, 14, 1) = '-' AND substr(id, 19, 1) = '-' AND substr(id, 24, 1) = '-' AND length(replace(id, '-', '')) = 32 AND lower(replace(id, '-', '')) NOT GLOB '*[^0-9a-f]*'),
+  part_code TEXT DEFAULT '',
   name TEXT NOT NULL,
+  sku TEXT DEFAULT '',
+  part_number TEXT DEFAULT '',
+  supplier TEXT DEFAULT '',
+  reorder_point REAL NOT NULL DEFAULT 5,
   unit TEXT NOT NULL DEFAULT 'ea',
   unit_cost REAL NOT NULL DEFAULT 0,
   in_stock REAL NOT NULL DEFAULT 0,
@@ -105,6 +110,92 @@ CREATE TABLE IF NOT EXISTS job_materials (
   quantity REAL NOT NULL DEFAULT 1,
   unit_cost REAL NOT NULL DEFAULT 0
 );
+
+-- Parts Boxes / Job Kits (packed for a job without immediately deducting warehouse/van stock)
+CREATE TABLE IF NOT EXISTS parts_boxes (
+  id TEXT PRIMARY KEY NOT NULL DEFAULT (lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-' || substr('89ab', abs(random() % 4) + 1, 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6)))) CHECK(length(id) = 36 AND substr(id, 9, 1) = '-' AND substr(id, 14, 1) = '-' AND substr(id, 19, 1) = '-' AND substr(id, 24, 1) = '-' AND length(replace(id, '-', '')) = 32 AND lower(replace(id, '-', '')) NOT GLOB '*[^0-9a-f]*'),
+  identifier TEXT NOT NULL UNIQUE,
+  job_id TEXT REFERENCES jobs(id) ON DELETE SET NULL,
+  technician_id TEXT REFERENCES technicians(id) ON DELETE SET NULL,
+  source_location_id TEXT,
+  title TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'packed' CHECK(status IN ('packed', 'checked_out', 'tech_confirmed', 'returned', 'closed')),
+  packed_by TEXT NOT NULL DEFAULT '',
+  packed_at TEXT NOT NULL DEFAULT (datetime('now')),
+  tech_confirmed_at TEXT NOT NULL DEFAULT '',
+  returned_at TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS parts_box_items (
+  id TEXT PRIMARY KEY NOT NULL DEFAULT (lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-' || substr('89ab', abs(random() % 4) + 1, 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6)))) CHECK(length(id) = 36 AND substr(id, 9, 1) = '-' AND substr(id, 14, 1) = '-' AND substr(id, 19, 1) = '-' AND substr(id, 24, 1) = '-' AND length(replace(id, '-', '')) = 32 AND lower(replace(id, '-', '')) NOT GLOB '*[^0-9a-f]*'),
+  box_id TEXT NOT NULL REFERENCES parts_boxes(id) ON DELETE CASCADE,
+  material_id TEXT NOT NULL REFERENCES materials(id) ON DELETE CASCADE,
+  part_code TEXT NOT NULL DEFAULT '',
+  part_name TEXT NOT NULL,
+  part_number TEXT NOT NULL DEFAULT '',
+  supplier TEXT NOT NULL DEFAULT '',
+  qty_packed REAL NOT NULL DEFAULT 1,
+  qty_used REAL NOT NULL DEFAULT 0,
+  qty_unused REAL NOT NULL DEFAULT 0,
+  qty_returned REAL NOT NULL DEFAULT 0,
+  item_status TEXT NOT NULL DEFAULT 'with_tech' CHECK(item_status IN ('with_tech', 'used', 'awaiting_return', 'returned')),
+  return_location_id TEXT,
+  returned_at TEXT NOT NULL DEFAULT ''
+);
+
+-- Individual serialized physical part units (P-xxxx) with distributor invoice & RMA provenance
+CREATE TABLE IF NOT EXISTS part_units (
+  id TEXT PRIMARY KEY NOT NULL DEFAULT (lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-' || substr('89ab', abs(random() % 4) + 1, 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6)))) CHECK(length(id) = 36 AND substr(id, 9, 1) = '-' AND substr(id, 14, 1) = '-' AND substr(id, 19, 1) = '-' AND substr(id, 24, 1) = '-' AND length(replace(id, '-', '')) = 32 AND lower(replace(id, '-', '')) NOT GLOB '*[^0-9a-f]*'),
+  unit_code TEXT NOT NULL UNIQUE,
+  material_id TEXT NOT NULL REFERENCES materials(id) ON DELETE CASCADE,
+  part_number TEXT NOT NULL DEFAULT '',
+  distributor_name TEXT NOT NULL DEFAULT '',
+  distributor_invoice_number TEXT NOT NULL DEFAULT '',
+  purchase_order_id TEXT,
+  unit_cost REAL NOT NULL DEFAULT 0,
+  quantity REAL NOT NULL DEFAULT 1,
+  location_id TEXT,
+  status TEXT NOT NULL DEFAULT 'in_stock' CHECK(status IN ('in_stock', 'with_tech', 'awaiting_return', 'used', 'rma_pending', 'rma_returned', 'rma_credited')),
+  current_box_id TEXT REFERENCES parts_boxes(id) ON DELETE SET NULL,
+  job_id TEXT REFERENCES jobs(id) ON DELETE SET NULL,
+  asset_id TEXT REFERENCES assets(id) ON DELETE SET NULL,
+  rma_number TEXT NOT NULL DEFAULT '',
+  rma_reason TEXT NOT NULL DEFAULT '',
+  rma_distributor TEXT NOT NULL DEFAULT '',
+  rma_requested_at TEXT NOT NULL DEFAULT '',
+  rma_shipped_at TEXT NOT NULL DEFAULT '',
+  rma_credited_at TEXT NOT NULL DEFAULT '',
+  rma_closed_at TEXT NOT NULL DEFAULT '',
+  rma_credit_amount REAL NOT NULL DEFAULT 0,
+  rma_credit_memo TEXT NOT NULL DEFAULT '',
+  received_at TEXT NOT NULL DEFAULT (datetime('now')),
+  used_at TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS part_unit_events (
+  id TEXT PRIMARY KEY NOT NULL DEFAULT (lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-' || substr('89ab', abs(random() % 4) + 1, 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6)))) CHECK(length(id) = 36 AND substr(id, 9, 1) = '-' AND substr(id, 14, 1) = '-' AND substr(id, 19, 1) = '-' AND substr(id, 24, 1) = '-' AND length(replace(id, '-', '')) = 32 AND lower(replace(id, '-', '')) NOT GLOB '*[^0-9a-f]*'),
+  part_unit_id TEXT NOT NULL REFERENCES part_units(id) ON DELETE CASCADE,
+  event_type TEXT NOT NULL,
+  actor_name TEXT NOT NULL DEFAULT 'Staff',
+  location_id TEXT,
+  box_id TEXT,
+  job_id TEXT,
+  asset_id TEXT,
+  summary TEXT NOT NULL,
+  details TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_part_units_material ON part_units(material_id, status);
+CREATE INDEX IF NOT EXISTS idx_part_units_invoice ON part_units(distributor_invoice_number);
+CREATE INDEX IF NOT EXISTS idx_part_units_box ON part_units(current_box_id);
+CREATE INDEX IF NOT EXISTS idx_part_units_job ON part_units(job_id);
+CREATE INDEX IF NOT EXISTS idx_part_unit_events_unit ON part_unit_events(part_unit_id, created_at ASC);
 
 -- Invoices
 CREATE TABLE IF NOT EXISTS invoices (

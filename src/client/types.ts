@@ -242,6 +242,8 @@ export interface Job {
   service_type_color?: string | null;
   asset_name?: string | null;
   asset_serial_number?: string | null;
+  asset_manufacturer?: string | null;
+  asset_model?: string | null;
   site_name?: string | null;
   site_access_instructions?: string | null;
   site_safety_notes?: string | null;
@@ -250,12 +252,14 @@ export interface Job {
   customer_last_service_id?: string | null;
   customer_last_service_identifier?: string | null;
   customer_last_service_date?: string | null;
+  portal_url?: string | null;
   job_notes?: JobNote[];
   checklist?: ChecklistItem[];
   job_materials?: JobMaterial[];
   photos?: JobPhoto[];
   signature?: JobSignature | null;
   edit_history?: JobEditHistoryEntry[];
+  parts_boxes?: PartsBox[];
   created_at: string;
   updated_at: string;
 }
@@ -379,25 +383,165 @@ export interface ChecklistItem {
   sort_order: number;
 }
 
+export interface MaterialActiveBoxRef {
+  box_id: string;
+  identifier: string;
+  job_id: string | null;
+  job_identifier: string | null;
+  qty: number;
+  item_status: string;
+}
+
+export type PartUnitStatus =
+  | "in_stock"
+  | "with_tech"
+  | "awaiting_return"
+  | "used"
+  | "rma_pending"
+  | "rma_returned"
+  | "rma_credited";
+
+export interface PartUnitEvent {
+  id: string;
+  part_unit_id: string;
+  event_type: string;
+  actor_name: string;
+  location_id: string | null;
+  location_name?: string | null;
+  box_id: string | null;
+  box_identifier?: string | null;
+  job_id: string | null;
+  job_identifier?: string | null;
+  asset_id: string | null;
+  summary: string;
+  details: string;
+  created_at: string;
+}
+
+export interface PartUnit {
+  id: string;
+  unit_code: string;
+  material_id: string;
+  material_name?: string;
+  material_unit?: string;
+  part_number: string;
+  distributor_name: string;
+  distributor_invoice_number: string;
+  purchase_order_id: string | null;
+  purchase_order_identifier?: string | null;
+  unit_cost: number;
+  quantity: number;
+  location_id: string | null;
+  location_name?: string | null;
+  status: PartUnitStatus;
+  current_box_id: string | null;
+  box_identifier?: string | null;
+  job_id: string | null;
+  job_identifier?: string | null;
+  customer_name?: string | null;
+  asset_id: string | null;
+  asset_name?: string | null;
+  asset_serial_number?: string | null;
+  rma_number: string;
+  rma_reason: string;
+  rma_distributor: string;
+  rma_requested_at: string;
+  rma_shipped_at: string;
+  rma_credited_at: string;
+  rma_credit_amount: number;
+  rma_credit_memo: string;
+  received_at: string;
+  used_at: string;
+  notes: string;
+  created_at: string;
+  updated_at: string;
+  events?: PartUnitEvent[];
+}
+
 export interface Material {
   id: string;
+  part_code?: string;
   name: string;
   sku?: string;
   part_number?: string;
+  supplier?: string;
   unit: string;
   unit_cost: number;
   in_stock: number;
   reorder_point?: number;
+  with_tech_qty?: number;
+  awaiting_return_qty?: number;
+  active_box_refs?: MaterialActiveBoxRef[];
+  total_units?: number;
+  in_stock_units?: number;
+  rma_open_units?: number;
+  used_units?: number;
   created_at: string;
+}
+
+export type PartsBoxStatus = "packed" | "checked_out" | "tech_confirmed" | "returned" | "closed";
+
+export interface PartsBoxItem {
+  id: string;
+  box_id: string;
+  material_id: string;
+  part_unit_id?: string | null;
+  unit_code?: string;
+  part_code: string;
+  part_name: string;
+  part_number: string;
+  supplier: string;
+  distributor_invoice_number?: string;
+  unit_status?: string;
+  sku?: string;
+  unit?: string;
+  unit_cost?: number;
+  qty_packed: number;
+  qty_used: number;
+  qty_unused: number;
+  qty_returned: number;
+  item_status: "with_tech" | "used" | "awaiting_return" | "returned";
+  return_location_id?: string | null;
+  return_location_name?: string | null;
+  returned_at?: string;
+}
+
+export interface PartsBox {
+  id: string;
+  identifier: string;
+  job_id: string | null;
+  job_identifier?: string | null;
+  customer_name?: string | null;
+  technician_id: string | null;
+  technician_name?: string | null;
+  source_location_id: string | null;
+  source_location_name?: string | null;
+  title: string;
+  notes: string;
+  status: PartsBoxStatus;
+  packed_by: string;
+  packed_at: string;
+  tech_confirmed_at: string;
+  returned_at: string;
+  created_at: string;
+  updated_at: string;
+  packed_total?: number;
+  used_total?: number;
+  unconfirmed_total?: number;
+  awaiting_return_total?: number;
+  items: PartsBoxItem[];
 }
 
 export interface JobMaterial {
   id: string;
   job_id: string;
   material_id: string;
+  part_unit_id?: string | null;
+  unit_code?: string;
   material_name?: string;
   material_unit?: string;
   material_sku?: string;
+  material_part_number?: string;
   quantity: number;
   unit_cost: number;
 }
@@ -601,6 +745,7 @@ export interface PurchaseOrder {
   vendor_name: string;
   vendor_contact: string;
   vendor_email: string;
+  vendor_invoice_number?: string;
   destination_location_id: string | null;
   destination_location_name?: string | null;
   status: PurchaseOrderStatus;

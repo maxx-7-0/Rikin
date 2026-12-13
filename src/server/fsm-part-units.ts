@@ -1,0 +1,1025 @@
+import { OpenAPIHono, createRoute, z } from "@clawnify/app";
+import { get, query, run } from "./db.js";
+import { recordJobAudit, resolveActorFromContext } from "./fsm-intake-audit.js";
+
+const UUID_DEFAULT_EXPR =
+  "(lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-' || substr('89ab', abs(random() % 4) + 1, 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6))))";
+
+export const fsmPartUnitsApp = new OpenAPIHono({
+  defaultHook: (result, c) => {
+    if (!result.success) {
+      return c.json({ error: result.error.issues.map((i) => i.message).join("; ") }, 400);
+    }
+  },
+});
+
+const ErrorSchema = z.object({ error: z.string() });
+const IdParam = z.object({ id: z.string().uuid() });
+const json = <T extends z.ZodTypeAny>(schema: T) => ({ "application/json": { schema } });
+
+let partUnitsMigrated = false;
+
+async function ensureColumn(table: string, column: string, definition: string): Promise<void> {
+  const cols = await query<{ name: string }>(`PRAGMA table_info(${table})`);
+  if (!cols.some((c) => c.name === column)) {
+    await run(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+}
+
+export function isBulkConsumableUnit(unit?: string | null): boolean {
+  const u = (unit || "ea").trim().toLowerCase();
+  return ["lb", "lbs", "ft", "feet", "oz", "gal", "gallon", "l", "liter", "m", "meter", "roll", "yd"].includes(u);
+}
+
+export async function nextPartUnitCode(): Promise<string> {
+  await run("INSERT OR IGNORE INTO _meta (key, value) VALUES ('part_unit_counter', '0')");
+  await run("INSERT OR IGNORE INTO _meta (key, value) VALUES ('part_unit_prefix', 'P')");
+  for (let attempts = 0; attempts < 50; attempts++) {
+    const counter = await get<{ value: string }>(
+      "UPDATE _meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'part_unit_counter' RETURNING value",
+    );
+    const prefix = await get<{ value: string }>("SELECT value FROM _meta WHERE key = 'part_unit_prefix'");
+    const candidate = `${prefix?.value || "P"}-${String(parseInt(counter?.value || "1", 10)).padStart(4, "0")}`;
+    const exists = await get<{ id: string }>("SELECT id FROM part_units WHERE unit_code = ?", [candidate]);
+    if (!exists) return candidate;
+  }
+  return `P-${Date.now().toString().slice(-6)}`;
+}
+
+export async function recordPartUnitEvent(params: {
+  partUnitId: string;
+  eventType: string;
+  actorName?: string;
+  locationId?: string | null;
+  boxId?: string | null;
+  jobId?: string | null;
+  assetId?: string | null;
+  summary: string;
+  details?: string;
+}): Promise<void> {
+  await run(
+    `INSERT INTO part_unit_events (part_unit_id, event_type, actor_name, location_id, box_id, job_id, asset_id, summary, details)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      params.partUnitId,
+      params.eventType,
+      params.actorName || "Staff",
+      params.locationId ?? null,
+      params.boxId ?? null,
+      params.jobId ?? null,
+      params.assetId ?? null,
+      params.summary,
+      params.details || "",
+    ],
+  );
+}
+
+export async function syncLocationAndMaterialStock(
+  materialId: string,
+  locationId: string | null,
+  delta: number,
+): Promise<void> {
+  let locId = locationId;
+  if (!locId) {
+    const wh = await get<{ id: string }>(
+      "SELECT id FROM locations WHERE type = 'warehouse' AND active = 1 ORDER BY created_at ASC LIMIT 1",
+    );
+    locId = wh?.id || null;
+  }
+  if (locId && delta !== 0) {
+    const cur = await get<{ quantity: number }>(
+      "SELECT quantity FROM location_stock WHERE location_id = ? AND material_id = ?",
+      [locId, materialId],
+    );
+    const nextQty = Math.max(0, Math.round((Number(cur?.quantity || 0) + delta) * 100) / 100);
+    await run(
+      `INSERT INTO location_stock (location_id, material_id, quantity, updated_at)
+       VALUES (?, ?, ?, datetime('now'))
+       ON CONFLICT(location_id, material_id) DO UPDATE SET quantity = excluded.quantity, updated_at = datetime('now')`,
+      [locId, materialId, nextQty],
+    );
+    const sumRow = await get<{ total: number }>(
+      "SELECT COALESCE(SUM(quantity), 0) AS total FROM location_stock WHERE material_id = ?",
+      [materialId],
+    );
+    await run("UPDATE materials SET in_stock = ? WHERE id = ?", [sumRow?.total ?? 0, materialId]);
+  } else if (delta !== 0) {
+    await run("UPDATE materials SET in_stock = MAX(0, in_stock + ?) WHERE id = ?", [delta, materialId]);
+  }
+}
+
+export async function ensurePartUnitsSchema(): Promise<void> {
+  if (partUnitsMigrated) return;
+  partUnitsMigrated = true;
+  try {
+    await run(`
+      CREATE TABLE IF NOT EXISTS part_units (
+        id TEXT PRIMARY KEY NOT NULL DEFAULT ${UUID_DEFAULT_EXPR},
+        unit_code TEXT NOT NULL UNIQUE,
+        material_id TEXT NOT NULL REFERENCES materials(id) ON DELETE CASCADE,
+        part_number TEXT NOT NULL DEFAULT '',
+        distributor_name TEXT NOT NULL DEFAULT '',
+        distributor_invoice_number TEXT NOT NULL DEFAULT '',
+        purchase_order_id TEXT REFERENCES purchase_orders(id) ON DELETE SET NULL,
+        unit_cost REAL NOT NULL DEFAULT 0,
+        quantity REAL NOT NULL DEFAULT 1,
+        location_id TEXT REFERENCES locations(id) ON DELETE SET NULL,
+        status TEXT NOT NULL DEFAULT 'in_stock' CHECK(status IN (
+          'in_stock', 'with_tech', 'awaiting_return', 'used', 'rma_pending', 'rma_returned', 'rma_credited'
+        )),
+        current_box_id TEXT REFERENCES parts_boxes(id) ON DELETE SET NULL,
+        job_id TEXT REFERENCES jobs(id) ON DELETE SET NULL,
+        asset_id TEXT REFERENCES assets(id) ON DELETE SET NULL,
+        received_at TEXT NOT NULL DEFAULT (datetime('now')),
+        used_at TEXT NOT NULL DEFAULT '',
+        rma_number TEXT NOT NULL DEFAULT '',
+        rma_reason TEXT NOT NULL DEFAULT '',
+        rma_credit_amount REAL NOT NULL DEFAULT 0,
+        rma_credit_memo TEXT NOT NULL DEFAULT '',
+        rma_requested_at TEXT NOT NULL DEFAULT '',
+        rma_closed_at TEXT NOT NULL DEFAULT '',
+        notes TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )
+    `);
+    await run("CREATE INDEX IF NOT EXISTS idx_part_units_material ON part_units(material_id, status)");
+    await run("CREATE INDEX IF NOT EXISTS idx_part_units_code ON part_units(unit_code)");
+    await run("CREATE INDEX IF NOT EXISTS idx_part_units_mpn ON part_units(part_number)");
+    await run("CREATE INDEX IF NOT EXISTS idx_part_units_invoice ON part_units(distributor_invoice_number)");
+    await run("CREATE INDEX IF NOT EXISTS idx_part_units_box ON part_units(current_box_id)");
+    await run("CREATE INDEX IF NOT EXISTS idx_part_units_job ON part_units(job_id)");
+
+    await run(`
+      CREATE TABLE IF NOT EXISTS part_unit_events (
+        id TEXT PRIMARY KEY NOT NULL DEFAULT ${UUID_DEFAULT_EXPR},
+        part_unit_id TEXT NOT NULL REFERENCES part_units(id) ON DELETE CASCADE,
+        event_type TEXT NOT NULL,
+        actor_name TEXT NOT NULL DEFAULT 'Staff',
+        location_id TEXT,
+        box_id TEXT,
+        job_id TEXT,
+        asset_id TEXT,
+        summary TEXT NOT NULL,
+        details TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )
+    `);
+    await run("CREATE INDEX IF NOT EXISTS idx_part_unit_events_unit ON part_unit_events(part_unit_id, created_at DESC)");
+
+    await ensureColumn("part_units", "rma_shipped_at", "TEXT NOT NULL DEFAULT ''");
+    await ensureColumn("part_units", "rma_credited_at", "TEXT NOT NULL DEFAULT ''");
+    await ensureColumn("part_units", "rma_closed_at", "TEXT NOT NULL DEFAULT ''");
+    await ensureColumn("purchase_orders", "vendor_invoice_number", "TEXT NOT NULL DEFAULT ''");
+    await ensureColumn("parts_box_items", "part_unit_id", "TEXT");
+    await ensureColumn("parts_box_items", "unit_code", "TEXT NOT NULL DEFAULT ''");
+    await ensureColumn("parts_box_items", "distributor_invoice_number", "TEXT NOT NULL DEFAULT ''");
+    await ensureColumn("job_materials", "part_unit_id", "TEXT");
+    await ensureColumn("job_materials", "unit_code", "TEXT NOT NULL DEFAULT ''");
+
+    await run("INSERT OR IGNORE INTO _meta (key, value) VALUES ('part_unit_counter', '0')");
+    await run("INSERT OR IGNORE INTO _meta (key, value) VALUES ('part_unit_prefix', 'P')");
+
+    // Ensure seeded / legacy materials have a real MPN (part_number) rather than empty string
+    const starterMpns: Array<[string, string, string]> = [
+      ["c0e9d6ae-cac3-4b10-955e-fb0c9f459f1e", "HCCY1XU02AA", "Johnstone Supply"],
+      ["7fafaeef-2f0b-4706-8185-a88786aeff5b", "TRCFD455", "Ferguson HVAC"],
+      ["278ff03f-8d20-4e0e-ba7c-93da37fdff60", "R410A-25CYL", "Grainger Industrial"],
+    ];
+    for (const [matId, mpn, supplier] of starterMpns) {
+      await run(
+        `UPDATE materials
+         SET part_number = CASE WHEN COALESCE(part_number, '') = '' THEN ? ELSE part_number END,
+             supplier = CASE WHEN COALESCE(supplier, '') = '' THEN ? ELSE supplier END
+         WHERE id = ?`,
+        [mpn, supplier, matId],
+      );
+    }
+    await run(
+      "UPDATE materials SET part_number = sku WHERE COALESCE(part_number, '') = '' AND COALESCE(sku, '') != ''",
+    );
+
+    // Backfill legacy on-hand stock into traceable P-xxxx units once (only for materials with 0 units so far)
+    const wh = await get<{ id: string }>(
+      "SELECT id FROM locations WHERE type = 'warehouse' AND active = 1 ORDER BY created_at ASC LIMIT 1",
+    );
+    const mats = await query<{
+      id: string;
+      name: string;
+      part_number: string;
+      sku: string;
+      supplier: string;
+      unit: string;
+      unit_cost: number;
+      in_stock: number;
+    }>("SELECT id, name, COALESCE(part_number, '') AS part_number, COALESCE(sku, '') AS sku, COALESCE(supplier, '') AS supplier, unit, unit_cost, in_stock FROM materials ORDER BY created_at ASC, name ASC");
+
+    for (const m of mats) {
+      const existingCount = await get<{ n: number }>(
+        "SELECT COUNT(*) AS n FROM part_units WHERE material_id = ?",
+        [m.id],
+      );
+      if ((existingCount?.n || 0) > 0 || Number(m.in_stock || 0) <= 0) continue;
+
+      const locStocks = await query<{ location_id: string; quantity: number }>(
+        "SELECT location_id, quantity FROM location_stock WHERE material_id = ? AND quantity > 0",
+        [m.id],
+      );
+      const buckets =
+        locStocks.length > 0
+          ? locStocks
+          : [{ location_id: wh?.id || "", quantity: Number(m.in_stock || 0) }];
+
+      const mpn = m.part_number || m.sku || m.name;
+      const distName = m.supplier || "Initial Warehouse Stock";
+
+      for (const b of buckets) {
+        const locId = b.location_id || null;
+        if (isBulkConsumableUnit(m.unit) || !Number.isInteger(b.quantity) || b.quantity > 25) {
+          const code = await nextPartUnitCode();
+          const created = await get<{ id: string }>(
+            `INSERT INTO part_units (unit_code, material_id, part_number, distributor_name, distributor_invoice_number, unit_cost, quantity, location_id, status, notes)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'in_stock', ?) RETURNING id`,
+            [code, m.id, mpn, distName, "OPENING-BAL", Number(m.unit_cost || 0), b.quantity, locId, "Initial inventory stock lot"],
+          );
+          if (created?.id) {
+            await recordPartUnitEvent({
+              partUnitId: created.id,
+              eventType: "received",
+              actorName: "System",
+              locationId: locId,
+              summary: `Initial stock lot (${b.quantity} ${m.unit}) recorded`,
+              details: `${distName} · Opening Balance`,
+            });
+          }
+        } else {
+          const count = Math.max(1, Math.round(b.quantity));
+          for (let i = 0; i < count; i++) {
+            const code = await nextPartUnitCode();
+            const created = await get<{ id: string }>(
+              `INSERT INTO part_units (unit_code, material_id, part_number, distributor_name, distributor_invoice_number, unit_cost, quantity, location_id, status, notes)
+               VALUES (?, ?, ?, ?, ?, ?, 1, ?, 'in_stock', ?) RETURNING id`,
+              [code, m.id, mpn, distName, "OPENING-BAL", Number(m.unit_cost || 0), locId, "Initial inventory stock"],
+            );
+            if (created?.id) {
+              await recordPartUnitEvent({
+                partUnitId: created.id,
+                eventType: "received",
+                actorName: "System",
+                locationId: locId,
+                summary: "Initial shelf stock registered",
+                details: `${distName} · Opening Balance`,
+              });
+            }
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.error("Part units migration error:", err);
+    partUnitsMigrated = false;
+  }
+}
+
+export async function hydratePartUnits(rows: Array<Record<string, unknown>>) {
+  if (rows.length === 0) return [];
+  const ids = rows.map((r) => String(r.id));
+  const placeholders = ids.map(() => "?").join(",");
+  const eventCounts = await query<{ part_unit_id: string; n: number }>(
+    `SELECT part_unit_id, COUNT(*) AS n FROM part_unit_events WHERE part_unit_id IN (${placeholders}) GROUP BY part_unit_id`,
+    ids,
+  );
+  const countMap = new Map(eventCounts.map((e) => [e.part_unit_id, Number(e.n || 0)]));
+  return rows.map((r) => ({
+    ...r,
+    unit_cost: Number(r.unit_cost || 0),
+    quantity: Number(r.quantity || 1),
+    rma_credit_amount: Number(r.rma_credit_amount || 0),
+    event_count: countMap.get(String(r.id)) ?? 0,
+  }));
+}
+
+export async function loadPartUnitById(id: string) {
+  await ensurePartUnitsSchema();
+  const row = await get<Record<string, unknown>>(
+    `SELECT pu.*,
+       m.name AS material_name,
+       m.unit AS material_unit,
+       COALESCE(NULLIF(pu.part_number, ''), NULLIF(m.part_number, ''), m.sku, '') AS resolved_part_number,
+       l.name AS location_name,
+       po.identifier AS purchase_order_identifier,
+       pb.identifier AS box_identifier,
+       j.identifier AS job_identifier,
+       c.name AS customer_name,
+       a.name AS asset_name,
+       a.serial_number AS asset_serial_number
+     FROM part_units pu
+     JOIN materials m ON m.id = pu.material_id
+     LEFT JOIN locations l ON l.id = pu.location_id
+     LEFT JOIN purchase_orders po ON po.id = pu.purchase_order_id
+     LEFT JOIN parts_boxes pb ON pb.id = pu.current_box_id
+     LEFT JOIN jobs j ON j.id = pu.job_id
+     LEFT JOIN customers c ON c.id = j.customer_id
+     LEFT JOIN assets a ON a.id = pu.asset_id
+     WHERE pu.id = ?`,
+    [id],
+  );
+  if (!row) return null;
+  const events = await query<Record<string, unknown>>(
+    `SELECT e.*,
+       l.name AS location_name,
+       pb.identifier AS box_identifier,
+       j.identifier AS job_identifier
+     FROM part_unit_events e
+     LEFT JOIN locations l ON l.id = e.location_id
+     LEFT JOIN parts_boxes pb ON pb.id = e.box_id
+     LEFT JOIN jobs j ON j.id = e.job_id
+     WHERE e.part_unit_id = ?
+     ORDER BY e.created_at DESC, e.rowid DESC`,
+    [id],
+  );
+  return {
+    ...row,
+    part_number: String(row.resolved_part_number || row.part_number || ""),
+    unit_cost: Number(row.unit_cost || 0),
+    quantity: Number(row.quantity || 1),
+    rma_credit_amount: Number(row.rma_credit_amount || 0),
+    events,
+  };
+}
+
+export async function mintPartUnits(params: {
+  materialId: string;
+  qty: number;
+  distributorName?: string;
+  distributorInvoiceNumber?: string;
+  purchaseOrderId?: string | null;
+  purchaseOrderIdentifier?: string | null;
+  unitCost?: number;
+  locationId?: string | null;
+  actorName?: string;
+  notes?: string;
+}): Promise<Array<Record<string, unknown>>> {
+  await ensurePartUnitsSchema();
+  const mat = await get<{
+    id: string;
+    name: string;
+    part_number: string;
+    sku: string;
+    supplier: string;
+    unit: string;
+    unit_cost: number;
+  }>(
+    "SELECT id, name, COALESCE(part_number, '') AS part_number, COALESCE(sku, '') AS sku, COALESCE(supplier, '') AS supplier, unit, unit_cost FROM materials WHERE id = ?",
+    [params.materialId],
+  );
+  if (!mat) return [];
+
+  let locId = params.locationId ?? null;
+  if (!locId) {
+    const wh = await get<{ id: string }>(
+      "SELECT id FROM locations WHERE type = 'warehouse' AND active = 1 ORDER BY created_at ASC LIMIT 1",
+    );
+    locId = wh?.id || null;
+  }
+  const loc = locId ? await get<{ name: string }>("SELECT name FROM locations WHERE id = ?", [locId]) : null;
+
+  const mpn = mat.part_number || mat.sku || mat.name;
+  const distName = (params.distributorName || mat.supplier || "").trim();
+  const distInv = (params.distributorInvoiceNumber || "").trim();
+  const cost = params.unitCost !== undefined && params.unitCost >= 0 ? params.unitCost : Number(mat.unit_cost || 0);
+  const mintedIds: string[] = [];
+
+  const isBulk = isBulkConsumableUnit(mat.unit) || !Number.isInteger(params.qty);
+  const createCount = isBulk ? 1 : Math.min(100, Math.max(1, Math.round(params.qty)));
+  const perUnitQty = isBulk ? params.qty : 1;
+
+  const summaryParts = [
+    params.purchaseOrderIdentifier ? `Received via ${params.purchaseOrderIdentifier}` : "Received into inventory",
+    loc?.name ? `at ${loc.name}` : "",
+  ].filter(Boolean);
+  const detailParts = [
+    distName ? `Distributor: ${distName}` : "",
+    distInv ? `Invoice #${distInv}` : "",
+    cost > 0 ? `$${cost.toFixed(2)}/${mat.unit}` : "",
+    params.notes || "",
+  ].filter(Boolean);
+
+  for (let i = 0; i < createCount; i++) {
+    const unitCode = await nextPartUnitCode();
+    const created = await get<{ id: string }>(
+      `INSERT INTO part_units (
+         unit_code, material_id, part_number, distributor_name, distributor_invoice_number,
+         purchase_order_id, unit_cost, quantity, location_id, status, notes
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'in_stock', ?) RETURNING id`,
+      [
+        unitCode,
+        mat.id,
+        mpn,
+        distName,
+        distInv,
+        params.purchaseOrderId ?? null,
+        cost,
+        perUnitQty,
+        locId,
+        params.notes || "",
+      ],
+    );
+    if (created?.id) {
+      mintedIds.push(created.id);
+      await recordPartUnitEvent({
+        partUnitId: created.id,
+        eventType: "received",
+        actorName: params.actorName || "Staff",
+        locationId: locId,
+        summary: summaryParts.join(" "),
+        details: detailParts.join(" · "),
+      });
+    }
+  }
+
+  if (mintedIds.length === 0) return [];
+  const placeholders = mintedIds.map(() => "?").join(",");
+  const rows = await query<Record<string, unknown>>(
+    `SELECT pu.*,
+       m.name AS material_name,
+       m.unit AS material_unit,
+       l.name AS location_name,
+       po.identifier AS purchase_order_identifier
+     FROM part_units pu
+     JOIN materials m ON m.id = pu.material_id
+     LEFT JOIN locations l ON l.id = pu.location_id
+     LEFT JOIN purchase_orders po ON po.id = pu.purchase_order_id
+     WHERE pu.id IN (${placeholders})
+     ORDER BY pu.unit_code ASC`,
+    mintedIds,
+  );
+  return hydratePartUnits(rows);
+}
+
+export interface PartUnitMaterialSummary {
+  total_units: number;
+  in_stock_units: number;
+  with_tech_units: number;
+  awaiting_return_units: number;
+  used_units: number;
+  rma_open_units: number;
+  rma_credited_units: number;
+}
+
+export async function getPartUnitSummaryMap(): Promise<Map<string, PartUnitMaterialSummary>> {
+  await ensurePartUnitsSchema();
+  const rows = await query<{
+    material_id: string;
+    status: string;
+    cnt: number;
+    qty_sum: number;
+  }>(
+    `SELECT material_id, status, COUNT(*) AS cnt, COALESCE(SUM(quantity), 0) AS qty_sum
+     FROM part_units
+     GROUP BY material_id, status`,
+  );
+  const map = new Map<string, PartUnitMaterialSummary>();
+  for (const r of rows) {
+    const entry = map.get(r.material_id) || {
+      total_units: 0,
+      in_stock_units: 0,
+      with_tech_units: 0,
+      awaiting_return_units: 0,
+      used_units: 0,
+      rma_open_units: 0,
+      rma_credited_units: 0,
+    };
+    const q = Number(r.qty_sum || 0);
+    entry.total_units += Number(r.cnt || 0);
+    if (r.status === "in_stock") entry.in_stock_units += q;
+    else if (r.status === "with_tech") entry.with_tech_units += q;
+    else if (r.status === "awaiting_return") entry.awaiting_return_units += q;
+    else if (r.status === "used") entry.used_units += q;
+    else if (r.status === "rma_pending" || r.status === "rma_returned") entry.rma_open_units += q;
+    else if (r.status === "rma_credited") entry.rma_credited_units += q;
+    map.set(r.material_id, entry);
+  }
+  return map;
+}
+
+// ── Routes ────────────────────────────────────────────────────────────
+
+fsmPartUnitsApp.openapi(
+  createRoute({
+    method: "get",
+    path: "/api/part-units",
+    request: {
+      query: z.object({
+        material_id: z.string().optional(),
+        status: z.string().optional(),
+        search: z.string().optional(),
+        rma_only: z.string().optional(),
+        location_id: z.string().optional(),
+        box_id: z.string().optional(),
+        job_id: z.string().optional(),
+      }),
+    },
+    responses: {
+      200: { description: "List serialized P-xxxx part units", content: json(z.any()) },
+    },
+  }),
+  async (c) => {
+    await ensurePartUnitsSchema();
+    const q = c.req.valid("query");
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+
+    if (q.material_id) {
+      clauses.push("pu.material_id = ?");
+      params.push(q.material_id);
+    }
+    if (q.status && q.status !== "all") {
+      if (q.status === "on_hand") {
+        clauses.push("pu.status IN ('in_stock', 'with_tech', 'awaiting_return')");
+      } else if (q.status === "out_with_tech") {
+        clauses.push("pu.status IN ('with_tech', 'awaiting_return')");
+      } else if (q.status === "rma") {
+        clauses.push("pu.status IN ('rma_pending', 'rma_returned', 'rma_credited')");
+      } else {
+        clauses.push("pu.status = ?");
+        params.push(q.status);
+      }
+    }
+    if (q.rma_only === "1" || q.rma_only === "true") {
+      clauses.push("pu.status IN ('rma_pending', 'rma_returned', 'rma_credited')");
+    }
+    if (q.location_id) {
+      clauses.push("pu.location_id = ?");
+      params.push(q.location_id);
+    }
+    if (q.box_id) {
+      clauses.push("pu.current_box_id = ?");
+      params.push(q.box_id);
+    }
+    if (q.job_id) {
+      clauses.push("pu.job_id = ?");
+      params.push(q.job_id);
+    }
+    if (q.search?.trim()) {
+      const like = `%${q.search.trim()}%`;
+      clauses.push(
+        "(pu.unit_code LIKE ? OR pu.part_number LIKE ? OR pu.distributor_name LIKE ? OR pu.distributor_invoice_number LIKE ? OR pu.rma_number LIKE ? OR m.name LIKE ?)",
+      );
+      params.push(like, like, like, like, like, like);
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = await query<Record<string, unknown>>(
+      `SELECT pu.*,
+         m.name AS material_name,
+         m.unit AS material_unit,
+         COALESCE(NULLIF(pu.part_number, ''), NULLIF(m.part_number, ''), m.sku, '') AS resolved_part_number,
+         l.name AS location_name,
+         po.identifier AS purchase_order_identifier,
+         pb.identifier AS box_identifier,
+         j.identifier AS job_identifier,
+         c.name AS customer_name,
+         a.name AS asset_name,
+         a.serial_number AS asset_serial_number
+       FROM part_units pu
+       JOIN materials m ON m.id = pu.material_id
+       LEFT JOIN locations l ON l.id = pu.location_id
+       LEFT JOIN purchase_orders po ON po.id = pu.purchase_order_id
+       LEFT JOIN parts_boxes pb ON pb.id = pu.current_box_id
+       LEFT JOIN jobs j ON j.id = pu.job_id
+       LEFT JOIN customers c ON c.id = j.customer_id
+       LEFT JOIN assets a ON a.id = pu.asset_id
+       ${where}
+       ORDER BY
+         CASE pu.status
+           WHEN 'awaiting_return' THEN 0
+           WHEN 'with_tech' THEN 1
+           WHEN 'rma_pending' THEN 2
+           WHEN 'rma_returned' THEN 3
+           WHEN 'in_stock' THEN 4
+           WHEN 'used' THEN 5
+           ELSE 6
+         END,
+         pu.created_at DESC,
+         pu.unit_code DESC
+       LIMIT 400`,
+      params,
+    );
+    const units = await hydratePartUnits(
+      rows.map((r) => ({ ...r, part_number: String(r.resolved_part_number || r.part_number || "") })),
+    );
+    return c.json({ units }, 200);
+  },
+);
+
+fsmPartUnitsApp.openapi(
+  createRoute({
+    method: "get",
+    path: "/api/part-units/{id}",
+    request: { params: IdParam },
+    responses: {
+      200: { description: "Part unit detail with provenance history", content: json(z.any()) },
+      404: { description: "Not found", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const { id } = c.req.valid("param");
+    const unit = await loadPartUnitById(id);
+    if (!unit) return c.json({ error: "Part unit not found" }, 404);
+    return c.json({ unit }, 200);
+  },
+);
+
+fsmPartUnitsApp.openapi(
+  createRoute({
+    method: "post",
+    path: "/api/part-units/receive",
+    request: {
+      body: {
+        content: json(
+          z.object({
+            material_id: z.string().uuid().optional(),
+            part_number: z.string().trim().max(120).optional(),
+            name: z.string().trim().max(180).optional(),
+            sku: z.string().trim().max(120).optional(),
+            unit: z.string().trim().max(24).optional(),
+            quantity: z.number().positive().max(500),
+            unit_cost: z.number().min(0).optional(),
+            distributor_name: z.string().trim().max(160).optional(),
+            distributor_invoice_number: z.string().trim().max(120).optional(),
+            location_id: z.string().uuid().nullable().optional(),
+            notes: z.string().trim().max(400).optional(),
+          }),
+        ),
+      },
+    },
+    responses: {
+      201: { description: "Stock received and individual P-xxxx units minted", content: json(z.any()) },
+      400: { description: "Validation error", content: json(ErrorSchema) },
+      404: { description: "Catalog part not found", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    await ensurePartUnitsSchema();
+    const b = c.req.valid("json");
+    const actor = await resolveActorFromContext(c);
+
+    let materialId = b.material_id || null;
+    if (!materialId) {
+      const mpn = (b.part_number || "").trim();
+      if (!mpn && !b.name?.trim()) {
+        return c.json({ error: "Choose an existing part or provide a Manufacturer Part Number and Name." }, 400);
+      }
+      if (mpn) {
+        const existing = await get<{ id: string }>(
+          "SELECT id FROM materials WHERE lower(COALESCE(part_number, '')) = lower(?) LIMIT 1",
+          [mpn],
+        );
+        if (existing?.id) materialId = existing.id;
+      }
+      if (!materialId) {
+        const created = await get<{ id: string }>(
+          `INSERT INTO materials (part_code, name, sku, part_number, supplier, reorder_point, unit, unit_cost, in_stock)
+           VALUES ('', ?, ?, ?, ?, 2, ?, ?, 0) RETURNING id`,
+          [
+            b.name?.trim() || mpn,
+            b.sku?.trim() || "",
+            mpn,
+            b.distributor_name?.trim() || "",
+            b.unit?.trim() || "ea",
+            b.unit_cost ?? 0,
+          ],
+        );
+        materialId = created!.id;
+      }
+    }
+
+    const mat = await get<{ id: string; unit_cost: number; supplier: string }>(
+      "SELECT id, unit_cost, COALESCE(supplier, '') AS supplier FROM materials WHERE id = ?",
+      [materialId],
+    );
+    if (!mat) return c.json({ error: "Catalog part not found" }, 404);
+
+    if (b.unit_cost !== undefined && b.unit_cost > 0 && Number(mat.unit_cost || 0) === 0) {
+      await run("UPDATE materials SET unit_cost = ? WHERE id = ?", [b.unit_cost, materialId]);
+    }
+    if (b.distributor_name?.trim() && !mat.supplier) {
+      await run("UPDATE materials SET supplier = ? WHERE id = ?", [b.distributor_name.trim(), materialId]);
+    }
+
+    await syncLocationAndMaterialStock(materialId, b.location_id ?? null, b.quantity);
+
+    const units = await mintPartUnits({
+      materialId,
+      qty: b.quantity,
+      distributorName: b.distributor_name,
+      distributorInvoiceNumber: b.distributor_invoice_number,
+      unitCost: b.unit_cost,
+      locationId: b.location_id ?? null,
+      actorName: actor.actorName,
+      notes: b.notes,
+    });
+
+    const updatedMat = await get<Record<string, unknown>>("SELECT * FROM materials WHERE id = ?", [materialId]);
+    return c.json({ ok: true, units, material: updatedMat }, 201);
+  },
+);
+
+fsmPartUnitsApp.openapi(
+  createRoute({
+    method: "post",
+    path: "/api/part-units/{id}/use",
+    request: {
+      params: IdParam,
+      body: {
+        content: json(
+          z.object({
+            job_id: z.string().uuid(),
+            notes: z.string().trim().max(300).optional(),
+          }),
+        ),
+      },
+    },
+    responses: {
+      200: { description: "Unit marked used on job", content: json(z.any()) },
+      400: { description: "Invalid status", content: json(ErrorSchema) },
+      404: { description: "Not found", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    await ensurePartUnitsSchema();
+    const { id } = c.req.valid("param");
+    const b = c.req.valid("json");
+    const actor = await resolveActorFromContext(c);
+
+    const unit = await get<{
+      id: string;
+      unit_code: string;
+      material_id: string;
+      part_number: string;
+      unit_cost: number;
+      quantity: number;
+      location_id: string | null;
+      status: string;
+      current_box_id: string | null;
+    }>("SELECT * FROM part_units WHERE id = ?", [id]);
+    if (!unit) return c.json({ error: "Part unit not found" }, 404);
+    if (!["in_stock", "with_tech", "awaiting_return"].includes(unit.status)) {
+      return c.json({ error: `Unit ${unit.unit_code} is already ${unit.status.replaceAll("_", " ")}.` }, 400);
+    }
+
+    const job = await get<{ id: string; identifier: string; asset_id: string | null }>(
+      "SELECT id, identifier, asset_id FROM jobs WHERE id = ?",
+      [b.job_id],
+    );
+    if (!job) return c.json({ error: "Job not found" }, 404);
+
+    const mat = await get<{ name: string; unit_cost: number }>(
+      "SELECT name, unit_cost FROM materials WHERE id = ?",
+      [unit.material_id],
+    );
+    const cost = Number(unit.unit_cost || mat?.unit_cost || 0);
+
+    await run(
+      `UPDATE part_units
+       SET status = 'used', job_id = ?, asset_id = ?, current_box_id = NULL, used_at = datetime('now'), updated_at = datetime('now')
+       WHERE id = ?`,
+      [job.id, job.asset_id ?? null, unit.id],
+    );
+
+    // If this unit was inside a parts box, update its box item row as used too
+    if (unit.current_box_id) {
+      await run(
+        `UPDATE parts_box_items
+         SET qty_used = qty_packed, qty_unused = 0, item_status = 'used'
+         WHERE box_id = ? AND part_unit_id = ?`,
+        [unit.current_box_id, unit.id],
+      );
+    }
+
+    await run(
+      `INSERT INTO job_materials (job_id, material_id, quantity, unit_cost, part_unit_id, unit_code)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [job.id, unit.material_id, unit.quantity || 1, cost, unit.id, unit.unit_code],
+    );
+
+    await syncLocationAndMaterialStock(unit.material_id, unit.location_id, -(unit.quantity || 1));
+
+    await recordPartUnitEvent({
+      partUnitId: unit.id,
+      eventType: "used_on_job",
+      actorName: actor.actorName,
+      locationId: unit.location_id,
+      boxId: unit.current_box_id,
+      jobId: job.id,
+      assetId: job.asset_id,
+      summary: `Installed / used on ${job.identifier}`,
+      details: b.notes || `${unit.part_number} (${mat?.name || "Part"})`,
+    });
+
+    await recordJobAudit({
+      jobId: job.id,
+      actorName: actor.actorName,
+      actorRole: actor.actorRole,
+      action: "part_unit_used",
+      summary: `Installed unit ${unit.unit_code} (${unit.part_number})`,
+      changes: [
+        {
+          field: "job_materials",
+          label: `${unit.unit_code} · ${unit.part_number}`,
+          before: unit.status.replaceAll("_", " "),
+          after: "Used on job",
+        },
+      ],
+    });
+
+    return c.json({ ok: true, unit: await loadPartUnitById(unit.id) }, 200);
+  },
+);
+
+fsmPartUnitsApp.openapi(
+  createRoute({
+    method: "post",
+    path: "/api/part-units/{id}/rma",
+    request: {
+      params: IdParam,
+      body: {
+        content: json(
+          z.object({
+            action: z.enum(["request", "mark_shipped", "mark_credited", "cancel"]),
+            rma_number: z.string().trim().max(120).optional(),
+            rma_reason: z.string().trim().max(160).optional(),
+            rma_credit_amount: z.number().min(0).optional(),
+            rma_credit_memo: z.string().trim().max(120).optional(),
+            return_location_id: z.string().uuid().nullable().optional(),
+            notes: z.string().trim().max(400).optional(),
+          }),
+        ),
+      },
+    },
+    responses: {
+      200: { description: "RMA status updated", content: json(z.any()) },
+      400: { description: "Invalid RMA transition", content: json(ErrorSchema) },
+      404: { description: "Not found", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    await ensurePartUnitsSchema();
+    const { id } = c.req.valid("param");
+    const b = c.req.valid("json");
+    const actor = await resolveActorFromContext(c);
+
+    const unit = await get<{
+      id: string;
+      unit_code: string;
+      material_id: string;
+      distributor_name: string;
+      distributor_invoice_number: string;
+      unit_cost: number;
+      quantity: number;
+      location_id: string | null;
+      status: string;
+      current_box_id: string | null;
+      rma_number: string;
+      rma_reason: string;
+      rma_credit_amount: number;
+      rma_credit_memo: string;
+    }>("SELECT * FROM part_units WHERE id = ?", [id]);
+    if (!unit) return c.json({ error: "Part unit not found" }, 404);
+
+    if (b.action === "request") {
+      const wasInInventory = ["in_stock", "with_tech", "awaiting_return"].includes(unit.status);
+      if (unit.status === "rma_credited") {
+        return c.json({ error: "This unit has already been credited by the distributor." }, 400);
+      }
+      const rmaNum = b.rma_number ?? unit.rma_number ?? "";
+      const rmaReason = b.rma_reason || unit.rma_reason || "Unused — Return for Credit";
+      const creditAmt = b.rma_credit_amount ?? (Number(unit.rma_credit_amount || 0) || Number(unit.unit_cost || 0));
+
+      await run(
+        `UPDATE part_units
+         SET status = 'rma_pending',
+             current_box_id = NULL,
+             rma_number = ?,
+             rma_reason = ?,
+             rma_credit_amount = ?,
+             rma_requested_at = CASE WHEN rma_requested_at = '' THEN datetime('now') ELSE rma_requested_at END,
+             notes = CASE WHEN ? != '' THEN ? ELSE notes END,
+             updated_at = datetime('now')
+         WHERE id = ?`,
+        [rmaNum, rmaReason, creditAmt, b.notes || "", b.notes || "", unit.id],
+      );
+
+      if (wasInInventory) {
+        await syncLocationAndMaterialStock(unit.material_id, unit.location_id, -(unit.quantity || 1));
+      }
+      if (unit.current_box_id) {
+        await run(
+          `UPDATE parts_box_items
+           SET qty_returned = MAX(qty_returned, qty_packed - qty_used), item_status = 'returned', returned_at = datetime('now')
+           WHERE box_id = ? AND part_unit_id = ?`,
+          [unit.current_box_id, unit.id],
+        );
+      }
+
+      await recordPartUnitEvent({
+        partUnitId: unit.id,
+        eventType: "rma_requested",
+        actorName: actor.actorName,
+        locationId: unit.location_id,
+        summary: `Distributor RMA opened (${rmaReason})`,
+        details: [
+          unit.distributor_name ? `Distributor: ${unit.distributor_name}` : "",
+          unit.distributor_invoice_number ? `Orig. Invoice #${unit.distributor_invoice_number}` : "",
+          rmaNum ? `RMA #${rmaNum}` : "",
+          b.notes || "",
+        ]
+          .filter(Boolean)
+          .join(" · "),
+      });
+    } else if (b.action === "mark_shipped") {
+      if (!["rma_pending", "rma_returned"].includes(unit.status)) {
+        return c.json({ error: "Open an RMA request before marking shipped." }, 400);
+      }
+      const rmaNum = b.rma_number ?? unit.rma_number ?? "";
+      await run(
+        `UPDATE part_units
+         SET status = 'rma_returned',
+             rma_number = ?,
+             rma_shipped_at = datetime('now'),
+             notes = CASE WHEN ? != '' THEN ? ELSE notes END,
+             updated_at = datetime('now')
+         WHERE id = ?`,
+        [rmaNum, b.notes || "", b.notes || "", unit.id],
+      );
+      await recordPartUnitEvent({
+        partUnitId: unit.id,
+        eventType: "rma_shipped",
+        actorName: actor.actorName,
+        summary: `Shipped back to ${unit.distributor_name || "distributor"}`,
+        details: [rmaNum ? `RMA #${rmaNum}` : "", b.notes || ""].filter(Boolean).join(" · "),
+      });
+    } else if (b.action === "mark_credited") {
+      if (!["rma_pending", "rma_returned"].includes(unit.status)) {
+        return c.json({ error: "Unit must be in an open RMA state to record distributor credit." }, 400);
+      }
+      const rmaNum = b.rma_number ?? unit.rma_number ?? "";
+      const creditAmt = b.rma_credit_amount ?? (Number(unit.rma_credit_amount || 0) || Number(unit.unit_cost || 0));
+      const creditMemo = b.rma_credit_memo ?? unit.rma_credit_memo ?? "";
+      await run(
+        `UPDATE part_units
+         SET status = 'rma_credited',
+             rma_number = ?,
+             rma_credit_amount = ?,
+             rma_credit_memo = ?,
+             rma_credited_at = datetime('now'),
+             rma_closed_at = datetime('now'),
+             notes = CASE WHEN ? != '' THEN ? ELSE notes END,
+             updated_at = datetime('now')
+         WHERE id = ?`,
+        [rmaNum, creditAmt, creditMemo, b.notes || "", b.notes || "", unit.id],
+      );
+      await recordPartUnitEvent({
+        partUnitId: unit.id,
+        eventType: "rma_credited",
+        actorName: actor.actorName,
+        summary: `Distributor credit recorded ($${creditAmt.toFixed(2)})`,
+        details: [
+          creditMemo ? `Credit Memo #${creditMemo}` : "",
+          rmaNum ? `RMA #${rmaNum}` : "",
+          unit.distributor_invoice_number ? `Orig. Invoice #${unit.distributor_invoice_number}` : "",
+          b.notes || "",
+        ]
+          .filter(Boolean)
+          .join(" · "),
+      });
+    } else if (b.action === "cancel") {
+      if (!["rma_pending", "rma_returned"].includes(unit.status)) {
+        return c.json({ error: "Only open RMAs can be cancelled back to shelf stock." }, 400);
+      }
+      const restoreLocId = b.return_location_id ?? unit.location_id;
+      await run(
+        `UPDATE part_units
+         SET status = 'in_stock',
+             location_id = ?,
+             rma_number = '',
+             rma_reason = '',
+             updated_at = datetime('now')
+         WHERE id = ?`,
+        [restoreLocId, unit.id],
+      );
+      await syncLocationAndMaterialStock(unit.material_id, restoreLocId, unit.quantity || 1);
+      await recordPartUnitEvent({
+        partUnitId: unit.id,
+        eventType: "rma_cancelled",
+        actorName: actor.actorName,
+        locationId: restoreLocId,
+        summary: "Distributor RMA cancelled — unit returned to shelf stock",
+        details: b.notes || "",
+      });
+    }
+
+    return c.json({ ok: true, unit: await loadPartUnitById(unit.id) }, 200);
+  },
+);

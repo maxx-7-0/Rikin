@@ -2,10 +2,12 @@ import { useEffect, useState } from "preact/hooks";
 import { api } from "../api";
 import { useApp } from "../context";
 import type { Asset, AssetHistory, JobPhoto, PhotoCategory, Site } from "../types";
+import { QrCode } from "lucide-preact";
 import { AssetForm } from "./equipment-forms";
 import { Pagination } from "./pagination";
 import { CreateJob } from "./create-job";
 import { PhotoCapturePanel } from "./photo-capture";
+import { QrLabelModal } from "./qr-label-modal";
 
 export function AssetDetail({ id }: { id: string }) {
   const { navigate } = useApp();
@@ -19,6 +21,7 @@ export function AssetDetail({ id }: { id: string }) {
   const [loading, setLoading] = useState(true);
   const [editSites, setEditSites] = useState<Site[] | null>(null);
   const [scheduling, setScheduling] = useState(false);
+  const [showQrModal, setShowQrModal] = useState(false);
 
   useEffect(() => {
     let current = true;
@@ -80,6 +83,9 @@ export function AssetDetail({ id }: { id: string }) {
           Back to customer
         </button>
         <div class="equipment-actions">
+          <button class="btn" disabled={!detail || loading} onClick={() => setShowQrModal(true)}>
+            <QrCode size={14} /> Print Asset QR Tag
+          </button>
           <button class="btn" disabled={!detail || loading} onClick={edit}>Edit equipment</button>
           <button class="btn btn-primary" disabled={!detail || loading || !!error} onClick={() => setScheduling(true)}>Schedule job</button>
         </div>
@@ -183,6 +189,12 @@ export function AssetDetail({ id }: { id: string }) {
           initialAsset={detail.asset}
           onClose={() => setScheduling(false)}
           onCreated={(job) => navigate(`/jobs/${job.id}`)}
+        />
+      )}
+      {showQrModal && detail && (
+        <QrLabelModal
+          target={{ kind: "asset", asset: detail.asset }}
+          onClose={() => setShowQrModal(false)}
         />
       )}
     </div>

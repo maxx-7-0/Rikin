@@ -24,6 +24,8 @@ import {
   type StaffRole,
 } from "./fsm-auth-webhooks.js";
 import { recordJobAudit, resolveActorFromContext } from "./fsm-intake-audit.js";
+import { getUnconfirmedBoxQuantitiesMap } from "./fsm-parts-boxes.js";
+import { ensurePartUnitsSchema, getPartUnitSummaryMap, mintPartUnits } from "./fsm-part-units.js";
 
 export const fsmSuiteApp = new OpenAPIHono({
   defaultHook: (result, c) => {
@@ -503,7 +505,7 @@ async function loadQuoteWithOptions(
   return { ...quote, options: fullOptions };
 }
 
-async function getOrCreatePortalToken(customerId: string, jobId?: string | null): Promise<string> {
+export async function getOrCreatePortalToken(customerId: string, jobId?: string | null): Promise<string> {
   const existing = jobId
     ? await get<{ token: string }>(
         "SELECT token FROM portal_tokens WHERE customer_id = ? AND job_id = ? AND revoked = 0 ORDER BY created_at DESC LIMIT 1",
@@ -953,11 +955,14 @@ fsmSuiteApp.get("/api/portal/:token", async (c) => {
 
   const jobs = await query<Record<string, unknown>>(
     `SELECT j.id, j.identifier, j.status, j.scheduled_date, j.scheduled_time, j.duration, j.address,
-       j.en_route_at, j.started_at, j.completed_at, j.drive_minutes,
-       t.name AS technician_name, st.name AS service_type_name
+       j.en_route_at, j.started_at, j.completed_at, j.drive_minutes, j.notes, j.completion_notes,
+       t.name AS technician_name, st.name AS service_type_name,
+       a.name AS asset_name, a.serial_number AS asset_serial_number,
+       a.manufacturer AS asset_manufacturer, a.model AS asset_model
      FROM jobs j
      LEFT JOIN technicians t ON t.id = j.technician_id
      LEFT JOIN service_types st ON st.id = j.service_type_id
+     LEFT JOIN assets a ON a.id = j.asset_id
      WHERE j.customer_id = ?
      ORDER BY CASE WHEN j.id = ? THEN 0 ELSE 1 END, j.scheduled_date DESC, j.scheduled_time ASC
      LIMIT 12`,
@@ -970,7 +975,28 @@ fsmSuiteApp.get("/api/portal/:token", async (c) => {
       "SELECT signer_name, signature_data, signed_at FROM job_signatures WHERE job_id = ?",
       [jobRow.id],
     );
-    jobsWithSignatures.push({ ...jobRow, signature: sig ?? null });
+    const checklist = await query<Record<string, unknown>>(
+      "SELECT id, label, checked, sort_order FROM job_checklist WHERE job_id = ? ORDER BY sort_order ASC",
+      [jobRow.id],
+    );
+    const jobMaterials = await query<Record<string, unknown>>(
+      `SELECT jm.id, jm.quantity, m.name AS material_name, m.unit AS material_unit, COALESCE(m.sku, '') AS material_sku
+       FROM job_materials jm LEFT JOIN materials m ON jm.material_id = m.id
+       WHERE jm.job_id = ? ORDER BY jm.rowid ASC`,
+      [jobRow.id],
+    );
+    const rawPhotos = await query<Record<string, unknown>>(
+      "SELECT id, job_id, category, caption, mime_type, created_at FROM job_photos WHERE job_id = ? ORDER BY created_at DESC",
+      [jobRow.id],
+    );
+    const photos = rawPhotos.map((p) => ({ ...p, url: `/api/photos/${p.id}/file` }));
+    jobsWithSignatures.push({
+      ...jobRow,
+      signature: sig ?? null,
+      checklist,
+      job_materials: jobMaterials,
+      photos,
+    });
   }
 
   const quoteRows = await query<{ id: string }>(
@@ -1318,19 +1344,26 @@ fsmSuiteApp.openapi(
     );
     const materials = await query<{
       id: string;
+      part_code: string;
       name: string;
       sku: string;
       part_number: string;
+      supplier: string;
       unit: string;
       unit_cost: number;
       in_stock: number;
       reorder_point: number;
     }>(
-      "SELECT id, name, COALESCE(sku, '') as sku, COALESCE(part_number, '') as part_number, unit, unit_cost, in_stock, COALESCE(reorder_point, 5) as reorder_point FROM materials ORDER BY name ASC",
+      `SELECT id, COALESCE(part_code, '') as part_code, name, COALESCE(sku, '') as sku,
+         COALESCE(part_number, '') as part_number, COALESCE(supplier, '') as supplier,
+         unit, unit_cost, in_stock, COALESCE(reorder_point, 5) as reorder_point
+       FROM materials ORDER BY name ASC`,
     );
     const stockRows = await query<{ location_id: string; material_id: string; quantity: number }>(
       "SELECT location_id, material_id, quantity FROM location_stock",
     );
+    const boxQtyMap = await getUnconfirmedBoxQuantitiesMap();
+    const unitSummaryMap = await getPartUnitSummaryMap();
 
     const stockByMat = new Map<string, Record<string, number>>();
     for (const s of stockRows) {
@@ -1348,11 +1381,23 @@ fsmSuiteApp.openapi(
       const byLocation = stockByMat.get(m.id) || {};
       const locSum = Object.values(byLocation).reduce((a, b) => a + b, 0);
       const totalStock = Object.keys(byLocation).length > 0 ? locSum : Number(m.in_stock || 0);
+      const boxSummary = boxQtyMap.get(m.id);
+      const unitSummary = unitSummaryMap.get(m.id);
       return {
         ...m,
         in_stock: totalStock,
         by_location: byLocation,
         low_stock: totalStock <= Number(m.reorder_point ?? 5),
+        with_tech_qty: Math.max(
+          boxSummary?.with_tech_qty ?? 0,
+          (unitSummary?.with_tech_units ?? 0) + (unitSummary?.awaiting_return_units ?? 0),
+        ),
+        awaiting_return_qty: Math.max(boxSummary?.awaiting_return_qty ?? 0, unitSummary?.awaiting_return_units ?? 0),
+        active_box_refs: boxSummary?.active_boxes ?? [],
+        total_units: unitSummary?.total_units ?? 0,
+        in_stock_units: unitSummary?.in_stock_units ?? 0,
+        rma_open_units: unitSummary?.rma_open_units ?? 0,
+        used_units: unitSummary?.used_units ?? 0,
       };
     });
 
@@ -3037,6 +3082,7 @@ fsmSuiteApp.openapi(
             vendor_name: z.string().trim().min(1).max(120).optional(),
             vendor_contact: z.string().trim().max(120).optional(),
             vendor_email: z.string().trim().max(160).optional(),
+            vendor_invoice_number: z.string().trim().max(120).optional(),
             expected_date: z.string().max(20).optional(),
             notes: z.string().max(1000).optional(),
             status: z.enum(["draft", "submitted", "cancelled"]).optional(),
@@ -3052,6 +3098,7 @@ fsmSuiteApp.openapi(
   async (c) => {
     const { errorResponse } = await enforceRole(c, ["admin", "dispatcher"]);
     if (errorResponse) return errorResponse as never;
+    await ensurePartUnitsSchema();
     const { id } = c.req.valid("param");
     const existing = await get<Record<string, unknown>>("SELECT * FROM purchase_orders WHERE id = ?", [id]);
     if (!existing) return c.json({ error: "Purchase order not found" }, 404);
@@ -3064,12 +3111,13 @@ fsmSuiteApp.openapi(
 
     await run(
       `UPDATE purchase_orders
-       SET vendor_name = ?, vendor_contact = ?, vendor_email = ?, expected_date = ?, notes = ?, status = ?, ordered_at = ?, updated_at = datetime('now')
+       SET vendor_name = ?, vendor_contact = ?, vendor_email = ?, vendor_invoice_number = ?, expected_date = ?, notes = ?, status = ?, ordered_at = ?, updated_at = datetime('now')
        WHERE id = ?`,
       [
         nextVendor,
         b.vendor_contact ?? existing.vendor_contact,
         b.vendor_email ?? existing.vendor_email,
+        b.vendor_invoice_number ?? existing.vendor_invoice_number ?? "",
         b.expected_date ?? existing.expected_date,
         b.notes ?? existing.notes,
         nextStatus,
@@ -3112,6 +3160,7 @@ fsmSuiteApp.openapi(
           z.object({
             receive_all: z.boolean().optional(),
             location_id: z.string().uuid().nullable().optional(),
+            vendor_invoice_number: z.string().trim().max(120).optional(),
             lines: z
               .array(
                 z.object({
@@ -3125,7 +3174,7 @@ fsmSuiteApp.openapi(
       },
     },
     responses: {
-      200: { description: "Stock received and inventory updated", content: json(z.any()) },
+      200: { description: "Stock received and individual P-xxxx units minted", content: json(z.any()) },
       400: { description: "Invalid receive request", content: json(ErrorSchema) },
       404: { description: "Not found", content: json(ErrorSchema) },
     },
@@ -3133,19 +3182,34 @@ fsmSuiteApp.openapi(
   async (c) => {
     const { errorResponse } = await enforceRole(c, ["admin", "dispatcher"]);
     if (errorResponse) return errorResponse as never;
+    await ensurePartUnitsSchema();
     const { id } = c.req.valid("param");
     const po = await get<{
       id: string;
       identifier: string;
+      vendor_name: string;
+      vendor_invoice_number: string;
       status: string;
       destination_location_id: string | null;
       ordered_at: string;
-    }>("SELECT id, identifier, status, destination_location_id, ordered_at FROM purchase_orders WHERE id = ?", [id]);
+    }>(
+      "SELECT id, identifier, vendor_name, COALESCE(vendor_invoice_number, '') AS vendor_invoice_number, status, destination_location_id, ordered_at FROM purchase_orders WHERE id = ?",
+      [id],
+    );
     if (!po) return c.json({ error: "Purchase order not found" }, 404);
     if (po.status === "cancelled") return c.json({ error: "Cancelled purchase orders cannot receive stock." }, 400);
     if (po.status === "received") return c.json({ error: "This purchase order is already fully received." }, 400);
 
     const b = c.req.valid("json");
+    const actor = await resolveActorFromContext(c);
+    const distributorInvoice = (b.vendor_invoice_number || "").trim() || po.vendor_invoice_number || "";
+    if (b.vendor_invoice_number && b.vendor_invoice_number.trim()) {
+      await run("UPDATE purchase_orders SET vendor_invoice_number = ? WHERE id = ?", [
+        b.vendor_invoice_number.trim(),
+        id,
+      ]);
+    }
+
     let destLocId = b.location_id || po.destination_location_id;
     if (!destLocId) {
       const wh = await get<{ id: string }>(
@@ -3171,6 +3235,7 @@ fsmSuiteApp.openapi(
     const lineMap = new Map((b.lines || []).map((l) => [l.item_id, l.receive_qty]));
     const nowIso = new Date().toISOString();
     let totalReceivedNow = 0;
+    const allMintedUnits: Array<Record<string, unknown>> = [];
 
     for (const item of poItems) {
       const remaining = Math.max(0, Number(item.qty_ordered) - Number(item.qty_received));
@@ -3183,24 +3248,67 @@ fsmSuiteApp.openapi(
       const nextQtyReceived = Math.round((Number(item.qty_received) + qtyToReceive) * 100) / 100;
       await run("UPDATE purchase_order_items SET qty_received = ? WHERE id = ?", [nextQtyReceived, item.id]);
 
-      if (item.material_id && destLoc) {
+      // Ensure PO line is linked to a catalog MPN record so every received physical unit is tracked under its MPN
+      let resolvedMaterialId = item.material_id;
+      if (!resolvedMaterialId) {
+        const cleanMpn = (item.part_number || "").trim();
+        if (cleanMpn) {
+          const matched = await get<{ id: string }>(
+            "SELECT id FROM materials WHERE lower(COALESCE(part_number, '')) = lower(?) LIMIT 1",
+            [cleanMpn],
+          );
+          if (matched?.id) resolvedMaterialId = matched.id;
+        }
+        if (!resolvedMaterialId) {
+          const createdMat = await get<{ id: string }>(
+            `INSERT INTO materials (part_code, name, sku, part_number, supplier, reorder_point, unit, unit_cost, in_stock)
+             VALUES ('', ?, '', ?, ?, 2, 'ea', ?, 0) RETURNING id`,
+            [item.part_name || cleanMpn || "Received Part", cleanMpn, po.vendor_name || "", item.unit_cost || 0],
+          );
+          resolvedMaterialId = createdMat?.id ?? null;
+        }
+        if (resolvedMaterialId) {
+          await run("UPDATE purchase_order_items SET material_id = ? WHERE id = ?", [resolvedMaterialId, item.id]);
+        }
+      }
+
+      if (resolvedMaterialId && destLoc) {
         const cur = await get<{ quantity: number }>(
           "SELECT quantity FROM location_stock WHERE location_id = ? AND material_id = ?",
-          [destLoc.id, item.material_id],
+          [destLoc.id, resolvedMaterialId],
         );
         const updatedQty = Math.round((Number(cur?.quantity || 0) + qtyToReceive) * 100) / 100;
         await run(
           "INSERT INTO location_stock (location_id, material_id, quantity, updated_at) VALUES (?, ?, ?, datetime('now')) ON CONFLICT(location_id, material_id) DO UPDATE SET quantity = excluded.quantity, updated_at = datetime('now')",
-          [destLoc.id, item.material_id, updatedQty],
+          [destLoc.id, resolvedMaterialId, updatedQty],
         );
         const sumRow = await get<{ total: number }>(
           "SELECT COALESCE(SUM(quantity), 0) AS total FROM location_stock WHERE material_id = ?",
-          [item.material_id],
+          [resolvedMaterialId],
         );
         await run(
-          "UPDATE materials SET in_stock = ?, unit_cost = CASE WHEN unit_cost = 0 AND ? > 0 THEN ? ELSE unit_cost END WHERE id = ?",
-          [sumRow?.total ?? 0, item.unit_cost, item.unit_cost, item.material_id],
+          `UPDATE materials
+           SET in_stock = ?,
+               unit_cost = CASE WHEN unit_cost = 0 AND ? > 0 THEN ? ELSE unit_cost END,
+               supplier = CASE WHEN COALESCE(supplier, '') = '' AND ? != '' THEN ? ELSE supplier END
+           WHERE id = ?`,
+          [sumRow?.total ?? 0, item.unit_cost, item.unit_cost, po.vendor_name || "", po.vendor_name || "", resolvedMaterialId],
         );
+      }
+
+      if (resolvedMaterialId) {
+        const minted = await mintPartUnits({
+          materialId: resolvedMaterialId,
+          qty: qtyToReceive,
+          distributorName: po.vendor_name || "",
+          distributorInvoiceNumber: distributorInvoice,
+          purchaseOrderId: po.id,
+          purchaseOrderIdentifier: po.identifier,
+          unitCost: item.unit_cost,
+          locationId: destLoc?.id ?? null,
+          actorName: actor.actorName,
+        });
+        allMintedUnits.push(...minted);
       }
 
       if (item.parts_order_id && nextQtyReceived >= Number(item.qty_ordered) - 0.001) {
@@ -3215,7 +3323,7 @@ fsmSuiteApp.openapi(
           );
           await run("INSERT INTO job_notes (job_id, content) VALUES (?, ?)", [
             pOrder.job_id,
-            `${po.identifier} received ${pOrder.quantity}× ${pOrder.part_name}${destLoc ? ` into ${destLoc.name}` : ""}. Ready for dispatch to schedule return visit.`,
+            `${po.identifier} received ${pOrder.quantity}× ${pOrder.part_name}${distributorInvoice ? ` (Inv #${distributorInvoice})` : ""}${destLoc ? ` into ${destLoc.name}` : ""}. Ready for dispatch to schedule return visit.`,
           ]);
           void emitWebhookEvent("part.received", {
             purchase_order_id: po.id,
@@ -3225,6 +3333,7 @@ fsmSuiteApp.openapi(
             part_name: pOrder.part_name,
             part_number: pOrder.part_number,
             quantity: pOrder.quantity,
+            vendor_invoice_number: distributorInvoice,
           });
         }
       }
@@ -3250,7 +3359,7 @@ fsmSuiteApp.openapi(
       [nextPoStatus, nowIso, nextPoStatus, nowIso, id],
     );
 
-    return c.json({ ok: true, purchase_order: await loadPurchaseOrderDetail(id) }, 200);
+    return c.json({ ok: true, purchase_order: await loadPurchaseOrderDetail(id), minted_units: allMintedUnits }, 200);
   },
 );
 

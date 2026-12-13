@@ -8,11 +8,12 @@ import {
   emitWebhookEvent,
   deductTechnicianVanStock,
   getWorkspaceSettings,
-  enforceRole,
+  resolveAuthSession,
   seedJobChecklistFromServiceType,
+  sweepOverdueInvoices,
   getInvoicePaymentSummary,
 } from "./fsm-auth-webhooks.js";
-import { fsmSuiteApp, getOrCreatePortalToken } from "./fsm-suite.js";
+import { fsmSuiteApp, generateDueRecurringJobs, getOrCreatePortalToken } from "./fsm-suite.js";
 import {
   buildJobFieldDiffs,
   ensureIntakeAuditSchema,
@@ -34,6 +35,17 @@ import {
   getPartUnitSummaryMap,
   mintPartUnits,
 } from "./fsm-part-units.js";
+import { ensureAiSchema } from "./lib/ai-provider.js";
+import { fsmAiIngestionApp, linkAttachmentToRecord } from "./fsm-ai-ingestion.js";
+import { ensureAuthRbacSchema } from "./lib/auth-store.js";
+import {
+  canViewWholesaleCosts,
+  checkPermission,
+  globalApiAuthMiddleware,
+  idempotentMutationMiddleware,
+  redactWholesaleFields,
+} from "./middleware/permissions.js";
+import { fsmAdminUsersApp } from "./fsm-admin-users.js";
 
 type Env = { Bindings: DBEnv };
 
@@ -51,6 +63,9 @@ const app = createApp<Env>({
       "/api/jobs/:id/photos",
       "/api/materials",
       "/api/pricebook",
+      "/api/quotes",
+      "/api/parts-boxes",
+      "/api/part-units",
       "/api/technicians/all",
       "/api/quick-notes",
       "/api/timesheets",
@@ -72,15 +87,22 @@ app.use("*", async (c, next) => {
   await ensureIntakeAuditSchema();
   await ensurePartsBoxesSchema();
   await ensurePartUnitsSchema();
+  await ensureAiSchema();
+  await ensureAuthRbacSchema();
   await next();
 });
 
+app.use("/api/*", globalApiAuthMiddleware);
+app.use("/api/*", idempotentMutationMiddleware);
+
+app.route("/", fsmAdminUsersApp);
 app.route("/", equipmentApp);
 app.route("/", fsmExtensionsApp);
 app.route("/", fsmSuiteApp);
 app.route("/", fsmIntakeAuditApp);
 app.route("/", fsmPartsBoxesApp);
 app.route("/", fsmPartUnitsApp);
+app.route("/", fsmAiIngestionApp);
 
 // ── First-run data ─────────────────────────────────────────────────
 // A deploy applies `schema.sql` as DDL only — a seed INSERT there fails the
@@ -257,6 +279,9 @@ const JobSchema = z.object({
   signature: z.any().nullable().optional(),
   edit_history: z.array(z.any()).optional(),
   parts_boxes: z.array(z.any()).optional(),
+  attachment_id: z.string().uuid().nullable().optional(),
+  attachment_filename: z.string().nullable().optional(),
+  attachment_mime_type: z.string().nullable().optional(),
   created_at: z.string(),
   updated_at: z.string(),
 }).openapi("Job");
@@ -306,6 +331,8 @@ const getStats = createRoute({
 });
 
 app.openapi(getStats, async (c) => {
+  await sweepOverdueInvoices();
+  await generateDueRecurringJobs();
   const jobs = await get<{ count: number }>("SELECT COUNT(*) as count FROM jobs");
   const customers = await get<{ count: number }>("SELECT COUNT(*) as count FROM customers");
   const technicians = await get<{ count: number }>("SELECT COUNT(*) as count FROM technicians WHERE active = 1");
@@ -353,7 +380,9 @@ const listJobs = createRoute({
 });
 
 app.openapi(listJobs, async (c) => {
+  await generateDueRecurringJobs();
   const q = c.req.valid("query");
+  const session = await resolveAuthSession(c);
   const page = parseInt(q.page || "1", 10);
   const limit = parseInt(q.limit || "50", 10);
   const offset = (page - 1) * limit;
@@ -374,9 +403,11 @@ app.openapi(listJobs, async (c) => {
     where += " AND j.scheduled_date = ?";
     params.push(q.date);
   }
-  if (q.technician_id) {
+  const effectiveTechId =
+    session?.role === "technician" && session.technicianId ? session.technicianId : q.technician_id;
+  if (effectiveTechId) {
     where += " AND j.technician_id = ?";
-    params.push(q.technician_id);
+    params.push(effectiveTechId);
   }
 
   const countRow = await get<{ count: number }>(
@@ -429,13 +460,16 @@ app.openapi(getJob, async (c) => {
         WHERE customer_invoices.customer_id = j.customer_id AND customer_invoices.status = 'paid') as customer_lifetime_revenue,
        last_service.id as customer_last_service_id,
        last_service.identifier as customer_last_service_identifier,
-       last_service.scheduled_date as customer_last_service_date
+       last_service.scheduled_date as customer_last_service_date,
+       da.filename as attachment_filename,
+       da.mime_type as attachment_mime_type
      FROM jobs j
      LEFT JOIN customers c ON j.customer_id = c.id
      LEFT JOIN technicians t ON j.technician_id = t.id
      LEFT JOIN service_types st ON j.service_type_id = st.id
      LEFT JOIN assets a ON j.asset_id = a.id
      LEFT JOIN sites s ON a.site_id = s.id
+     LEFT JOIN document_attachments da ON da.id = j.attachment_id
      LEFT JOIN jobs last_service ON last_service.id = (
        SELECT previous_job.id
        FROM jobs previous_job
@@ -477,17 +511,18 @@ app.openapi(getJob, async (c) => {
     [job.customer_id, id],
   );
   const portalUrl = portalTokenRow?.token ? `/portal/${portalTokenRow.token}` : null;
+  const allowCosts = await canViewWholesaleCosts(c);
   return c.json({
     job: {
       ...job,
       portal_url: portalUrl,
       job_notes: notes,
       checklist,
-      job_materials: jobMaterials,
+      job_materials: redactWholesaleFields(jobMaterials, allowCosts),
       photos,
       signature: signature ?? null,
       edit_history: editHistory,
-      parts_boxes: partsBoxes,
+      parts_boxes: redactWholesaleFields(partsBoxes, allowCosts),
     },
   }, 200);
 });
@@ -515,6 +550,7 @@ const createJob = createRoute({
         notes: z.string().optional(),
         is_recurring: z.number().int().optional(),
         recurrence_interval: z.string().optional(),
+        attachment_id: z.string().uuid().nullable().optional(),
       }) } },
     },
   },
@@ -525,6 +561,8 @@ const createJob = createRoute({
 });
 
 app.openapi(createJob, async (c) => {
+  const { errorResponse } = await checkPermission(c, "action.jobs.create_edit");
+  if (errorResponse) return errorResponse as never;
   const data = c.req.valid("json");
   if (data.asset_id != null && !await get("SELECT id FROM assets WHERE id = ? AND customer_id = ?", [data.asset_id, data.customer_id])) {
     return c.json({ error: "Equipment must belong to the job customer" }, 400);
@@ -574,8 +612,8 @@ app.openapi(createJob, async (c) => {
 
   await run(
     `INSERT INTO jobs (identifier, customer_id, asset_id, technician_id, service_type_id, status, priority,
-       scheduled_date, scheduled_time, duration, price, address, lat, lng, place_id, geocoded_at, notes, is_recurring, recurrence_interval)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       scheduled_date, scheduled_time, duration, price, address, lat, lng, place_id, geocoded_at, notes, is_recurring, recurrence_interval, attachment_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       identifier,
       data.customer_id,
@@ -596,6 +634,7 @@ app.openapi(createJob, async (c) => {
       data.notes || "",
       data.is_recurring || 0,
       data.recurrence_interval || "",
+      data.attachment_id ?? null,
     ]
   );
 
@@ -611,6 +650,9 @@ app.openapi(createJob, async (c) => {
     [identifier]
   );
   if (job) {
+    if (data.attachment_id) {
+      await linkAttachmentToRecord(data.attachment_id, "job", job.id);
+    }
     await seedJobChecklistFromServiceType(job.id, data.service_type_id);
     const actor = await resolveActorFromContext(c);
     await recordJobAudit({
@@ -684,6 +726,24 @@ app.openapi(updateJob, async (c) => {
   const data = c.req.valid("json");
   const existing = await get<Record<string, unknown>>("SELECT * FROM jobs WHERE id = ?", [id]);
   if (!existing) return c.json({ error: "Job not found" }, 404);
+  const changingAssignment =
+    data.technician_id !== undefined && data.technician_id !== existing.technician_id;
+  if (changingAssignment) {
+    const { errorResponse } = await checkPermission(c, "action.jobs.assign_dispatch");
+    if (errorResponse) return errorResponse as never;
+  } else {
+    const keys = Object.keys(data).filter((k) => (data as Record<string, unknown>)[k] !== undefined);
+    const techFieldOnly =
+      keys.length > 0 &&
+      keys.every((k) =>
+        ["status", "en_route_at", "started_at", "completed_at", "completion_notes", "notes"].includes(k),
+      );
+    const { errorResponse } = await checkPermission(
+      c,
+      techFieldOnly ? ["action.jobs.create_edit", "tab.jobs"] : "action.jobs.create_edit",
+    );
+    if (errorResponse) return errorResponse as never;
+  }
   const assetId = data.asset_id === undefined ? existing.asset_id : data.asset_id;
   const customerId = data.customer_id ?? existing.customer_id;
   if (assetId != null && !await get("SELECT id FROM assets WHERE id = ? AND customer_id = ?", [assetId, customerId])) {
@@ -805,6 +865,8 @@ const deleteJob = createRoute({
 });
 
 app.openapi(deleteJob, async (c) => {
+  const { errorResponse } = await checkPermission(c, "action.jobs.delete");
+  if (errorResponse) return errorResponse as never;
   const { id } = c.req.valid("param");
   await run("DELETE FROM jobs WHERE id = ?", [id]);
   return c.json({ ok: true }, 200);
@@ -963,6 +1025,8 @@ const createCustomer = createRoute({
 });
 
 app.openapi(createCustomer, async (c) => {
+  const { errorResponse } = await checkPermission(c, "action.jobs.create_edit");
+  if (errorResponse) return errorResponse as never;
   const data = c.req.valid("json");
   const hasGeo = data.lat != null && data.lng != null;
   const customer = await get<z.infer<typeof CustomerSchema>>(
@@ -1001,6 +1065,8 @@ const updateCustomer = createRoute({
 });
 
 app.openapi(updateCustomer, async (c) => {
+  const { errorResponse } = await checkPermission(c, "action.jobs.create_edit");
+  if (errorResponse) return errorResponse as never;
   const { id } = c.req.valid("param");
   const data = c.req.valid("json");
   const payload: Record<string, unknown> = { ...data };
@@ -1033,6 +1099,8 @@ const deleteCustomer = createRoute({
 });
 
 app.openapi(deleteCustomer, async (c) => {
+  const { errorResponse } = await checkPermission(c, "action.jobs.delete");
+  if (errorResponse) return errorResponse as never;
   const { id } = c.req.valid("param");
   if (await get("SELECT id FROM sites WHERE customer_id = ? LIMIT 1", [id])) {
     return c.json({ error: "This customer has sites or equipment. Keep the customer to preserve equipment history." }, 409);
@@ -1101,6 +1169,11 @@ const createTechnician = createRoute({
 });
 
 app.openapi(createTechnician, async (c) => {
+  const { errorResponse } = await checkPermission(c, "tab.settings", {
+    requireAdminRole: true,
+    requireAdminStepUp: true,
+  });
+  if (errorResponse) return errorResponse as never;
   const data = c.req.valid("json");
   const tech = await get<z.infer<typeof TechnicianSchema>>(
     "INSERT INTO technicians (name, email, phone, color) VALUES (?, ?, ?, ?) RETURNING *",
@@ -1130,6 +1203,11 @@ const updateTechnician = createRoute({
 });
 
 app.openapi(updateTechnician, async (c) => {
+  const { errorResponse } = await checkPermission(c, "tab.settings", {
+    requireAdminRole: true,
+    requireAdminStepUp: true,
+  });
+  if (errorResponse) return errorResponse as never;
   const { id } = c.req.valid("param");
   const data = c.req.valid("json");
   const fields: string[] = [];
@@ -1156,7 +1234,10 @@ const deleteTechnician = createRoute({
 });
 
 app.openapi(deleteTechnician, async (c) => {
-  const { errorResponse } = await enforceRole(c, ["admin"]);
+  const { errorResponse } = await checkPermission(c, "tab.settings", {
+    requireAdminRole: true,
+    requireAdminStepUp: true,
+  });
   if (errorResponse) return errorResponse as never;
   const { id } = c.req.valid("param");
   await run("DELETE FROM technicians WHERE id = ?", [id]);
@@ -1215,7 +1296,10 @@ const createServiceType = createRoute({
 });
 
 app.openapi(createServiceType, async (c) => {
-  const { errorResponse } = await enforceRole(c, ["admin"]);
+  const { errorResponse } = await checkPermission(c, "tab.settings", {
+    requireAdminRole: true,
+    requireAdminStepUp: true,
+  });
   if (errorResponse) return errorResponse as never;
   const data = c.req.valid("json");
   const st = await get<z.infer<typeof ServiceTypeSchema>>(
@@ -1246,7 +1330,10 @@ const updateServiceType = createRoute({
 });
 
 app.openapi(updateServiceType, async (c) => {
-  const { errorResponse } = await enforceRole(c, ["admin"]);
+  const { errorResponse } = await checkPermission(c, "tab.settings", {
+    requireAdminRole: true,
+    requireAdminStepUp: true,
+  });
   if (errorResponse) return errorResponse as never;
   const { id } = c.req.valid("param");
   const data = c.req.valid("json");
@@ -1274,7 +1361,10 @@ const deleteServiceType = createRoute({
 });
 
 app.openapi(deleteServiceType, async (c) => {
-  const { errorResponse } = await enforceRole(c, ["admin"]);
+  const { errorResponse } = await checkPermission(c, "tab.settings", {
+    requireAdminRole: true,
+    requireAdminStepUp: true,
+  });
   if (errorResponse) return errorResponse as never;
   const { id } = c.req.valid("param");
   await run("DELETE FROM service_types WHERE id = ?", [id]);
@@ -1302,12 +1392,16 @@ const getSchedule = createRoute({
 });
 
 app.openapi(getSchedule, async (c) => {
+  await generateDueRecurringJobs();
   const q = c.req.valid("query");
+  const session = await resolveAuthSession(c);
   let where = "WHERE j.scheduled_date >= ? AND j.scheduled_date <= ?";
   const params: unknown[] = [q.start, q.end];
-  if (q.technician_id) {
+  const effectiveTechId =
+    session?.role === "technician" && session.technicianId ? session.technicianId : q.technician_id;
+  if (effectiveTechId) {
     where += " AND j.technician_id = ?";
-    params.push(q.technician_id);
+    params.push(effectiveTechId);
   }
   const jobs = await query<z.infer<typeof JobSchema>>(
     `SELECT j.*, c.name as customer_name, c.phone as customer_phone,
@@ -1438,7 +1532,8 @@ app.openapi(listMaterials, async (c) => {
       used_units: unitSummary?.used_units ?? 0,
     };
   });
-  return c.json({ materials }, 200);
+  const allowCosts = await canViewWholesaleCosts(c);
+  return c.json({ materials: redactWholesaleFields(materials, allowCosts) }, 200);
 });
 
 const createMaterial = createRoute({
@@ -1465,6 +1560,8 @@ const createMaterial = createRoute({
 });
 
 app.openapi(createMaterial, async (c) => {
+  const { errorResponse } = await checkPermission(c, "action.inventory.receive_mint");
+  if (errorResponse) return errorResponse as never;
   const data = c.req.valid("json");
   const partCode = data.part_code?.trim() || await nextPartCode();
   const created = await get<Record<string, unknown>>(
@@ -1521,6 +1618,8 @@ const updateMaterial = createRoute({
 });
 
 app.openapi(updateMaterial, async (c) => {
+  const { errorResponse } = await checkPermission(c, "action.inventory.receive_mint");
+  if (errorResponse) return errorResponse as never;
   const { id } = c.req.valid("param");
   const data = c.req.valid("json");
   const fields: string[] = [];
@@ -1542,7 +1641,7 @@ const deleteMaterial = createRoute({
 });
 
 app.openapi(deleteMaterial, async (c) => {
-  const { errorResponse } = await enforceRole(c, ["admin"]);
+  const { errorResponse } = await checkPermission(c, "action.inventory.receive_mint");
   if (errorResponse) return errorResponse as never;
   const { id } = c.req.valid("param");
   await run("DELETE FROM materials WHERE id = ?", [id]);
@@ -1568,6 +1667,8 @@ const addJobMaterial = createRoute({
 });
 
 app.openapi(addJobMaterial, async (c) => {
+  const { errorResponse } = await checkPermission(c, "action.inventory.scan_use");
+  if (errorResponse) return errorResponse as never;
   const { id } = c.req.valid("param");
   const data = c.req.valid("json");
   const mat = await get<{ name: string; unit: string; unit_cost: number }>(
@@ -1601,6 +1702,8 @@ const deleteJobMaterial = createRoute({
 });
 
 app.openapi(deleteJobMaterial, async (c) => {
+  const { errorResponse } = await checkPermission(c, "action.inventory.scan_use");
+  if (errorResponse) return errorResponse as never;
   const { id } = c.req.valid("param");
   const existing = await get<{ job_id: string; quantity: number; material_name: string }>(
     `SELECT jm.job_id, jm.quantity, COALESCE(m.name, 'Material') as material_name
@@ -1647,7 +1750,9 @@ const listInvoices = createRoute({
 });
 
 app.openapi(listInvoices, async (c) => {
+  await sweepOverdueInvoices();
   const q = c.req.valid("query");
+  const session = await resolveAuthSession(c);
   const page = parseInt(q.page || "1", 10);
   const limit = parseInt(q.limit || "50", 10);
   const offset = (page - 1) * limit;
@@ -1659,6 +1764,10 @@ app.openapi(listInvoices, async (c) => {
     where += " AND (i.identifier LIKE ? OR c.name LIKE ?)";
     const s = `%${q.search}%`;
     params.push(s, s);
+  }
+  if (session?.role === "technician" && session.technicianId) {
+    where += " AND EXISTS (SELECT 1 FROM jobs j2 WHERE j2.id = i.job_id AND j2.technician_id = ?)";
+    params.push(session.technicianId);
   }
 
   const countRow = await get<{ count: number }>(
@@ -1744,6 +1853,8 @@ const createInvoice = createRoute({
 });
 
 app.openapi(createInvoice, async (c) => {
+  const { errorResponse } = await checkPermission(c, "action.quotes.create_send");
+  if (errorResponse) return errorResponse as never;
   const data = c.req.valid("json");
   const identifier = await nextInvoiceIdentifier();
   const ws = await getWorkspaceSettings();
@@ -1801,6 +1912,8 @@ const updateInvoice = createRoute({
 });
 
 app.openapi(updateInvoice, async (c) => {
+  const { errorResponse } = await checkPermission(c, "action.quotes.create_send");
+  if (errorResponse) return errorResponse as never;
   const { id } = c.req.valid("param");
   const data = c.req.valid("json");
   const existing = await get<{ identifier: string; customer_id: string; status: string; total: number; due_date: string }>(
@@ -1838,6 +1951,8 @@ const deleteInvoice = createRoute({
 });
 
 app.openapi(deleteInvoice, async (c) => {
+  const { errorResponse } = await checkPermission(c, "action.jobs.delete");
+  if (errorResponse) return errorResponse as never;
   const { id } = c.req.valid("param");
   await run("DELETE FROM invoices WHERE id = ?", [id]);
   return c.json({ ok: true }, 200);
@@ -1856,6 +1971,8 @@ const invoiceFromJob = createRoute({
 });
 
 app.openapi(invoiceFromJob, async (c) => {
+  const { errorResponse } = await checkPermission(c, "action.quotes.create_send");
+  if (errorResponse) return errorResponse as never;
   const { id } = c.req.valid("param");
   const job = await get<z.infer<typeof JobSchema>>(
     `SELECT j.*, st.name as service_type_name FROM jobs j

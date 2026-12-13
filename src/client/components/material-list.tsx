@@ -14,6 +14,7 @@ import {
   RmaWorkflowModal,
   unitStatusClass,
 } from "./part-unit-modals";
+import { AiInvoiceModal, type InvoiceManualFallback } from "./ai-invoice-modal";
 import { api } from "../api";
 import type { Material, PartsBox, PartUnit, StockLocation } from "../types";
 import {
@@ -25,6 +26,7 @@ import {
   ClipboardList,
   Clock,
   Edit3,
+  FileUp,
   Lock,
   PackagePlus,
   Plus,
@@ -75,6 +77,7 @@ export function MaterialList() {
     updateMaterial,
     deleteMaterial,
     canAdminDelete,
+    hasPermission,
     openAuthModal,
     setError,
     liveDataLoaded,
@@ -82,8 +85,16 @@ export function MaterialList() {
     refresh,
   } = useApp();
   const { readOnly } = useConnectivity();
+  const canViewCosts = hasPermission("action.financials.view_costs");
+  const canReceiveMint = hasPermission("action.inventory.receive_mint");
+  const canAiImport = hasPermission("tab.ai_import") && canReceiveMint;
+  const canViewBoxes = hasPermission("tab.boxes");
+  const canViewRmas = hasPermission("tab.rmas");
+  const canManageRmas = hasPermission("action.inventory.manage_rmas");
 
-  const [activeView, setActiveView] = useState<"stock" | "boxes" | "rmas">("stock");
+  const [activeView, setActiveView] = useState<"stock" | "boxes" | "rmas">(
+    hasPermission("tab.inventory") ? "stock" : canViewBoxes ? "boxes" : "rmas",
+  );
   const [locations, setLocations] = useState<StockLocation[]>([]);
   const [stockItems, setStockItems] = useState<StockMatrixItem[]>([]);
   const [assignedLocId, setAssignedLocId] = useState<string | null>(null);
@@ -105,6 +116,8 @@ export function MaterialList() {
   const [showCreate, setShowCreate] = useState(false);
   const [showScanner, setShowScanner] = useState(false);
   const [showNewLoc, setShowNewLoc] = useState(false);
+  const [showAiInvoiceModal, setShowAiInvoiceModal] = useState(false);
+  const [manualFallback, setManualFallback] = useState<InvoiceManualFallback | null>(null);
   const [receiveModalMat, setReceiveModalMat] = useState<StockMatrixItem | null | "any">(null);
   const [transferModal, setTransferModal] = useState<{ item: StockMatrixItem } | null>(null);
   const [qrTarget, setQrTarget] = useState<QrLabelTarget | null>(null);
@@ -472,57 +485,78 @@ export function MaterialList() {
               <Truck size={15} /> Add Van / Warehouse
             </button>
           )}
-          <button
-            type="button"
-            class="btn btn-primary"
-            disabled={readOnly}
-            onClick={() => setReceiveModalMat("any")}
-          >
-            <PackagePlus size={15} /> Receive Units
-          </button>
+          {canAiImport && (
+            <button
+              type="button"
+              class="btn"
+              disabled={readOnly}
+              onClick={() => setShowAiInvoiceModal(true)}
+            >
+              <FileUp size={15} /> Upload Invoice PDF / Image
+            </button>
+          )}
+          {canReceiveMint && (
+            <button
+              type="button"
+              class="btn btn-primary"
+              disabled={readOnly}
+              onClick={() => {
+                setManualFallback(null);
+                setReceiveModalMat("any");
+              }}
+            >
+              <PackagePlus size={15} /> Receive Units
+            </button>
+          )}
         </div>
       </div>
 
       {/* Top View Switcher: Stock Matrix | Parts Boxes | Distributor RMAs */}
       <div class="suite-toolbar" style={{ marginBottom: "12px" }}>
         <div class="suite-filter-tabs" role="tablist">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeView === "stock"}
-            class={`suite-tab${activeView === "stock" ? " active" : ""}`}
-            onClick={() => setActiveView("stock")}
-          >
-            <Warehouse size={13} /> MPN Catalog &amp; Units ({allItems.length})
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeView === "boxes"}
-            class={`suite-tab${activeView === "boxes" ? " active" : ""}`}
-            onClick={() => setActiveView("boxes")}
-          >
-            <Box size={13} /> Parts Boxes
-            {totalWithTechUnconfirmed > 0 && (
-              <span class="text-danger text-bold mono-num" style={{ marginLeft: "4px" }}>
-                · {totalWithTechUnconfirmed} unconfirmed
-              </span>
-            )}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeView === "rmas"}
-            class={`suite-tab${activeView === "rmas" ? " active" : ""}`}
-            onClick={() => setActiveView("rmas")}
-          >
-            <RotateCcw size={13} /> Distributor RMAs
-            {totalOpenRmas > 0 && (
-              <span class="unit-status-warn mono-num" style={{ marginLeft: "4px" }}>
-                · {totalOpenRmas} open
-              </span>
-            )}
-          </button>
+          {hasPermission("tab.inventory") && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeView === "stock"}
+              class={`suite-tab${activeView === "stock" ? " active" : ""}`}
+              onClick={() => setActiveView("stock")}
+            >
+              <Warehouse size={13} /> MPN Catalog &amp; Units ({allItems.length})
+            </button>
+          )}
+          {canViewBoxes && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeView === "boxes"}
+              class={`suite-tab${activeView === "boxes" ? " active" : ""}`}
+              onClick={() => setActiveView("boxes")}
+            >
+              <Box size={13} /> Parts Boxes
+              {totalWithTechUnconfirmed > 0 && (
+                <span class="text-danger text-bold mono-num" style={{ marginLeft: "4px" }}>
+                  · {totalWithTechUnconfirmed} unconfirmed
+                </span>
+              )}
+            </button>
+          )}
+          {canViewRmas && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeView === "rmas"}
+              class={`suite-tab${activeView === "rmas" ? " active" : ""}`}
+              onClick={() => setActiveView("rmas")}
+            >
+              <RotateCcw size={13} /> Distributor RMAs
+              {totalOpenRmas > 0 && (
+                <span class="unit-status-warn mono-num" style={{ marginLeft: "4px" }}>
+                  · {totalOpenRmas} open
+                </span>
+              )}
+            </button>
+          )}
         </div>
         {totalWithTechUnconfirmed > 0 && (
           <div class="text-danger text-bold mono-num" style={{ fontSize: "12.5px" }}>
@@ -1007,7 +1041,9 @@ export function MaterialList() {
                                 <div>{m.supplier || "—"}</div>
                                 {m.sku && <div class="mono-num" style={{ fontSize: "11.5px" }}>SKU {m.sku}</div>}
                               </td>
-                              <td class="tabular-nums">${m.unit_cost.toFixed(2)}</td>
+                              <td class="tabular-nums">
+                                {canViewCosts && m.unit_cost != null ? `$${Number(m.unit_cost).toFixed(2)}` : "—"}
+                              </td>
                               {visibleLocations.slice(0, 4).map((loc) => {
                                 const qty = m.by_location[loc.id] ?? 0;
                                 return (
@@ -1247,7 +1283,11 @@ export function MaterialList() {
                                             )}
                                           </td>
                                           <td class="text-right mono-num" style={{ fontSize: "12px" }}>
-                                            <div>${Number(u.unit_cost || 0).toFixed(2)}</div>
+                                            <div>
+                                              {canViewCosts && u.unit_cost != null
+                                                ? `$${Number(u.unit_cost).toFixed(2)}`
+                                                : "—"}
+                                            </div>
                                             <div class="text-muted">{formatShortDate(u.received_at)}</div>
                                           </td>
                                           <td class="text-right">
@@ -1268,17 +1308,18 @@ export function MaterialList() {
                                               >
                                                 <Clock size={13} />
                                               </button>
-                                              {["in_stock", "awaiting_return", "used", "rma_pending", "rma_returned"].includes(
-                                                u.status,
-                                              ) && (
-                                                <button
-                                                  type="button"
-                                                  class="btn btn-sm"
-                                                  onClick={() => setRmaModalState({ unit: u })}
-                                                >
-                                                  <RotateCcw size={12} /> RMA
-                                                </button>
-                                              )}
+                                              {canManageRmas &&
+                                                ["in_stock", "awaiting_return", "used", "rma_pending", "rma_returned"].includes(
+                                                  u.status,
+                                                ) && (
+                                                  <button
+                                                    type="button"
+                                                    class="btn btn-sm"
+                                                    onClick={() => setRmaModalState({ unit: u })}
+                                                  >
+                                                    <RotateCcw size={12} /> RMA
+                                                  </button>
+                                                )}
                                             </div>
                                           </td>
                                         </tr>
@@ -1313,7 +1354,11 @@ export function MaterialList() {
                     </div>
                     <div class="text-right">
                       <strong class={m.low_stock ? "text-danger mono-num" : "mono-num"}>{m.in_stock} {m.unit}</strong>
-                      <div class="text-muted mono-num" style={{ fontSize: 12 }}>${m.unit_cost.toFixed(2)}</div>
+                      {canViewCosts && m.unit_cost != null && (
+                        <div class="text-muted mono-num" style={{ fontSize: 12 }}>
+                          ${Number(m.unit_cost).toFixed(2)}
+                        </div>
+                      )}
                       {m.with_tech_qty > 0 && (
                         <div class="text-danger text-bold mono-num" style={{ fontSize: 11 }}>
                           {m.with_tech_qty} with tech
@@ -1407,7 +1452,12 @@ export function MaterialList() {
           materials={allItems}
           locations={locations}
           presetMaterial={receiveModalMat === "any" ? null : receiveModalMat}
-          onClose={() => setReceiveModalMat(null)}
+          initialAttachment={manualFallback?.attachment || null}
+          initialPrefill={manualFallback?.prefill}
+          onClose={() => {
+            setReceiveModalMat(null);
+            setManualFallback(null);
+          }}
           onReceived={async (minted) => {
             await Promise.all([loadStockMatrix(), refresh()]);
             const targetMatId = minted[0]?.material_id;
@@ -1417,6 +1467,33 @@ export function MaterialList() {
             }
           }}
           onPrintBatch={(units, title) => setQrTarget({ kind: "unit_batch", units, title })}
+        />
+      )}
+
+      {/* AI Distributor Invoice Upload & Verification Drawer */}
+      {showAiInvoiceModal && (
+        <AiInvoiceModal
+          materials={allItems}
+          locations={locations}
+          onClose={() => setShowAiInvoiceModal(false)}
+          onApproved={async ({ units }) => {
+            await Promise.all([loadStockMatrix(), refresh()]);
+            const matIds = Array.from(new Set(units.map((u) => u.material_id).filter(Boolean)));
+            if (matIds.length > 0) {
+              setExpandedIds((prev) => {
+                const next = { ...prev };
+                for (const id of matIds) next[id] = true;
+                return next;
+              });
+              await Promise.all(matIds.map((id) => loadUnitsForMaterial(id)));
+            }
+          }}
+          onPrintBatch={(units, title) => setQrTarget({ kind: "unit_batch", units, title })}
+          onSwitchToManual={(fallback) => {
+            setShowAiInvoiceModal(false);
+            setManualFallback(fallback);
+            setReceiveModalMat("any");
+          }}
         />
       )}
 

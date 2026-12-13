@@ -1,0 +1,307 @@
+export type PermissionGroup = "tab" | "action";
+
+export type PermissionKey =
+  // Group A: Tab & Screen Visibility
+  | "tab.dispatch"
+  | "tab.jobs"
+  | "tab.customers"
+  | "tab.inventory"
+  | "tab.boxes"
+  | "tab.rmas"
+  | "tab.pricebook"
+  | "tab.recurring"
+  | "tab.analytics"
+  | "tab.ai_import"
+  | "tab.settings"
+  // Group B: Operational & Financial Actions
+  | "action.jobs.create_edit"
+  | "action.jobs.assign_dispatch"
+  | "action.jobs.delete"
+  | "action.inventory.receive_mint"
+  | "action.inventory.manage_boxes"
+  | "action.inventory.scan_use"
+  | "action.inventory.manage_rmas"
+  | "action.financials.view_costs"
+  | "action.quotes.create_send"
+  | "action.pricebook.edit"
+  | "action.data.export"
+  | "action.users.manage";
+
+export interface PermissionDefinition {
+  key: PermissionKey;
+  group: PermissionGroup;
+  label: string;
+  description: string;
+  adminOnly?: boolean;
+}
+
+export type EffectivePermissionsMap = Record<PermissionKey, boolean>;
+
+export const PERMISSIONS_CATALOG: readonly PermissionDefinition[] = [
+  // Group A: Tab & Screen Visibility
+  {
+    key: "tab.dispatch",
+    group: "tab",
+    label: "Dispatch Board & Map",
+    description: "View the geospatial dispatch board, live routes, and dashboard overview.",
+  },
+  {
+    key: "tab.jobs",
+    group: "tab",
+    label: "Jobs & Work Orders",
+    description: "Access jobs list, schedule calendar, field HUD, and work order details.",
+  },
+  {
+    key: "tab.customers",
+    group: "tab",
+    label: "Customers & Equipment",
+    description: "Browse customer accounts, service sites, and serialized equipment assets.",
+  },
+  {
+    key: "tab.inventory",
+    group: "tab",
+    label: "Inventory & P-xxxx Units",
+    description: "View MPN catalog, warehouse/van stock, POs, and serialized P-xxxx units.",
+  },
+  {
+    key: "tab.boxes",
+    group: "tab",
+    label: "BO-xxxx Parts Boxes",
+    description: "View and manage BO-xxxx job parts boxes and unconfirmed tech stock.",
+  },
+  {
+    key: "tab.rmas",
+    group: "tab",
+    label: "Distributor RMAs",
+    description: "View distributor returns, vendor RMA authorizations, and credit tracking.",
+  },
+  {
+    key: "tab.pricebook",
+    group: "tab",
+    label: "Pricebook & Quotes",
+    description: "Access the flat-rate pricebook, Good-Better-Best quotes, and invoices.",
+  },
+  {
+    key: "tab.recurring",
+    group: "tab",
+    label: "Recurring Maintenance",
+    description: "Access recurring PM agreements and scheduled maintenance plans.",
+  },
+  {
+    key: "tab.analytics",
+    group: "tab",
+    label: "Operations & Analytics",
+    description: "View executive KPIs, gross margins, and technician performance metrics.",
+  },
+  {
+    key: "tab.ai_import",
+    group: "tab",
+    label: "AI Document Uploader",
+    description: "Upload distributor invoice PDFs/images and dispatch sheets for extraction.",
+  },
+  {
+    key: "tab.settings",
+    group: "tab",
+    label: "System & AI Settings",
+    description: "Access system configuration, webhooks, AI providers, and workspace defaults.",
+  },
+
+  // Group B: Operational & Financial Actions
+  {
+    key: "action.jobs.create_edit",
+    group: "action",
+    label: "Create & Edit Jobs",
+    description: "Create new work orders, update job statuses, notes, checklists, and intake forms.",
+  },
+  {
+    key: "action.jobs.assign_dispatch",
+    group: "action",
+    label: "Assign & Optimize Dispatch",
+    description: "Assign technicians, drag-and-drop jobs, and optimize geospatial routes.",
+  },
+  {
+    key: "action.jobs.delete",
+    group: "action",
+    label: "Delete Jobs & Customers",
+    description: "Permanently delete jobs, customers, equipment, or core operational records.",
+  },
+  {
+    key: "action.inventory.receive_mint",
+    group: "action",
+    label: "Receive POs & Mint P-xxxx",
+    description: "Receive purchase orders, intake stock, approve AI invoices, and mint P-xxxx QR labels.",
+  },
+  {
+    key: "action.inventory.manage_boxes",
+    group: "action",
+    label: "Manage BO-xxxx Parts Boxes",
+    description: "Create BO-xxxx boxes, pick P-xxxx units, and check in returned parts at the warehouse.",
+  },
+  {
+    key: "action.inventory.scan_use",
+    group: "action",
+    label: "Scan & Use Parts on Jobs",
+    description: "Scan P-xxxx units or confirm parts used/unused on assigned jobs.",
+  },
+  {
+    key: "action.inventory.manage_rmas",
+    group: "action",
+    label: "Manage Distributor RMAs",
+    description: "Open, ship, credit, and close distributor RMA claims.",
+  },
+  {
+    key: "action.financials.view_costs",
+    group: "action",
+    label: "View Wholesale Costs & Margins",
+    description: "View wholesale P-xxxx unit costs, distributor invoice numbers/totals, and profit margins.",
+  },
+  {
+    key: "action.quotes.create_send",
+    group: "action",
+    label: "Build & Send Quotes / Invoices",
+    description: "Create Good-Better-Best quotes, send customer portal links, and manage invoices.",
+  },
+  {
+    key: "action.pricebook.edit",
+    group: "action",
+    label: "Edit Flat-Rate Pricebook",
+    description: "Add, edit, or delete pricebook items, linked MPNs, and retail pricing.",
+  },
+  {
+    key: "action.data.export",
+    group: "action",
+    label: "Export Reports & CSV Data",
+    description: "Download CSV exports, financial summaries, and printable PDF reports.",
+  },
+  {
+    key: "action.users.manage",
+    group: "action",
+    label: "Manage Users, Roles & Permissions",
+    description: "Create users, configure role presets, override permissions, and revoke sessions.",
+    adminOnly: true,
+  },
+] as const;
+
+export const ALL_PERMISSION_KEYS: readonly PermissionKey[] = PERMISSIONS_CATALOG.map((p) => p.key);
+
+export const PERMISSION_KEY_SET = new Set<string>(ALL_PERMISSION_KEYS);
+
+export function isValidPermissionKey(key: string): key is PermissionKey {
+  return PERMISSION_KEY_SET.has(key);
+}
+
+export function buildEmptyPermissionsMap(defaultValue = false): EffectivePermissionsMap {
+  const map = {} as EffectivePermissionsMap;
+  for (const key of ALL_PERMISSION_KEYS) {
+    map[key] = defaultValue;
+  }
+  return map;
+}
+
+/**
+ * Strict Role-Ceiling Effective Permission Resolution:
+ * effective_enabled = (role_permission.enabled === true) AND (user_permission.enabled !== false)
+ * A user can NEVER have a permission enabled if it is disabled on their assigned role.
+ */
+export function resolveEffectivePermissions(
+  rolePermissions: Partial<Record<PermissionKey, boolean>>,
+  userOverrides: Partial<Record<PermissionKey, boolean>> = {},
+): EffectivePermissionsMap {
+  const effective = {} as EffectivePermissionsMap;
+  for (const key of ALL_PERMISSION_KEYS) {
+    const roleEnabled = rolePermissions[key] === true;
+    const userOverride = userOverrides[key];
+    effective[key] = roleEnabled && userOverride !== false;
+  }
+  return effective;
+}
+
+export interface SystemRoleSeed {
+  name: "Admin" | "Dispatcher" | "Technician" | "Warehouse";
+  description: string;
+  permissions: EffectivePermissionsMap;
+}
+
+function makeRolePermissions(enabledKeys: PermissionKey[]): EffectivePermissionsMap {
+  const set = new Set<PermissionKey>(enabledKeys);
+  const map = {} as EffectivePermissionsMap;
+  for (const key of ALL_PERMISSION_KEYS) {
+    map[key] = set.has(key);
+  }
+  return map;
+}
+
+export const SYSTEM_ROLE_SEEDS: readonly SystemRoleSeed[] = [
+  {
+    name: "Admin",
+    description: "Full operational, financial, settings, and user administration access.",
+    permissions: buildEmptyPermissionsMap(true),
+  },
+  {
+    name: "Dispatcher",
+    description: "Office dispatch, customer intake, scheduling, parts boxes, quoting, and RMAs.",
+    permissions: makeRolePermissions([
+      "tab.dispatch",
+      "tab.jobs",
+      "tab.customers",
+      "tab.inventory",
+      "tab.boxes",
+      "tab.rmas",
+      "tab.pricebook",
+      "tab.recurring",
+      "tab.ai_import",
+      "action.jobs.create_edit",
+      "action.jobs.assign_dispatch",
+      "action.inventory.receive_mint",
+      "action.inventory.manage_boxes",
+      "action.inventory.scan_use",
+      "action.inventory.manage_rmas",
+      "action.quotes.create_send",
+      "action.data.export",
+    ]),
+  },
+  {
+    name: "Technician",
+    description: "Field HUD, assigned jobs, equipment history, parts box scanning, and mobile quoting.",
+    permissions: makeRolePermissions([
+      "tab.jobs",
+      "tab.customers",
+      "tab.inventory",
+      "tab.boxes",
+      "tab.pricebook",
+      "action.jobs.create_edit",
+      "action.inventory.scan_use",
+      "action.quotes.create_send",
+    ]),
+  },
+  {
+    name: "Warehouse",
+    description: "Receiving POs, AI invoice intake, P-xxxx QR minting, BO-xxxx packing, and vendor RMAs.",
+    permissions: makeRolePermissions([
+      "tab.inventory",
+      "tab.boxes",
+      "tab.rmas",
+      "tab.ai_import",
+      "action.inventory.receive_mint",
+      "action.inventory.manage_boxes",
+      "action.inventory.manage_rmas",
+    ]),
+  },
+] as const;
+
+export function getDefaultLandingRoute(perms: Partial<EffectivePermissionsMap>, roleName?: string): string {
+  const normalized = (roleName || "").trim().toLowerCase();
+  if (normalized === "technician" && perms["tab.jobs"]) return "/field";
+  if (normalized === "warehouse" && perms["tab.inventory"]) return "/materials";
+  if (perms["tab.dispatch"]) return "/";
+  if (perms["tab.jobs"]) return "/field";
+  if (perms["tab.inventory"]) return "/materials";
+  if (perms["tab.boxes"]) return "/materials";
+  if (perms["tab.rmas"]) return "/materials";
+  if (perms["tab.customers"]) return "/customers";
+  if (perms["tab.pricebook"]) return "/pricebook";
+  if (perms["tab.recurring"]) return "/recurring";
+  if (perms["tab.analytics"]) return "/analytics";
+  if (perms["tab.settings"]) return "/settings";
+  return "/settings";
+}

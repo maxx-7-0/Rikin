@@ -1,6 +1,8 @@
 import { useEffect, useId, useRef, useState } from "preact/hooks";
 import { Box, Camera, Clock, Package, QrCode, Search, Tag, Wrench, X } from "lucide-preact";
-import { api } from "../api";
+import { api, OfflineError } from "../api";
+import { applyOutboxToBoxes, getOfflineResponse } from "../offline";
+import { useApp } from "../context";
 import type { Asset, Material, PartsBox, PartUnit, StockLocation } from "../types";
 import { PartsBoxActionModal } from "./parts-boxes-panel";
 import { formatUnitStatusLabel, PartUnitDetailModal, RmaWorkflowModal, unitStatusClass } from "./part-unit-modals";
@@ -31,6 +33,7 @@ export function BarcodeScannerModal({
   onInspectUnit?: (unit: PartUnit) => void;
   onBoxUpdated?: () => Promise<void> | void;
 }) {
+  const { materials: appMaterials, outboxMutations } = useApp();
   const readerDomId = `qr-reader-${useId().replace(/[^a-zA-Z0-9]/g, "")}`;
   const [manualCode, setManualCode] = useState("");
   const [cameraActive, setCameraActive] = useState(false);
@@ -74,11 +77,51 @@ export function BarcodeScannerModal({
     setManualCode(trimmed);
     setSearching(true);
     setCameraError(null);
+    const q = trimmed.toLowerCase();
     try {
       const data = await api<ScanResult>("GET", `/api/lookup/scan?code=${encodeURIComponent(trimmed)}`);
-      setResult(data);
+      setResult({
+        ...data,
+        parts_boxes: data.parts_boxes ? applyOutboxToBoxes(data.parts_boxes, outboxMutations) : [],
+      });
     } catch (err) {
-      setCameraError((err as Error).message || "Lookup failed");
+      if (err instanceof OfflineError || !navigator.onLine) {
+        const [boxRes, unitRes] = await Promise.all([
+          getOfflineResponse("/api/parts-boxes").then((r) => (r ? r.json() : null)).catch(() => null),
+          getOfflineResponse("/api/part-units").then((r) => (r ? r.json() : null)).catch(() => null),
+        ]);
+        const cachedBoxes: PartsBox[] = applyOutboxToBoxes((boxRes?.boxes || []) as PartsBox[], outboxMutations);
+        const cachedUnits: PartUnit[] = (unitRes?.units || []) as PartUnit[];
+        const matchedBoxes = cachedBoxes.filter(
+          (b) =>
+            b.identifier.toLowerCase().includes(q) ||
+            (b.title || "").toLowerCase().includes(q) ||
+            b.items.some((it) => (it.unit_code || "").toLowerCase().includes(q)),
+        );
+        const matchedUnits = cachedUnits.filter(
+          (u) =>
+            u.unit_code.toLowerCase().includes(q) ||
+            (u.part_number || "").toLowerCase().includes(q) ||
+            (u.material_name || "").toLowerCase().includes(q) ||
+            (u.distributor_invoice_number || "").toLowerCase().includes(q),
+        );
+        const matchedMaterials = appMaterials.filter(
+          (m) =>
+            (m.part_number || "").toLowerCase().includes(q) ||
+            (m.sku || "").toLowerCase().includes(q) ||
+            (m.part_code || "").toLowerCase().includes(q) ||
+            m.name.toLowerCase().includes(q),
+        );
+        setResult({
+          code: trimmed,
+          assets: [],
+          materials: matchedMaterials,
+          parts_boxes: matchedBoxes,
+          part_units: matchedUnits,
+        });
+      } else {
+        setCameraError((err as Error).message || "Lookup failed");
+      }
     } finally {
       setSearching(false);
     }
@@ -390,7 +433,7 @@ export function BarcodeScannerModal({
                             <div class="text-muted tabular-nums">
                               {[
                                 mat.supplier || "",
-                                `$${mat.unit_cost.toFixed(2)}/${mat.unit}`,
+                                mat.unit_cost != null ? `$${Number(mat.unit_cost).toFixed(2)}/${mat.unit}` : "",
                                 `${mat.in_stock} in stock`,
                               ]
                                 .filter(Boolean)

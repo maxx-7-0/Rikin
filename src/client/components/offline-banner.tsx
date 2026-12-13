@@ -1,3 +1,4 @@
+import { useState } from "preact/hooks";
 import { AlertTriangle, CloudOff, HardDriveDownload, RotateCw, Trash2, X } from "lucide-preact";
 import { useConnectivity } from "../hooks/use-connectivity";
 import { clearSavedFieldData, enableOfflineStorage } from "../offline";
@@ -17,6 +18,8 @@ export function OfflineBanner() {
     retryMutation,
     discardMutation,
   } = useConnectivity();
+  const [confirmClear, setConfirmClear] = useState(false);
+
   const hasConnectionIssue = isOffline || usingSavedData;
   const totalQueued = pendingCount + failedMutations.length;
 
@@ -24,15 +27,18 @@ export function OfflineBanner() {
     return null;
   }
 
-  const clearSavedData = async () => {
-    if (
-      totalQueued > 0 &&
-      !window.confirm(`You have ${totalQueued} unsynced offline change(s). Clearing saved data will discard them. Continue?`)
-    ) {
-      return;
-    }
+  const executeClearSavedData = async () => {
+    setConfirmClear(false);
     await clearSavedFieldData();
     if (hasConnectionIssue) window.location.reload();
+  };
+
+  const handleClearClick = () => {
+    if (totalQueued > 0 && !confirmClear) {
+      setConfirmClear(true);
+      return;
+    }
+    void executeClearSavedData();
   };
 
   const enableStorage = async () => {
@@ -48,7 +54,7 @@ export function OfflineBanner() {
       return `Syncing ${pendingCount} offline ${pendingCount === 1 ? "change" : "changes"}...`;
     }
     if (failedMutations.length > 0 && !hasConnectionIssue) {
-      return `${failedMutations.length} offline ${failedMutations.length === 1 ? "change" : "changes"} could not sync.`;
+      return `${failedMutations.length} offline ${failedMutations.length === 1 ? "change needs" : "changes need"} review (remaining queue synced).`;
     }
     if (hasConnectionIssue) {
       const prefix = isOffline ? "Offline" : "Connection issue";
@@ -82,38 +88,51 @@ export function OfflineBanner() {
       )}
       <span>{statusText}</span>
       {!hasConnectionIssue && pendingCount > 0 && !syncing && (
-        <button class="btn btn-ghost" onClick={() => void syncNow()}>
+        <button type="button" class="btn btn-ghost" onClick={() => void syncNow()}>
           <RotateCw size={14} /> Sync now
         </button>
       )}
       {hasConnectionIssue && (
-        <button class="btn btn-ghost" onClick={() => window.location.reload()}>
+        <button type="button" class="btn btn-ghost" onClick={() => window.location.reload()}>
           <RotateCw size={14} /> Retry
         </button>
       )}
-      {(hasSavedData || totalQueued > 0) && (
-        <button class="btn btn-ghost" onClick={clearSavedData}>
+      {(hasSavedData || totalQueued > 0) && !confirmClear && (
+        <button type="button" class="btn btn-ghost" onClick={handleClearClick}>
           <Trash2 size={14} /> Clear saved data
         </button>
       )}
+      {confirmClear && (
+        <span class="outbox-confirm-clear">
+          <span>Discard {totalQueued} unsynced change{totalQueued === 1 ? "" : "s"}?</span>
+          <button type="button" class="btn btn-sm btn-danger" onClick={() => void executeClearSavedData()}>
+            Confirm Clear
+          </button>
+          <button type="button" class="btn btn-sm" onClick={() => setConfirmClear(false)}>
+            Cancel
+          </button>
+        </span>
+      )}
       {!hasConnectionIssue && !offlineStorageEnabled && (
-        <button class="btn btn-ghost" onClick={enableStorage}>
+        <button type="button" class="btn btn-ghost" onClick={enableStorage}>
           <HardDriveDownload size={14} /> Enable offline access
         </button>
       )}
       {failedMutations.length > 0 && (
-        <div style={{ width: "100%", display: "flex", flexDirection: "column", gap: 4, marginTop: 6 }}>
+        <div class="outbox-review-panel">
           {failedMutations.map((m) => (
-            <div key={m.id} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
-              <span>
-                {m.label || `${m.method} ${m.url}`}: {m.lastError || "Sync failed"}
+            <div key={m.id} class="outbox-review-item">
+              <span class="outbox-review-label">
+                <strong>Needs Review:</strong> {m.label || `${m.method} ${m.url}`} — {m.lastError || "Sync conflict"}
               </span>
-              <button class="btn btn-ghost" onClick={() => void retryMutation(m.id)}>
-                <RotateCw size={12} /> Retry
-              </button>
-              <button class="btn btn-ghost" onClick={() => void discardMutation(m.id)}>
-                <X size={12} /> Discard
-              </button>
+              <div class="action-btns">
+                <button type="button" class="btn btn-ghost" onClick={() => void retryMutation(m.id)}>
+                  <RotateCw size={12} /> Retry
+                </button>
+                <button type="button" class="btn btn-ghost" onClick={() => void discardMutation(m.id)}>
+                  <X size={12} /> Discard
+                </button>
+              </div>
             </div>
           ))}
         </div>

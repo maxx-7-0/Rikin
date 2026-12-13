@@ -6,11 +6,12 @@ import { OpenAPIHono, createRoute, z } from "@clawnify/app";
 import { query, get, run } from "./db.js";
 import {
   deleteAppSetting,
-  enforceRole,
   getEncryptedAppSetting,
   hasEncryptedAppSetting,
+  resolveAuthSession,
   setEncryptedAppSetting,
 } from "./fsm-auth-webhooks.js";
+import { canViewWholesaleCosts, checkPermission, redactWholesaleFields } from "./middleware/permissions.js";
 
 const rootDir = fileURLToPath(new URL("../..", import.meta.url));
 const uploadsDir = resolve(rootDir, ".data", "uploads");
@@ -612,7 +613,10 @@ fsmExtensionsApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin"]);
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
     if (errorResponse) return errorResponse as never;
     const settings = await getMapSettings();
     return c.json(
@@ -649,7 +653,10 @@ fsmExtensionsApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin"]);
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
     if (errorResponse) return errorResponse as never;
     const body = c.req.valid("json");
     await run(
@@ -779,8 +786,12 @@ fsmExtensionsApp.openapi(
     },
   }),
   async (c) => {
+    const { errorResponse } = await checkPermission(c, ["tab.dispatch", "tab.jobs"]);
+    if (errorResponse) return errorResponse as never;
     const q = c.req.valid("query");
     const date = q.date || new Date().toISOString().split("T")[0];
+    const session = await resolveAuthSession(c);
+    const techFilterId = session?.role === "technician" && session.technicianId ? session.technicianId : null;
     const settings = await getMapSettings();
     const jobs = await query<Record<string, unknown>>(
       `SELECT j.*,
@@ -798,13 +809,18 @@ fsmExtensionsApp.openapi(
        LEFT JOIN service_types st ON j.service_type_id = st.id
        LEFT JOIN assets a ON j.asset_id = a.id
        LEFT JOIN sites s ON a.site_id = s.id
-       WHERE j.scheduled_date = ?
+       WHERE j.scheduled_date = ? ${techFilterId ? "AND j.technician_id = ?" : ""}
        ORDER BY j.technician_id IS NULL DESC, j.route_order ASC, j.scheduled_time ASC`,
-      [date],
+      techFilterId ? [date, techFilterId] : [date],
     );
-    const technicians = await query<Record<string, unknown>>(
-      "SELECT id, name, email, phone, color, active FROM technicians WHERE active = 1 ORDER BY name ASC",
-    );
+    const technicians = techFilterId
+      ? await query<Record<string, unknown>>(
+          "SELECT id, name, email, phone, color, active FROM technicians WHERE active = 1 AND id = ? ORDER BY name ASC",
+          [techFilterId],
+        )
+      : await query<Record<string, unknown>>(
+          "SELECT id, name, email, phone, color, active FROM technicians WHERE active = 1 ORDER BY name ASC",
+        );
     return c.json(
       {
         date,
@@ -839,6 +855,8 @@ fsmExtensionsApp.openapi(
     },
   }),
   async (c) => {
+    const { errorResponse } = await checkPermission(c, "action.jobs.assign_dispatch");
+    if (errorResponse) return errorResponse as never;
     const { date, technician_id, start_time, origin } = c.req.valid("json");
     const settings = await getMapSettings();
     const rows = await query<{
@@ -1373,7 +1391,10 @@ fsmExtensionsApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin"]);
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
     if (errorResponse) return errorResponse as never;
     const { label, content, category } = c.req.valid("json");
     const maxOrder = await get<{ m: number }>("SELECT COALESCE(MAX(sort_order), 0) AS m FROM quick_note_presets");
@@ -1395,7 +1416,10 @@ fsmExtensionsApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin"]);
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
     if (errorResponse) return errorResponse as never;
     const { id } = c.req.valid("param");
     await run("DELETE FROM quick_note_presets WHERE id = ?", [id]);
@@ -1531,7 +1555,16 @@ fsmExtensionsApp.openapi(
       gross_margin: row.revenue - row.parts_cost,
     }));
 
-    return c.json({ start, end, entries, summary }, 200);
+    const allowCosts = await canViewWholesaleCosts(c);
+    return c.json(
+      {
+        start,
+        end,
+        entries: allowCosts ? entries : entries.map((e) => ({ ...e, parts_cost: null, gross_margin: null })),
+        summary: allowCosts ? summary : summary.map((s) => ({ ...s, parts_cost: null, gross_margin: null })),
+      },
+      200,
+    );
   },
 );
 
@@ -1643,6 +1676,16 @@ fsmExtensionsApp.openapi(
       [code, code, code, code, like, like, like, like, code, code, code],
     );
 
-    return c.json({ code, assets, materials, parts_boxes: partsBoxes, part_units: partUnits }, 200);
+    const allowCosts = await canViewWholesaleCosts(c);
+    return c.json(
+      {
+        code,
+        assets,
+        materials: redactWholesaleFields(materials, allowCosts),
+        parts_boxes: partsBoxes,
+        part_units: redactWholesaleFields(partUnits, allowCosts),
+      },
+      200,
+    );
   },
 );

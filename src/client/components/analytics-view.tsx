@@ -27,6 +27,11 @@ interface AnalyticsResponse {
     total_drive_minutes: number;
     wrench_ratio: number;
     unpaid_total: number;
+    total_parts_cogs?: number;
+    p_unit_parts_cogs?: number;
+    fallback_parts_cogs?: number;
+    gross_margin_dollars?: number;
+    gross_margin_percent?: number;
   };
   revenue_by_period: Array<{
     period: string;
@@ -59,7 +64,7 @@ function fmtHours(mins: number): string {
 }
 
 export function AnalyticsView() {
-  const { navigate, setError } = useApp();
+  const { navigate, hasPermission, setError } = useApp();
   const today = new Date();
   const [start, setStart] = useState(() =>
     new Date(today.getFullYear(), today.getMonth() - 5, 1).toISOString().split("T")[0],
@@ -99,7 +104,7 @@ export function AnalyticsView() {
       if (token) headers.Authorization = `Bearer ${token}`;
       const res = await fetch(
         `/api/analytics/export.csv?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}`,
-        { headers },
+        { headers, credentials: "include" },
       );
       if (!res.ok) {
         const errBody = (await res.json().catch(() => ({}))) as { error?: string };
@@ -150,9 +155,11 @@ export function AnalyticsView() {
             value={end}
             onChange={(e) => setEnd((e.target as HTMLInputElement).value)}
           />
-          <button type="button" class="btn btn-primary" disabled={exporting || !data} onClick={() => void handleExportCsv()}>
-            <Download size={15} /> {exporting ? "Exporting..." : "Export CSV"}
-          </button>
+          {hasPermission("action.data.export") && (
+            <button type="button" class="btn btn-primary" disabled={exporting || !data} onClick={() => void handleExportCsv()}>
+              <Download size={15} /> {exporting ? "Exporting..." : "Export CSV"}
+            </button>
+          )}
         </div>
       </div>
 
@@ -180,6 +187,14 @@ export function AnalyticsView() {
               <div class="kpi-card-label"><DollarSign size={14} /> Period Revenue</div>
               <div class="kpi-card-val tabular-nums">${k.total_revenue.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
               <div class="kpi-card-sub">{start} to {end}</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-card-label"><TrendingUp size={14} /> Gross Margin (Actual COGS)</div>
+              <div class="kpi-card-val tabular-nums">{(k.gross_margin_percent ?? 0).toFixed(1)}%</div>
+              <div class="kpi-card-sub">
+                ${(k.gross_margin_dollars ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} profit · P-xxxx COGS ${(k.p_unit_parts_cogs ?? 0).toFixed(2)}
+                {(k.fallback_parts_cogs ?? 0) > 0 ? ` (+$${(k.fallback_parts_cogs ?? 0).toFixed(2)} est.)` : ""}
+              </div>
             </div>
             <div class="kpi-card">
               <div class="kpi-card-label"><Wrench size={14} /> Wrench vs. Drive Ratio</div>

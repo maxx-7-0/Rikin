@@ -1,8 +1,8 @@
-import { GoogleGenAI, Type } from "@google/genai";
 import { OpenAPIHono, createRoute, z } from "@clawnify/app";
 import type { Context } from "hono";
 import { get, query, run } from "./db.js";
-import { enforceRole, resolveAuthSession } from "./fsm-auth-webhooks.js";
+import { parseAndAttachDispatchDocument } from "./fsm-ai-ingestion.js";
+import { checkPermission, getActorAttribution } from "./middleware/permissions.js";
 
 const UUID_DEFAULT_EXPR =
   "(lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-' || substr('89ab', abs(random() % 4) + 1, 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6))))";
@@ -52,14 +52,11 @@ export async function ensureIntakeAuditSchema(): Promise<void> {
 }
 
 export async function resolveActorFromContext(c: Context): Promise<{ actorName: string; actorRole: string }> {
-  const session = await resolveAuthSession(c);
-  if (session) {
-    return {
-      actorName: session.name || "Staff",
-      actorRole: session.role || "staff",
-    };
-  }
-  return { actorName: "Dispatcher", actorRole: "staff" };
+  const actor = await getActorAttribution(c);
+  return {
+    actorName: actor.username,
+    actorRole: actor.actorRole,
+  };
 }
 
 export async function recordJobAudit(params: {
@@ -411,103 +408,13 @@ fsmIntakeAuditApp.openapi(
   },
 );
 
-// ── Automated Dispatch Document / Screenshot Autofill (Gemini) ───────
+// ── Automated Dispatch Document / Screenshot Autofill (Universal AI Adapter) ──
 
 const ExtractDocumentRequestSchema = z.object({
   file_name: z.string().max(255).optional(),
   mime_type: z.enum(["application/pdf", "image/png", "image/jpeg", "image/webp"]),
-  data_base64: z.string().min(8).max(15000000),
+  data_base64: z.string().min(8).max(22000000),
 });
-
-const ExtractedDocumentSchema = {
-  type: Type.OBJECT,
-  properties: {
-    customer: {
-      type: Type.OBJECT,
-      properties: {
-        name: { type: Type.STRING },
-        phone: { type: Type.STRING },
-        email: { type: Type.STRING },
-        address: { type: Type.STRING },
-        city: { type: Type.STRING },
-        state: { type: Type.STRING },
-        zip: { type: Type.STRING },
-      },
-      required: ["name", "phone", "email", "address", "city", "state", "zip"],
-    },
-    unit: {
-      type: Type.OBJECT,
-      properties: {
-        name: { type: Type.STRING },
-        manufacturer: { type: Type.STRING },
-        model: { type: Type.STRING },
-        serial_number: { type: Type.STRING },
-        site_name: { type: Type.STRING },
-        access_instructions: { type: Type.STRING },
-        warranty_end: { type: Type.STRING },
-      },
-      required: ["name", "manufacturer", "model", "serial_number", "site_name", "access_instructions", "warranty_end"],
-    },
-    dispatch: {
-      type: Type.OBJECT,
-      properties: {
-        complaint_or_notes: { type: Type.STRING },
-        service_type_hint: { type: Type.STRING },
-        priority: { type: Type.STRING },
-        preferred_date: { type: Type.STRING },
-        preferred_time: { type: Type.STRING },
-      },
-      required: ["complaint_or_notes", "service_type_hint", "priority", "preferred_date", "preferred_time"],
-    },
-  },
-  required: ["customer", "unit", "dispatch"],
-};
-
-async function findBestCustomerMatch(extracted: {
-  name: string;
-  phone: string;
-  email: string;
-  address: string;
-}): Promise<Record<string, unknown> | null> {
-  const digits = (extracted.phone || "").replace(/\D/g, "");
-  let matched: Record<string, unknown> | undefined;
-
-  if (digits.length >= 7) {
-    matched = await get<Record<string, unknown>>(
-      `SELECT * FROM customers
-       WHERE replace(replace(replace(replace(replace(phone, '-', ''), ' ', ''), '(', ''), ')', ''), '+', '') LIKE ?
-       ORDER BY updated_at DESC LIMIT 1`,
-      [`%${digits.slice(-10)}%`],
-    );
-  }
-  if (!matched && extracted.email?.trim()) {
-    matched = await get<Record<string, unknown>>(
-      "SELECT * FROM customers WHERE lower(email) = lower(?) LIMIT 1",
-      [extracted.email.trim()],
-    );
-  }
-  if (!matched && extracted.name?.trim().length >= 3) {
-    matched = await get<Record<string, unknown>>(
-      "SELECT * FROM customers WHERE lower(name) = lower(?) OR name LIKE ? ORDER BY updated_at DESC LIMIT 1",
-      [extracted.name.trim(), `%${extracted.name.trim()}%`],
-    );
-  }
-
-  if (!matched) return null;
-
-  const assets = await query<Record<string, unknown>>(
-    `SELECT a.id, a.name, a.serial_number, a.manufacturer, a.model, a.status, s.name AS site_name, s.address AS site_address
-     FROM assets a LEFT JOIN sites s ON s.id = a.site_id
-     WHERE a.customer_id = ? AND a.status != 'retired' ORDER BY a.name ASC LIMIT 8`,
-    [matched.id],
-  );
-  const recentJobs = await query<Record<string, unknown>>(
-    `SELECT id, identifier, status, scheduled_date, price, notes
-     FROM jobs WHERE customer_id = ? ORDER BY scheduled_date DESC LIMIT 3`,
-    [matched.id],
-  );
-  return { ...matched, assets, recent_jobs: recentJobs };
-}
 
 fsmIntakeAuditApp.openapi(
   createRoute({
@@ -517,166 +424,38 @@ fsmIntakeAuditApp.openapi(
       body: { content: json(ExtractDocumentRequestSchema) },
     },
     responses: {
-      200: { description: "Extracted dispatch fields and matched customer", content: json(z.any()) },
+      200: { description: "Extracted dispatch fields, matched customer, and saved attachment", content: json(z.any()) },
       400: { description: "Invalid file payload", content: json(ErrorSchema) },
       401: { description: "Authentication required", content: json(ErrorSchema) },
       403: { description: "Forbidden for role", content: json(ErrorSchema) },
-      502: { description: "Gemini extraction error", content: json(ErrorSchema) },
-      503: { description: "Gemini API key not configured", content: json(ErrorSchema) },
     },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin", "dispatcher"]);
+    const { errorResponse } = await checkPermission(c, ["tab.ai_import", "action.jobs.create_edit"]);
     if (errorResponse) return errorResponse as never;
 
     const body = c.req.valid("json");
-    const apiKey = (process.env.GEMINI_API_KEY || "").trim();
-    if (!apiKey) {
-      return c.json(
-        { error: "Document autofill requires GEMINI_API_KEY to be configured in Settings > Secrets." },
-        503,
-      );
-    }
-
-    const stripped = body.data_base64.replace(/^data:[^;]+;base64,/, "").replace(/\s+/g, "");
-    if (!/^[A-Za-z0-9+/=]+$/.test(stripped)) {
-      return c.json({ error: "Uploaded file payload is not valid base64 data." }, 400);
-    }
-    const decodedBytes = Buffer.from(stripped, "base64");
-    if (decodedBytes.length === 0 || decodedBytes.length > 10 * 1024 * 1024) {
-      return c.json({ error: "Uploaded document must be non-empty and under 10 MB." }, 400);
-    }
+    const actor = await resolveActorFromContext(c);
 
     try {
-      const ai = new GoogleGenAI({
-        apiKey,
-        httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+      const result = await parseAndAttachDispatchDocument({
+        fileName: body.file_name,
+        mimeType: body.mime_type,
+        dataBase64: body.data_base64,
+        actorName: actor.actorName,
       });
-
-      const response = await ai.models.generateContent({
-        model: "gemini-4-hydrogen",
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: body.mime_type,
-                data: stripped,
-              },
-            },
-            {
-              text:
-                "Extract customer contact info, service address, equipment/unit details (brand, model, serial number, site name, access notes, warranty end YYYY-MM-DD), and dispatch details (complaint summary, service type hint, priority low/normal/high/urgent, preferred date YYYY-MM-DD, preferred time HH:MM 24-hour) from this dispatch document or screenshot. Return empty string \"\" for any unknown field; default priority to \"normal\".",
-            },
-          ],
-        },
-        config: {
-          systemInstruction:
-            "You are a field service dispatch intake parser. Extract only facts explicitly present in the attached PDF or image. Never invent phone numbers, serial numbers, or addresses. Format dates as YYYY-MM-DD and 24-hour times as HH:MM when clearly stated, otherwise \"\".",
-          responseMimeType: "application/json",
-          responseSchema: ExtractedDocumentSchema,
-        },
-      });
-
-      const rawText = (response.text || "").trim();
-      if (!rawText) {
-        return c.json({ error: "Gemini returned an empty response for this document." }, 502);
-      }
-
-      const parsed = JSON.parse(rawText) as {
-        customer: {
-          name: string;
-          phone: string;
-          email: string;
-          address: string;
-          city: string;
-          state: string;
-          zip: string;
-        };
-        unit: {
-          name: string;
-          manufacturer: string;
-          model: string;
-          serial_number: string;
-          site_name: string;
-          access_instructions: string;
-          warranty_end: string;
-        };
-        dispatch: {
-          complaint_or_notes: string;
-          service_type_hint: string;
-          priority: string;
-          preferred_date: string;
-          preferred_time: string;
-        };
-      };
-
-      const validPriorities = new Set(["low", "normal", "high", "urgent"]);
-      const rawPriority = (parsed.dispatch?.priority || "normal").toLowerCase().trim();
-      const normalizedPriority = validPriorities.has(rawPriority) ? rawPriority : "normal";
-
-      const extracted = {
-        customer: {
-          name: String(parsed.customer?.name || "").trim(),
-          phone: String(parsed.customer?.phone || "").trim(),
-          email: String(parsed.customer?.email || "").trim(),
-          address: String(parsed.customer?.address || "").trim(),
-          city: String(parsed.customer?.city || "").trim(),
-          state: String(parsed.customer?.state || "").trim(),
-          zip: String(parsed.customer?.zip || "").trim(),
-        },
-        unit: {
-          name: String(parsed.unit?.name || "").trim(),
-          manufacturer: String(parsed.unit?.manufacturer || "").trim(),
-          model: String(parsed.unit?.model || "").trim(),
-          serial_number: String(parsed.unit?.serial_number || "").trim(),
-          site_name: String(parsed.unit?.site_name || "").trim(),
-          access_instructions: String(parsed.unit?.access_instructions || "").trim(),
-          warranty_end: /^\d{4}-\d{2}-\d{2}$/.test(String(parsed.unit?.warranty_end || "").trim())
-            ? String(parsed.unit.warranty_end).trim()
-            : "",
-        },
-        dispatch: {
-          complaint_or_notes: String(parsed.dispatch?.complaint_or_notes || "").trim(),
-          service_type_hint: String(parsed.dispatch?.service_type_hint || "").trim(),
-          priority: normalizedPriority,
-          preferred_date: /^\d{4}-\d{2}-\d{2}$/.test(String(parsed.dispatch?.preferred_date || "").trim())
-            ? String(parsed.dispatch.preferred_date).trim()
-            : "",
-          preferred_time: /^\d{2}:\d{2}$/.test(String(parsed.dispatch?.preferred_time || "").trim())
-            ? String(parsed.dispatch.preferred_time).trim()
-            : "",
-        },
-      };
-
-      const matchedCustomer = await findBestCustomerMatch(extracted.customer);
-
-      // Suggest matching service type ID from hint
-      let matchedServiceTypeId: string | null = null;
-      if (extracted.dispatch.service_type_hint) {
-        const hint = extracted.dispatch.service_type_hint.toLowerCase();
-        const serviceTypes = await query<{ id: string; name: string }>("SELECT id, name FROM service_types");
-        const direct = serviceTypes.find((st) => st.name.toLowerCase() === hint);
-        const partial = serviceTypes.find(
-          (st) => st.name.toLowerCase().includes(hint) || hint.includes(st.name.toLowerCase()),
-        );
-        matchedServiceTypeId = (direct || partial)?.id ?? null;
-      }
 
       return c.json(
         {
-          extracted,
-          matched_customer: matchedCustomer,
-          matched_service_type_id: matchedServiceTypeId,
+          ...result,
+          // Keep legacy `extracted` field populated when parsed so existing consumers keep working
+          extracted: result.legacy_extracted,
+          structured: result.extracted,
         },
         200,
       );
     } catch (err) {
-      return c.json(
-        {
-          error: `Document extraction failed: ${(err as Error).message || "Unable to parse document with Gemini"}`,
-        },
-        502,
-      );
+      return c.json({ error: (err as Error).message || "Invalid uploaded document." }, 400);
     }
   },
 );

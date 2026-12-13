@@ -1,31 +1,28 @@
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import Stripe from "stripe";
 import { OpenAPIHono, createRoute, z } from "@clawnify/app";
 import { query, get, run } from "./db.js";
 import {
-  createStaffSession,
   deleteAppSetting,
   emitWebhookEvent,
-  enforceRole,
   getConfiguredWebhookUrl,
   getEncryptedAppSetting,
   getInvoicePaymentSummary,
   getWorkspaceSettings,
   hashPin,
-  hashSessionToken,
   hasEncryptedAppSetting,
-  isRbacEnabled,
   reconcileInvoiceBalance,
   resolveAuthSession,
   seedJobChecklistFromServiceType,
   setEncryptedAppSetting,
+  sweepOverdueInvoices,
   validateWebhookUrl,
-  verifyPinHash,
-  type StaffRole,
 } from "./fsm-auth-webhooks.js";
 import { recordJobAudit, resolveActorFromContext } from "./fsm-intake-audit.js";
-import { getUnconfirmedBoxQuantitiesMap } from "./fsm-parts-boxes.js";
-import { ensurePartUnitsSchema, getPartUnitSummaryMap, mintPartUnits } from "./fsm-part-units.js";
+import { getUnconfirmedBoxQuantitiesMap, nextBoxIdentifier } from "./fsm-parts-boxes.js";
+import { ensurePartUnitsSchema, getPartUnitSummaryMap, mintPartUnits, recordPartUnitEvent } from "./fsm-part-units.js";
+import { ensureAiSchema } from "./lib/ai-provider.js";
+import { canViewWholesaleCosts, checkPermission, redactWholesaleFields } from "./middleware/permissions.js";
 
 export const fsmSuiteApp = new OpenAPIHono({
   defaultHook: (result, c) => {
@@ -84,153 +81,8 @@ function diffMinutesIso(startIso?: string | null, endIso?: string | null): numbe
 }
 
 // ════════════════════════════════════════════════════════════════════
-// 1. RBAC SESSION / PIN AUTHENTICATION
+// 1. LEGACY STAFF ENDPOINTS (Gated by Admin Role + Step-Up PIN)
 // ════════════════════════════════════════════════════════════════════
-
-fsmSuiteApp.openapi(
-  createRoute({
-    method: "get",
-    path: "/api/auth/me",
-    responses: { 200: { description: "Current auth & RBAC status", content: json(z.any()) } },
-  }),
-  async (c) => {
-    const rbacEnabled = await isRbacEnabled();
-    const envAdminConfigured = (process.env.ADMIN_PIN || "").trim().length >= 4;
-    const adminRow = await get<{ n: number }>("SELECT COUNT(*) AS n FROM staff_users WHERE role = 'admin' AND active = 1");
-    const session = await resolveAuthSession(c);
-    return c.json(
-      {
-        rbacEnabled,
-        envAdminConfigured,
-        needsAdminSetup: !envAdminConfigured && (adminRow?.n ?? 0) === 0,
-        authenticated: Boolean(session),
-        user: session,
-      },
-      200,
-    );
-  },
-);
-
-fsmSuiteApp.openapi(
-  createRoute({
-    method: "post",
-    path: "/api/auth/setup",
-    request: {
-      body: {
-        content: json(
-          z.object({
-            name: z.string().trim().min(1).max(80).default("Primary Admin"),
-            pin: z.string().trim().regex(/^\d{4,8}$/, "PIN must be 4 to 8 digits"),
-          }),
-        ),
-      },
-    },
-    responses: {
-      201: { description: "Admin PIN claimed and signed in", content: json(z.any()) },
-      409: { description: "Already configured", content: json(ErrorSchema) },
-    },
-  }),
-  async (c) => {
-    if ((process.env.ADMIN_PIN || "").trim().length >= 4) {
-      return c.json({ error: "Admin PIN is managed by server environment configuration." }, 409);
-    }
-    const existingAdmin = await get<{ n: number }>("SELECT COUNT(*) AS n FROM staff_users WHERE role = 'admin' AND active = 1");
-    if ((existingAdmin?.n ?? 0) > 0) {
-      return c.json({ error: "An Admin account is already configured. Sign in with your PIN." }, 409);
-    }
-    const { name, pin } = c.req.valid("json");
-    const pinHash = hashPin(pin);
-    const created = await get<{ id: string; name: string; role: StaffRole }>(
-      "INSERT INTO staff_users (name, role, pin_hash) VALUES (?, 'admin', ?) RETURNING id, name, role",
-      [name, pinHash],
-    );
-    const token = await createStaffSession({
-      userId: created!.id,
-      name: created!.name,
-      role: "admin",
-      technicianId: null,
-    });
-    return c.json(
-      {
-        token,
-        user: { userId: created!.id, name: created!.name, role: "admin" as StaffRole, technicianId: null },
-      },
-      201,
-    );
-  },
-);
-
-fsmSuiteApp.openapi(
-  createRoute({
-    method: "post",
-    path: "/api/auth/login",
-    request: {
-      body: {
-        content: json(
-          z.object({
-            pin: z.string().trim().min(4).max(16),
-          }),
-        ),
-      },
-    },
-    responses: {
-      200: { description: "Signed in", content: json(z.any()) },
-      401: { description: "Invalid PIN", content: json(ErrorSchema) },
-    },
-  }),
-  async (c) => {
-    const { pin } = c.req.valid("json");
-    const envAdminPin = (process.env.ADMIN_PIN || "").trim();
-    if (envAdminPin.length >= 4) {
-      const a = Buffer.from(pin);
-      const b = Buffer.from(envAdminPin);
-      if (a.length === b.length && timingSafeEqual(a, b)) {
-        const user = { userId: "env-admin", name: "Admin", role: "admin" as StaffRole, technicianId: null };
-        const token = await createStaffSession(user);
-        return c.json({ token, user }, 200);
-      }
-    }
-
-    const users = await query<{
-      id: string;
-      name: string;
-      role: StaffRole;
-      technician_id: string | null;
-      pin_hash: string;
-    }>("SELECT id, name, role, technician_id, pin_hash FROM staff_users WHERE active = 1");
-
-    for (const u of users) {
-      if (verifyPinHash(pin, u.pin_hash)) {
-        const user = {
-          userId: u.id,
-          name: u.name,
-          role: u.role,
-          technicianId: u.technician_id || null,
-        };
-        const token = await createStaffSession(user);
-        return c.json({ token, user }, 200);
-      }
-    }
-
-    return c.json({ error: "Invalid PIN" }, 401);
-  },
-);
-
-fsmSuiteApp.openapi(
-  createRoute({
-    method: "post",
-    path: "/api/auth/logout",
-    responses: { 200: { description: "Signed out", content: json(OkSchema) } },
-  }),
-  async (c) => {
-    const header = c.req.header("Authorization") || "";
-    const match = /^Bearer\s+([A-Za-z0-9_-]{20,128})$/.exec(header.trim());
-    if (match) {
-      await run("DELETE FROM staff_sessions WHERE token_hash = ?", [hashSessionToken(match[1])]);
-    }
-    return c.json({ ok: true }, 200);
-  },
-);
 
 fsmSuiteApp.openapi(
   createRoute({
@@ -243,7 +95,10 @@ fsmSuiteApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin"]);
+    const { errorResponse } = await checkPermission(c, "action.users.manage", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
     if (errorResponse) return errorResponse as never;
     const staff = await query<Record<string, unknown>>(
       `SELECT s.id, s.name, s.role, s.technician_id, s.active, s.created_at, t.name AS technician_name
@@ -278,7 +133,10 @@ fsmSuiteApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin"]);
+    const { errorResponse } = await checkPermission(c, "action.users.manage", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
     if (errorResponse) return errorResponse as never;
     const body = c.req.valid("json");
     const created = await get<Record<string, unknown>>(
@@ -301,7 +159,10 @@ fsmSuiteApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin"]);
+    const { errorResponse } = await checkPermission(c, "action.users.manage", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
     if (errorResponse) return errorResponse as never;
     const { id } = c.req.valid("param");
     await run("DELETE FROM staff_sessions WHERE user_id = ?", [id]);
@@ -314,12 +175,179 @@ fsmSuiteApp.openapi(
 // 2. FLAT-RATE PRICEBOOK
 // ════════════════════════════════════════════════════════════════════
 
-function enrichPricebookRow(row: Record<string, unknown>) {
-  const unitCost = Number(row.unit_cost ?? 0);
-  const retailPrice = Number(row.retail_price ?? 0);
-  const marginDollars = retailPrice - unitCost;
-  const marginPercent = retailPrice > 0 ? Math.round((marginDollars / retailPrice) * 1000) / 10 : 0;
-  return { ...row, unit_cost: unitCost, retail_price: retailPrice, margin_dollars: marginDollars, margin_percent: marginPercent };
+async function hydratePricebookItems(rows: Array<Record<string, unknown>>, hideInternalCosts = false) {
+  if (rows.length === 0) return [];
+  await ensurePartUnitsSchema();
+  const ids = rows.map((r) => String(r.id));
+  const placeholders = ids.map(() => "?").join(",");
+  const partRows = await query<{
+    id: string;
+    pricebook_item_id: string;
+    material_id: string;
+    part_unit_id: string | null;
+    quantity: number;
+    sort_order: number;
+    material_name: string;
+    material_part_number: string;
+    material_sku: string;
+    material_unit: string;
+    material_unit_cost: number;
+    material_in_stock: number;
+    specific_unit_code: string | null;
+    specific_unit_cost: number | null;
+    specific_unit_status: string | null;
+    specific_distributor_name: string | null;
+    specific_distributor_invoice: string | null;
+  }>(
+    `SELECT pip.*,
+       m.name AS material_name,
+       COALESCE(NULLIF(m.part_number, ''), m.sku, '') AS material_part_number,
+       COALESCE(m.sku, '') AS material_sku,
+       COALESCE(m.unit, 'ea') AS material_unit,
+       COALESCE(m.unit_cost, 0) AS material_unit_cost,
+       COALESCE(m.in_stock, 0) AS material_in_stock,
+       pu.unit_code AS specific_unit_code,
+       pu.unit_cost AS specific_unit_cost,
+       pu.status AS specific_unit_status,
+       pu.distributor_name AS specific_distributor_name,
+       pu.distributor_invoice_number AS specific_distributor_invoice
+     FROM pricebook_item_parts pip
+     JOIN materials m ON m.id = pip.material_id
+     LEFT JOIN part_units pu ON pu.id = pip.part_unit_id
+     WHERE pip.pricebook_item_id IN (${placeholders})
+     ORDER BY pip.sort_order ASC, pip.rowid ASC`,
+    ids,
+  );
+
+  // Lookup next available FIFO in-stock P-xxxx unit (or latest unit) per material_id
+  const matIds = Array.from(new Set(partRows.map((p) => p.material_id)));
+  const fifoUnitByMat = new Map<
+    string,
+    { id: string; unit_code: string; unit_cost: number; status: string; distributor_name: string; distributor_invoice_number: string }
+  >();
+  if (matIds.length > 0) {
+    const matPlaceholders = matIds.map(() => "?").join(",");
+    const unitCandidates = await query<{
+      id: string;
+      material_id: string;
+      unit_code: string;
+      unit_cost: number;
+      status: string;
+      distributor_name: string;
+      distributor_invoice_number: string;
+    }>(
+      `SELECT id, material_id, unit_code, unit_cost, status,
+         COALESCE(distributor_name, '') AS distributor_name,
+         COALESCE(distributor_invoice_number, '') AS distributor_invoice_number
+       FROM part_units
+       WHERE material_id IN (${matPlaceholders})
+         AND status IN ('in_stock', 'with_tech', 'awaiting_return')
+       ORDER BY CASE status WHEN 'in_stock' THEN 0 WHEN 'with_tech' THEN 1 ELSE 2 END,
+         received_at ASC, created_at ASC`,
+      matIds,
+    );
+    for (const u of unitCandidates) {
+      if (!fifoUnitByMat.has(u.material_id)) {
+        fifoUnitByMat.set(u.material_id, u);
+      }
+    }
+  }
+
+  const partsByItem = new Map<string, Array<Record<string, unknown>>>();
+  for (const p of partRows) {
+    const fifo = fifoUnitByMat.get(p.material_id);
+    const hasSpecific = Boolean(p.part_unit_id && p.specific_unit_code);
+    const resolvedUnitCost = hasSpecific
+      ? Number(p.specific_unit_cost ?? p.material_unit_cost ?? 0)
+      : fifo
+        ? Number(fifo.unit_cost ?? p.material_unit_cost ?? 0)
+        : Number(p.material_unit_cost ?? 0);
+    const costSource = hasSpecific || fifo ? "p_unit" : "mpn_default";
+    const resolvedCode = hasSpecific ? p.specific_unit_code : fifo?.unit_code || null;
+    const resolvedUnitId = hasSpecific ? p.part_unit_id : fifo?.id || null;
+
+    const arr = partsByItem.get(p.pricebook_item_id) || [];
+    arr.push({
+      id: p.id,
+      material_id: p.material_id,
+      part_unit_id: p.part_unit_id,
+      resolved_part_unit_id: resolvedUnitId,
+      resolved_unit_code: resolvedCode,
+      material_name: p.material_name,
+      part_number: p.material_part_number,
+      sku: p.material_sku,
+      unit: p.material_unit,
+      quantity: Number(p.quantity || 1),
+      in_stock: Number(p.material_in_stock || 0),
+      cost_source: costSource,
+      ...(hideInternalCosts
+        ? {}
+        : {
+            resolved_unit_cost: resolvedUnitCost,
+            line_cost: Math.round(resolvedUnitCost * Number(p.quantity || 1) * 100) / 100,
+            distributor_name: hasSpecific ? p.specific_distributor_name || "" : fifo?.distributor_name || "",
+            distributor_invoice_number: hasSpecific
+              ? p.specific_distributor_invoice || ""
+              : fifo?.distributor_invoice_number || "",
+          }),
+    });
+    partsByItem.set(p.pricebook_item_id, arr);
+  }
+
+  return rows.map((row) => {
+    const linkedParts = partsByItem.get(String(row.id)) || [];
+    const laborCost = Number(row.labor_cost ?? 0);
+    const flatFee = Number(row.flat_fee ?? 0);
+    const computedPartsCost =
+      linkedParts.length > 0
+        ? Math.round(linkedParts.reduce((s, p) => s + Number(p.line_cost ?? 0), 0) * 100) / 100
+        : Number(row.parts_cost ?? 0);
+    const partsCostSource =
+      linkedParts.length === 0
+        ? "manual"
+        : linkedParts.some((p) => p.cost_source === "p_unit")
+          ? "p_unit"
+          : "mpn_default";
+    const totalUnitCost =
+      linkedParts.length > 0 || laborCost > 0 || flatFee > 0
+        ? Math.round((laborCost + flatFee + computedPartsCost) * 100) / 100
+        : Number(row.unit_cost ?? 0);
+    const retailPrice = Number(row.retail_price ?? 0);
+    const marginDollars = Math.round((retailPrice - totalUnitCost) * 100) / 100;
+    const marginPercent = retailPrice > 0 ? Math.round((marginDollars / retailPrice) * 1000) / 10 : 0;
+
+    if (hideInternalCosts) {
+      return {
+        ...row,
+        labor_cost: null,
+        parts_cost: null,
+        unit_cost: null,
+        margin_dollars: null,
+        margin_percent: null,
+        flat_fee: flatFee,
+        retail_price: retailPrice,
+        linked_parts: linkedParts.map((lp) => ({
+          ...lp,
+          resolved_unit_cost: null,
+          line_cost: null,
+          distributor_invoice_number: null,
+        })),
+      };
+    }
+
+    return {
+      ...row,
+      labor_cost: laborCost,
+      flat_fee: flatFee,
+      parts_cost: computedPartsCost,
+      parts_cost_source: partsCostSource,
+      unit_cost: totalUnitCost,
+      retail_price: retailPrice,
+      margin_dollars: marginDollars,
+      margin_percent: marginPercent,
+      linked_parts: linkedParts,
+    };
+  });
 }
 
 fsmSuiteApp.openapi(
@@ -335,7 +363,11 @@ fsmSuiteApp.openapi(
     responses: { 200: { description: "Flat-rate pricebook items", content: json(z.any()) } },
   }),
   async (c) => {
+    const { errorResponse } = await checkPermission(c, ["tab.pricebook", "action.quotes.create_send"]);
+    if (errorResponse) return errorResponse as never;
     const q = c.req.valid("query");
+    const allowCosts = await canViewWholesaleCosts(c);
+    const hideInternalCosts = !allowCosts;
     let where = "WHERE active = 1";
     const params: unknown[] = [];
     if (q.category) {
@@ -351,9 +383,15 @@ fsmSuiteApp.openapi(
       `SELECT * FROM pricebook_items ${where} ORDER BY category ASC, name ASC`,
       params,
     );
-    return c.json({ items: rows.map(enrichPricebookRow) }, 200);
+    return c.json({ items: await hydratePricebookItems(rows, hideInternalCosts) }, 200);
   },
 );
+
+const PricebookLinkedPartSchema = z.object({
+  material_id: z.string().uuid(),
+  part_unit_id: z.string().uuid().nullable().optional(),
+  quantity: z.number().positive().default(1),
+});
 
 const PricebookBodySchema = z.object({
   code: z.string().trim().max(40).optional(),
@@ -362,11 +400,50 @@ const PricebookBodySchema = z.object({
   category: z.string().trim().max(60).optional(),
   labor_minutes: z.number().int().min(0).max(2400).optional(),
   labor_cost: z.number().min(0).optional(),
+  flat_fee: z.number().min(0).optional(),
   parts_cost: z.number().min(0).optional(),
   unit_cost: z.number().min(0).optional(),
   retail_price: z.number().min(0),
   taxable: z.union([z.boolean(), z.number().int().min(0).max(1)]).optional(),
+  parts: z.array(PricebookLinkedPartSchema).optional(),
 });
+
+async function syncPricebookParts(
+  pricebookItemId: string,
+  parts: Array<z.infer<typeof PricebookLinkedPartSchema>>,
+): Promise<number> {
+  await run("DELETE FROM pricebook_item_parts WHERE pricebook_item_id = ?", [pricebookItemId]);
+  let computedPartsCost = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    await run(
+      `INSERT INTO pricebook_item_parts (pricebook_item_id, material_id, part_unit_id, quantity, sort_order)
+       VALUES (?, ?, ?, ?, ?)`,
+      [pricebookItemId, p.material_id, p.part_unit_id ?? null, p.quantity ?? 1, i + 1],
+    );
+    let unitCost = 0;
+    if (p.part_unit_id) {
+      const pu = await get<{ unit_cost: number }>("SELECT unit_cost FROM part_units WHERE id = ?", [p.part_unit_id]);
+      if (pu) unitCost = Number(pu.unit_cost || 0);
+    }
+    if (!p.part_unit_id) {
+      const fifo = await get<{ unit_cost: number }>(
+        `SELECT unit_cost FROM part_units
+         WHERE material_id = ? AND status IN ('in_stock', 'with_tech', 'awaiting_return')
+         ORDER BY CASE status WHEN 'in_stock' THEN 0 ELSE 1 END, received_at ASC, created_at ASC LIMIT 1`,
+        [p.material_id],
+      );
+      if (fifo) {
+        unitCost = Number(fifo.unit_cost || 0);
+      } else {
+        const mat = await get<{ unit_cost: number }>("SELECT unit_cost FROM materials WHERE id = ?", [p.material_id]);
+        unitCost = Number(mat?.unit_cost || 0);
+      }
+    }
+    computedPartsCost += unitCost * Number(p.quantity || 1);
+  }
+  return Math.round(computedPartsCost * 100) / 100;
+}
 
 fsmSuiteApp.openapi(
   createRoute({
@@ -376,19 +453,33 @@ fsmSuiteApp.openapi(
     responses: { 201: { description: "Created", content: json(z.any()) } },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin", "dispatcher"]);
+    const { errorResponse } = await checkPermission(c, "action.pricebook.edit");
     if (errorResponse) return errorResponse as never;
     const b = c.req.valid("json");
     const laborCost = b.labor_cost ?? 0;
+    const flatFee = b.flat_fee ?? 0;
     const partsCost = b.parts_cost ?? 0;
-    const unitCost = b.unit_cost !== undefined ? b.unit_cost : laborCost + partsCost;
+    const unitCost = b.unit_cost !== undefined ? b.unit_cost : laborCost + flatFee + partsCost;
     const taxable = b.taxable === false || b.taxable === 0 ? 0 : 1;
     const created = await get<Record<string, unknown>>(
-      `INSERT INTO pricebook_items (code, name, description, category, labor_minutes, labor_cost, parts_cost, unit_cost, retail_price, taxable)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
-      [b.code || "", b.name, b.description || "", b.category || "Service", b.labor_minutes ?? 60, laborCost, partsCost, unitCost, b.retail_price, taxable],
+      `INSERT INTO pricebook_items (code, name, description, category, labor_minutes, labor_cost, flat_fee, parts_cost, unit_cost, retail_price, taxable)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+      [b.code || "", b.name, b.description || "", b.category || "Service", b.labor_minutes ?? 60, laborCost, flatFee, partsCost, unitCost, b.retail_price, taxable],
     );
-    return c.json(enrichPricebookRow(created!), 201);
+    if (b.parts && created?.id) {
+      const resolvedPartsCost = await syncPricebookParts(String(created.id), b.parts);
+      const nextUnitCost = Math.round((laborCost + flatFee + resolvedPartsCost) * 100) / 100;
+      await run("UPDATE pricebook_items SET parts_cost = ?, unit_cost = ? WHERE id = ?", [
+        resolvedPartsCost,
+        nextUnitCost,
+        created.id,
+      ]);
+      const refreshed = await get<Record<string, unknown>>("SELECT * FROM pricebook_items WHERE id = ?", [created.id]);
+      const [hydrated] = await hydratePricebookItems(refreshed ? [refreshed] : [created]);
+      return c.json(hydrated, 201);
+    }
+    const [hydrated] = await hydratePricebookItems([created!]);
+    return c.json(hydrated, 201);
   },
 );
 
@@ -403,7 +494,7 @@ fsmSuiteApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin", "dispatcher"]);
+    const { errorResponse } = await checkPermission(c, "action.pricebook.edit");
     if (errorResponse) return errorResponse as never;
     const { id } = c.req.valid("param");
     const b = c.req.valid("json");
@@ -411,20 +502,22 @@ fsmSuiteApp.openapi(
     if (!existing) return c.json({ error: "Pricebook item not found" }, 404);
 
     const laborCost = b.labor_cost !== undefined ? b.labor_cost : Number(existing.labor_cost || 0);
-    const partsCost = b.parts_cost !== undefined ? b.parts_cost : Number(existing.parts_cost || 0);
+    const flatFee = b.flat_fee !== undefined ? b.flat_fee : Number(existing.flat_fee || 0);
+    let partsCost = b.parts_cost !== undefined ? b.parts_cost : Number(existing.parts_cost || 0);
+    if (b.parts !== undefined) {
+      partsCost = await syncPricebookParts(id, b.parts);
+    }
     const unitCost =
       b.unit_cost !== undefined
         ? b.unit_cost
-        : b.labor_cost !== undefined || b.parts_cost !== undefined
-          ? laborCost + partsCost
-          : Number(existing.unit_cost || 0);
+        : laborCost + flatFee + partsCost;
     const taxable =
       b.taxable === undefined ? Number(existing.taxable ?? 1) : b.taxable === false || b.taxable === 0 ? 0 : 1;
 
     const updated = await get<Record<string, unknown>>(
       `UPDATE pricebook_items
        SET code = ?, name = ?, description = ?, category = ?, labor_minutes = ?,
-           labor_cost = ?, parts_cost = ?, unit_cost = ?, retail_price = ?, taxable = ?,
+           labor_cost = ?, flat_fee = ?, parts_cost = ?, unit_cost = ?, retail_price = ?, taxable = ?,
            updated_at = datetime('now')
        WHERE id = ? RETURNING *`,
       [
@@ -434,6 +527,7 @@ fsmSuiteApp.openapi(
         b.category ?? existing.category,
         b.labor_minutes ?? existing.labor_minutes,
         laborCost,
+        flatFee,
         partsCost,
         unitCost,
         b.retail_price ?? existing.retail_price,
@@ -441,7 +535,8 @@ fsmSuiteApp.openapi(
         id,
       ],
     );
-    return c.json(enrichPricebookRow(updated!), 200);
+    const [hydrated] = await hydratePricebookItems([updated!]);
+    return c.json(hydrated, 200);
   },
 );
 
@@ -453,7 +548,7 @@ fsmSuiteApp.openapi(
     responses: { 200: { description: "Deleted", content: json(OkSchema) } },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin"]);
+    const { errorResponse } = await checkPermission(c, "action.pricebook.edit");
     if (errorResponse) return errorResponse as never;
     const { id } = c.req.valid("param");
     await run("UPDATE pricebook_items SET active = 0, updated_at = datetime('now') WHERE id = ?", [id]);
@@ -496,9 +591,11 @@ async function loadQuoteWithOptions(
     const marginPercent = subtotal > 0 ? Math.round(((subtotal - totalCost) / subtotal) * 1000) / 10 : 0;
     fullOptions.push({
       ...opt,
-      ...(hideInternalCosts ? {} : { total_cost: totalCost, margin_percent: marginPercent }),
+      ...(hideInternalCosts
+        ? { total_cost: null, margin_percent: null }
+        : { total_cost: totalCost, margin_percent: marginPercent }),
       items: hideInternalCosts
-        ? items.map(({ unit_cost: _c, ...rest }) => rest)
+        ? items.map((it) => ({ ...it, unit_cost: null }))
         : items,
     });
   }
@@ -533,6 +630,8 @@ const QuoteOptionInputSchema = z.object({
     .array(
       z.object({
         pricebook_item_id: z.string().uuid().nullable().optional(),
+        material_id: z.string().uuid().nullable().optional(),
+        part_unit_id: z.string().uuid().nullable().optional(),
         description: z.string().trim().min(1).max(240),
         quantity: z.number().positive(),
         unit_cost: z.number().min(0).optional(),
@@ -543,6 +642,52 @@ const QuoteOptionInputSchema = z.object({
     .min(1),
 });
 
+async function writeQuoteOptions(
+  quoteId: string,
+  effectiveTaxRate: number,
+  options: Array<z.infer<typeof QuoteOptionInputSchema>>,
+): Promise<void> {
+  const tierOrder = { good: 1, better: 2, best: 3 };
+  for (let idx = 0; idx < options.length; idx++) {
+    const opt = options[idx];
+    let subtotal = 0;
+    let taxableSubtotal = 0;
+    for (const it of opt.items) {
+      const lineTotal = it.quantity * it.unit_price;
+      subtotal += lineTotal;
+      if (it.taxable !== false) taxableSubtotal += lineTotal;
+    }
+    const taxAmount = Math.round(taxableSubtotal * (effectiveTaxRate / 100) * 100) / 100;
+    const total = Math.round((subtotal + taxAmount) * 100) / 100;
+
+    const createdOpt = await get<{ id: string }>(
+      `INSERT INTO quote_options (quote_id, tier, name, summary, recommended, subtotal, tax_amount, total, sort_order)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+      [quoteId, opt.tier, opt.name, opt.summary || "", opt.recommended ? 1 : 0, subtotal, taxAmount, total, tierOrder[opt.tier] || idx + 1],
+    );
+
+    for (const it of opt.items) {
+      const lineTotal = Math.round(it.quantity * it.unit_price * 100) / 100;
+      await run(
+        `INSERT INTO quote_option_items (option_id, pricebook_item_id, material_id, part_unit_id, description, quantity, unit_cost, unit_price, taxable, total)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          createdOpt!.id,
+          it.pricebook_item_id ?? null,
+          it.material_id ?? null,
+          it.part_unit_id ?? null,
+          it.description,
+          it.quantity,
+          it.unit_cost ?? 0,
+          it.unit_price,
+          it.taxable === false ? 0 : 1,
+          lineTotal,
+        ],
+      );
+    }
+  }
+}
+
 fsmSuiteApp.openapi(
   createRoute({
     method: "get",
@@ -550,6 +695,7 @@ fsmSuiteApp.openapi(
     request: {
       query: z.object({
         customer_id: z.string().uuid().optional(),
+        job_id: z.string().uuid().optional(),
         status: z.string().optional(),
       }),
     },
@@ -557,15 +703,25 @@ fsmSuiteApp.openapi(
   }),
   async (c) => {
     const q = c.req.valid("query");
+    const session = await resolveAuthSession(c);
+    const hideInternalCosts = !(await canViewWholesaleCosts(c));
     let where = "WHERE 1=1";
     const params: unknown[] = [];
     if (q.customer_id) {
       where += " AND q.customer_id = ?";
       params.push(q.customer_id);
     }
+    if (q.job_id) {
+      where += " AND (q.job_id = ? OR q.converted_job_id = ?)";
+      params.push(q.job_id, q.job_id);
+    }
     if (q.status) {
       where += " AND q.status = ?";
       params.push(q.status);
+    }
+    if (session?.role === "technician" && session.technicianId) {
+      where += " AND (q.job_id IS NULL OR EXISTS (SELECT 1 FROM jobs j2 WHERE j2.id = q.job_id AND j2.technician_id = ?))";
+      params.push(session.technicianId);
     }
     const rows = await query<{ id: string }>(
       `SELECT q.id FROM quotes q ${where} ORDER BY q.created_at DESC LIMIT 100`,
@@ -573,7 +729,7 @@ fsmSuiteApp.openapi(
     );
     const quotes = [];
     for (const r of rows) {
-      const full = await loadQuoteWithOptions(r.id);
+      const full = await loadQuoteWithOptions(r.id, hideInternalCosts);
       if (full) quotes.push(full);
     }
     return c.json({ quotes }, 200);
@@ -592,7 +748,7 @@ fsmSuiteApp.openapi(
   }),
   async (c) => {
     const { id } = c.req.valid("param");
-    const quote = await loadQuoteWithOptions(id);
+    const quote = await loadQuoteWithOptions(id, !(await canViewWholesaleCosts(c)));
     if (!quote) return c.json({ error: "Quote not found" }, 404);
     const token = await getOrCreatePortalToken(String(quote.customer_id), (quote.job_id as string | null) ?? null);
     return c.json({ quote, portal_url: `/portal/${token}`, portal_token: token }, 200);
@@ -621,7 +777,7 @@ fsmSuiteApp.openapi(
     responses: { 201: { description: "Quote created", content: json(z.any()) } },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin", "dispatcher", "technician"]);
+    const { errorResponse } = await checkPermission(c, "action.quotes.create_send");
     if (errorResponse) return errorResponse as never;
     const b = c.req.valid("json");
     const ws = await getWorkspaceSettings();
@@ -634,38 +790,90 @@ fsmSuiteApp.openapi(
       [identifier, b.customer_id, b.job_id ?? null, b.asset_id ?? null, b.title, effectiveTaxRate, b.notes || ""],
     );
 
-    const tierOrder = { good: 1, better: 2, best: 3 };
-    for (let idx = 0; idx < b.options.length; idx++) {
-      const opt = b.options[idx];
-      let subtotal = 0;
-      let taxableSubtotal = 0;
-      for (const it of opt.items) {
-        const lineTotal = it.quantity * it.unit_price;
-        subtotal += lineTotal;
-        if (it.taxable !== false) taxableSubtotal += lineTotal;
-      }
-      const taxAmount = Math.round(taxableSubtotal * (effectiveTaxRate / 100) * 100) / 100;
-      const total = Math.round((subtotal + taxAmount) * 100) / 100;
+    await writeQuoteOptions(quote!.id, effectiveTaxRate, b.options);
 
-      const createdOpt = await get<{ id: string }>(
-        `INSERT INTO quote_options (quote_id, tier, name, summary, recommended, subtotal, tax_amount, total, sort_order)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
-        [quote!.id, opt.tier, opt.name, opt.summary || "", opt.recommended ? 1 : 0, subtotal, taxAmount, total, tierOrder[opt.tier] || idx + 1],
-      );
-
-      for (const it of opt.items) {
-        const lineTotal = Math.round(it.quantity * it.unit_price * 100) / 100;
-        await run(
-          `INSERT INTO quote_option_items (option_id, pricebook_item_id, description, quantity, unit_cost, unit_price, taxable, total)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-          [createdOpt!.id, it.pricebook_item_id ?? null, it.description, it.quantity, it.unit_cost ?? 0, it.unit_price, it.taxable === false ? 0 : 1, lineTotal],
-        );
-      }
-    }
-
-    const full = await loadQuoteWithOptions(quote!.id);
+    const full = await loadQuoteWithOptions(quote!.id, !(await canViewWholesaleCosts(c)));
     const token = await getOrCreatePortalToken(b.customer_id, b.job_id ?? null);
     return c.json({ quote: full, portal_url: `/portal/${token}`, portal_token: token }, 201);
+  },
+);
+
+fsmSuiteApp.openapi(
+  createRoute({
+    method: "put",
+    path: "/api/quotes/{id}",
+    request: {
+      params: IdParam,
+      body: {
+        content: json(
+          z.object({
+            customer_id: z.string().uuid().optional(),
+            job_id: z.string().uuid().nullable().optional(),
+            asset_id: z.string().uuid().nullable().optional(),
+            title: z.string().trim().min(1).max(160).optional(),
+            tax_rate: z.number().min(0).max(30).optional(),
+            notes: z.string().max(1000).optional(),
+            status: z.enum(["draft", "sent", "declined"]).optional(),
+            options: z.array(QuoteOptionInputSchema).min(1).max(3).optional(),
+          }),
+        ),
+      },
+    },
+    responses: {
+      200: { description: "Quote updated", content: json(z.any()) },
+      400: { description: "Quote already converted", content: json(ErrorSchema) },
+      404: { description: "Quote not found", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const { errorResponse } = await checkPermission(c, "action.quotes.create_send");
+    if (errorResponse) return errorResponse as never;
+    const { id } = c.req.valid("param");
+    const existing = await get<{
+      id: string;
+      customer_id: string;
+      job_id: string | null;
+      asset_id: string | null;
+      title: string;
+      tax_rate: number;
+      notes: string;
+      status: string;
+    }>("SELECT * FROM quotes WHERE id = ?", [id]);
+    if (!existing) return c.json({ error: "Quote not found" }, 404);
+    if (existing.status === "converted") {
+      return c.json({ error: "Converted quotes cannot be modified." }, 400);
+    }
+
+    const b = c.req.valid("json");
+    const nextTaxRate = b.tax_rate ?? Number(existing.tax_rate || 0);
+    await run(
+      `UPDATE quotes
+       SET customer_id = ?, job_id = ?, asset_id = ?, title = ?, tax_rate = ?, notes = ?, status = ?, updated_at = datetime('now')
+       WHERE id = ?`,
+      [
+        b.customer_id ?? existing.customer_id,
+        b.job_id !== undefined ? b.job_id : existing.job_id,
+        b.asset_id !== undefined ? b.asset_id : existing.asset_id,
+        b.title ?? existing.title,
+        nextTaxRate,
+        b.notes ?? existing.notes,
+        b.status ?? existing.status,
+        id,
+      ],
+    );
+
+    if (b.options) {
+      await run("DELETE FROM quote_options WHERE quote_id = ?", [id]);
+      await run("UPDATE quotes SET approved_option_id = NULL WHERE id = ?", [id]);
+      await writeQuoteOptions(id, nextTaxRate, b.options);
+    }
+
+    const full = await loadQuoteWithOptions(id, !(await canViewWholesaleCosts(c)));
+    const token = await getOrCreatePortalToken(
+      String(full?.customer_id || existing.customer_id),
+      (full?.job_id as string | null) ?? null,
+    );
+    return c.json({ quote: full, portal_url: `/portal/${token}`, portal_token: token }, 200);
   },
 );
 
@@ -680,7 +888,7 @@ fsmSuiteApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin", "dispatcher", "technician"]);
+    const { errorResponse } = await checkPermission(c, "action.quotes.create_send");
     if (errorResponse) return errorResponse as never;
     const { id } = c.req.valid("param");
     const quote = await loadQuoteWithOptions(id, true);
@@ -722,13 +930,29 @@ fsmSuiteApp.openapi(
   async (c) => {
     const { id } = c.req.valid("param");
     const { option_id } = c.req.valid("json");
-    const opt = await get<{ id: string }>("SELECT id FROM quote_options WHERE id = ? AND quote_id = ?", [option_id, id]);
+    const opt = await get<{ id: string; tier: string; name: string; total: number }>(
+      "SELECT id, tier, name, total FROM quote_options WHERE id = ? AND quote_id = ?",
+      [option_id, id],
+    );
     if (!opt) return c.json({ error: "Quote option not found" }, 404);
     await run(
       "UPDATE quotes SET status = 'approved', approved_option_id = ?, approved_at = datetime('now'), updated_at = datetime('now') WHERE id = ?",
       [option_id, id],
     );
     const quote = await loadQuoteWithOptions(id);
+    if (quote) {
+      void emitWebhookEvent("quote.approved", {
+        quote_id: id,
+        identifier: quote.identifier,
+        customer_id: quote.customer_id,
+        customer_name: quote.customer_name,
+        approved_option_id: opt.id,
+        option_tier: opt.tier,
+        option_name: opt.name,
+        total: opt.total,
+        approved_via: "staff",
+      });
+    }
     return c.json({ ok: true, quote }, 200);
   },
 );
@@ -758,10 +982,12 @@ fsmSuiteApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin", "dispatcher", "technician"]);
+    const { errorResponse } = await checkPermission(c, "action.quotes.create_send");
     if (errorResponse) return errorResponse as never;
+    await ensurePartUnitsSchema();
     const { id } = c.req.valid("param");
     const body = c.req.valid("json");
+    const actor = await resolveActorFromContext(c);
 
     const quote = await get<Record<string, unknown>>("SELECT * FROM quotes WHERE id = ?", [id]);
     if (!quote) return c.json({ error: "Quote not found" }, 404);
@@ -783,7 +1009,37 @@ fsmSuiteApp.openapi(
       unit_price: number;
       total: number;
       pricebook_item_id: string | null;
-    }>("SELECT description, quantity, unit_price, total, pricebook_item_id FROM quote_option_items WHERE option_id = ?", [chosenOptionId]);
+      material_id: string | null;
+      part_unit_id: string | null;
+    }>(
+      "SELECT description, quantity, unit_price, total, pricebook_item_id, material_id, part_unit_id FROM quote_option_items WHERE option_id = ?",
+      [chosenOptionId],
+    );
+
+    // Collect required MPN parts from explicit quote line links + linked pricebook bundles
+    const partRequirements: Array<{ material_id: string; part_unit_id: string | null; quantity: number }> = [];
+    for (const item of items) {
+      if (item.material_id) {
+        partRequirements.push({
+          material_id: item.material_id,
+          part_unit_id: item.part_unit_id ?? null,
+          quantity: Number(item.quantity || 1),
+        });
+      }
+      if (item.pricebook_item_id) {
+        const pbParts = await query<{ material_id: string; part_unit_id: string | null; quantity: number }>(
+          "SELECT material_id, part_unit_id, quantity FROM pricebook_item_parts WHERE pricebook_item_id = ? ORDER BY sort_order ASC",
+          [item.pricebook_item_id],
+        );
+        for (const pp of pbParts) {
+          partRequirements.push({
+            material_id: pp.material_id,
+            part_unit_id: pp.part_unit_id ?? null,
+            quantity: Math.round(Number(pp.quantity || 1) * Number(item.quantity || 1) * 100) / 100,
+          });
+        }
+      }
+    }
 
     if (body.target === "job") {
       const jobIdent = await nextMetaIdentifier("job_counter", "identifier_prefix", "JOB");
@@ -837,6 +1093,205 @@ fsmSuiteApp.openapi(
         ]);
       }
 
+      // Reserve available P-xxxx units into an auto-packed BO-xxxx Parts Box (without changing warehouse stock until confirmed used)
+      let reservedBoxId: string | null = null;
+      let reservedBoxIdentifier: string | null = null;
+      let reservedUnitsCount = 0;
+      let partsOrdersCreated = 0;
+
+      if (partRequirements.length > 0) {
+        const wh = await get<{ id: string }>(
+          "SELECT id FROM locations WHERE type = 'warehouse' AND active = 1 ORDER BY created_at ASC LIMIT 1",
+        );
+        const reservedUnitIds = new Set<string>();
+        const unitsToPack: Array<{
+          unit_id: string;
+          unit_code: string;
+          material_id: string;
+          part_name: string;
+          part_number: string;
+          supplier: string;
+          distributor_invoice_number: string;
+          qty: number;
+          location_id: string | null;
+        }> = [];
+        const shortfalls: Array<{ material_id: string; part_name: string; part_number: string; supplier: string; qty: number }> = [];
+
+        for (const req of partRequirements) {
+          const mat = await get<{ id: string; name: string; part_number: string; sku: string; supplier: string }>(
+            "SELECT id, name, COALESCE(part_number, '') AS part_number, COALESCE(sku, '') AS sku, COALESCE(supplier, '') AS supplier FROM materials WHERE id = ?",
+            [req.material_id],
+          );
+          if (!mat) continue;
+          const mpn = mat.part_number || mat.sku || "";
+          let remaining = Number(req.quantity || 1);
+
+          if (req.part_unit_id && !reservedUnitIds.has(req.part_unit_id)) {
+            const pu = await get<{
+              id: string;
+              unit_code: string;
+              part_number: string;
+              distributor_name: string;
+              distributor_invoice_number: string;
+              quantity: number;
+              location_id: string | null;
+            }>(
+              "SELECT id, unit_code, part_number, distributor_name, distributor_invoice_number, quantity, location_id FROM part_units WHERE id = ? AND status = 'in_stock'",
+              [req.part_unit_id],
+            );
+            if (pu) {
+              reservedUnitIds.add(pu.id);
+              unitsToPack.push({
+                unit_id: pu.id,
+                unit_code: pu.unit_code,
+                material_id: mat.id,
+                part_name: mat.name,
+                part_number: pu.part_number || mpn,
+                supplier: pu.distributor_name || mat.supplier,
+                distributor_invoice_number: pu.distributor_invoice_number || "",
+                qty: Number(pu.quantity || 1),
+                location_id: pu.location_id,
+              });
+              remaining = Math.max(0, remaining - Number(pu.quantity || 1));
+            }
+          }
+
+          if (remaining > 0) {
+            const neededUnits = Math.max(1, Math.ceil(remaining));
+            const avail = await query<{
+              id: string;
+              unit_code: string;
+              part_number: string;
+              distributor_name: string;
+              distributor_invoice_number: string;
+              quantity: number;
+              location_id: string | null;
+            }>(
+              `SELECT id, unit_code, part_number, distributor_name, distributor_invoice_number, quantity, location_id
+               FROM part_units
+               WHERE material_id = ? AND status = 'in_stock'
+               ORDER BY received_at ASC, created_at ASC
+               LIMIT ?`,
+              [mat.id, neededUnits + 5],
+            );
+            for (const pu of avail) {
+              if (remaining <= 0) break;
+              if (reservedUnitIds.has(pu.id)) continue;
+              reservedUnitIds.add(pu.id);
+              unitsToPack.push({
+                unit_id: pu.id,
+                unit_code: pu.unit_code,
+                material_id: mat.id,
+                part_name: mat.name,
+                part_number: pu.part_number || mpn,
+                supplier: pu.distributor_name || mat.supplier,
+                distributor_invoice_number: pu.distributor_invoice_number || "",
+                qty: Math.min(remaining, Number(pu.quantity || 1)),
+                location_id: pu.location_id,
+              });
+              remaining = Math.max(0, remaining - Number(pu.quantity || 1));
+            }
+          }
+
+          if (remaining > 0.001) {
+            shortfalls.push({
+              material_id: mat.id,
+              part_name: mat.name,
+              part_number: mpn,
+              supplier: mat.supplier,
+              qty: Math.round(remaining * 100) / 100,
+            });
+          }
+        }
+
+        if (unitsToPack.length > 0) {
+          reservedBoxIdentifier = await nextBoxIdentifier();
+          const boxRow = await get<{ id: string }>(
+            `INSERT INTO parts_boxes (identifier, job_id, technician_id, source_location_id, title, notes, status, packed_by)
+             VALUES (?, ?, ?, ?, ?, ?, 'packed', ?) RETURNING id`,
+            [
+              reservedBoxIdentifier,
+              createdJob!.id,
+              body.technician_id ?? null,
+              wh?.id ?? null,
+              `Reserved Parts · ${quote.identifier}`,
+              `Auto-reserved from ${quote.identifier} (${opt.name})`,
+              actor.actorName,
+            ],
+          );
+          reservedBoxId = boxRow!.id;
+          for (const u of unitsToPack) {
+            await run(
+              `INSERT INTO parts_box_items (
+                 box_id, material_id, part_unit_id, unit_code, part_code, part_name, part_number, supplier, distributor_invoice_number,
+                 qty_packed, qty_used, qty_unused, qty_returned, item_status
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 'with_tech')`,
+              [
+                reservedBoxId,
+                u.material_id,
+                u.unit_id,
+                u.unit_code,
+                u.unit_code,
+                u.part_name,
+                u.part_number,
+                u.supplier,
+                u.distributor_invoice_number,
+                u.qty,
+              ],
+            );
+            await run(
+              `UPDATE part_units
+               SET status = 'with_tech', current_box_id = ?, job_id = ?, updated_at = datetime('now')
+               WHERE id = ?`,
+              [reservedBoxId, createdJob!.id, u.unit_id],
+            );
+            await recordPartUnitEvent({
+              partUnitId: u.unit_id,
+              eventType: "packed_in_box",
+              actorName: actor.actorName,
+              locationId: u.location_id,
+              boxId: reservedBoxId,
+              jobId: createdJob!.id,
+              summary: `Reserved into ${reservedBoxIdentifier} for ${createdJob!.identifier} from ${quote.identifier}`,
+              details: `${u.part_number || u.part_name}`,
+            });
+            reservedUnitsCount++;
+          }
+        }
+
+        for (const sf of shortfalls) {
+          await run(
+            `INSERT INTO parts_orders (job_id, material_id, part_name, part_number, quantity, requested_by_technician_id, supplier, notes)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              createdJob!.id,
+              sf.material_id,
+              sf.part_name,
+              sf.part_number,
+              sf.qty,
+              body.technician_id ?? null,
+              sf.supplier,
+              `Auto-queued from ${quote.identifier} (${opt.name}) stock shortfall`,
+            ],
+          );
+          partsOrdersCreated++;
+        }
+      }
+
+      await recordJobAudit({
+        jobId: createdJob!.id,
+        actorName: actor.actorName,
+        actorRole: actor.actorRole,
+        action: "created_from_quote",
+        summary: `Work order created from ${quote.identifier} (${opt.name})${reservedBoxIdentifier ? ` · Reserved ${reservedUnitsCount} unit(s) in ${reservedBoxIdentifier}` : ""}`,
+        changes: [
+          { field: "quote_id", label: "Source Estimate", before: String(quote.identifier), after: createdJob!.identifier },
+          ...(reservedBoxIdentifier
+            ? [{ field: "parts_box", label: "Reserved Parts Box", before: "—", after: `${reservedBoxIdentifier} (${reservedUnitsCount} unit${reservedUnitsCount === 1 ? "" : "s"})` }]
+            : []),
+        ],
+      });
+
       await run(
         "UPDATE quotes SET status = 'converted', approved_option_id = ?, converted_job_id = ?, approved_at = COALESCE(NULLIF(approved_at,''), datetime('now')), updated_at = datetime('now') WHERE id = ?",
         [chosenOptionId, createdJob!.id, id],
@@ -849,9 +1304,22 @@ fsmSuiteApp.openapi(
         scheduled_date: schedDate,
         scheduled_time: schedTime,
         source_quote: quote.identifier,
+        reserved_box_identifier: reservedBoxIdentifier,
       });
 
-      return c.json({ ok: true, target: "job", job_id: createdJob!.id, identifier: createdJob!.identifier }, 201);
+      return c.json(
+        {
+          ok: true,
+          target: "job",
+          job_id: createdJob!.id,
+          identifier: createdJob!.identifier,
+          reserved_box_id: reservedBoxId,
+          reserved_box_identifier: reservedBoxIdentifier,
+          reserved_units_count: reservedUnitsCount,
+          parts_orders_created: partsOrdersCreated,
+        },
+        201,
+      );
     }
 
     // Target === "invoice"
@@ -875,9 +1343,18 @@ fsmSuiteApp.openapi(
     );
 
     for (const item of items) {
+      let desc = item.description;
+      if (item.material_id) {
+        const mat = await get<{ part_number: string; sku: string }>(
+          "SELECT COALESCE(part_number, '') AS part_number, COALESCE(sku, '') AS sku FROM materials WHERE id = ?",
+          [item.material_id],
+        );
+        const mpn = mat?.part_number || mat?.sku;
+        if (mpn && !desc.includes(mpn)) desc = `${desc} (${mpn})`;
+      }
       await run(
         "INSERT INTO invoice_lines (invoice_id, description, quantity, unit_price, total) VALUES (?, ?, ?, ?, ?)",
-        [inv!.id, item.description, item.quantity, item.unit_price, item.total],
+        [inv!.id, desc, item.quantity, item.unit_price, item.total],
       );
     }
 
@@ -898,7 +1375,7 @@ fsmSuiteApp.openapi(
     responses: { 200: { description: "Deleted", content: json(OkSchema) } },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin", "dispatcher"]);
+    const { errorResponse } = await checkPermission(c, ["action.jobs.delete", "action.quotes.create_send"]);
     if (errorResponse) return errorResponse as never;
     const { id } = c.req.valid("param");
     await run("DELETE FROM quotes WHERE id = ?", [id]);
@@ -1064,14 +1541,14 @@ fsmSuiteApp.post("/api/portal/:token/quotes/:quoteId/approve", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as { option_id?: string };
   if (!body.option_id) return c.json({ error: "option_id is required" }, 400);
 
-  const quote = await get<{ id: string; customer_id: string; status: string }>(
-    "SELECT id, customer_id, status FROM quotes WHERE id = ? AND customer_id = ?",
+  const quote = await get<{ id: string; identifier: string; customer_id: string; status: string }>(
+    "SELECT id, identifier, customer_id, status FROM quotes WHERE id = ? AND customer_id = ?",
     [quoteId, link.customer_id],
   );
   if (!quote) return c.json({ error: "Estimate not found for this customer" }, 404);
 
-  const opt = await get<{ id: string; name: string; total: number }>(
-    "SELECT id, name, total FROM quote_options WHERE id = ? AND quote_id = ?",
+  const opt = await get<{ id: string; tier: string; name: string; total: number }>(
+    "SELECT id, tier, name, total FROM quote_options WHERE id = ? AND quote_id = ?",
     [body.option_id, quoteId],
   );
   if (!opt) return c.json({ error: "Option not found" }, 404);
@@ -1080,6 +1557,18 @@ fsmSuiteApp.post("/api/portal/:token/quotes/:quoteId/approve", async (c) => {
     "UPDATE quotes SET status = 'approved', approved_option_id = ?, approved_at = datetime('now'), updated_at = datetime('now') WHERE id = ?",
     [opt.id, quoteId],
   );
+
+  void emitWebhookEvent("quote.approved", {
+    quote_id: quote.id,
+    identifier: quote.identifier,
+    customer_id: quote.customer_id,
+    approved_option_id: opt.id,
+    option_tier: opt.tier,
+    option_name: opt.name,
+    total: opt.total,
+    approved_via: "customer_portal",
+  });
+
   return c.json({ ok: true, approved_option_id: opt.id, option_name: opt.name, total: opt.total }, 200);
 });
 
@@ -1105,7 +1594,10 @@ fsmSuiteApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin"]);
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
     if (errorResponse) return errorResponse as never;
     const envUrl = (process.env.WEBHOOK_URL || "").trim();
     const hasSavedWebhook = await hasEncryptedAppSetting("webhook_url");
@@ -1148,7 +1640,10 @@ fsmSuiteApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin"]);
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
     if (errorResponse) return errorResponse as never;
     const { webhook_url, clear_webhook } = c.req.valid("json");
     if (clear_webhook) {
@@ -1184,7 +1679,10 @@ fsmSuiteApp.openapi(
     responses: { 200: { description: "Test event fired", content: json(OkSchema) } },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin"]);
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
     if (errorResponse) return errorResponse as never;
     await emitWebhookEvent("job.scheduled", {
       test: true,
@@ -1236,7 +1734,10 @@ fsmSuiteApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin"]);
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
     if (errorResponse) return errorResponse as never;
     const b = c.req.valid("json");
 
@@ -1312,7 +1813,7 @@ fsmSuiteApp.openapi(
     responses: { 201: { description: "Location created", content: json(z.any()) } },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin", "dispatcher"]);
+    const { errorResponse } = await checkPermission(c, "action.inventory.receive_mint");
     if (errorResponse) return errorResponse as never;
     const b = c.req.valid("json");
     const created = await get<Record<string, unknown>>(
@@ -1401,10 +1902,11 @@ fsmSuiteApp.openapi(
       };
     });
 
+    const allowCosts = await canViewWholesaleCosts(c);
     return c.json(
       {
         locations,
-        items,
+        items: redactWholesaleFields(items, allowCosts),
         assigned_location_id: assignedLocation?.id || null,
       },
       200,
@@ -1435,7 +1937,10 @@ fsmSuiteApp.openapi(
     },
   }),
   async (c) => {
-    const { session, errorResponse } = await enforceRole(c, ["admin", "dispatcher", "technician"]);
+    const { session, errorResponse } = await checkPermission(c, [
+      "action.inventory.receive_mint",
+      "action.inventory.scan_use",
+    ]);
     if (errorResponse) return errorResponse as never;
     const b = c.req.valid("json");
 
@@ -1606,7 +2111,7 @@ fsmSuiteApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin", "dispatcher"]);
+    const { errorResponse } = await checkPermission(c, "action.inventory.receive_mint");
     if (errorResponse) return errorResponse as never;
     const { id } = c.req.valid("param");
     const b = c.req.valid("json");
@@ -1681,6 +2186,7 @@ fsmSuiteApp.openapi(
     responses: { 200: { description: "Recurring service schedules", content: json(z.any()) } },
   }),
   async (c) => {
+    await generateDueRecurringJobs();
     const schedules = await query<Record<string, unknown>>(
       `SELECT r.*, c.name AS customer_name, a.name AS asset_name, st.name AS service_type_name, t.name AS technician_name
        FROM recurring_schedules r
@@ -1721,7 +2227,7 @@ fsmSuiteApp.openapi(
     responses: { 201: { description: "Schedule created", content: json(z.any()) } },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin", "dispatcher"]);
+    const { errorResponse } = await checkPermission(c, "action.jobs.create_edit");
     if (errorResponse) return errorResponse as never;
     const b = c.req.valid("json");
     let address = b.address || "";
@@ -1762,7 +2268,7 @@ fsmSuiteApp.openapi(
     responses: { 200: { description: "Schedule updated", content: json(OkSchema) } },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin", "dispatcher"]);
+    const { errorResponse } = await checkPermission(c, "action.jobs.create_edit");
     if (errorResponse) return errorResponse as never;
     const { id } = c.req.valid("param");
     const b = c.req.valid("json");
@@ -1790,7 +2296,7 @@ fsmSuiteApp.openapi(
     responses: { 200: { description: "Schedule deleted", content: json(OkSchema) } },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin", "dispatcher"]);
+    const { errorResponse } = await checkPermission(c, ["action.jobs.delete", "action.jobs.create_edit"]);
     if (errorResponse) return errorResponse as never;
     const { id } = c.req.valid("param");
     await run("DELETE FROM recurring_schedules WHERE id = ?", [id]);
@@ -1798,32 +2304,21 @@ fsmSuiteApp.openapi(
   },
 );
 
-fsmSuiteApp.openapi(
-  createRoute({
-    method: "post",
-    path: "/api/recurring/generate",
-    request: {
-      body: {
-        content: json(
-          z.object({
-            horizon_days: z.number().int().min(1).max(90).optional(),
-          }).optional(),
-        ),
-      },
-    },
-    responses: { 200: { description: "Generated upcoming unscheduled maintenance jobs", content: json(z.any()) } },
-  }),
-  async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin", "dispatcher"]);
-    if (errorResponse) return errorResponse as never;
-    const body = (await c.req.json().catch(() => ({}))) as { horizon_days?: number };
-    const horizon = body.horizon_days;
+let lastRecurringSweepAt = 0;
 
+export async function generateDueRecurringJobs(horizonDays?: number, force = false) {
+  const now = Date.now();
+  if (!force && horizonDays === undefined && now - lastRecurringSweepAt < 120_000) {
+    return [];
+  }
+  lastRecurringSweepAt = now;
+  try {
     const schedules = await query<{
       id: string;
       customer_id: string;
       asset_id: string | null;
       service_type_id: string | null;
+      technician_id: string | null;
       title: string;
       interval: "monthly" | "quarterly" | "biannual" | "annual";
       next_due_date: string;
@@ -1834,12 +2329,11 @@ fsmSuiteApp.openapi(
       notes: string;
     }>("SELECT * FROM recurring_schedules WHERE active = 1 ORDER BY next_due_date ASC");
 
-    const nowMs = Date.now();
     const generated: Array<{ job_id: string; identifier: string; schedule_id: string; scheduled_date: string; title: string }> = [];
 
     for (const s of schedules) {
-      const lead = horizon ?? s.lead_days ?? 14;
-      const cutoffDate = new Date(nowMs + lead * 86400000).toISOString().split("T")[0];
+      const lead = horizonDays ?? s.lead_days ?? 14;
+      const cutoffDate = new Date(now + lead * 86400000).toISOString().split("T")[0];
       if (s.next_due_date > cutoffDate) continue;
 
       const ident = await nextMetaIdentifier("job_counter", "identifier_prefix", "JOB");
@@ -1887,6 +2381,32 @@ fsmSuiteApp.openapi(
       });
     }
 
+    return generated;
+  } catch {
+    return [];
+  }
+}
+
+fsmSuiteApp.openapi(
+  createRoute({
+    method: "post",
+    path: "/api/recurring/generate",
+    request: {
+      body: {
+        content: json(
+          z.object({
+            horizon_days: z.number().int().min(1).max(90).optional(),
+          }).optional(),
+        ),
+      },
+    },
+    responses: { 200: { description: "Generated upcoming unscheduled maintenance jobs", content: json(z.any()) } },
+  }),
+  async (c) => {
+    const { errorResponse } = await checkPermission(c, "action.jobs.create_edit");
+    if (errorResponse) return errorResponse as never;
+    const body = (await c.req.json().catch(() => ({}))) as { horizon_days?: number };
+    const generated = await generateDueRecurringJobs(body.horizon_days, true);
     return c.json({ ok: true, generated_count: generated.length, jobs: generated }, 200);
   },
 );
@@ -2101,6 +2621,51 @@ async function computeAnalytics(start: string, end: string) {
   const partsPendingCount = jobs.filter((j) => j.status === "parts_pending").length;
   const openPartsOrders = await get<{ n: number }>("SELECT COUNT(*) AS n FROM parts_orders WHERE status IN ('requested','ordered')");
 
+  // Actual P-xxxx landed COGS & Gross Margin across jobs in range
+  await ensurePartUnitsSchema();
+  const jobIdsInRange = jobs.filter((j) => j.status !== "cancelled").map((j) => j.id);
+  const cogsByJob = new Map<string, number>();
+  let totalPartsCogs = 0;
+  let pUnitPartsCogs = 0;
+  let fallbackPartsCogs = 0;
+
+  if (jobIdsInRange.length > 0) {
+    const ph = jobIdsInRange.map(() => "?").join(",");
+    const matUsage = await query<{
+      job_id: string;
+      quantity: number;
+      jm_unit_cost: number;
+      part_unit_id: string | null;
+      pu_unit_cost: number | null;
+      m_unit_cost: number | null;
+    }>(
+      `SELECT jm.job_id, jm.quantity, COALESCE(jm.unit_cost, 0) AS jm_unit_cost,
+         jm.part_unit_id, pu.unit_cost AS pu_unit_cost, m.unit_cost AS m_unit_cost
+       FROM job_materials jm
+       LEFT JOIN part_units pu ON pu.id = jm.part_unit_id
+       LEFT JOIN materials m ON m.id = jm.material_id
+       WHERE jm.job_id IN (${ph})`,
+      jobIdsInRange,
+    );
+    for (const row of matUsage) {
+      const hasPUnit = Boolean(row.part_unit_id && row.pu_unit_cost != null);
+      const unitCost = hasPUnit
+        ? Number(row.pu_unit_cost || 0)
+        : Number(row.jm_unit_cost || row.m_unit_cost || 0);
+      const lineCost = Math.round(unitCost * Number(row.quantity || 1) * 100) / 100;
+      totalPartsCogs += lineCost;
+      if (hasPUnit) pUnitPartsCogs += lineCost;
+      else fallbackPartsCogs += lineCost;
+      cogsByJob.set(row.job_id, Math.round(((cogsByJob.get(row.job_id) || 0) + lineCost) * 100) / 100);
+    }
+  }
+  totalPartsCogs = Math.round(totalPartsCogs * 100) / 100;
+  pUnitPartsCogs = Math.round(pUnitPartsCogs * 100) / 100;
+  fallbackPartsCogs = Math.round(fallbackPartsCogs * 100) / 100;
+  const grossMarginDollars = Math.round((totalRevenue - totalPartsCogs) * 100) / 100;
+  const grossMarginPercent =
+    totalRevenue > 0 ? Math.round((grossMarginDollars / totalRevenue) * 1000) / 10 : 0;
+
   return {
     start,
     end,
@@ -2108,6 +2673,11 @@ async function computeAnalytics(start: string, end: string) {
       first_time_fix_rate: firstTimeFixRate,
       average_ticket_value: averageTicketValue,
       total_revenue: totalRevenue,
+      total_parts_cogs: totalPartsCogs,
+      p_unit_parts_cogs: pUnitPartsCogs,
+      fallback_parts_cogs: fallbackPartsCogs,
+      gross_margin_dollars: grossMarginDollars,
+      gross_margin_percent: grossMarginPercent,
       total_jobs: jobs.length,
       completed_jobs: completedJobs.length,
       parts_pending_jobs: partsPendingCount,
@@ -2120,7 +2690,14 @@ async function computeAnalytics(start: string, end: string) {
     revenue_by_period: revenueByPeriod,
     aging_buckets: agingBuckets,
     unpaid_invoices: unpaidDetails.slice(0, 25),
-    jobs,
+    jobs: jobs.map((j) => {
+      const cogs = cogsByJob.get(j.id) || 0;
+      return {
+        ...j,
+        parts_cogs: cogs,
+        gross_margin: Math.round((Number(j.price || 0) - cogs) * 100) / 100,
+      };
+    }),
   };
 }
 
@@ -2141,8 +2718,10 @@ fsmSuiteApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin"]);
+    const { errorResponse } = await checkPermission(c, "tab.analytics");
     if (errorResponse) return errorResponse as never;
+    await sweepOverdueInvoices();
+    await generateDueRecurringJobs();
     const q = c.req.valid("query");
     const today = new Date();
     const defaultStart = new Date(today.getFullYear(), today.getMonth() - 5, 1).toISOString().split("T")[0];
@@ -2163,25 +2742,43 @@ fsmSuiteApp.openapi(
 );
 
 fsmSuiteApp.get("/api/analytics/export.csv", async (c) => {
-  const { errorResponse } = await enforceRole(c, ["admin"]);
-  if (errorResponse) return errorResponse;
+  const { errorResponse: tabErr } = await checkPermission(c, "tab.analytics");
+  if (tabErr) return tabErr;
+  const { errorResponse: expErr } = await checkPermission(c, "action.data.export");
+  if (expErr) return expErr;
+  await sweepOverdueInvoices();
   const today = new Date();
   const start = c.req.query("start") || new Date(today.getFullYear(), today.getMonth() - 5, 1).toISOString().split("T")[0];
   const end = c.req.query("end") || new Date(today.getFullYear(), today.getMonth() + 1, 0).toISOString().split("T")[0];
   const data = await computeAnalytics(start, end);
 
   const lines: string[] = [];
-  lines.push(["RecordType", "Identifier", "Date", "Customer", "Technician", "Status", "Amount", "DriveMinutes", "WrenchMinutes", "DaysPastDue"].join(","));
+  lines.push(["RecordType", "Identifier", "Date", "Customer", "Technician", "Status", "Amount", "PartsCOGS", "GrossMargin", "DriveMinutes", "WrenchMinutes", "DaysPastDue"].join(","));
   for (const j of data.jobs) {
     const drive = diffMinutesIso(j.en_route_at, j.started_at) ?? j.drive_minutes ?? 0;
     const wrench = diffMinutesIso(j.started_at, j.completed_at) ?? (j.status === "completed" ? j.duration : 0);
     lines.push(
-      ["JOB", j.identifier, j.scheduled_date, j.customer_name || "", j.technician_name || "Unassigned", j.status, Number(j.price || 0).toFixed(2), drive, wrench, ""].map(csvSafeCell).join(","),
+      [
+        "JOB",
+        j.identifier,
+        j.scheduled_date,
+        j.customer_name || "",
+        j.technician_name || "Unassigned",
+        j.status,
+        Number(j.price || 0).toFixed(2),
+        Number(j.parts_cogs || 0).toFixed(2),
+        Number(j.gross_margin || 0).toFixed(2),
+        drive,
+        wrench,
+        "",
+      ]
+        .map(csvSafeCell)
+        .join(","),
     );
   }
   for (const inv of data.unpaid_invoices) {
     lines.push(
-      ["UNPAID_INVOICE", inv.identifier, inv.due_date || inv.created_at.slice(0, 10), inv.customer_name || "", "", inv.status, Number(inv.total || 0).toFixed(2), "", "", inv.days_past_due].map(csvSafeCell).join(","),
+      ["UNPAID_INVOICE", inv.identifier, inv.due_date || inv.created_at.slice(0, 10), inv.customer_name || "", "", inv.status, Number(inv.total || 0).toFixed(2), "", "", "", "", inv.days_past_due].map(csvSafeCell).join(","),
     );
   }
 
@@ -2234,7 +2831,10 @@ fsmSuiteApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin"]);
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
     if (errorResponse) return errorResponse as never;
     const { id } = c.req.valid("param");
     const st = await get<{ id: string }>("SELECT id FROM service_types WHERE id = ?", [id]);
@@ -2264,7 +2864,10 @@ fsmSuiteApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin"]);
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
     if (errorResponse) return errorResponse as never;
     const { id, itemId } = c.req.valid("param");
     await run("DELETE FROM service_type_checklists WHERE id = ? AND service_type_id = ?", [itemId, id]);
@@ -2318,7 +2921,7 @@ fsmSuiteApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin", "dispatcher", "technician"]);
+    const { errorResponse } = await checkPermission(c, ["tab.jobs", "action.jobs.create_edit"]);
     if (errorResponse) return errorResponse as never;
     const { id } = c.req.valid("param");
     const job = await get<{ id: string }>("SELECT id FROM jobs WHERE id = ?", [id]);
@@ -2365,7 +2968,7 @@ fsmSuiteApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin", "dispatcher", "technician"]);
+    const { errorResponse } = await checkPermission(c, ["tab.jobs", "action.jobs.create_edit"]);
     if (errorResponse) return errorResponse as never;
     const { id } = c.req.valid("param");
     await run("DELETE FROM job_signatures WHERE job_id = ?", [id]);
@@ -2436,7 +3039,7 @@ fsmSuiteApp.openapi(
     },
   }),
   async (c) => {
-    const { session, errorResponse } = await enforceRole(c, ["admin", "dispatcher"]);
+    const { session, errorResponse } = await checkPermission(c, "action.quotes.create_send");
     if (errorResponse) return errorResponse as never;
     const { id } = c.req.valid("param");
     const inv = await get<{ id: string }>("SELECT id FROM invoices WHERE id = ?", [id]);
@@ -2454,7 +3057,7 @@ fsmSuiteApp.openapi(
         body.reference?.trim() || "",
         body.notes?.trim() || "",
         paidDate,
-        session?.name || "Office",
+        session?.username || "Office",
       ],
     );
     const summary = await reconcileInvoiceBalance(id, paidDate);
@@ -2473,7 +3076,7 @@ fsmSuiteApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin", "dispatcher"]);
+    const { errorResponse } = await checkPermission(c, ["action.jobs.delete", "action.quotes.create_send"]);
     if (errorResponse) return errorResponse as never;
     const { paymentId } = c.req.valid("param");
     const row = await get<{ invoice_id: string }>("SELECT invoice_id FROM invoice_payments WHERE id = ?", [paymentId]);
@@ -2691,7 +3294,10 @@ fsmSuiteApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin"]);
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
     if (errorResponse) return errorResponse as never;
     return c.json(await getPaymentSettingsSummary(), 200);
   },
@@ -2721,7 +3327,10 @@ fsmSuiteApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin"]);
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
     if (errorResponse) return errorResponse as never;
     const b = c.req.valid("json");
 
@@ -2906,10 +3515,13 @@ fsmSuiteApp.post("/api/webhooks/stripe", async (c) => {
 // ════════════════════════════════════════════════════════════════════
 
 async function loadPurchaseOrderDetail(poId: string) {
+  await ensureAiSchema();
   const po = await get<Record<string, unknown>>(
-    `SELECT po.*, l.name AS destination_location_name
+    `SELECT po.*, l.name AS destination_location_name,
+       da.filename AS attachment_filename, da.mime_type AS attachment_mime_type
      FROM purchase_orders po
      LEFT JOIN locations l ON l.id = po.destination_location_id
+     LEFT JOIN document_attachments da ON da.id = po.attachment_id
      WHERE po.id = ?`,
     [poId],
   );
@@ -2937,7 +3549,7 @@ fsmSuiteApp.openapi(
     responses: { 200: { description: "Vendor purchase orders", content: json(z.any()) } },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin", "dispatcher"]);
+    const { errorResponse } = await checkPermission(c, "tab.inventory");
     if (errorResponse) return errorResponse as never;
     const q = c.req.valid("query");
     let where = "WHERE 1=1";
@@ -2956,7 +3568,8 @@ fsmSuiteApp.openapi(
       const full = await loadPurchaseOrderDetail(r.id);
       if (full) purchase_orders.push(full);
     }
-    return c.json({ purchase_orders }, 200);
+    const allowCosts = await canViewWholesaleCosts(c);
+    return c.json({ purchase_orders: redactWholesaleFields(purchase_orders, allowCosts) }, 200);
   },
 );
 
@@ -2996,7 +3609,7 @@ fsmSuiteApp.openapi(
     responses: { 201: { description: "Purchase order created", content: json(z.any()) } },
   }),
   async (c) => {
-    const { session, errorResponse } = await enforceRole(c, ["admin", "dispatcher"]);
+    const { session, errorResponse } = await checkPermission(c, "action.inventory.receive_mint");
     if (errorResponse) return errorResponse as never;
     const b = c.req.valid("json");
     const identifier = await nextMetaIdentifier("po_counter", "po_prefix", "PO");
@@ -3032,7 +3645,7 @@ fsmSuiteApp.openapi(
         shipAmt,
         total,
         b.notes || "",
-        session?.name || "Office",
+        session?.username || "Office",
         orderedAt,
       ],
     );
@@ -3096,7 +3709,7 @@ fsmSuiteApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin", "dispatcher"]);
+    const { errorResponse } = await checkPermission(c, "action.inventory.receive_mint");
     if (errorResponse) return errorResponse as never;
     await ensurePartUnitsSchema();
     const { id } = c.req.valid("param");
@@ -3161,6 +3774,7 @@ fsmSuiteApp.openapi(
             receive_all: z.boolean().optional(),
             location_id: z.string().uuid().nullable().optional(),
             vendor_invoice_number: z.string().trim().max(120).optional(),
+            attachment_id: z.string().uuid().nullable().optional(),
             lines: z
               .array(
                 z.object({
@@ -3180,9 +3794,10 @@ fsmSuiteApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin", "dispatcher"]);
+    const { errorResponse } = await checkPermission(c, "action.inventory.receive_mint");
     if (errorResponse) return errorResponse as never;
     await ensurePartUnitsSchema();
+    await ensureAiSchema();
     const { id } = c.req.valid("param");
     const po = await get<{
       id: string;
@@ -3192,8 +3807,9 @@ fsmSuiteApp.openapi(
       status: string;
       destination_location_id: string | null;
       ordered_at: string;
+      attachment_id: string | null;
     }>(
-      "SELECT id, identifier, vendor_name, COALESCE(vendor_invoice_number, '') AS vendor_invoice_number, status, destination_location_id, ordered_at FROM purchase_orders WHERE id = ?",
+      "SELECT id, identifier, vendor_name, COALESCE(vendor_invoice_number, '') AS vendor_invoice_number, status, destination_location_id, ordered_at, attachment_id FROM purchase_orders WHERE id = ?",
       [id],
     );
     if (!po) return c.json({ error: "Purchase order not found" }, 404);
@@ -3208,6 +3824,14 @@ fsmSuiteApp.openapi(
         b.vendor_invoice_number.trim(),
         id,
       ]);
+    }
+    const effectiveAttachmentId = b.attachment_id ?? po.attachment_id ?? null;
+    if (b.attachment_id) {
+      await run("UPDATE purchase_orders SET attachment_id = ? WHERE id = ?", [b.attachment_id, id]);
+      await run(
+        "UPDATE document_attachments SET record_type = 'purchase_order', record_id = ? WHERE id = ?",
+        [id, b.attachment_id],
+      );
     }
 
     let destLocId = b.location_id || po.destination_location_id;
@@ -3307,6 +3931,7 @@ fsmSuiteApp.openapi(
           unitCost: item.unit_cost,
           locationId: destLoc?.id ?? null,
           actorName: actor.actorName,
+          attachmentId: effectiveAttachmentId,
         });
         allMintedUnits.push(...minted);
       }
@@ -3375,7 +4000,7 @@ fsmSuiteApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin"]);
+    const { errorResponse } = await checkPermission(c, "action.inventory.receive_mint");
     if (errorResponse) return errorResponse as never;
     const { id } = c.req.valid("param");
     const po = await get<{ status: string }>("SELECT status FROM purchase_orders WHERE id = ?", [id]);

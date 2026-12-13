@@ -1,31 +1,46 @@
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   ArrowLeft,
+  Box,
   Camera,
   CheckCircle2,
   CheckSquare,
   Clock,
+  Edit3,
+  FileSpreadsheet,
+  FileText,
   MapPin,
+  MonitorPlay,
   Navigation,
   Package,
+  PenTool,
   Phone,
   Play,
   Plus,
+  Printer,
   QrCode,
+  Send,
   ShieldAlert,
   Square,
   Truck,
   Wrench,
   AlertTriangle,
-  FileSpreadsheet,
-  PenTool,
-  Printer,
 } from "lucide-preact";
 import { api } from "../api";
 import { calendarDate } from "../calendar";
 import { useApp } from "../context";
 import { useConnectivity } from "../hooks/use-connectivity";
-import type { Asset, Job, JobStatus, Material, PartsBox, StockLocation } from "../types";
+import { applyOutboxToQuotes } from "../offline";
+import type {
+  Asset,
+  Job,
+  JobStatus,
+  Material,
+  PartsBox,
+  PricebookItem,
+  QuoteRecord,
+  StockLocation,
+} from "../types";
 import { StatusBadge } from "./status-badge";
 import { VoiceNoteInput } from "./voice-note-input";
 import { PhotoCapturePanel } from "./photo-capture";
@@ -34,6 +49,7 @@ import { PWAInstallButton } from "./pwa-install-button";
 import { SignaturePad } from "./signature-pad";
 import { ServiceReportModal } from "./service-report-modal";
 import { PartsBoxesPanel, PartsBoxActionModal } from "./parts-boxes-panel";
+import { QuoteBuilderModal, QuotePresentationModal } from "./quotes-view";
 import { buildNativeNavigationUrl } from "../maps/google-loader";
 
 const STORAGE_TECH_KEY = "openfieldservice:field-tech-id";
@@ -62,12 +78,15 @@ function formatClockTime(iso?: string | null): string {
 export function FieldHud({ jobId }: { jobId: string | null }) {
   const {
     navigate,
+    authStatus,
     jobs,
     scheduleJobs,
     selectedJob,
     selectJob,
     technicianLookup,
+    customerLookup,
     materials,
+    outboxMutations,
     updateJob,
     addJobNote,
     addChecklistItem,
@@ -77,11 +96,19 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
     deleteJobPhoto,
     saveJobSignature,
     clearJobSignature,
+    usePartUnitOffline,
+    createInvoiceFromJob,
+    refreshAll,
     workspace,
+    hasPermission,
     setError,
   } = useApp();
   const { readOnly, canEditOffline } = useConnectivity();
   const editDisabled = readOnly && !canEditOffline;
+
+  const canViewCosts = hasPermission("action.financials.view_costs");
+  const isTechRole = authStatus.rbacEnabled && authStatus.user?.role === "technician";
+  const lockedTechId = isTechRole ? authStatus.user?.technicianId || null : null;
 
   const [selectedTechId, setSelectedTechId] = useState<string>(() => {
     try {
@@ -90,6 +117,8 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
       return "";
     }
   });
+  const effectiveTechId = lockedTechId || selectedTechId;
+
   const [date, setDate] = useState(() => calendarDate(new Date()));
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [showScanner, setShowScanner] = useState(false);
@@ -112,15 +141,21 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
   const [scannedBox, setScannedBox] = useState<PartsBox | null>(null);
   const [boxLocations, setBoxLocations] = useState<StockLocation[]>([]);
 
+  // Field Quoting state (works online + offline)
+  const [rawQuotes, setRawQuotes] = useState<QuoteRecord[]>([]);
+  const [pricebook, setPricebook] = useState<PricebookItem[]>([]);
+  const [showQuoteBuilder, setShowQuoteBuilder] = useState(false);
+  const [editingQuote, setEditingQuote] = useState<QuoteRecord | null>(null);
+  const [presentingQuote, setPresentingQuote] = useState<QuoteRecord | null>(null);
+  const [quoteNotice, setQuoteNotice] = useState<string | null>(null);
+
   const photoSectionRef = useRef<HTMLDivElement>(null);
 
-  // Live timer tick for active Drive / Wrench time
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 15000);
     return () => window.clearInterval(id);
   }, []);
 
-  // Load requested job packet when jobId is in URL
   useEffect(() => {
     if (!jobId) return;
     if (selectedJob?.id === jobId) return;
@@ -130,7 +165,25 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
       .finally(() => setLoadingPacket(false));
   }, [jobId, selectedJob?.id, selectJob, setError]);
 
+  const loadFieldQuotes = useCallback(async () => {
+    try {
+      const [qRes, pbRes] = await Promise.all([
+        api<{ quotes: QuoteRecord[] }>("GET", "/api/quotes").catch(() => ({ quotes: [] })),
+        api<{ items: PricebookItem[] }>("GET", "/api/pricebook").catch(() => ({ items: [] })),
+      ]);
+      setRawQuotes(qRes.quotes || []);
+      setPricebook(pbRes.items || []);
+    } catch {
+      // Ignore offline fetch fallbacks
+    }
+  }, []);
+
+  useEffect(() => {
+    if (jobId) void loadFieldQuotes();
+  }, [jobId, loadFieldQuotes]);
+
   const handleTechChange = (val: string) => {
+    if (lockedTechId) return;
     setSelectedTechId(val);
     try {
       localStorage.setItem(STORAGE_TECH_KEY, val);
@@ -139,26 +192,36 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
     }
   };
 
-  // Merge scheduleJobs and jobs so today's packet works offline reliably
   const dayJobs = useMemo(() => {
     const map = new Map<string, Job>();
     for (const j of [...scheduleJobs, ...jobs]) {
       if (j.scheduled_date === date) map.set(j.id, j);
     }
     return Array.from(map.values())
-      .filter((j) => (!selectedTechId ? true : j.technician_id === selectedTechId))
+      .filter((j) => (!effectiveTechId ? true : j.technician_id === effectiveTechId))
       .sort((a, b) => {
         const orderDiff = (a.route_order || 999) - (b.route_order || 999);
         if (orderDiff !== 0) return orderDiff;
         return (a.scheduled_time || "").localeCompare(b.scheduled_time || "");
       });
-  }, [scheduleJobs, jobs, date, selectedTechId]);
+  }, [scheduleJobs, jobs, date, effectiveTechId]);
 
   const activeJob: Job | null = jobId
     ? selectedJob?.id === jobId
       ? selectedJob
       : dayJobs.find((j) => j.id === jobId) || jobs.find((j) => j.id === jobId) || null
     : null;
+
+  const jobQuotes = useMemo(() => {
+    if (!activeJob) return [];
+    const merged = applyOutboxToQuotes(rawQuotes, outboxMutations, { customers: customerLookup });
+    return merged.filter(
+      (q) =>
+        q.job_id === activeJob.id ||
+        q.converted_job_id === activeJob.id ||
+        (!q.job_id && q.customer_id === activeJob.customer_id),
+    );
+  }, [activeJob, rawQuotes, outboxMutations, customerLookup]);
 
   const handleStatusTap = async (nextStatus: JobStatus) => {
     if (!activeJob || editDisabled) return;
@@ -268,7 +331,45 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
     setScannedBox(box);
   };
 
-  // Compute live Drive & Wrench times for active job
+  const handleApproveFieldQuote = async (quoteId: string, optionId: string) => {
+    try {
+      await api("POST", `/api/quotes/${quoteId}/approve`, { option_id: optionId });
+      setPresentingQuote(null);
+      setQuoteNotice("Customer option approved.");
+      await loadFieldQuotes();
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
+
+  const handleSendFieldQuote = async (q: QuoteRecord) => {
+    try {
+      const res = await api<{ portal_url: string }>("POST", `/api/quotes/${q.id}/send`);
+      const fullUrl = `${window.location.origin}${res.portal_url}`;
+      await navigator.clipboard?.writeText(fullUrl).catch(() => undefined);
+      setQuoteNotice(`Sent ${q.identifier} & copied portal link.`);
+      await loadFieldQuotes();
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
+
+  const handleConvertQuoteToInvoice = async (q: QuoteRecord) => {
+    if (!q.approved_option_id) return;
+    try {
+      const res = await api<{ invoice_id?: string; identifier: string }>(
+        "POST",
+        `/api/quotes/${q.id}/convert`,
+        { target: "invoice", option_id: q.approved_option_id },
+      );
+      await refreshAll();
+      await loadFieldQuotes();
+      if (res.invoice_id) navigate(`/invoices/${res.invoice_id}`);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
+
   const timeMetrics = useMemo(() => {
     if (!activeJob) return { driveMins: 0, wrenchMins: 0, driveLive: false, wrenchLive: false };
     const enRouteMs = parseIsoMs(activeJob.en_route_at);
@@ -301,10 +402,13 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
   }, [activeJob, nowMs]);
 
   const navUrl = activeJob ? buildNativeNavigationUrl(activeJob.lat, activeJob.lng, activeJob.address) : null;
+  const lockedTechName =
+    lockedTechId
+      ? technicianLookup.find((t) => t.id === lockedTechId)?.name || authStatus.user?.name || "My Route"
+      : null;
 
   return (
     <div class="field-hud-page">
-      {/* Top Field Control Strip */}
       <div class="field-hud-topbar">
         <div class="field-hud-topbar-left">
           {jobId ? (
@@ -312,7 +416,7 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
               <ArrowLeft size={16} /> My Route
             </button>
           ) : (
-            <h1>Field Mode</h1>
+            <h1>{lockedTechName ? `${lockedTechName} · Field HUD` : "Field Mode"}</h1>
           )}
         </div>
         <div class="field-hud-topbar-right">
@@ -321,7 +425,7 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
             type="button"
             class="btn btn-sm field-scan-btn"
             onClick={() => setShowScanner(true)}
-            title="Scan equipment barcode or part SKU"
+            title="Scan P-xxxx unit, BO-xxxx box, or equipment QR"
           >
             <QrCode size={16} />
             <span>Scan</span>
@@ -333,18 +437,25 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
       {!jobId && (
         <div class="field-route-shell">
           <div class="field-filter-bar">
-            <select
-              aria-label="Filter by technician"
-              value={selectedTechId}
-              onChange={(e) => handleTechChange((e.target as HTMLSelectElement).value)}
-            >
-              <option value="">All Technicians</option>
-              {technicianLookup.map((t) => (
-                <option key={t.id} value={t.id}>
-                  {t.name}
-                </option>
-              ))}
-            </select>
+            {lockedTechId ? (
+              <div class="field-locked-tech">
+                <Wrench size={14} />
+                <span>{lockedTechName}</span>
+              </div>
+            ) : (
+              <select
+                aria-label="Filter by technician"
+                value={selectedTechId}
+                onChange={(e) => handleTechChange((e.target as HTMLSelectElement).value)}
+              >
+                <option value="">All Technicians</option>
+                {technicianLookup.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}
+                  </option>
+                ))}
+              </select>
+            )}
             <input
               type="date"
               value={date}
@@ -354,10 +465,12 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
 
           {dayJobs.length === 0 ? (
             <div class="empty-state field-empty">
-              <p>No jobs scheduled for {date}{selectedTechId ? " for this technician" : ""}.</p>
-              <button type="button" class="btn btn-primary" onClick={() => navigate("/dispatch")}>
-                Open Dispatch Board
-              </button>
+              <p>No jobs scheduled for {date}{effectiveTechId ? " for this technician" : ""}.</p>
+              {!isTechRole && (
+                <button type="button" class="btn btn-primary" onClick={() => navigate("/dispatch")}>
+                  Open Dispatch Board
+                </button>
+              )}
             </div>
           ) : (
             <div class="field-job-cards">
@@ -410,6 +523,17 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
               })}
             </div>
           )}
+
+          {/* Assigned Truck / Box Inventory (BO-xxxx) */}
+          <section class="field-section-card" style={{ marginTop: 16 }}>
+            <div class="field-section-head">
+              <h3><Box size={16} /> Assigned Parts Boxes (BO-xxxx)</h3>
+              <button type="button" class="btn btn-sm" onClick={() => setShowScanner(true)}>
+                <QrCode size={14} /> Scan Box / P-Unit
+              </button>
+            </div>
+            <PartsBoxesPanel technicianId={effectiveTechId || undefined} compact />
+          </section>
         </div>
       )}
 
@@ -424,7 +548,6 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
           </div>
         ) : (
           <div class="field-active-layout">
-            {/* Left / Primary Column: Job Header, Time Tracker, Touch Action Pad */}
             <div class="field-active-primary">
               <div class="field-job-hero">
                 <div class="field-job-hero-top">
@@ -479,7 +602,6 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                 )}
               </div>
 
-              {/* Automatic Time Tracking (Drive vs. Wrench Time) */}
               <div class="field-time-strip">
                 <div class="field-time-cell">
                   <span class="field-time-label">
@@ -502,7 +624,6 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                 </div>
               </div>
 
-              {/* Single-Thumb High-Contrast Action Pad */}
               <div class="field-thumb-grid">
                 {navUrl ? (
                   <a
@@ -574,7 +695,6 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                 </button>
               </div>
 
-              {/* Parts Pending / Request Part & Estimate Actions */}
               <div class="field-secondary-actions">
                 <button
                   type="button"
@@ -582,7 +702,7 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                   class={`btn btn-sm${activeJob.status === "parts_pending" ? " btn-danger" : ""}`}
                   onClick={() => setShowRequestPartSheet((v) => !v)}
                 >
-                  <AlertTriangle size={14} /> Request Part (Parts Pending)
+                  <AlertTriangle size={14} /> Request Part
                 </button>
                 <button
                   type="button"
@@ -593,21 +713,32 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                 </button>
                 <button
                   type="button"
+                  disabled={editDisabled}
                   class="btn btn-sm"
-                  onClick={() => navigate("/quotes")}
+                  onClick={() => {
+                    setEditingQuote(null);
+                    setShowQuoteBuilder(true);
+                  }}
                 >
-                  <FileSpreadsheet size={14} /> Estimates
+                  <FileSpreadsheet size={14} /> New Quote
+                </button>
+                <button
+                  type="button"
+                  disabled={readOnly}
+                  class="btn btn-sm btn-primary"
+                  onClick={() => void createInvoiceFromJob(activeJob.id)}
+                >
+                  <FileText size={14} /> Create Invoice
                 </button>
                 <button
                   type="button"
                   class="btn btn-sm"
                   onClick={() => navigate(`/jobs/${activeJob.id}`)}
                 >
-                  Full Desktop View
+                  Ticket Details
                 </button>
               </div>
 
-              {/* Request Out-of-Stock Part Sheet */}
               {showRequestPartSheet && (
                 <form class="field-sheet" onSubmit={(e) => void handleRequestPart(e)}>
                   <h3>Request Out-of-Stock Part</h3>
@@ -671,7 +802,6 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                 </form>
               )}
 
-              {/* Complete Job Confirmation Sheet */}
               {showCompleteSheet && (
                 <div class="field-sheet">
                   <h3>Complete {activeJob.identifier}</h3>
@@ -711,13 +841,12 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                 </div>
               )}
 
-              {/* Quick Part Picker Sheet */}
               {showPartPicker && (
                 <form class="field-sheet" onSubmit={handleAddPart}>
                   <div class="field-sheet-head">
                     <h3>Log Part Used</h3>
                     <button type="button" class="btn btn-sm" onClick={() => setShowScanner(true)}>
-                      <QrCode size={14} /> Scan SKU
+                      <QrCode size={14} /> Scan QR
                     </button>
                   </div>
                   <div class="field-part-row">
@@ -729,7 +858,8 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                       <option value="">Select part...</option>
                       {materials.map((m) => (
                         <option key={m.id} value={m.id}>
-                          {m.name} {m.sku ? `(${m.sku}) ` : ""}— ${m.unit_cost}/{m.unit}
+                          {m.part_number ? `[${m.part_number}] ` : ""}{m.name}
+                          {canViewCosts && m.unit_cost != null ? ` — $${m.unit_cost}/${m.unit}` : ""}
                         </option>
                       ))}
                     </select>
@@ -754,9 +884,87 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
               )}
             </div>
 
-            {/* Right / Secondary Column: Checklist, Parts, Photos, Voice Notes */}
             <div class="field-active-secondary">
-              {/* Checklist */}
+              {/* On-Site Good-Better-Best Estimates & Invoicing */}
+              <section class="field-section-card">
+                <div class="field-section-head">
+                  <h3><FileSpreadsheet size={16} /> Estimates &amp; Options ({jobQuotes.length})</h3>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-primary"
+                    disabled={editDisabled}
+                    onClick={() => {
+                      setEditingQuote(null);
+                      setShowQuoteBuilder(true);
+                    }}
+                  >
+                    <Plus size={14} /> Build Estimate
+                  </button>
+                </div>
+                {quoteNotice && (
+                  <p class="text-success" style={{ fontSize: 12.5, margin: "0 0 8px" }}>{quoteNotice}</p>
+                )}
+                {jobQuotes.length === 0 ? (
+                  <p class="text-muted">No estimates built for this visit yet. Tap Build Estimate to present Good-Better-Best options on site (works offline).</p>
+                ) : (
+                  <div class="field-parts-list">
+                    {jobQuotes.map((q) => {
+                      const isPending = q.id.startsWith("offline-");
+                      const approved = q.options.find((o) => o.id === q.approved_option_id);
+                      const priceRange =
+                        q.options.length > 0
+                          ? `$${Math.min(...q.options.map((o) => o.total)).toFixed(0)}–$${Math.max(...q.options.map((o) => o.total)).toFixed(0)}`
+                          : "—";
+                      return (
+                        <div key={q.id} class="field-quote-row">
+                          <div class="field-quote-info">
+                            <div>
+                              <span class="identifier">{q.identifier}</span>{" "}
+                              <strong>{q.title}</strong>
+                            </div>
+                            <div class="text-muted tabular-nums" style={{ fontSize: 12 }}>
+                              {isPending ? "Queued offline" : q.status.toUpperCase()} · {q.options.length} option{q.options.length === 1 ? "" : "s"} ({priceRange})
+                              {approved ? ` · Approved ${approved.name} ($${approved.total.toFixed(2)})` : ""}
+                            </div>
+                          </div>
+                          <div class="action-btns" style={{ flexWrap: "wrap" }}>
+                            {!isPending && q.status !== "converted" && (
+                              <button
+                                type="button"
+                                class="btn btn-sm"
+                                onClick={() => {
+                                  setEditingQuote(q);
+                                  setShowQuoteBuilder(true);
+                                }}
+                              >
+                                <Edit3 size={13} /> Edit
+                              </button>
+                            )}
+                            <button type="button" class="btn btn-sm" onClick={() => setPresentingQuote(q)}>
+                              <MonitorPlay size={13} /> Present
+                            </button>
+                            {!isPending && !readOnly && (
+                              <button type="button" class="btn btn-sm" onClick={() => void handleSendFieldQuote(q)}>
+                                <Send size={13} /> Send
+                              </button>
+                            )}
+                            {approved && !q.converted_invoice_id && !readOnly && !isPending && (
+                              <button
+                                type="button"
+                                class="btn btn-sm btn-primary"
+                                onClick={() => void handleConvertQuoteToInvoice(q)}
+                              >
+                                <FileText size={13} /> Invoice
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+
               <section class="field-section-card">
                 <h3>
                   <CheckSquare size={16} /> Checklist ({(activeJob.checklist || []).filter((c) => c.checked).length}/
@@ -790,12 +998,10 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                 </form>
               </section>
 
-              {/* Parts Boxes Assigned */}
               <section class="field-section-card">
                 <PartsBoxesPanel jobId={activeJob.id} compact onChanged={() => selectJob(activeJob.id)} />
               </section>
 
-              {/* Parts Logged */}
               <section class="field-section-card">
                 <div class="field-section-head">
                   <h3><Package size={16} /> Parts Logged ({(activeJob.job_materials || []).length})</h3>
@@ -817,7 +1023,8 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                           )}
                         </div>
                         <span class="tabular-nums">
-                          {jm.quantity} {jm.material_unit} · ${(jm.quantity * jm.unit_cost).toFixed(2)}
+                          {jm.quantity} {jm.material_unit}
+                          {canViewCosts && jm.unit_cost != null ? ` · $${(jm.quantity * Number(jm.unit_cost)).toFixed(2)}` : ""}
                         </span>
                       </div>
                     ))}
@@ -825,7 +1032,6 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                 )}
               </section>
 
-              {/* Compressed Photo Capture */}
               <section class="field-section-card" ref={photoSectionRef}>
                 <h3><Camera size={16} /> Job Photos ({(activeJob.photos || []).length})</h3>
                 <PhotoCapturePanel
@@ -836,7 +1042,6 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                 />
               </section>
 
-              {/* Voice-to-Text Notes & Quick-Note Chips */}
               <section class="field-section-card">
                 <h3>Technician Notes</h3>
                 <VoiceNoteInput
@@ -856,7 +1061,7 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                   </div>
                 )}
               </section>
-              {/* Customer Sign-Off Signature */}
+
               <section class="field-section-card">
                 <h3><PenTool size={16} /> Customer Sign-Off</h3>
                 <SignaturePad
@@ -883,8 +1088,15 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
             activeJob
               ? async (unit) => {
                   try {
-                    await api("POST", `/api/part-units/${unit.id}/use`, { job_id: activeJob.id });
-                    await selectJob(activeJob.id);
+                    const queued = await usePartUnitOffline(unit.id, {
+                      job_id: activeJob.id,
+                      asset_id: activeJob.asset_id,
+                      material_id: unit.material_id,
+                      unit_code: unit.unit_code,
+                    });
+                    if (queued) {
+                      setQuoteNotice(`${unit.unit_code} marked Used (queued offline).`);
+                    }
                   } catch (err) {
                     setError((err as Error).message);
                   }
@@ -908,6 +1120,34 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
           job={activeJob}
           branding={workspace}
           onClose={() => setShowServiceReport(false)}
+        />
+      )}
+      {showQuoteBuilder && activeJob && (
+        <QuoteBuilderModal
+          editingQuote={editingQuote}
+          initialCustomerId={activeJob.customer_id}
+          initialJobId={activeJob.id}
+          initialAssetId={activeJob.asset_id}
+          pricebook={pricebook}
+          onClose={() => {
+            setShowQuoteBuilder(false);
+            setEditingQuote(null);
+          }}
+          onSaved={async (res) => {
+            setQuoteNotice(
+              res.offlineQueued
+                ? "Estimate saved offline — will sync automatically."
+                : `${editingQuote ? "Updated" : "Saved"} ${res.quote?.identifier || "estimate"}.`,
+            );
+            await loadFieldQuotes();
+          }}
+        />
+      )}
+      {presentingQuote && (
+        <QuotePresentationModal
+          quote={presentingQuote}
+          onApprove={handleApproveFieldQuote}
+          onClose={() => setPresentingQuote(null)}
         />
       )}
     </div>

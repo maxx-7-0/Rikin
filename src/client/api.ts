@@ -6,6 +6,8 @@ import {
   isOfflineDataRequest,
 } from "./offline";
 
+export const AUTH_EXPIRED_EVENT = "openfieldservice:auth-expired";
+
 export class OfflineError extends Error {
   readonly kind: "read" | "write";
 
@@ -13,6 +15,20 @@ export class OfflineError extends Error {
     super(message);
     this.name = "OfflineError";
     this.kind = kind;
+  }
+}
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly retryAfterSeconds?: number;
+
+  constructor(message: string, status: number, code?: string, retryAfterSeconds?: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
@@ -26,6 +42,14 @@ export function getAuthToken(): string | null {
   return inMemoryAuthToken;
 }
 
+function shouldBroadcastAuthExpired(path: string): boolean {
+  if (path.startsWith("/api/auth/login")) return false;
+  if (path.startsWith("/api/auth/verify-admin-pin")) return false;
+  if (path.startsWith("/api/auth/me")) return false;
+  if (path.startsWith("/api/portal/")) return false;
+  return true;
+}
+
 export async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
   const upperMethod = method.toUpperCase();
   const canUseSavedData = isOfflineDataRequest(upperMethod, path);
@@ -33,12 +57,14 @@ export async function api<T>(method: string, path: string, body?: unknown): Prom
     throw new OfflineError("You're offline. Changes require a connection and were not saved.", "write");
   }
 
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = {
+    "X-Requested-With": "OpenFieldService",
+  };
   if (inMemoryAuthToken) {
     headers["Authorization"] = `Bearer ${inMemoryAuthToken}`;
   }
-  const opts: RequestInit = { method, headers };
-  if (body) {
+  const opts: RequestInit = { method, headers, credentials: "include" };
+  if (body !== undefined) {
     headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
   }
@@ -72,19 +98,32 @@ export async function api<T>(method: string, path: string, body?: unknown): Prom
     usedSavedData = true;
   }
   if (usedSavedData) announceOfflineData();
-  const responseForCache = canUseSavedData && !usedSavedData ? r.clone() : null;
+  const responseForCache = canUseSavedData && !usedSavedData && r.ok ? r.clone() : null;
   const text = await r.text();
   let data: unknown;
   try {
-    data = JSON.parse(text);
+    data = text ? JSON.parse(text) : {};
   } catch {
-    throw new Error(`Server error: ${r.status} ${r.statusText}`);
+    throw new ApiError(`Server error: ${r.status} ${r.statusText}`, r.status);
   }
   if (!r.ok) {
+    const payload = (data && typeof data === "object" ? data : {}) as {
+      error?: string;
+      code?: string;
+      retry_after_seconds?: number;
+    };
     if (canUseSavedData && r.status === 503 && (usedSavedData || !navigator.onLine)) {
-      throw new OfflineError((data as { error?: string }).error || "Request failed", "read");
+      throw new OfflineError(payload.error || "Request failed", "read");
     }
-    throw new Error((data as { error?: string }).error || "Request failed");
+    if (r.status === 401 && !usedSavedData && shouldBroadcastAuthExpired(path) && typeof window !== "undefined") {
+      window.dispatchEvent(new Event(AUTH_EXPIRED_EVENT));
+    }
+    throw new ApiError(
+      payload.error || "Request failed",
+      r.status,
+      payload.code,
+      payload.retry_after_seconds,
+    );
   }
   if (!usedSavedData) announceLiveData();
   if (responseForCache) {
@@ -92,3 +131,30 @@ export async function api<T>(method: string, path: string, body?: unknown): Prom
   }
   return data as T;
 }
+
+export async function fetchAttachmentBlobUrl(attachmentId: string): Promise<{ blobUrl: string; mimeType: string }> {
+  const headers: Record<string, string> = {
+    "X-Requested-With": "OpenFieldService",
+  };
+  if (inMemoryAuthToken) {
+    headers["Authorization"] = `Bearer ${inMemoryAuthToken}`;
+  }
+  const r = await fetch(`/api/attachments/${encodeURIComponent(attachmentId)}`, {
+    headers,
+    credentials: "include",
+  });
+  if (!r.ok) {
+    let msg = "Unable to load attached document.";
+    try {
+      const parsed = (await r.json()) as { error?: string };
+      if (parsed.error) msg = parsed.error;
+    } catch {
+      // ignore
+    }
+    throw new ApiError(msg, r.status);
+  }
+  const blob = await r.blob();
+  const mimeType = r.headers.get("Content-Type") || blob.type || "application/octet-stream";
+  return { blobUrl: URL.createObjectURL(blob), mimeType };
+}
+

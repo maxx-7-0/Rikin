@@ -1,6 +1,8 @@
 import { OpenAPIHono, createRoute, z } from "@clawnify/app";
 import { get, query, run } from "./db.js";
 import { recordJobAudit, resolveActorFromContext } from "./fsm-intake-audit.js";
+import { ensureAiSchema } from "./lib/ai-provider.js";
+import { canViewWholesaleCosts, checkPermission, redactWholesaleFields } from "./middleware/permissions.js";
 
 const UUID_DEFAULT_EXPR =
   "(lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-' || substr('89ab', abs(random() % 4) + 1, 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6))))";
@@ -301,6 +303,7 @@ export async function hydratePartUnits(rows: Array<Record<string, unknown>>) {
 
 export async function loadPartUnitById(id: string) {
   await ensurePartUnitsSchema();
+  await ensureAiSchema();
   const row = await get<Record<string, unknown>>(
     `SELECT pu.*,
        m.name AS material_name,
@@ -312,7 +315,9 @@ export async function loadPartUnitById(id: string) {
        j.identifier AS job_identifier,
        c.name AS customer_name,
        a.name AS asset_name,
-       a.serial_number AS asset_serial_number
+       a.serial_number AS asset_serial_number,
+       da.filename AS attachment_filename,
+       da.mime_type AS attachment_mime_type
      FROM part_units pu
      JOIN materials m ON m.id = pu.material_id
      LEFT JOIN locations l ON l.id = pu.location_id
@@ -321,6 +326,7 @@ export async function loadPartUnitById(id: string) {
      LEFT JOIN jobs j ON j.id = pu.job_id
      LEFT JOIN customers c ON c.id = j.customer_id
      LEFT JOIN assets a ON a.id = pu.asset_id
+     LEFT JOIN document_attachments da ON da.id = pu.attachment_id
      WHERE pu.id = ?`,
     [id],
   );
@@ -359,8 +365,10 @@ export async function mintPartUnits(params: {
   locationId?: string | null;
   actorName?: string;
   notes?: string;
+  attachmentId?: string | null;
 }): Promise<Array<Record<string, unknown>>> {
   await ensurePartUnitsSchema();
+  await ensureAiSchema();
   const mat = await get<{
     id: string;
     name: string;
@@ -388,6 +396,7 @@ export async function mintPartUnits(params: {
   const distName = (params.distributorName || mat.supplier || "").trim();
   const distInv = (params.distributorInvoiceNumber || "").trim();
   const cost = params.unitCost !== undefined && params.unitCost >= 0 ? params.unitCost : Number(mat.unit_cost || 0);
+  const attachmentId = params.attachmentId ?? null;
   const mintedIds: string[] = [];
 
   const isBulk = isBulkConsumableUnit(mat.unit) || !Number.isInteger(params.qty);
@@ -410,8 +419,8 @@ export async function mintPartUnits(params: {
     const created = await get<{ id: string }>(
       `INSERT INTO part_units (
          unit_code, material_id, part_number, distributor_name, distributor_invoice_number,
-         purchase_order_id, unit_cost, quantity, location_id, status, notes
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'in_stock', ?) RETURNING id`,
+         purchase_order_id, unit_cost, quantity, location_id, status, notes, attachment_id
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'in_stock', ?, ?) RETURNING id`,
       [
         unitCode,
         mat.id,
@@ -423,6 +432,7 @@ export async function mintPartUnits(params: {
         perUnitQty,
         locId,
         params.notes || "",
+        attachmentId,
       ],
     );
     if (created?.id) {
@@ -445,11 +455,14 @@ export async function mintPartUnits(params: {
        m.name AS material_name,
        m.unit AS material_unit,
        l.name AS location_name,
-       po.identifier AS purchase_order_identifier
+       po.identifier AS purchase_order_identifier,
+       da.filename AS attachment_filename,
+       da.mime_type AS attachment_mime_type
      FROM part_units pu
      JOIN materials m ON m.id = pu.material_id
      LEFT JOIN locations l ON l.id = pu.location_id
      LEFT JOIN purchase_orders po ON po.id = pu.purchase_order_id
+     LEFT JOIN document_attachments da ON da.id = pu.attachment_id
      WHERE pu.id IN (${placeholders})
      ORDER BY pu.unit_code ASC`,
     mintedIds,
@@ -525,7 +538,11 @@ fsmPartUnitsApp.openapi(
     },
   }),
   async (c) => {
+    const { errorResponse } = await checkPermission(c, ["tab.inventory", "tab.boxes", "tab.rmas", "tab.jobs"]);
+    if (errorResponse) return errorResponse as never;
+    const allowCosts = await canViewWholesaleCosts(c);
     await ensurePartUnitsSchema();
+    await ensureAiSchema();
     const q = c.req.valid("query");
     const clauses: string[] = [];
     const params: unknown[] = [];
@@ -581,7 +598,9 @@ fsmPartUnitsApp.openapi(
          j.identifier AS job_identifier,
          c.name AS customer_name,
          a.name AS asset_name,
-         a.serial_number AS asset_serial_number
+         a.serial_number AS asset_serial_number,
+         da.filename AS attachment_filename,
+         da.mime_type AS attachment_mime_type
        FROM part_units pu
        JOIN materials m ON m.id = pu.material_id
        LEFT JOIN locations l ON l.id = pu.location_id
@@ -590,6 +609,7 @@ fsmPartUnitsApp.openapi(
        LEFT JOIN jobs j ON j.id = pu.job_id
        LEFT JOIN customers c ON c.id = j.customer_id
        LEFT JOIN assets a ON a.id = pu.asset_id
+       LEFT JOIN document_attachments da ON da.id = pu.attachment_id
        ${where}
        ORDER BY
          CASE pu.status
@@ -609,7 +629,7 @@ fsmPartUnitsApp.openapi(
     const units = await hydratePartUnits(
       rows.map((r) => ({ ...r, part_number: String(r.resolved_part_number || r.part_number || "") })),
     );
-    return c.json({ units }, 200);
+    return c.json({ units: redactWholesaleFields(units, allowCosts) }, 200);
   },
 );
 
@@ -624,10 +644,13 @@ fsmPartUnitsApp.openapi(
     },
   }),
   async (c) => {
+    const { errorResponse } = await checkPermission(c, ["tab.inventory", "tab.boxes", "tab.rmas", "tab.jobs"]);
+    if (errorResponse) return errorResponse as never;
+    const allowCosts = await canViewWholesaleCosts(c);
     const { id } = c.req.valid("param");
     const unit = await loadPartUnitById(id);
     if (!unit) return c.json({ error: "Part unit not found" }, 404);
-    return c.json({ unit }, 200);
+    return c.json({ unit: redactWholesaleFields(unit, allowCosts) }, 200);
   },
 );
 
@@ -650,6 +673,7 @@ fsmPartUnitsApp.openapi(
             distributor_invoice_number: z.string().trim().max(120).optional(),
             location_id: z.string().uuid().nullable().optional(),
             notes: z.string().trim().max(400).optional(),
+            attachment_id: z.string().uuid().nullable().optional(),
           }),
         ),
       },
@@ -661,6 +685,8 @@ fsmPartUnitsApp.openapi(
     },
   }),
   async (c) => {
+    const { errorResponse } = await checkPermission(c, "action.inventory.receive_mint");
+    if (errorResponse) return errorResponse as never;
     await ensurePartUnitsSchema();
     const b = c.req.valid("json");
     const actor = await resolveActorFromContext(c);
@@ -719,7 +745,15 @@ fsmPartUnitsApp.openapi(
       locationId: b.location_id ?? null,
       actorName: actor.actorName,
       notes: b.notes,
+      attachmentId: b.attachment_id ?? null,
     });
+
+    if (b.attachment_id && units[0]?.id) {
+      await run(
+        "UPDATE document_attachments SET record_type = 'part_unit_batch', record_id = ? WHERE id = ?",
+        [b.distributor_invoice_number?.trim() || String(units[0].id), b.attachment_id],
+      );
+    }
 
     const updatedMat = await get<Record<string, unknown>>("SELECT * FROM materials WHERE id = ?", [materialId]);
     return c.json({ ok: true, units, material: updatedMat }, 201);
@@ -748,6 +782,8 @@ fsmPartUnitsApp.openapi(
     },
   }),
   async (c) => {
+    const { errorResponse } = await checkPermission(c, "action.inventory.scan_use");
+    if (errorResponse) return errorResponse as never;
     await ensurePartUnitsSchema();
     const { id } = c.req.valid("param");
     const b = c.req.valid("json");
@@ -865,6 +901,8 @@ fsmPartUnitsApp.openapi(
     },
   }),
   async (c) => {
+    const { errorResponse } = await checkPermission(c, "action.inventory.manage_rmas");
+    if (errorResponse) return errorResponse as never;
     await ensurePartUnitsSchema();
     const { id } = c.req.valid("param");
     const b = c.req.valid("json");

@@ -1,8 +1,10 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import {
   CheckCircle2,
   ClipboardCheck,
   ExternalLink,
+  FileText,
+  FileUp,
   PackageCheck,
   Plus,
   Printer,
@@ -13,9 +15,18 @@ import {
 } from "lucide-preact";
 import { api } from "../api";
 import { useApp } from "../context";
-import type { Material, PartUnit, PurchaseOrder, PurchaseOrderStatus, StockLocation } from "../types";
+import type {
+  DocumentAttachmentRef,
+  Material,
+  PartUnit,
+  PurchaseOrder,
+  PurchaseOrderStatus,
+  StockLocation,
+} from "../types";
 import { ConfirmDeleteModal } from "./confirm-delete-modal";
 import { QrLabelModal } from "./qr-label-modal";
+import { AiInvoiceModal } from "./ai-invoice-modal";
+import { AttachmentPreviewModal } from "./attachment-preview-modal";
 
 export interface DraftPoLine {
   material_id: string;
@@ -66,10 +77,10 @@ export function PurchaseOrdersPanel({
   onClearPrefill: () => void;
   onAfterStockChange: () => Promise<void>;
 }) {
-  const { workspace, authStatus, openAuthModal, navigate, setError } = useApp();
+  const { workspace, authStatus, hasPermission, openAuthModal, navigate, setError } = useApp();
   const cur = workspace.currency_symbol || "$";
-  const isAdmin = !authStatus.rbacEnabled || authStatus.user?.role === "admin";
-  const canManage = !authStatus.rbacEnabled || authStatus.user?.role === "admin" || authStatus.user?.role === "dispatcher";
+  const isAdmin = Boolean(authStatus.user?.isSystemAdmin) || hasPermission("action.jobs.delete");
+  const canManage = hasPermission("action.inventory.receive_mint");
 
   const [orders, setOrders] = useState<PurchaseOrder[]>([]);
   const [loading, setLoading] = useState(true);
@@ -95,9 +106,20 @@ export function PurchaseOrdersPanel({
   const [receiveLocationId, setReceiveLocationId] = useState("");
   const [receiveInvoiceNo, setReceiveInvoiceNo] = useState("");
   const [receiveQtys, setReceiveQtys] = useState<Record<string, string>>({});
+  const [receiveAttachment, setReceiveAttachment] = useState<DocumentAttachmentRef | null>(null);
+  const [uploadingReceiveFile, setUploadingReceiveFile] = useState(false);
+  const receiveFileRef = useRef<HTMLInputElement>(null);
   const [receivingBusy, setReceivingBusy] = useState(false);
   const [recentlyMinted, setRecentlyMinted] = useState<{ units: PartUnit[]; title: string } | null>(null);
   const [printBatchUnits, setPrintBatchUnits] = useState<{ units: PartUnit[]; title: string } | null>(null);
+
+  // AI Invoice upload & source invoice viewer
+  const [showAiInvoice, setShowAiInvoice] = useState(false);
+  const [previewAttachment, setPreviewAttachment] = useState<{
+    id: string;
+    filename?: string | null;
+    mime_type?: string | null;
+  } | null>(null);
 
   // Print PO sheet & Admin delete confirmation
   const [printPo, setPrintPo] = useState<PurchaseOrder | null>(null);
@@ -254,7 +276,60 @@ export function PurchaseOrdersPanel({
     setReceiveQtys(initial);
     setReceiveLocationId(po.destination_location_id || defaultWarehouseId);
     setReceiveInvoiceNo(po.vendor_invoice_number || "");
+    setReceiveAttachment(
+      po.attachment_id
+        ? {
+            id: po.attachment_id,
+            record_type: "purchase_order",
+            record_id: po.id,
+            filename: po.attachment_filename || "invoice",
+            mime_type: po.attachment_mime_type || "application/pdf",
+            byte_size: 0,
+            url: `/api/attachments/${po.attachment_id}`,
+            created_at: po.created_at,
+          }
+        : null,
+    );
     setReceiveTarget(po);
+  };
+
+  const handleUploadPoReceiveFile = async (file: File | undefined) => {
+    if (!file || uploadingReceiveFile) return;
+    const mime = file.type.toLowerCase();
+    if (!["application/pdf", "image/png", "image/jpeg", "image/webp"].includes(mime)) {
+      setError("Attach a PDF, PNG, JPEG, or WebP invoice file.");
+      return;
+    }
+    if (file.size > 15 * 1024 * 1024) {
+      setError("Attachment must be under 15 MB.");
+      return;
+    }
+    setUploadingReceiveFile(true);
+    try {
+      const dataBase64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error("Could not read file."));
+        reader.onload = () => {
+          const s = String(reader.result || "");
+          const idx = s.indexOf("base64,");
+          if (idx === -1) return reject(new Error("Unsupported file encoding."));
+          resolve(s.slice(idx + 7));
+        };
+        reader.readAsDataURL(file);
+      });
+      const res = await api<{ attachment: DocumentAttachmentRef }>("POST", "/api/attachments", {
+        file_name: file.name,
+        mime_type: mime,
+        data_base64: dataBase64,
+        record_type: "purchase_order",
+        record_id: receiveTarget?.id || "",
+      });
+      setReceiveAttachment(res.attachment);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setUploadingReceiveFile(false);
+    }
   };
 
   const handleConfirmReceive = async (e: Event) => {
@@ -282,10 +357,12 @@ export function PurchaseOrdersPanel({
         {
           location_id: receiveLocationId || null,
           vendor_invoice_number: receiveInvoiceNo.trim() || undefined,
+          attachment_id: receiveAttachment?.id || null,
           lines: payloadLines,
         },
       );
       setReceiveTarget(null);
+      setReceiveAttachment(null);
       const minted = res.minted_units || [];
       if (minted.length > 0) {
         setRecentlyMinted({
@@ -383,9 +460,14 @@ export function PurchaseOrdersPanel({
             {openPoCount} open {openPoCount === 1 ? "PO" : "POs"}
           </span>
           {canManage && (
-            <button type="button" class="btn btn-primary btn-sm" onClick={openBlankCreate}>
-              <Plus size={14} /> New Purchase Order
-            </button>
+            <>
+              <button type="button" class="btn btn-sm" onClick={() => setShowAiInvoice(true)}>
+                <FileUp size={14} /> Upload Invoice PDF / Image
+              </button>
+              <button type="button" class="btn btn-primary btn-sm" onClick={openBlankCreate}>
+                <Plus size={14} /> New Purchase Order
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -503,6 +585,21 @@ export function PurchaseOrdersPanel({
                           >
                             <Printer size={13} /> Print
                           </button>
+                          {po.attachment_id && (
+                            <button
+                              type="button"
+                              class="btn btn-sm"
+                              onClick={() =>
+                                setPreviewAttachment({
+                                  id: po.attachment_id!,
+                                  filename: po.attachment_filename || `${po.identifier}-invoice`,
+                                  mime_type: po.attachment_mime_type,
+                                })
+                              }
+                            >
+                              <FileText size={13} /> Invoice
+                            </button>
+                          )}
                           {po.status !== "received" && po.status !== "cancelled" && canManage && (
                             <button
                               type="button"
@@ -579,6 +676,21 @@ export function PurchaseOrdersPanel({
                     <button type="button" class="btn btn-sm" onClick={() => handlePrintPo(po)}>
                       <Printer size={13} /> Print
                     </button>
+                    {po.attachment_id && (
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        onClick={() =>
+                          setPreviewAttachment({
+                            id: po.attachment_id!,
+                            filename: po.attachment_filename || `${po.identifier}-invoice`,
+                            mime_type: po.attachment_mime_type,
+                          })
+                        }
+                      >
+                        <FileText size={13} /> Invoice
+                      </button>
+                    )}
                     {canDelete && (
                       <button
                         type="button"
@@ -896,6 +1008,55 @@ export function PurchaseOrdersPanel({
                 })}
               </div>
 
+              <div class="form-group" style={{ marginBottom: "12px" }}>
+                <label>Attach Distributor Invoice PDF / Image (Optional Reference)</label>
+                <input
+                  ref={receiveFileRef}
+                  type="file"
+                  accept="application/pdf,image/png,image/jpeg,image/webp"
+                  style={{ display: "none" }}
+                  onChange={(e) => {
+                    const inp = e.target as HTMLInputElement;
+                    void handleUploadPoReceiveFile(inp.files?.[0]);
+                    inp.value = "";
+                  }}
+                />
+                {receiveAttachment ? (
+                  <div class="ai-attachment-strip">
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                      <FileText size={14} /> <strong>{receiveAttachment.filename}</strong>
+                    </span>
+                    <div class="action-btns">
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        onClick={() =>
+                          setPreviewAttachment({
+                            id: receiveAttachment.id,
+                            filename: receiveAttachment.filename,
+                            mime_type: receiveAttachment.mime_type,
+                          })
+                        }
+                      >
+                        Preview
+                      </button>
+                      <button type="button" class="btn btn-sm" onClick={() => setReceiveAttachment(null)}>
+                        Detach
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    disabled={uploadingReceiveFile}
+                    onClick={() => receiveFileRef.current?.click()}
+                  >
+                    <FileUp size={13} /> {uploadingReceiveFile ? "Uploading..." : "Attach Invoice PDF / Image"}
+                  </button>
+                )}
+              </div>
+
               <div class="modal-footer">
                 <button
                   type="button"
@@ -1000,6 +1161,43 @@ export function PurchaseOrdersPanel({
         <QrLabelModal
           target={{ kind: "unit_batch", units: printBatchUnits.units, title: printBatchUnits.title }}
           onClose={() => setPrintBatchUnits(null)}
+        />
+      )}
+
+      {showAiInvoice && (
+        <AiInvoiceModal
+          materials={materials}
+          locations={locations}
+          onClose={() => setShowAiInvoice(false)}
+          onApproved={async ({ units, box }) => {
+            setBanner(
+              `Approved invoice intake: minted ${units.length} P-unit${units.length === 1 ? "" : "s"}${
+                box ? ` packed into ${box.identifier}` : ""
+              }.`,
+            );
+            if (units.length > 0) {
+              setRecentlyMinted({
+                units,
+                title: `Invoice Intake · ${units.length} Received P-Unit Label${units.length === 1 ? "" : "s"}`,
+              });
+            }
+            await Promise.all([loadPurchaseOrders(statusFilter), onAfterStockChange()]);
+          }}
+          onPrintBatch={(units, title) => setPrintBatchUnits({ units, title })}
+          onSwitchToManual={(fallback) => {
+            setShowAiInvoice(false);
+            if (fallback.prefill?.distributorName) setVendorName(fallback.prefill.distributorName);
+            setShowCreate(true);
+          }}
+        />
+      )}
+
+      {previewAttachment && (
+        <AttachmentPreviewModal
+          attachmentId={previewAttachment.id}
+          filename={previewAttachment.filename}
+          mimeType={previewAttachment.mime_type}
+          onClose={() => setPreviewAttachment(null)}
         />
       )}
     </div>

@@ -1,10 +1,12 @@
 import { createContext } from "preact";
 import { useContext } from "preact/hooks";
+import type { PermissionKey } from "../shared/permissions";
 import type {
   Job, Customer, Technician, ServiceType, Material, Invoice, Stats, PaginatedState,
   CustomerLookup, TechnicianLookup, Priority, PhotoCategory, WorkspaceSettings,
-  AuthStatusState, PaymentMethod,
+  AuthStatusState, PaymentMethod, QuoteRecord,
 } from "./types";
+import type { QueuedMutation } from "./offline";
 
 export interface AppContextValue {
   navigate: (to: string) => void;
@@ -13,8 +15,10 @@ export interface AppContextValue {
   workspace: WorkspaceSettings;
   refreshWorkspace: () => Promise<void>;
   authStatus: AuthStatusState;
+  hasPermission: (key: PermissionKey) => boolean;
   canAdminDelete: boolean;
   openAuthModal: () => void;
+  openAdminPinModal: () => void;
 
   // Jobs
   jobs: Job[];
@@ -41,6 +45,7 @@ export interface AppContextValue {
     priority?: Priority;
     is_recurring?: number;
     recurrence_interval?: string;
+    attachment_id?: string | null;
   }) => Promise<Job>;
   updateJob: (id: string, data: Partial<Job>) => Promise<void>;
   deleteJob: (id: string) => Promise<void>;
@@ -126,6 +131,29 @@ export interface AppContextValue {
   // Lookups
   customerLookup: CustomerLookup[];
   technicianLookup: TechnicianLookup[];
+
+  outboxMutations: QueuedMutation[];
+  confirmPartsBoxTechOffline: (
+    boxId: string,
+    payload: { items: Array<{ item_id: string; qty_used: number; qty_unused: number }>; notes?: string },
+    jobId?: string | null,
+  ) => Promise<boolean>;
+  usePartUnitOffline: (
+    unitId: string,
+    payload: { job_id: string; asset_id?: string | null; material_id?: string; unit_code?: string },
+  ) => Promise<boolean>;
+  saveQuoteOffline: (input: {
+    quoteId?: string;
+    payload: {
+      customer_id: string;
+      job_id?: string | null;
+      asset_id?: string | null;
+      title: string;
+      tax_rate: number;
+      notes?: string;
+      options: unknown[];
+    };
+  }) => Promise<{ offlineQueued: boolean; quote?: QuoteRecord; portal_url?: string }>;
 
   loading: boolean;
   liveDataLoaded: boolean;

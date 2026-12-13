@@ -1,6 +1,7 @@
 import { OpenAPIHono, createRoute, z } from "@clawnify/app";
 import { get, query, run } from "./db.js";
-import { deductTechnicianVanStock, enforceRole } from "./fsm-auth-webhooks.js";
+import { deductTechnicianVanStock } from "./fsm-auth-webhooks.js";
+import { canViewWholesaleCosts, checkPermission, redactWholesaleFields } from "./middleware/permissions.js";
 import { recordJobAudit, resolveActorFromContext } from "./fsm-intake-audit.js";
 import {
   ensurePartUnitsSchema,
@@ -84,6 +85,8 @@ export async function ensurePartsBoxesSchema(): Promise<void> {
         updated_at TEXT NOT NULL DEFAULT (datetime('now'))
       )
     `);
+    await run("CREATE INDEX IF NOT EXISTS idx_parts_boxes_code ON parts_boxes(identifier)");
+    await run("CREATE INDEX IF NOT EXISTS idx_parts_boxes_tech ON parts_boxes(technician_id)");
     await run("CREATE INDEX IF NOT EXISTS idx_parts_boxes_job ON parts_boxes(job_id, created_at DESC)");
     await run("CREATE INDEX IF NOT EXISTS idx_parts_boxes_status ON parts_boxes(status, created_at DESC)");
 
@@ -295,6 +298,7 @@ fsmPartsBoxesApp.openapi(
     request: {
       query: z.object({
         job_id: z.string().uuid().optional(),
+        technician_id: z.string().uuid().optional(),
         status: z.string().optional(),
         code: z.string().optional(),
       }),
@@ -303,12 +307,21 @@ fsmPartsBoxesApp.openapi(
   }),
   async (c) => {
     await ensurePartsBoxesSchema();
+    const { session, errorResponse } = await checkPermission(c, ["tab.boxes", "tab.inventory", "tab.jobs"]);
+    if (errorResponse) return errorResponse as never;
+    const allowCosts = await canViewWholesaleCosts(c);
     const q = c.req.valid("query");
     let where = "WHERE 1=1";
     const params: unknown[] = [];
     if (q.job_id) {
       where += " AND pb.job_id = ?";
       params.push(q.job_id);
+    }
+    const effectiveTechId =
+      session?.role === "technician" && session.technicianId ? session.technicianId : q.technician_id || "";
+    if (effectiveTechId) {
+      where += " AND COALESCE(pb.technician_id, j.technician_id) = ?";
+      params.push(effectiveTechId);
     }
     if (q.status) {
       where += " AND pb.status = ?";
@@ -335,7 +348,7 @@ fsmPartsBoxesApp.openapi(
       params,
     );
     const boxes = await hydratePartsBoxes(rows);
-    return c.json({ boxes }, 200);
+    return c.json({ boxes: redactWholesaleFields(boxes, allowCosts) }, 200);
   },
 );
 
@@ -351,6 +364,9 @@ fsmPartsBoxesApp.openapi(
   }),
   async (c) => {
     await ensurePartsBoxesSchema();
+    const { errorResponse } = await checkPermission(c, ["tab.boxes", "tab.inventory", "tab.jobs"]);
+    if (errorResponse) return errorResponse as never;
+    const allowCosts = await canViewWholesaleCosts(c);
     const { id } = c.req.valid("param");
     const row = await get<Record<string, unknown>>(
       `SELECT pb.*,
@@ -368,7 +384,7 @@ fsmPartsBoxesApp.openapi(
     );
     if (!row) return c.json({ error: "Parts box not found" }, 404);
     const [box] = await hydratePartsBoxes([row]);
-    return c.json({ box }, 200);
+    return c.json({ box: redactWholesaleFields(box, allowCosts) }, 200);
   },
 );
 
@@ -404,6 +420,8 @@ fsmPartsBoxesApp.openapi(
     },
   }),
   async (c) => {
+    const { errorResponse } = await checkPermission(c, "action.inventory.manage_boxes");
+    if (errorResponse) return errorResponse as never;
     await ensurePartsBoxesSchema();
     await ensurePartUnitsSchema();
     const b = c.req.valid("json");
@@ -620,6 +638,8 @@ fsmPartsBoxesApp.openapi(
     },
   }),
   async (c) => {
+    const { errorResponse } = await checkPermission(c, ["action.inventory.scan_use", "action.inventory.manage_boxes"]);
+    if (errorResponse) return errorResponse as never;
     await ensurePartsBoxesSchema();
     await ensurePartUnitsSchema();
     const { id } = c.req.valid("param");
@@ -832,6 +852,8 @@ fsmPartsBoxesApp.openapi(
     },
   }),
   async (c) => {
+    const { errorResponse } = await checkPermission(c, "action.inventory.manage_boxes");
+    if (errorResponse) return errorResponse as never;
     await ensurePartsBoxesSchema();
     await ensurePartUnitsSchema();
     const { id } = c.req.valid("param");
@@ -983,7 +1005,7 @@ fsmPartsBoxesApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await enforceRole(c, ["admin", "dispatcher"]);
+    const { errorResponse } = await checkPermission(c, "action.inventory.manage_boxes");
     if (errorResponse) return errorResponse as never;
     await ensurePartUnitsSchema();
     const { id } = c.req.valid("param");

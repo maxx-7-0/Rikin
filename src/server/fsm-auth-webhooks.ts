@@ -2,13 +2,16 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync, 
 import { isIP } from "node:net";
 import type { Context } from "hono";
 import { query, get, run } from "./db.js";
+import { getSessionFromContext, isAgentBypassRequest } from "./middleware/permissions.js";
 
 export type StaffRole = "admin" | "dispatcher" | "technician";
 
 export interface AuthSession {
   userId: string;
+  username?: string;
   name: string;
   role: StaffRole;
+  roleName?: string;
   technicianId: string | null;
 }
 
@@ -42,6 +45,7 @@ export async function ensureSuiteMigrations(): Promise<void> {
     await run("CREATE INDEX IF NOT EXISTS idx_jobs_customer_date ON jobs(customer_id, scheduled_date DESC)");
     await run("CREATE INDEX IF NOT EXISTS idx_customers_phone ON customers(phone)");
     await run("CREATE INDEX IF NOT EXISTS idx_customers_address ON customers(address)");
+    await run("CREATE INDEX IF NOT EXISTS idx_invoices_due_status ON invoices(status, due_date)");
 
     // ── Module 3: Flat-Rate Pricebook & Good-Better-Best Quoting ─────
     await run(`
@@ -53,6 +57,7 @@ export async function ensureSuiteMigrations(): Promise<void> {
         category TEXT NOT NULL DEFAULT 'Service',
         labor_minutes INTEGER NOT NULL DEFAULT 60,
         labor_cost REAL NOT NULL DEFAULT 0,
+        flat_fee REAL NOT NULL DEFAULT 0,
         parts_cost REAL NOT NULL DEFAULT 0,
         unit_cost REAL NOT NULL DEFAULT 0,
         retail_price REAL NOT NULL DEFAULT 0,
@@ -62,7 +67,21 @@ export async function ensureSuiteMigrations(): Promise<void> {
         updated_at TEXT NOT NULL DEFAULT (datetime('now'))
       )
     `);
+    await ensureColumn("pricebook_items", "flat_fee", "REAL NOT NULL DEFAULT 0");
     await run("CREATE INDEX IF NOT EXISTS idx_pricebook_active_cat ON pricebook_items(active, category, name)");
+
+    await run(`
+      CREATE TABLE IF NOT EXISTS pricebook_item_parts (
+        id TEXT PRIMARY KEY NOT NULL DEFAULT ${UUID_DEFAULT_EXPR},
+        pricebook_item_id TEXT NOT NULL REFERENCES pricebook_items(id) ON DELETE CASCADE,
+        material_id TEXT NOT NULL REFERENCES materials(id) ON DELETE CASCADE,
+        part_unit_id TEXT,
+        quantity REAL NOT NULL DEFAULT 1,
+        sort_order INTEGER NOT NULL DEFAULT 0
+      )
+    `);
+    await run("CREATE INDEX IF NOT EXISTS idx_pricebook_parts_item ON pricebook_item_parts(pricebook_item_id, sort_order)");
+    await run("CREATE INDEX IF NOT EXISTS idx_pricebook_parts_mat ON pricebook_item_parts(material_id)");
 
     await run(`
       CREATE TABLE IF NOT EXISTS quotes (
@@ -108,6 +127,8 @@ export async function ensureSuiteMigrations(): Promise<void> {
         id TEXT PRIMARY KEY NOT NULL DEFAULT ${UUID_DEFAULT_EXPR},
         option_id TEXT NOT NULL REFERENCES quote_options(id) ON DELETE CASCADE,
         pricebook_item_id TEXT REFERENCES pricebook_items(id) ON DELETE SET NULL,
+        material_id TEXT,
+        part_unit_id TEXT,
         description TEXT NOT NULL,
         quantity REAL NOT NULL DEFAULT 1,
         unit_cost REAL NOT NULL DEFAULT 0,
@@ -116,6 +137,8 @@ export async function ensureSuiteMigrations(): Promise<void> {
         total REAL NOT NULL DEFAULT 0
       )
     `);
+    await ensureColumn("quote_option_items", "material_id", "TEXT");
+    await ensureColumn("quote_option_items", "part_unit_id", "TEXT");
     await run("CREATE INDEX IF NOT EXISTS idx_quote_option_items_opt ON quote_option_items(option_id)");
 
     // ── Module 4: Tokenized Customer Portal & Webhook Log ────────────
@@ -150,6 +173,7 @@ export async function ensureSuiteMigrations(): Promise<void> {
     // ── Module 5: Multi-Location Inventory & Parts Order Queue ───────
     await ensureColumn("materials", "part_number", "TEXT DEFAULT ''");
     await ensureColumn("materials", "reorder_point", "REAL NOT NULL DEFAULT 5");
+    await run("CREATE INDEX IF NOT EXISTS idx_materials_mpn ON materials(part_number)");
 
     await run(`
       CREATE TABLE IF NOT EXISTS locations (
@@ -585,9 +609,7 @@ export function hashSessionToken(rawToken: string): string {
 }
 
 export async function isRbacEnabled(): Promise<boolean> {
-  if ((process.env.ADMIN_PIN || "").trim().length >= 4) return true;
-  const row = await get<{ n: number }>("SELECT COUNT(*) AS n FROM staff_users WHERE active = 1");
-  return (row?.n ?? 0) > 0;
+  return true;
 }
 
 export async function createStaffSession(session: AuthSession): Promise<string> {
@@ -602,53 +624,42 @@ export async function createStaffSession(session: AuthSession): Promise<string> 
 }
 
 export async function resolveAuthSession(c: Context): Promise<AuthSession | null> {
-  const header = c.req.header("Authorization") || "";
-  const match = /^Bearer\s+([A-Za-z0-9_-]{20,128})$/.exec(header.trim());
-  if (!match) return null;
-  const tokenHash = hashSessionToken(match[1]);
-  const row = await get<{
-    user_id: string;
-    user_name: string;
-    role: StaffRole;
-    technician_id: string | null;
-    expires_at: string;
-  }>("SELECT user_id, user_name, role, technician_id, expires_at FROM staff_sessions WHERE token_hash = ?", [tokenHash]);
-  if (!row) return null;
-  if (Date.parse(row.expires_at) < Date.now()) {
-    await run("DELETE FROM staff_sessions WHERE token_hash = ?", [tokenHash]);
-    return null;
-  }
+  const session = await getSessionFromContext(c);
+  if (!session) return null;
   return {
-    userId: row.user_id,
-    name: row.user_name,
-    role: row.role,
-    technicianId: row.technician_id || null,
+    userId: session.userId,
+    username: session.username,
+    name: session.username,
+    role: session.role,
+    roleName: session.roleName,
+    technicianId: session.technicianId,
   };
 }
 
 /**
- * Checks RBAC permissions when RBAC is enabled (via ADMIN_PIN or staff_users).
- * Returns null if allowed, or an HTTP Response (401/403) if blocked.
+ * Legacy compatibility helper delegating to the unified session/role engine.
  */
 export async function enforceRole(
   c: Context,
   allowedRoles: StaffRole[],
 ): Promise<{ session: AuthSession | null; errorResponse: Response | null }> {
-  const enabled = await isRbacEnabled();
   const session = await resolveAuthSession(c);
-  if (!enabled) {
+  if (isAgentBypassRequest(c)) {
     return { session, errorResponse: null };
   }
   if (!session) {
     return {
       session: null,
-      errorResponse: c.json({ error: "Sign in with your staff PIN to perform this action." }, 401),
+      errorResponse: c.json({ error: "Authentication required. Please sign in.", code: "AUTH_REQUIRED" }, 401),
     };
   }
   if (!allowedRoles.includes(session.role)) {
     return {
       session,
-      errorResponse: c.json({ error: `Role '${session.role}' does not have permission for this action.` }, 403),
+      errorResponse: c.json(
+        { error: `Role '${session.roleName || session.role}' does not have permission for this action.` },
+        403,
+      ),
     };
   }
   return { session, errorResponse: null };
@@ -813,10 +824,52 @@ export type WebhookEventType =
   | "job.scheduled"
   | "job.en_route"
   | "quote.sent"
+  | "quote.approved"
   | "job.completed"
   | "invoice.overdue"
   | "invoice.paid"
   | "part.received";
+
+let lastOverdueSweepAt = 0;
+
+export async function sweepOverdueInvoices(force = false): Promise<number> {
+  const now = Date.now();
+  if (!force && now - lastOverdueSweepAt < 120_000) return 0;
+  lastOverdueSweepAt = now;
+  try {
+    const today = new Date().toISOString().split("T")[0];
+    const candidates = await query<{
+      id: string;
+      identifier: string;
+      customer_id: string;
+      total: number;
+      due_date: string;
+    }>(
+      `SELECT id, identifier, customer_id, total, due_date
+       FROM invoices
+       WHERE status = 'sent' AND COALESCE(due_date, '') != '' AND due_date < ?`,
+      [today],
+    );
+    let count = 0;
+    for (const inv of candidates) {
+      await run("UPDATE invoices SET status = 'overdue', updated_at = datetime('now') WHERE id = ? AND status = 'sent'", [
+        inv.id,
+      ]);
+      count++;
+      void emitWebhookEvent("invoice.overdue", {
+        invoice_id: inv.id,
+        identifier: inv.identifier,
+        customer_id: inv.customer_id,
+        total: inv.total,
+        due_date: inv.due_date,
+        detected_by: "overdue_sweep",
+      });
+    }
+    return count;
+  } catch {
+    return 0;
+  }
+}
 
 export async function emitWebhookEvent(
   eventType: WebhookEventType,

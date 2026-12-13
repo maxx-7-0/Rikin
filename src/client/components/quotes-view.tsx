@@ -3,6 +3,7 @@ import {
   Briefcase,
   CheckCircle2,
   Copy,
+  Edit3,
   ExternalLink,
   FileText,
   Layers,
@@ -15,10 +16,13 @@ import {
 } from "lucide-preact";
 import { api } from "../api";
 import { useApp } from "../context";
+import { applyOutboxToQuotes } from "../offline";
 import type { PricebookItem, QuoteOption, QuoteRecord } from "../types";
 
-interface DraftItem {
+export interface DraftQuoteItem {
   pricebook_item_id: string | null;
+  material_id: string | null;
+  part_unit_id: string | null;
   description: string;
   quantity: number;
   unit_cost: number;
@@ -26,114 +30,180 @@ interface DraftItem {
   taxable: boolean;
 }
 
-interface DraftOption {
+export interface DraftQuoteOption {
   tier: "good" | "better" | "best";
   name: string;
   summary: string;
   recommended: boolean;
-  items: DraftItem[];
+  items: DraftQuoteItem[];
 }
 
-const DEFAULT_OPTIONS: DraftOption[] = [
+const DEFAULT_OPTIONS: DraftQuoteOption[] = [
   {
     tier: "good",
     name: "Good — Basic Repair",
     summary: "Resolves the immediate fault with standard OEM parts.",
     recommended: false,
-    items: [{ pricebook_item_id: null, description: "Standard Diagnostic & Repair", quantity: 1, unit_cost: 60, unit_price: 245, taxable: true }],
+    items: [
+      {
+        pricebook_item_id: null,
+        material_id: null,
+        part_unit_id: null,
+        description: "Standard Diagnostic & Repair",
+        quantity: 1,
+        unit_cost: 60,
+        unit_price: 245,
+        taxable: true,
+      },
+    ],
   },
   {
     tier: "better",
     name: "Better — Recommended Rebuild",
     summary: "Fixes the primary issue plus preventive component refresh and extended warranty.",
     recommended: true,
-    items: [{ pricebook_item_id: null, description: "Recommended System Rebuild", quantity: 1, unit_cost: 320, unit_price: 795, taxable: true }],
+    items: [
+      {
+        pricebook_item_id: null,
+        material_id: null,
+        part_unit_id: null,
+        description: "Recommended System Rebuild",
+        quantity: 1,
+        unit_cost: 320,
+        unit_price: 795,
+        taxable: true,
+      },
+    ],
   },
   {
     tier: "best",
     name: "Best — Full Replacement",
     summary: "Complete high-efficiency replacement with 10-year manufacturer coverage.",
     recommended: false,
-    items: [{ pricebook_item_id: null, description: "Full High-Efficiency Replacement", quantity: 1, unit_cost: 2140, unit_price: 4250, taxable: true }],
+    items: [
+      {
+        pricebook_item_id: null,
+        material_id: null,
+        part_unit_id: null,
+        description: "Full High-Efficiency Replacement",
+        quantity: 1,
+        unit_cost: 2140,
+        unit_price: 4250,
+        taxable: true,
+      },
+    ],
   },
 ];
 
-export function QuotesView() {
-  const { customerLookup, navigate, setError, refreshAll, workspace } = useApp();
-  const cur = workspace.currency_symbol || "$";
-  const [quotes, setQuotes] = useState<QuoteRecord[]>([]);
-  const [pricebook, setPricebook] = useState<PricebookItem[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [showBuilder, setShowBuilder] = useState(false);
-  const [presentingQuote, setPresentingQuote] = useState<QuoteRecord | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-  const [portalLinks, setPortalLinks] = useState<Record<string, string>>({});
-
-  // Builder state
-  const [customerId, setCustomerId] = useState("");
-  const [title, setTitle] = useState("System Repair & Upgrade Options");
-  const [taxRate, setTaxRate] = useState(workspace.default_tax_rate ?? 8.25);
-  const [notes, setNotes] = useState("");
-  const [draftOptions, setDraftOptions] = useState<DraftOption[]>(DEFAULT_OPTIONS);
+export function QuoteBuilderModal({
+  editingQuote,
+  initialCustomerId,
+  initialJobId,
+  initialAssetId,
+  pricebook,
+  onClose,
+  onSaved,
+}: {
+  editingQuote?: QuoteRecord | null;
+  initialCustomerId?: string | null;
+  initialJobId?: string | null;
+  initialAssetId?: string | null;
+  pricebook: PricebookItem[];
+  onClose: () => void;
+  onSaved: (result: { offlineQueued: boolean; quote?: QuoteRecord; portal_url?: string }) => Promise<void> | void;
+}) {
+  const { customerLookup, materials, workspace, saveQuoteOffline, setError } = useApp();
+  const [customerId, setCustomerId] = useState(
+    () => editingQuote?.customer_id || initialCustomerId || customerLookup[0]?.id || "",
+  );
+  const [jobId] = useState<string | null>(() => editingQuote?.job_id ?? initialJobId ?? null);
+  const [assetId] = useState<string | null>(() => editingQuote?.asset_id ?? initialAssetId ?? null);
+  const [title, setTitle] = useState(() => editingQuote?.title || "System Repair & Upgrade Options");
+  const [taxRate, setTaxRate] = useState(() => editingQuote?.tax_rate ?? workspace.default_tax_rate ?? 8.25);
+  const [notes, setNotes] = useState(() => editingQuote?.notes || "");
   const [saving, setSaving] = useState(false);
 
-  const loadData = async () => {
-    setLoading(true);
-    try {
-      const [qRes, pbRes] = await Promise.all([
-        api<{ quotes: QuoteRecord[] }>("GET", "/api/quotes"),
-        api<{ items: PricebookItem[] }>("GET", "/api/pricebook"),
-      ]);
-      setQuotes(qRes.quotes || []);
-      setPricebook(pbRes.items || []);
-    } catch (err) {
-      setError((err as Error).message);
-    } finally {
-      setLoading(false);
+  const [draftOptions, setDraftOptions] = useState<DraftQuoteOption[]>(() => {
+    if (editingQuote && editingQuote.options.length > 0) {
+      return editingQuote.options.map((o) => ({
+        tier: o.tier,
+        name: o.name,
+        summary: o.summary || "",
+        recommended: o.recommended === 1,
+        items: o.items.map((it) => ({
+          pricebook_item_id: it.pricebook_item_id ?? null,
+          material_id: it.material_id ?? null,
+          part_unit_id: it.part_unit_id ?? null,
+          description: it.description,
+          quantity: Number(it.quantity || 1),
+          unit_cost: Number(it.unit_cost ?? 0),
+          unit_price: Number(it.unit_price || 0),
+          taxable: it.taxable !== 0,
+        })),
+      }));
     }
-  };
-
-  useEffect(() => {
-    void loadData();
-  }, []);
-
-  const openBuilder = () => {
-    setCustomerId(customerLookup[0]?.id || "");
-    setTitle("System Repair & Upgrade Options");
-    setTaxRate(workspace.default_tax_rate ?? 8.25);
-    setNotes("");
-    // Pre-seed Good/Better/Best from actual pricebook items if available
     if (pricebook.length >= 3) {
       const sorted = [...pricebook].sort((a, b) => a.retail_price - b.retail_price);
       const picks = [sorted[0], sorted[Math.floor(sorted.length / 2)], sorted[sorted.length - 1]];
-      setDraftOptions([
+      return [
         {
           tier: "good",
           name: `Good — ${picks[0].name}`,
           summary: picks[0].description || "Essential repair option.",
           recommended: false,
-          items: [{ pricebook_item_id: picks[0].id, description: picks[0].name, quantity: 1, unit_cost: picks[0].unit_cost, unit_price: picks[0].retail_price, taxable: picks[0].taxable !== 0 }],
+          items: [
+            {
+              pricebook_item_id: picks[0].id,
+              material_id: null,
+              part_unit_id: null,
+              description: picks[0].name,
+              quantity: 1,
+              unit_cost: Number(picks[0].unit_cost ?? 0),
+              unit_price: picks[0].retail_price,
+              taxable: picks[0].taxable !== 0,
+            },
+          ],
         },
         {
           tier: "better",
           name: `Better — ${picks[1].name}`,
           summary: picks[1].description || "Recommended value & reliability.",
           recommended: true,
-          items: [{ pricebook_item_id: picks[1].id, description: picks[1].name, quantity: 1, unit_cost: picks[1].unit_cost, unit_price: picks[1].retail_price, taxable: picks[1].taxable !== 0 }],
+          items: [
+            {
+              pricebook_item_id: picks[1].id,
+              material_id: null,
+              part_unit_id: null,
+              description: picks[1].name,
+              quantity: 1,
+              unit_cost: Number(picks[1].unit_cost ?? 0),
+              unit_price: picks[1].retail_price,
+              taxable: picks[1].taxable !== 0,
+            },
+          ],
         },
         {
           tier: "best",
           name: `Best — ${picks[2].name}`,
           summary: picks[2].description || "Comprehensive long-term upgrade.",
           recommended: false,
-          items: [{ pricebook_item_id: picks[2].id, description: picks[2].name, quantity: 1, unit_cost: picks[2].unit_cost, unit_price: picks[2].retail_price, taxable: picks[2].taxable !== 0 }],
+          items: [
+            {
+              pricebook_item_id: picks[2].id,
+              material_id: null,
+              part_unit_id: null,
+              description: picks[2].name,
+              quantity: 1,
+              unit_cost: Number(picks[2].unit_cost ?? 0),
+              unit_price: picks[2].retail_price,
+              taxable: picks[2].taxable !== 0,
+            },
+          ],
         },
-      ]);
-    } else {
-      setDraftOptions(DEFAULT_OPTIONS);
+      ];
     }
-    setShowBuilder(true);
-  };
+    return DEFAULT_OPTIONS;
+  });
 
   const addPricebookToOption = (optIdx: number, pbId: string) => {
     const item = pricebook.find((p) => p.id === pbId);
@@ -147,11 +217,42 @@ export function QuotesView() {
                 ...opt.items,
                 {
                   pricebook_item_id: item.id,
+                  material_id: null,
+                  part_unit_id: null,
                   description: item.name,
                   quantity: 1,
-                  unit_cost: item.unit_cost,
+                  unit_cost: Number(item.unit_cost ?? 0),
                   unit_price: item.retail_price,
                   taxable: item.taxable !== 0,
+                },
+              ],
+            }
+          : opt,
+      ),
+    );
+  };
+
+  const addMaterialToOption = (optIdx: number, matId: string) => {
+    const mat = materials.find((m) => m.id === matId);
+    if (!mat) return;
+    const label = mat.part_number ? `[${mat.part_number}] ${mat.name}` : mat.name;
+    const retailSuggest = Math.max(15, Math.round(mat.unit_cost * 2.2 * 100) / 100);
+    setDraftOptions((prev) =>
+      prev.map((opt, idx) =>
+        idx === optIdx
+          ? {
+              ...opt,
+              items: [
+                ...opt.items,
+                {
+                  pricebook_item_id: null,
+                  material_id: mat.id,
+                  part_unit_id: null,
+                  description: label,
+                  quantity: 1,
+                  unit_cost: mat.unit_cost,
+                  unit_price: retailSuggest,
+                  taxable: true,
                 },
               ],
             }
@@ -176,12 +277,29 @@ export function QuotesView() {
         name: `${nextTier[0].toUpperCase()}${nextTier.slice(1)} Option`,
         summary: "",
         recommended: nextTier === "better",
-        items: [{ pricebook_item_id: null, description: "Service Bundle", quantity: 1, unit_cost: 50, unit_price: 200, taxable: true }],
+        items: [
+          {
+            pricebook_item_id: null,
+            material_id: null,
+            part_unit_id: null,
+            description: "Service Bundle",
+            quantity: 1,
+            unit_cost: 50,
+            unit_price: 200,
+            taxable: true,
+          },
+        ],
       },
     ]);
   };
 
-  const handleCreateQuote = async (e: Event) => {
+  const optionTotalPreview = (opt: DraftQuoteOption) => {
+    const sub = opt.items.reduce((s, it) => s + it.quantity * it.unit_price, 0);
+    const taxSub = opt.items.reduce((s, it) => s + (it.taxable ? it.quantity * it.unit_price : 0), 0);
+    return sub + taxSub * (taxRate / 100);
+  };
+
+  const handleSubmit = async (e: Event) => {
     e.preventDefault();
     if (!customerId) {
       setError("Select a customer first");
@@ -189,22 +307,369 @@ export function QuotesView() {
     }
     setSaving(true);
     try {
-      const res = await api<{ quote: QuoteRecord; portal_url: string }>("POST", "/api/quotes", {
-        customer_id: customerId,
-        title,
-        tax_rate: taxRate,
-        notes,
-        options: draftOptions,
+      const res = await saveQuoteOffline({
+        quoteId: editingQuote?.id,
+        payload: {
+          customer_id: customerId,
+          job_id: jobId,
+          asset_id: assetId,
+          title,
+          tax_rate: taxRate,
+          notes,
+          options: draftOptions,
+        },
       });
-      setPortalLinks((prev) => ({ ...prev, [res.quote.id]: res.portal_url }));
-      setShowBuilder(false);
-      setNotice(`Created ${res.quote.identifier} with ${res.quote.options.length} option(s).`);
-      await loadData();
+      await onSaved(res);
+      onClose();
     } catch (err) {
       setError((err as Error).message);
     } finally {
       setSaving(false);
     }
+  };
+
+  return (
+    <div class="modal-overlay" onClick={onClose}>
+      <div class="modal modal-wide" onClick={(e) => e.stopPropagation()}>
+        <div class="modal-header">
+          <h2>{editingQuote ? `Edit Estimate ${editingQuote.identifier}` : "Build Good-Better-Best Estimate"}</h2>
+          <button type="button" class="btn-icon" onClick={onClose}><X size={16} /></button>
+        </div>
+        <form onSubmit={(e) => void handleSubmit(e)}>
+          <div class="form-grid">
+            <div class="form-group">
+              <label>Customer *</label>
+              <select
+                required
+                disabled={Boolean(initialCustomerId)}
+                value={customerId}
+                onChange={(e) => setCustomerId((e.target as HTMLSelectElement).value)}
+              >
+                <option value="">Select customer...</option>
+                {customerLookup.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+              </select>
+            </div>
+            <div class="form-group">
+              <label>Tax Rate (%)</label>
+              <input
+                type="number"
+                step="0.05"
+                min={0}
+                max={30}
+                value={taxRate}
+                onInput={(e) => setTaxRate(parseFloat((e.target as HTMLInputElement).value) || 0)}
+              />
+            </div>
+            <div class="form-group full-width">
+              <label>Proposal Title</label>
+              <input type="text" value={title} onInput={(e) => setTitle((e.target as HTMLInputElement).value)} />
+            </div>
+          </div>
+
+          <div class="quote-builder-options">
+            <div class="quote-builder-bar">
+              <strong>Options ({draftOptions.length} of 3)</strong>
+              {draftOptions.length < 3 && (
+                <button type="button" class="btn btn-sm" onClick={addOptionTier}>
+                  <Plus size={13} /> Add Option Tier
+                </button>
+              )}
+            </div>
+
+            {draftOptions.map((opt, optIdx) => (
+              <div key={optIdx} class="quote-builder-tier">
+                <div class="quote-builder-tier-head">
+                  <select
+                    value={opt.tier}
+                    onChange={(e) =>
+                      setDraftOptions((prev) =>
+                        prev.map((o, i) => (i === optIdx ? { ...o, tier: (e.target as HTMLSelectElement).value as DraftQuoteOption["tier"] } : o)),
+                      )
+                    }
+                  >
+                    <option value="good">Good</option>
+                    <option value="better">Better</option>
+                    <option value="best">Best</option>
+                  </select>
+                  <input
+                    type="text"
+                    value={opt.name}
+                    placeholder="Option Name"
+                    onInput={(e) =>
+                      setDraftOptions((prev) =>
+                        prev.map((o, i) => (i === optIdx ? { ...o, name: (e.target as HTMLInputElement).value } : o)),
+                      )
+                    }
+                  />
+                  <label class="pb-checkbox-row" style={{ whiteSpace: "nowrap" }}>
+                    <input
+                      type="checkbox"
+                      checked={opt.recommended}
+                      onChange={(e) =>
+                        setDraftOptions((prev) =>
+                          prev.map((o, i) => ({ ...o, recommended: i === optIdx ? (e.target as HTMLInputElement).checked : false })),
+                        )
+                      }
+                    />
+                    <span>Recommended</span>
+                  </label>
+                  {draftOptions.length > 1 && (
+                    <button type="button" class="btn-icon danger" onClick={() => removeOptionTier(optIdx)}>
+                      <Trash2 size={14} />
+                    </button>
+                  )}
+                </div>
+
+                <input
+                  type="text"
+                  class="quote-summary-input"
+                  placeholder="Short customer-friendly summary..."
+                  value={opt.summary}
+                  onInput={(e) =>
+                    setDraftOptions((prev) =>
+                      prev.map((o, i) => (i === optIdx ? { ...o, summary: (e.target as HTMLInputElement).value } : o)),
+                    )
+                  }
+                />
+
+                <div class="quote-builder-items">
+                  {opt.items.map((it, itIdx) => (
+                    <div key={itIdx} class="quote-builder-item-row">
+                      <input
+                        type="text"
+                        value={it.description}
+                        placeholder="Line description"
+                        onInput={(e) =>
+                          setDraftOptions((prev) =>
+                            prev.map((o, i) =>
+                              i === optIdx
+                                ? { ...o, items: o.items.map((x, j) => (j === itIdx ? { ...x, description: (e.target as HTMLInputElement).value } : x)) }
+                                : o,
+                            ),
+                          )
+                        }
+                      />
+                      <input
+                        type="number"
+                        min={1}
+                        step={0.1}
+                        value={it.quantity}
+                        style={{ width: 64 }}
+                        onInput={(e) =>
+                          setDraftOptions((prev) =>
+                            prev.map((o, i) =>
+                              i === optIdx
+                                ? { ...o, items: o.items.map((x, j) => (j === itIdx ? { ...x, quantity: parseFloat((e.target as HTMLInputElement).value) || 1 } : x)) }
+                                : o,
+                            ),
+                          )
+                        }
+                      />
+                      <input
+                        type="number"
+                        min={0}
+                        step="0.01"
+                        value={it.unit_price}
+                        style={{ width: 100 }}
+                        onInput={(e) =>
+                          setDraftOptions((prev) =>
+                            prev.map((o, i) =>
+                              i === optIdx
+                                ? { ...o, items: o.items.map((x, j) => (j === itIdx ? { ...x, unit_price: parseFloat((e.target as HTMLInputElement).value) || 0 } : x)) }
+                                : o,
+                            ),
+                          )
+                        }
+                      />
+                      {opt.items.length > 1 && (
+                        <button
+                          type="button"
+                          class="btn-icon danger"
+                          onClick={() =>
+                            setDraftOptions((prev) =>
+                              prev.map((o, i) => (i === optIdx ? { ...o, items: o.items.filter((_, j) => j !== itIdx) } : o)),
+                            )
+                          }
+                        >
+                          <X size={13} />
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                  <div class="quote-builder-add-row">
+                    <select
+                      value=""
+                      onChange={(e) => {
+                        const val = (e.target as HTMLSelectElement).value;
+                        if (val) addPricebookToOption(optIdx, val);
+                      }}
+                    >
+                      <option value="">+ Add from Flat-Rate Pricebook...</option>
+                      {pricebook.map((pb) => (
+                        <option key={pb.id} value={pb.id}>
+                          {pb.code ? `[${pb.code}] ` : ""}{pb.name} (${pb.retail_price.toFixed(2)})
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      value=""
+                      onChange={(e) => {
+                        const val = (e.target as HTMLSelectElement).value;
+                        if (val) addMaterialToOption(optIdx, val);
+                      }}
+                    >
+                      <option value="">+ Add MPN Part from Inventory...</option>
+                      {materials.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.part_number ? `[${m.part_number}] ` : ""}{m.name} ({m.in_stock} in stock)
+                        </option>
+                      ))}
+                    </select>
+                    <strong class="tabular-nums">Est. Total: ${optionTotalPreview(opt).toFixed(2)}</strong>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div class="modal-footer">
+            <button type="button" class="btn" onClick={onClose}>Cancel</button>
+            <button type="submit" class="btn btn-primary" disabled={saving}>
+              {saving ? "Saving..." : editingQuote ? "Update Estimate" : "Save Multi-Option Estimate"}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+export function QuotePresentationModal({
+  quote,
+  portalLink,
+  onApprove,
+  onClose,
+}: {
+  quote: QuoteRecord;
+  portalLink?: string;
+  onApprove: (quoteId: string, optionId: string) => Promise<void> | void;
+  onClose: () => void;
+}) {
+  return (
+    <div class="modal-overlay" onClick={onClose}>
+      <div class="modal modal-wide" onClick={(e) => e.stopPropagation()}>
+        <div class="modal-header">
+          <div>
+            <h2>{quote.title}</h2>
+            <div class="text-muted" style={{ fontSize: 13 }}>
+              Prepared for {quote.customer_name} · {quote.identifier}
+            </div>
+          </div>
+          <button type="button" class="btn-icon" onClick={onClose}><X size={16} /></button>
+        </div>
+        <div style={{ padding: "16px 20px 24px" }}>
+          <div class="gbb-options-grid">
+            {quote.options.map((opt) => (
+              <div key={opt.id} class={`gbb-option-card tier-${opt.tier}${opt.recommended ? " is-recommended" : ""}`}>
+                <div class="gbb-option-top">
+                  <span class="gbb-tier-label">{opt.tier.toUpperCase()}</span>
+                  {opt.recommended === 1 && <span class="gbb-rec-badge"><Star size={11} /> Most Popular</span>}
+                </div>
+                <div class="gbb-option-name" style={{ fontSize: 16 }}>{opt.name}</div>
+                {opt.summary && <p class="gbb-option-summary">{opt.summary}</p>}
+                <ul class="gbb-option-items">
+                  {opt.items.map((it) => (
+                    <li key={it.id}>
+                      <span>{it.quantity}× {it.description}</span>
+                      <span class="tabular-nums">${it.total.toFixed(2)}</span>
+                    </li>
+                  ))}
+                </ul>
+                <div class="gbb-option-footer" style={{ marginTop: "auto" }}>
+                  <div>
+                    <div class="gbb-option-price tabular-nums" style={{ fontSize: 22 }}>${opt.total.toFixed(2)}</div>
+                    <small class="text-muted">Includes ${opt.tax_amount.toFixed(2)} tax</small>
+                  </div>
+                  <button
+                    type="button"
+                    class="btn btn-primary"
+                    disabled={quote.id.startsWith("offline-") || quote.status === "converted"}
+                    onClick={() => void onApprove(quote.id, opt.id)}
+                  >
+                    <CheckCircle2 size={15} /> Select Option
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+          {portalLink && (
+            <div class="portal-share-strip">
+              <span>Customer Self-Service Link: <code>{window.location.origin}{portalLink}</code></span>
+              <button
+                type="button"
+                class="btn btn-sm"
+                onClick={() => void navigator.clipboard?.writeText(`${window.location.origin}${portalLink}`)}
+              >
+                <Copy size={13} /> Copy
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function QuotesView({
+  initialJobId = null,
+  initialCustomerId = null,
+  hideCosts = false,
+}: {
+  initialJobId?: string | null;
+  initialCustomerId?: string | null;
+  hideCosts?: boolean;
+}) {
+  const { customerLookup, navigate, setError, refreshAll, workspace, outboxMutations } = useApp();
+  const cur = workspace.currency_symbol || "$";
+  const [rawQuotes, setRawQuotes] = useState<QuoteRecord[]>([]);
+  const [pricebook, setPricebook] = useState<PricebookItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [showBuilder, setShowBuilder] = useState(false);
+  const [editingQuote, setEditingQuote] = useState<QuoteRecord | null>(null);
+  const [presentingQuote, setPresentingQuote] = useState<QuoteRecord | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [portalLinks, setPortalLinks] = useState<Record<string, string>>({});
+
+  const loadData = async () => {
+    setLoading(true);
+    try {
+      const [qRes, pbRes] = await Promise.all([
+        api<{ quotes: QuoteRecord[] }>("GET", "/api/quotes"),
+        api<{ items: PricebookItem[] }>("GET", "/api/pricebook"),
+      ]);
+      setRawQuotes(qRes.quotes || []);
+      setPricebook(pbRes.items || []);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadData();
+  }, []);
+
+  const quotes = applyOutboxToQuotes(rawQuotes, outboxMutations, { customers: customerLookup });
+
+  const openCreate = () => {
+    setEditingQuote(null);
+    setShowBuilder(true);
+  };
+
+  const openEdit = (q: QuoteRecord) => {
+    setEditingQuote(q);
+    setShowBuilder(true);
   };
 
   const handleSendQuote = async (q: QuoteRecord) => {
@@ -237,7 +702,14 @@ export function QuotesView() {
 
   const handleConvert = async (quote: QuoteRecord, target: "job" | "invoice", optionId?: string) => {
     try {
-      const res = await api<{ job_id?: string; invoice_id?: string; identifier: string }>(
+      const res = await api<{
+        job_id?: string;
+        invoice_id?: string;
+        identifier: string;
+        reserved_box_identifier?: string | null;
+        reserved_units_count?: number;
+        parts_orders_created?: number;
+      }>(
         "POST",
         `/api/quotes/${quote.id}/convert`,
         { target, option_id: optionId || quote.approved_option_id || undefined },
@@ -245,7 +717,21 @@ export function QuotesView() {
       await refreshAll();
       await loadData();
       if (target === "job" && res.job_id) {
-        navigate(`/jobs/${res.job_id}`);
+        if (res.reserved_box_identifier || (res.parts_orders_created ?? 0) > 0) {
+          const extras = [
+            res.reserved_box_identifier
+              ? `reserved ${res.reserved_units_count || 0} P-xxxx unit(s) into ${res.reserved_box_identifier}`
+              : "",
+            res.parts_orders_created
+              ? `queued ${res.parts_orders_created} part order(s) for out-of-stock MPNs`
+              : "",
+          ]
+            .filter(Boolean)
+            .join(" & ");
+          setNotice(`Converted ${quote.identifier} to ${res.identifier} (${extras}).`);
+        } else {
+          navigate(`/jobs/${res.job_id}`);
+        }
       } else if (target === "invoice" && res.invoice_id) {
         navigate(`/invoices/${res.invoice_id}`);
       }
@@ -269,12 +755,6 @@ export function QuotesView() {
     }
   };
 
-  const optionTotalPreview = (opt: DraftOption) => {
-    const sub = opt.items.reduce((s, it) => s + it.quantity * it.unit_price, 0);
-    const taxSub = opt.items.reduce((s, it) => s + (it.taxable ? it.quantity * it.unit_price : 0), 0);
-    return sub + taxSub * (taxRate / 100);
-  };
-
   return (
     <div class="page">
       <div class="page-header">
@@ -283,7 +763,7 @@ export function QuotesView() {
           <p class="text-muted">Build 1-to-3 option proposals from the pricebook and convert approved options in one click.</p>
         </div>
         <div class="page-header-right">
-          <button type="button" class="btn btn-primary" onClick={openBuilder}>
+          <button type="button" class="btn btn-primary" onClick={openCreate}>
             <Plus size={16} /> New Estimate
           </button>
         </div>
@@ -302,12 +782,13 @@ export function QuotesView() {
         <div class="empty-state">
           <Layers size={24} />
           <p>No multi-option estimates yet.</p>
-          <button type="button" class="btn btn-primary" onClick={openBuilder}>Build First Estimate</button>
+          <button type="button" class="btn btn-primary" onClick={openCreate}>Build First Estimate</button>
         </div>
       ) : (
         <div class="quotes-list">
           {quotes.map((q) => {
             const approvedOpt = q.options.find((o) => o.id === q.approved_option_id);
+            const isPendingOffline = q.id.startsWith("offline-");
             return (
               <div key={q.id} class="quote-card">
                 <div class="quote-card-head">
@@ -316,30 +797,40 @@ export function QuotesView() {
                       <span class="identifier">{q.identifier}</span>
                       <strong>{q.title}</strong>
                       <span class={`badge ${q.status === "approved" || q.status === "converted" ? "badge-success" : q.status === "sent" ? "badge-info" : "badge-muted"}`}>
-                        {q.status}
+                        {isPendingOffline ? "queued offline" : q.status}
                       </span>
                     </div>
                     <div class="text-muted" style={{ fontSize: 13 }}>
                       Customer: <strong>{q.customer_name || "—"}</strong>
+                      {q.job_identifier && <> · Job <span class="mono-num">{q.job_identifier}</span></>}
                       {approvedOpt && <> · Approved: <strong>{approvedOpt.name} ({cur}{approvedOpt.total.toFixed(2)})</strong></>}
                     </div>
                   </div>
                   <div class="quote-card-actions">
+                    {q.status !== "converted" && !isPendingOffline && (
+                      <button type="button" class="btn btn-sm" onClick={() => openEdit(q)}>
+                        <Edit3 size={14} /> Edit
+                      </button>
+                    )}
                     <button type="button" class="btn btn-sm" onClick={() => setPresentingQuote(q)}>
                       <MonitorPlay size={14} /> Present
                     </button>
-                    <button type="button" class="btn btn-sm" onClick={() => void handleSendQuote(q)}>
-                      <Send size={14} /> {q.status === "draft" ? "Send & Copy Link" : "Resend Link"}
-                    </button>
-                    <button type="button" class="btn btn-sm" onClick={() => void handleOpenPortal(q)}>
-                      <ExternalLink size={14} /> Portal
-                    </button>
-                    {approvedOpt && !q.converted_job_id && (
+                    {!isPendingOffline && (
+                      <>
+                        <button type="button" class="btn btn-sm" onClick={() => void handleSendQuote(q)}>
+                          <Send size={14} /> {q.status === "draft" ? "Send & Copy Link" : "Resend Link"}
+                        </button>
+                        <button type="button" class="btn btn-sm" onClick={() => void handleOpenPortal(q)}>
+                          <ExternalLink size={14} /> Portal
+                        </button>
+                      </>
+                    )}
+                    {approvedOpt && !q.converted_job_id && !isPendingOffline && (
                       <button type="button" class="btn btn-sm btn-primary" onClick={() => void handleConvert(q, "job")}>
                         <Briefcase size={14} /> Schedule Job
                       </button>
                     )}
-                    {approvedOpt && !q.converted_invoice_id && (
+                    {approvedOpt && !q.converted_invoice_id && !isPendingOffline && (
                       <button type="button" class="btn btn-sm btn-primary" onClick={() => void handleConvert(q, "invoice")}>
                         <FileText size={14} /> Create Invoice
                       </button>
@@ -380,11 +871,11 @@ export function QuotesView() {
                         <div class="gbb-option-footer">
                           <div>
                             <div class="gbb-option-price tabular-nums">{cur}{opt.total.toFixed(2)}</div>
-                            {opt.margin_percent !== undefined && (
+                            {!hideCosts && opt.margin_percent !== undefined && (
                               <small class="text-muted tabular-nums">Margin {opt.margin_percent}%</small>
                             )}
                           </div>
-                          {!isApproved && q.status !== "converted" && (
+                          {!isApproved && q.status !== "converted" && !isPendingOffline && (
                             <button
                               type="button"
                               class="btn btn-sm"
@@ -404,264 +895,39 @@ export function QuotesView() {
         </div>
       )}
 
-      {/* Multi-Option Quote Builder Modal */}
       {showBuilder && (
-        <div class="modal-overlay" onClick={() => setShowBuilder(false)}>
-          <div class="modal modal-wide" onClick={(e) => e.stopPropagation()}>
-            <div class="modal-header">
-              <h2>Build Good-Better-Best Estimate</h2>
-              <button type="button" class="btn-icon" onClick={() => setShowBuilder(false)}><X size={16} /></button>
-            </div>
-            <form onSubmit={(e) => void handleCreateQuote(e)}>
-              <div class="form-grid">
-                <div class="form-group">
-                  <label>Customer *</label>
-                  <select required value={customerId} onChange={(e) => setCustomerId((e.target as HTMLSelectElement).value)}>
-                    <option value="">Select customer...</option>
-                    {customerLookup.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-                  </select>
-                </div>
-                <div class="form-group">
-                  <label>Tax Rate (%)</label>
-                  <input
-                    type="number"
-                    step="0.05"
-                    min={0}
-                    max={30}
-                    value={taxRate}
-                    onInput={(e) => setTaxRate(parseFloat((e.target as HTMLInputElement).value) || 0)}
-                  />
-                </div>
-                <div class="form-group full-width">
-                  <label>Proposal Title</label>
-                  <input type="text" value={title} onInput={(e) => setTitle((e.target as HTMLInputElement).value)} />
-                </div>
-              </div>
-
-              <div class="quote-builder-options">
-                <div class="quote-builder-bar">
-                  <strong>Options ({draftOptions.length} of 3)</strong>
-                  {draftOptions.length < 3 && (
-                    <button type="button" class="btn btn-sm" onClick={addOptionTier}>
-                      <Plus size={13} /> Add Option Tier
-                    </button>
-                  )}
-                </div>
-
-                {draftOptions.map((opt, optIdx) => (
-                  <div key={optIdx} class="quote-builder-tier">
-                    <div class="quote-builder-tier-head">
-                      <select
-                        value={opt.tier}
-                        onChange={(e) =>
-                          setDraftOptions((prev) =>
-                            prev.map((o, i) => (i === optIdx ? { ...o, tier: (e.target as HTMLSelectElement).value as DraftOption["tier"] } : o)),
-                          )
-                        }
-                      >
-                        <option value="good">Good</option>
-                        <option value="better">Better</option>
-                        <option value="best">Best</option>
-                      </select>
-                      <input
-                        type="text"
-                        value={opt.name}
-                        placeholder="Option Name"
-                        onInput={(e) =>
-                          setDraftOptions((prev) =>
-                            prev.map((o, i) => (i === optIdx ? { ...o, name: (e.target as HTMLInputElement).value } : o)),
-                          )
-                        }
-                      />
-                      <label class="pb-checkbox-row" style={{ whiteSpace: "nowrap" }}>
-                        <input
-                          type="checkbox"
-                          checked={opt.recommended}
-                          onChange={(e) =>
-                            setDraftOptions((prev) =>
-                              prev.map((o, i) => ({ ...o, recommended: i === optIdx ? (e.target as HTMLInputElement).checked : false })),
-                            )
-                          }
-                        />
-                        <span>Recommended</span>
-                      </label>
-                      {draftOptions.length > 1 && (
-                        <button type="button" class="btn-icon danger" onClick={() => removeOptionTier(optIdx)}>
-                          <Trash2 size={14} />
-                        </button>
-                      )}
-                    </div>
-
-                    <input
-                      type="text"
-                      class="quote-summary-input"
-                      placeholder="Short customer-friendly summary..."
-                      value={opt.summary}
-                      onInput={(e) =>
-                        setDraftOptions((prev) =>
-                          prev.map((o, i) => (i === optIdx ? { ...o, summary: (e.target as HTMLInputElement).value } : o)),
-                        )
-                      }
-                    />
-
-                    <div class="quote-builder-items">
-                      {opt.items.map((it, itIdx) => (
-                        <div key={itIdx} class="quote-builder-item-row">
-                          <input
-                            type="text"
-                            value={it.description}
-                            placeholder="Line description"
-                            onInput={(e) =>
-                              setDraftOptions((prev) =>
-                                prev.map((o, i) =>
-                                  i === optIdx
-                                    ? { ...o, items: o.items.map((x, j) => (j === itIdx ? { ...x, description: (e.target as HTMLInputElement).value } : x)) }
-                                    : o,
-                                ),
-                              )
-                            }
-                          />
-                          <input
-                            type="number"
-                            min={1}
-                            value={it.quantity}
-                            style={{ width: 64 }}
-                            onInput={(e) =>
-                              setDraftOptions((prev) =>
-                                prev.map((o, i) =>
-                                  i === optIdx
-                                    ? { ...o, items: o.items.map((x, j) => (j === itIdx ? { ...x, quantity: parseFloat((e.target as HTMLInputElement).value) || 1 } : x)) }
-                                    : o,
-                                ),
-                              )
-                            }
-                          />
-                          <input
-                            type="number"
-                            min={0}
-                            step="0.01"
-                            value={it.unit_price}
-                            style={{ width: 100 }}
-                            onInput={(e) =>
-                              setDraftOptions((prev) =>
-                                prev.map((o, i) =>
-                                  i === optIdx
-                                    ? { ...o, items: o.items.map((x, j) => (j === itIdx ? { ...x, unit_price: parseFloat((e.target as HTMLInputElement).value) || 0 } : x)) }
-                                    : o,
-                                ),
-                              )
-                            }
-                          />
-                          {opt.items.length > 1 && (
-                            <button
-                              type="button"
-                              class="btn-icon danger"
-                              onClick={() =>
-                                setDraftOptions((prev) =>
-                                  prev.map((o, i) => (i === optIdx ? { ...o, items: o.items.filter((_, j) => j !== itIdx) } : o)),
-                                )
-                              }
-                            >
-                              <X size={13} />
-                            </button>
-                          )}
-                        </div>
-                      ))}
-                      <div class="quote-builder-add-row">
-                        <select
-                          value=""
-                          onChange={(e) => {
-                            const val = (e.target as HTMLSelectElement).value;
-                            if (val) addPricebookToOption(optIdx, val);
-                          }}
-                        >
-                          <option value="">+ Add from Flat-Rate Pricebook...</option>
-                          {pricebook.map((pb) => (
-                            <option key={pb.id} value={pb.id}>
-                              {pb.code ? `[${pb.code}] ` : ""}{pb.name} (${pb.retail_price.toFixed(2)})
-                            </option>
-                          ))}
-                        </select>
-                        <strong class="tabular-nums">Est. Total: ${optionTotalPreview(opt).toFixed(2)}</strong>
-                      </div>
-                    </div>
-                  </div>
-                ))}
-              </div>
-
-              <div class="modal-footer">
-                <button type="button" class="btn" onClick={() => setShowBuilder(false)}>Cancel</button>
-                <button type="submit" class="btn btn-primary" disabled={saving}>
-                  {saving ? "Saving..." : "Save Multi-Option Estimate"}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+        <QuoteBuilderModal
+          editingQuote={editingQuote}
+          initialCustomerId={initialCustomerId}
+          initialJobId={initialJobId}
+          pricebook={pricebook}
+          onClose={() => {
+            setShowBuilder(false);
+            setEditingQuote(null);
+          }}
+          onSaved={async (res) => {
+            if (res.offlineQueued) {
+              setNotice("Estimate saved to offline queue — will sync automatically when connected.");
+            } else if (res.quote) {
+              if (res.portal_url) {
+                setPortalLinks((prev) => ({ ...prev, [res.quote!.id]: res.portal_url! }));
+              }
+              setNotice(
+                `${editingQuote ? "Updated" : "Created"} ${res.quote.identifier} with ${res.quote.options.length} option(s).`,
+              );
+            }
+            await loadData();
+          }}
+        />
       )}
 
-      {/* Customer-Facing Presentation Modal (Tablet/On-Site Presentation) */}
       {presentingQuote && (
-        <div class="modal-overlay" onClick={() => setPresentingQuote(null)}>
-          <div class="modal modal-wide" onClick={(e) => e.stopPropagation()}>
-            <div class="modal-header">
-              <div>
-                <h2>{presentingQuote.title}</h2>
-                <div class="text-muted" style={{ fontSize: 13 }}>
-                  Prepared for {presentingQuote.customer_name} · {presentingQuote.identifier}
-                </div>
-              </div>
-              <button type="button" class="btn-icon" onClick={() => setPresentingQuote(null)}><X size={16} /></button>
-            </div>
-            <div style={{ padding: "16px 20px 24px" }}>
-              <div class="gbb-options-grid">
-                {presentingQuote.options.map((opt) => (
-                  <div key={opt.id} class={`gbb-option-card tier-${opt.tier}${opt.recommended ? " is-recommended" : ""}`}>
-                    <div class="gbb-option-top">
-                      <span class="gbb-tier-label">{opt.tier.toUpperCase()}</span>
-                      {opt.recommended === 1 && <span class="gbb-rec-badge"><Star size={11} /> Most Popular</span>}
-                    </div>
-                    <div class="gbb-option-name" style={{ fontSize: 16 }}>{opt.name}</div>
-                    {opt.summary && <p class="gbb-option-summary">{opt.summary}</p>}
-                    <ul class="gbb-option-items">
-                      {opt.items.map((it) => (
-                        <li key={it.id}>
-                          <span>{it.quantity}× {it.description}</span>
-                          <span class="tabular-nums">${it.total.toFixed(2)}</span>
-                        </li>
-                      ))}
-                    </ul>
-                    <div class="gbb-option-footer" style={{ marginTop: "auto" }}>
-                      <div>
-                        <div class="gbb-option-price tabular-nums" style={{ fontSize: 22 }}>${opt.total.toFixed(2)}</div>
-                        <small class="text-muted">Includes ${opt.tax_amount.toFixed(2)} tax</small>
-                      </div>
-                      <button
-                        type="button"
-                        class="btn btn-primary"
-                        onClick={() => void handleApproveOption(presentingQuote.id, opt.id)}
-                      >
-                        <CheckCircle2 size={15} /> Select Option
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-              {portalLinks[presentingQuote.id] && (
-                <div class="portal-share-strip">
-                  <span>Customer Self-Service Link: <code>{window.location.origin}{portalLinks[presentingQuote.id]}</code></span>
-                  <button
-                    type="button"
-                    class="btn btn-sm"
-                    onClick={() => void navigator.clipboard?.writeText(`${window.location.origin}${portalLinks[presentingQuote.id]}`)}
-                  >
-                    <Copy size={13} /> Copy
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
+        <QuotePresentationModal
+          quote={presentingQuote}
+          portalLink={portalLinks[presentingQuote.id]}
+          onApprove={handleApproveOption}
+          onClose={() => setPresentingQuote(null)}
+        />
       )}
     </div>
   );

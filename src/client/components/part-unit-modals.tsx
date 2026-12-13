@@ -1,9 +1,12 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { api } from "../api";
-import type { Material, PartUnit, PartUnitStatus, StockLocation } from "../types";
+import type { DocumentAttachmentRef, Material, PartUnit, PartUnitStatus, StockLocation } from "../types";
+import { AttachmentPreviewModal } from "./attachment-preview-modal";
 import {
   CheckCircle2,
   Clock,
+  FileText,
+  FileUp,
   PackagePlus,
   Printer,
   QrCode,
@@ -64,12 +67,28 @@ function formatDateTime(raw?: string): string {
   });
 }
 
+function readManualFileBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error("Could not read file."));
+    reader.onload = () => {
+      const s = String(reader.result || "");
+      const idx = s.indexOf("base64,");
+      if (idx === -1) return reject(new Error("Unsupported encoding."));
+      resolve(s.slice(idx + 7));
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
 // ── Manual Stock Intake Modal (Mints Individual P-xxxx Units) ────────
 
 export function ReceiveUnitsModal({
   materials,
   locations,
   presetMaterial,
+  initialAttachment,
+  initialPrefill,
   onClose,
   onReceived,
   onPrintBatch,
@@ -77,25 +96,53 @@ export function ReceiveUnitsModal({
   materials: Array<Pick<Material, "id" | "name" | "part_number" | "supplier" | "unit" | "unit_cost">>;
   locations: StockLocation[];
   presetMaterial?: Pick<Material, "id" | "name" | "part_number" | "supplier" | "unit" | "unit_cost"> | null;
+  initialAttachment?: DocumentAttachmentRef | null;
+  initialPrefill?: {
+    distributorName?: string;
+    distributorInvoiceNumber?: string;
+    mpn?: string;
+    description?: string;
+    quantity?: number;
+    unitCost?: number;
+  };
   onClose: () => void;
   onReceived: (units: PartUnit[]) => Promise<void> | void;
   onPrintBatch: (units: PartUnit[], title: string) => void;
 }) {
-  const [mode, setMode] = useState<"existing" | "new">(presetMaterial ? "existing" : "existing");
-  const [materialId, setMaterialId] = useState(presetMaterial?.id || materials[0]?.id || "");
-  const [partNumber, setPartNumber] = useState(presetMaterial?.part_number || "");
-  const [partName, setPartName] = useState(presetMaterial?.name || "");
-  const [unitLabel, setUnitLabel] = useState(presetMaterial?.unit || "ea");
-  const [quantity, setQuantity] = useState("1");
-  const [unitCost, setUnitCost] = useState(
-    presetMaterial ? String(presetMaterial.unit_cost || 0) : "",
+  const matchedPrefillMat = initialPrefill?.mpn
+    ? materials.find(
+        (m) => (m.part_number || "").trim().toLowerCase() === initialPrefill.mpn!.trim().toLowerCase(),
+      )
+    : undefined;
+  const [mode, setMode] = useState<"existing" | "new">(
+    presetMaterial ? "existing" : initialPrefill?.mpn && !matchedPrefillMat ? "new" : "existing",
   );
-  const [distributorName, setDistributorName] = useState(presetMaterial?.supplier || "");
-  const [distributorInvoice, setDistributorInvoice] = useState("");
+  const [materialId, setMaterialId] = useState(
+    presetMaterial?.id || matchedPrefillMat?.id || materials[0]?.id || "",
+  );
+  const [partNumber, setPartNumber] = useState(presetMaterial?.part_number || initialPrefill?.mpn || "");
+  const [partName, setPartName] = useState(presetMaterial?.name || initialPrefill?.description || "");
+  const [unitLabel, setUnitLabel] = useState(presetMaterial?.unit || "ea");
+  const [quantity, setQuantity] = useState(initialPrefill?.quantity ? String(initialPrefill.quantity) : "1");
+  const [unitCost, setUnitCost] = useState(
+    presetMaterial
+      ? String(presetMaterial.unit_cost || 0)
+      : initialPrefill?.unitCost != null
+        ? String(initialPrefill.unitCost)
+        : "",
+  );
+  const [distributorName, setDistributorName] = useState(
+    presetMaterial?.supplier || initialPrefill?.distributorName || "",
+  );
+  const [distributorInvoice, setDistributorInvoice] = useState(initialPrefill?.distributorInvoiceNumber || "");
   const [locationId, setLocationId] = useState(
     locations.find((l) => l.type === "warehouse")?.id || locations[0]?.id || "",
   );
   const [notes, setNotes] = useState("");
+  const [attachment, setAttachment] = useState<DocumentAttachmentRef | null>(initialAttachment || null);
+  const [uploadingFile, setUploadingFile] = useState(false);
+  const [previewAttachmentOpen, setPreviewAttachmentOpen] = useState(false);
+  const fileRef = useRef<HTMLInputElement>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [mintedUnits, setMintedUnits] = useState<PartUnit[] | null>(null);
@@ -139,6 +186,7 @@ export function ReceiveUnitsModal({
         distributor_invoice_number: distributorInvoice.trim() || undefined,
         location_id: locationId || null,
         notes: notes.trim() || undefined,
+        attachment_id: attachment?.id || null,
       });
       setMintedUnits(res.units || []);
       await onReceived(res.units || []);
@@ -146,6 +194,35 @@ export function ReceiveUnitsModal({
       setError((err as Error).message);
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleAttachManualInvoice = async (file: File | undefined) => {
+    if (!file || uploadingFile) return;
+    const mime = file.type.toLowerCase();
+    if (!["application/pdf", "image/png", "image/jpeg", "image/webp"].includes(mime)) {
+      setError("Attach a PDF, PNG, JPEG, or WebP invoice file.");
+      return;
+    }
+    if (file.size > 15 * 1024 * 1024) {
+      setError("Attachment must be under 15 MB.");
+      return;
+    }
+    setUploadingFile(true);
+    setError(null);
+    try {
+      const dataBase64 = await readManualFileBase64(file);
+      const res = await api<{ attachment: DocumentAttachmentRef }>("POST", "/api/attachments", {
+        file_name: file.name,
+        mime_type: mime,
+        data_base64: dataBase64,
+        record_type: "part_unit_batch",
+      });
+      setAttachment(res.attachment);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setUploadingFile(false);
     }
   };
 
@@ -367,6 +444,45 @@ export function ReceiveUnitsModal({
                     onInput={(e) => setNotes((e.target as HTMLInputElement).value)}
                   />
                 </div>
+
+                <div class="form-group full-width">
+                  <label>Attach Invoice PDF / Image (Optional Reference)</label>
+                  <input
+                    ref={fileRef}
+                    type="file"
+                    accept="application/pdf,image/png,image/jpeg,image/webp"
+                    style={{ display: "none" }}
+                    onChange={(e) => {
+                      const inp = e.target as HTMLInputElement;
+                      void handleAttachManualInvoice(inp.files?.[0]);
+                      inp.value = "";
+                    }}
+                  />
+                  {attachment ? (
+                    <div class="ai-attachment-strip">
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                        <FileText size={14} /> <strong>{attachment.filename}</strong>
+                      </span>
+                      <div class="action-btns">
+                        <button type="button" class="btn btn-sm" onClick={() => setPreviewAttachmentOpen(true)}>
+                          Preview
+                        </button>
+                        <button type="button" class="btn btn-sm" onClick={() => setAttachment(null)}>
+                          Detach
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      disabled={uploadingFile}
+                      onClick={() => fileRef.current?.click()}
+                    >
+                      <FileUp size={13} /> {uploadingFile ? "Uploading..." : "Attach Invoice PDF / Image"}
+                    </button>
+                  )}
+                </div>
               </div>
 
               <p class="text-muted" style={{ fontSize: "12px", margin: "8px 0 0" }}>
@@ -385,6 +501,15 @@ export function ReceiveUnitsModal({
           )}
         </div>
       </div>
+
+      {previewAttachmentOpen && attachment && (
+        <AttachmentPreviewModal
+          attachmentId={attachment.id}
+          filename={attachment.filename}
+          mimeType={attachment.mime_type}
+          onClose={() => setPreviewAttachmentOpen(false)}
+        />
+      )}
     </div>
   );
 }
@@ -628,6 +753,7 @@ export function PartUnitDetailModal({
   const [unit, setUnit] = useState<PartUnit | null>(initialUnit || null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [previewInvoice, setPreviewInvoice] = useState(false);
 
   const loadUnit = async () => {
     setLoading(true);
@@ -782,6 +908,11 @@ export function PartUnitDetailModal({
               </div>
 
               <div class="modal-footer">
+                {unit.attachment_id && (
+                  <button type="button" class="btn" onClick={() => setPreviewInvoice(true)}>
+                    <FileText size={14} /> View Invoice ({unit.attachment_filename || "PDF"})
+                  </button>
+                )}
                 <button type="button" class="btn" onClick={() => onPrintLabel(unit)}>
                   <QrCode size={14} /> Print QR Sticker
                 </button>
@@ -799,6 +930,15 @@ export function PartUnitDetailModal({
           ) : null}
         </div>
       </div>
+
+      {previewInvoice && unit?.attachment_id && (
+        <AttachmentPreviewModal
+          attachmentId={unit.attachment_id}
+          filename={unit.attachment_filename}
+          mimeType={unit.attachment_mime_type}
+          onClose={() => setPreviewInvoice(false)}
+        />
+      )}
     </div>
   );
 }

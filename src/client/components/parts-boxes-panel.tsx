@@ -13,6 +13,7 @@ import {
 } from "lucide-preact";
 import { api } from "../api";
 import { useApp } from "../context";
+import { applyOutboxToBoxes } from "../offline";
 import type { Material, PartsBox, PartUnit, StockLocation } from "../types";
 import { QrLabelModal } from "./qr-label-modal";
 
@@ -34,7 +35,7 @@ export function PartsBoxActionModal({
   onClose: () => void;
   onCompleted: () => Promise<void> | void;
 }) {
-  const { setError } = useApp();
+  const { confirmPartsBoxTechOffline, setError } = useApp();
   const hasAwaitingReturn = box.items.some((i) => i.item_status === "awaiting_return");
   const defaultMode =
     initialMode === "auto"
@@ -86,10 +87,14 @@ export function PartsBoxActionModal({
           qty_unused: Math.max(0, maxAvail - used),
         };
       });
-      await api("POST", `/api/parts-boxes/${box.id}/tech-confirm`, {
-        items,
-        notes: notes.trim() || undefined,
-      });
+      await confirmPartsBoxTechOffline(
+        box.id,
+        {
+          items,
+          notes: notes.trim() || undefined,
+        },
+        box.job_id,
+      );
       await onCompleted();
       onClose();
     } catch (err) {
@@ -405,15 +410,17 @@ export function PartsBoxActionModal({
 
 export function PartsBoxesPanel({
   jobId,
+  technicianId,
   compact = false,
   onChanged,
 }: {
   jobId?: string;
+  technicianId?: string;
   compact?: boolean;
   onChanged?: () => Promise<void> | void;
 }) {
-  const { materials, jobs, technicianLookup, canAdminDelete, setError } = useApp();
-  const [boxes, setBoxes] = useState<PartsBox[]>([]);
+  const { materials, jobs, technicianLookup, canAdminDelete, outboxMutations, setError } = useApp();
+  const [rawBoxes, setRawBoxes] = useState<PartsBox[]>([]);
   const [locations, setLocations] = useState<StockLocation[]>([]);
   const [availableUnits, setAvailableUnits] = useState<PartUnit[]>([]);
   const [loading, setLoading] = useState(true);
@@ -443,7 +450,7 @@ export function PartsBoxesPanel({
         api<{ boxes: PartsBox[] }>("GET", `/api/parts-boxes${qs}`),
         api<{ locations: StockLocation[] }>("GET", "/api/inventory/locations").catch(() => ({ locations: [] })),
       ]);
-      setBoxes(boxRes.boxes || []);
+      setRawBoxes(boxRes.boxes || []);
       setLocations(locRes.locations || []);
       if (!packLocId && locRes.locations?.length) {
         const wh = locRes.locations.find((l) => l.type === "warehouse") || locRes.locations[0];
@@ -468,6 +475,10 @@ export function PartsBoxesPanel({
   useEffect(() => {
     void loadBoxesAndLocations();
   }, [jobId]);
+
+  const boxes = applyOutboxToBoxes(rawBoxes, outboxMutations).filter((b) =>
+    technicianId ? b.technician_id === technicianId : true,
+  );
 
   const openPackModal = () => {
     setPackJobId(jobId || "");

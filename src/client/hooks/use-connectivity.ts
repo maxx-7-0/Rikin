@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
+import { AUTH_EXPIRED_EVENT, getAuthToken } from "../api";
+import { clearCachedSession } from "../offline-auth";
 import {
   announceOfflineSyncResult,
   discardOfflineMutation,
-  flushOfflineOutbox,
+  flushOutboxWithBackoff,
   hasSavedFieldData,
   isOfflineOutboxSupported,
   isOfflineStorageEnabled,
@@ -39,7 +41,15 @@ export function useConnectivity() {
     if (!isOfflineOutboxSupported() || !navigator.onLine) return;
     setSyncing(true);
     try {
-      const res = await flushOfflineOutbox();
+      const res = await flushOutboxWithBackoff({
+        getToken: getAuthToken,
+        onAuthExpired: async () => {
+          await clearCachedSession();
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(new Event(AUTH_EXPIRED_EVENT));
+          }
+        },
+      });
       setSyncAuthError(res.authFailed);
       announceOfflineSyncResult(res);
       refreshOutbox();

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import {
   AlertCircle,
   CheckCircle2,
+  FileText,
   FileUp,
   MapPin,
   Phone,
@@ -16,7 +17,13 @@ import {
 import { api } from "../api";
 import { useApp } from "../context";
 import { calendarDate } from "../calendar";
-import type { IntakeExtractedDocument, Priority } from "../types";
+import type {
+  DocumentAttachmentRef,
+  Job,
+  ParsedDispatchResponse,
+  Priority,
+} from "../types";
+import { AttachmentPreviewModal } from "./attachment-preview-modal";
 
 interface IntakeAsset {
   id: string;
@@ -76,7 +83,15 @@ function readFileAsBase64(file: File): Promise<string> {
   });
 }
 
-export function RapidIntakeDrawer({ onClose }: { onClose: () => void }) {
+export function RapidIntakeDrawer({
+  initialFile,
+  onCreated,
+  onClose,
+}: {
+  initialFile?: File | null;
+  onCreated?: (job: Job) => void;
+  onClose: () => void;
+}) {
   const { serviceTypes, technicianLookup, addCustomer, addJob, navigate, setError } = useApp();
   const [lookupQuery, setLookupQuery] = useState("");
   const [matches, setMatches] = useState<IntakeMatch[]>([]);
@@ -87,7 +102,10 @@ export function RapidIntakeDrawer({ onClose }: { onClose: () => void }) {
   // Document / screenshot autofill state
   const [extracting, setExtracting] = useState(false);
   const [extractError, setExtractError] = useState("");
+  const [extractNotice, setExtractNotice] = useState("");
   const [extractedSource, setExtractedSource] = useState("");
+  const [attachment, setAttachment] = useState<DocumentAttachmentRef | null>(null);
+  const [previewAttachmentOpen, setPreviewAttachmentOpen] = useState(false);
   const [dragOver, setDragOver] = useState(false);
 
   // Customer fields
@@ -122,6 +140,7 @@ export function RapidIntakeDrawer({ onClose }: { onClose: () => void }) {
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const docInputRef = useRef<HTMLInputElement>(null);
+  const didInitialFileRef = useRef(false);
 
   useEffect(() => {
     searchInputRef.current?.focus();
@@ -131,6 +150,13 @@ export function RapidIntakeDrawer({ onClose }: { onClose: () => void }) {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
+
+  useEffect(() => {
+    if (initialFile && !didInitialFileRef.current) {
+      didInitialFileRef.current = true;
+      void handleDocumentUpload(initialFile);
+    }
+  }, [initialFile]);
 
   // Debounced duplicate phone/address/name lookup
   useEffect(() => {
@@ -177,32 +203,44 @@ export function RapidIntakeDrawer({ onClose }: { onClose: () => void }) {
       setExtractError("Upload a PDF work order or a PNG/JPEG/WebP screenshot.");
       return;
     }
-    if (file.size > 10 * 1024 * 1024) {
-      setExtractError("File must be under 10 MB.");
+    if (file.size > 15 * 1024 * 1024) {
+      setExtractError("File must be under 15 MB.");
       return;
     }
 
     setExtractError("");
+    setExtractNotice("");
     setExtractedSource("");
     setExtracting(true);
     try {
       const dataBase64 = await readFileAsBase64(file);
-      const res = await api<{
-        extracted: IntakeExtractedDocument;
-        matched_customer: IntakeMatch | null;
-        matched_service_type_id: string | null;
-      }>("POST", "/api/intake/extract-document", {
+      const res = await api<ParsedDispatchResponse>("POST", "/api/ai/parse-dispatch", {
         file_name: file.name,
         mime_type: mime,
         data_base64: dataBase64,
       });
 
+      if (res.attachment) {
+        setAttachment(res.attachment);
+      }
+
+      if (res.ai_status !== "parsed" || !res.extracted) {
+        setExtractNotice(
+          res.ai_status === "disabled"
+            ? `Saved ${file.name} as a dispatch attachment. AI parsing is disabled — complete the ticket fields manually below.`
+            : res.ai_status === "unconfigured"
+              ? `Saved ${file.name} as a dispatch attachment. Configure an AI provider in Settings to enable auto-fill, or fill the form manually below.`
+              : `Saved ${file.name} as a dispatch attachment. Auto-fill failed (${res.error || "parse error"}) — complete fields manually below.`,
+        );
+        return;
+      }
+
       const ext = res.extracted;
-      if (res.matched_customer) {
-        applyMatch(res.matched_customer);
-        // If extracted serial matches an existing asset on file, auto-select it
+      const matched = res.matched_customer as IntakeMatch | null;
+      if (matched) {
+        applyMatch(matched);
         if (ext.unit.serial_number) {
-          const matchingAsset = res.matched_customer.assets.find(
+          const matchingAsset = matched.assets?.find(
             (a) => a.serial_number.toLowerCase() === ext.unit.serial_number.toLowerCase(),
           );
           if (matchingAsset) setAssetId(matchingAsset.id);
@@ -250,7 +288,7 @@ export function RapidIntakeDrawer({ onClose }: { onClose: () => void }) {
         }
       }
 
-      setExtractedSource(file.name);
+      setExtractedSource(`${file.name} (${res.provider_mode})`);
     } catch (err) {
       setExtractError((err as Error).message);
     } finally {
@@ -332,9 +370,14 @@ export function RapidIntakeDrawer({ onClose }: { onClose: () => void }) {
         priority,
         address: address.trim(),
         notes: notes.trim(),
+        attachment_id: attachment?.id || null,
       });
       onClose();
-      if (job?.id) navigate(`/jobs/${job.id}`);
+      if (onCreated && job) {
+        onCreated(job);
+      } else if (job?.id) {
+        navigate(`/jobs/${job.id}`);
+      }
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -401,6 +444,30 @@ export function RapidIntakeDrawer({ onClose }: { onClose: () => void }) {
                   : "Drop or choose PDF work order, warranty sheet, or email screenshot"}
               </span>
             </button>
+            {attachment && (
+              <div class="ai-attachment-strip">
+                <span style={{ display: "inline-flex", alignItems: "center", gap: "6px", minWidth: 0 }}>
+                  <FileText size={14} />
+                  <strong style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {attachment.filename}
+                  </strong>
+                </span>
+                <div class="action-btns">
+                  <button type="button" class="btn btn-sm" onClick={() => setPreviewAttachmentOpen(true)}>
+                    Preview
+                  </button>
+                  <button type="button" class="btn btn-sm" onClick={() => setAttachment(null)}>
+                    Detach
+                  </button>
+                </div>
+              </div>
+            )}
+            {extractNotice && (
+              <div class="intake-ai-notice" role="status">
+                <AlertCircle size={14} />
+                <span>{extractNotice}</span>
+              </div>
+            )}
             {extractError && (
               <div class="intake-ai-alert" role="alert">
                 <AlertCircle size={14} />
@@ -714,6 +781,15 @@ export function RapidIntakeDrawer({ onClose }: { onClose: () => void }) {
           </div>
         </form>
       </aside>
+
+      {previewAttachmentOpen && attachment && (
+        <AttachmentPreviewModal
+          attachmentId={attachment.id}
+          filename={attachment.filename}
+          mimeType={attachment.mime_type}
+          onClose={() => setPreviewAttachmentOpen(false)}
+        />
+      )}
     </div>
   );
 }

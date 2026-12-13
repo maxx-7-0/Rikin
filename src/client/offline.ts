@@ -12,7 +12,15 @@ import {
   type FlushOutboxResult,
   type QueuedMutation,
 } from "@clawnify/app/offline";
-import type { Job, JobStatus, Material, TechnicianLookup } from "./types";
+import type {
+  CustomerLookup,
+  Job,
+  JobStatus,
+  Material,
+  PartsBox,
+  QuoteRecord,
+  TechnicianLookup,
+} from "./types";
 
 export {
   clearOfflineOutbox,
@@ -34,6 +42,74 @@ export const LIVE_DATA_EVENT = "openfieldservice:live-data";
 export const OFFLINE_STORAGE_CHANGE_EVENT = "openfieldservice:offline-storage-change";
 export const OFFLINE_SYNC_COMPLETE_EVENT = "openfieldservice:offline-sync-complete";
 
+const BACKOFF_DELAYS_MS = [500, 1500, 3500];
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function randomMutationUuid(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (ch) => {
+    const r = (Math.random() * 16) | 0;
+    const v = ch === "x" ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
+/**
+ * Flush the IndexedDB offline mutation outbox sequentially with:
+ * - Persistent UUID `X-Mutation-Id` & `X-Idempotency-Key` headers (matched by backend `processed_mutations`)
+ * - Session cookie (`credentials: "include"`) + CSRF header (`X-Requested-With`) + optional Bearer token
+ * - Exponential backoff retry on transient network / 5xx failures
+ */
+export async function flushOutboxWithBackoff(options?: {
+  getToken?: () => string | null;
+  onAuthExpired?: () => void | Promise<void>;
+}): Promise<FlushOutboxResult> {
+  const idempotentFetch: typeof fetch = async (input, init) => {
+    const baseHeaders = new Headers(init?.headers || {});
+    baseHeaders.set("X-Requested-With", "OpenFieldService");
+    const mutationId = baseHeaders.get("X-Idempotency-Key") || baseHeaders.get("X-Mutation-Id") || randomMutationUuid();
+    baseHeaders.set("X-Idempotency-Key", mutationId);
+    baseHeaders.set("X-Mutation-Id", mutationId);
+    const token = options?.getToken?.();
+    if (token && !baseHeaders.has("Authorization")) {
+      baseHeaders.set("Authorization", `Bearer ${token}`);
+    }
+
+    let lastResponse: Response | null = null;
+    let lastError: unknown = null;
+    for (let attempt = 0; attempt <= BACKOFF_DELAYS_MS.length; attempt++) {
+      try {
+        const res = await fetch(input, {
+          ...init,
+          headers: baseHeaders,
+          credentials: "include",
+        });
+        if (res.status < 500 || attempt === BACKOFF_DELAYS_MS.length) {
+          return res;
+        }
+        lastResponse = res;
+      } catch (err) {
+        lastError = err;
+        if (attempt === BACKOFF_DELAYS_MS.length) throw err;
+      }
+      await sleep(BACKOFF_DELAYS_MS[attempt]);
+    }
+    if (lastResponse) return lastResponse;
+    throw lastError instanceof Error ? lastError : new Error("Offline sync retry exhausted");
+  };
+
+  const result = await flushOfflineOutbox({ fetchImpl: idempotentFetch });
+  if (result.authFailed && options?.onAuthExpired) {
+    await options.onAuthExpired();
+  }
+  return result;
+}
+
 export function announceOfflineSyncResult(result: FlushOutboxResult): void {
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent(OFFLINE_SYNC_COMPLETE_EVENT, { detail: result }));
@@ -54,6 +130,14 @@ export function isOfflineDataRequest(method: string, path: string): boolean {
     /^\/api\/jobs\/[^/]+$/.test(pathname) ||
     /^\/api\/jobs\/[^/]+\/photos$/.test(pathname) ||
     pathname === "/api/materials" ||
+    pathname === "/api/pricebook" ||
+    pathname === "/api/quotes" ||
+    /^\/api\/quotes\/[^/]+$/.test(pathname) ||
+    pathname === "/api/parts-boxes" ||
+    /^\/api\/parts-boxes\/[^/]+$/.test(pathname) ||
+    pathname === "/api/part-units" ||
+    pathname === "/api/inventory/locations" ||
+    pathname === "/api/customers/all" ||
     pathname === "/api/technicians/all" ||
     pathname === "/api/quick-notes" ||
     pathname === "/api/timesheets" ||
@@ -110,6 +194,199 @@ export function selectOfflinePrefetchIds(
   return combined;
 }
 
+export function applyOutboxToBoxes(
+  boxes: ReadonlyArray<PartsBox>,
+  mutations: ReadonlyArray<QueuedMutation>,
+): PartsBox[] {
+  if (mutations.length === 0 || boxes.length === 0) return boxes as PartsBox[];
+  const boxMap = new Map<string, PartsBox>();
+  for (const box of boxes) {
+    boxMap.set(box.id, {
+      ...box,
+      items: box.items.map((it) => ({ ...it })),
+    });
+  }
+
+  for (const m of mutations) {
+    if (m.status === "failed") continue;
+    const body = (m.body && typeof m.body === "object" ? m.body : {}) as Record<string, unknown>;
+
+    if (m.method === "POST" && /^\/api\/parts-boxes\/([^/]+)\/tech-confirm$/.test(m.url)) {
+      const boxId = m.url.split("/")[3];
+      const box = boxMap.get(boxId);
+      if (!box) continue;
+      const incoming = Array.isArray(body.items) ? (body.items as Array<Record<string, unknown>>) : [];
+      const incomingMap = new Map<string, { qty_used: number; qty_unused: number }>();
+      for (const row of incoming) {
+        if (typeof row.item_id === "string") {
+          incomingMap.set(row.item_id, {
+            qty_used: Number(row.qty_used ?? 0),
+            qty_unused: Number(row.qty_unused ?? 0),
+          });
+        }
+      }
+      box.items = box.items.map((it) => {
+        const upd = incomingMap.get(it.id);
+        if (!upd) return it;
+        const maxAvail = Math.max(0, Number(it.qty_packed) - Number(it.qty_returned || 0));
+        const used = Math.min(maxAvail, Math.max(0, upd.qty_used));
+        const unused = Math.max(0, maxAvail - used);
+        const item_status =
+          unused > 0 ? "awaiting_return" : used > 0 ? "used" : it.item_status;
+        return {
+          ...it,
+          qty_used: used,
+          qty_unused: unused,
+          item_status,
+        };
+      });
+      box.used_total = box.items.reduce((s, it) => s + Number(it.qty_used || 0), 0);
+      box.awaiting_return_total = box.items.reduce(
+        (s, it) => (it.item_status === "awaiting_return" ? s + Math.max(0, Number(it.qty_packed) - Number(it.qty_used) - Number(it.qty_returned)) : s),
+        0,
+      );
+      box.unconfirmed_total = box.items.reduce(
+        (s, it) => s + Math.max(0, Number(it.qty_packed) - Number(it.qty_used) - Number(it.qty_returned)),
+        0,
+      );
+      box.status = box.awaiting_return_total === 0 && box.unconfirmed_total === 0 ? "closed" : "tech_confirmed";
+    } else if (m.method === "POST" && /^\/api\/part-units\/([^/]+)\/use$/.test(m.url)) {
+      const unitId = m.url.split("/")[3];
+      for (const box of boxMap.values()) {
+        let touched = false;
+        box.items = box.items.map((it) => {
+          if (it.part_unit_id !== unitId) return it;
+          touched = true;
+          return {
+            ...it,
+            qty_used: Number(it.qty_packed || 1),
+            qty_unused: 0,
+            item_status: "used",
+            unit_status: "used",
+          };
+        });
+        if (touched) {
+          box.used_total = box.items.reduce((s, it) => s + Number(it.qty_used || 0), 0);
+          box.awaiting_return_total = box.items.reduce(
+            (s, it) => (it.item_status === "awaiting_return" ? s + Math.max(0, Number(it.qty_packed) - Number(it.qty_used) - Number(it.qty_returned)) : s),
+            0,
+          );
+          box.unconfirmed_total = box.items.reduce(
+            (s, it) => s + Math.max(0, Number(it.qty_packed) - Number(it.qty_used) - Number(it.qty_returned)),
+            0,
+          );
+        }
+      }
+    }
+  }
+
+  return Array.from(boxMap.values());
+}
+
+export function applyOutboxToQuotes(
+  quotes: ReadonlyArray<QuoteRecord>,
+  mutations: ReadonlyArray<QueuedMutation>,
+  lookups?: { customers?: ReadonlyArray<CustomerLookup> },
+): QuoteRecord[] {
+  const relevant = mutations.filter(
+    (m) => m.status !== "failed" && (m.url === "/api/quotes" || /^\/api\/quotes\/[^/]+$/.test(m.url)),
+  );
+  if (relevant.length === 0) return quotes as QuoteRecord[];
+
+  const list = quotes.map((q) => ({
+    ...q,
+    options: q.options.map((o) => ({ ...o, items: o.items.map((it) => ({ ...it })) })),
+  }));
+
+  for (const m of relevant) {
+    const body = (m.body && typeof m.body === "object" ? m.body : {}) as Record<string, unknown>;
+    const rawOpts = Array.isArray(body.options) ? (body.options as Array<Record<string, unknown>>) : [];
+    const taxRate = typeof body.tax_rate === "number" ? body.tax_rate : 8.25;
+    const custName =
+      typeof body.customer_id === "string"
+        ? lookups?.customers?.find((c) => c.id === body.customer_id)?.name
+        : undefined;
+
+    const mapOptions = (quoteId: string) =>
+      rawOpts.map((opt, idx) => {
+        const rawItems = Array.isArray(opt.items) ? (opt.items as Array<Record<string, unknown>>) : [];
+        let subtotal = 0;
+        let taxableSubtotal = 0;
+        const items = rawItems.map((it, j) => {
+          const qty = Number(it.quantity ?? 1);
+          const price = Number(it.unit_price ?? 0);
+          const total = Math.round(qty * price * 100) / 100;
+          subtotal += total;
+          if (it.taxable !== false) taxableSubtotal += total;
+          return {
+            id: `offline-qitem-${m.id}-${idx}-${j}`,
+            option_id: `offline-qopt-${m.id}-${idx}`,
+            pricebook_item_id: (it.pricebook_item_id as string | null) ?? null,
+            material_id: (it.material_id as string | null) ?? null,
+            part_unit_id: (it.part_unit_id as string | null) ?? null,
+            description: String(it.description || "Item"),
+            quantity: qty,
+            unit_cost: Number(it.unit_cost ?? 0),
+            unit_price: price,
+            taxable: it.taxable === false ? 0 : 1,
+            total,
+          };
+        });
+        const taxAmount = Math.round(taxableSubtotal * (taxRate / 100) * 100) / 100;
+        return {
+          id: `offline-qopt-${m.id}-${idx}`,
+          quote_id: quoteId,
+          tier: ((opt.tier as string) || "good") as "good" | "better" | "best",
+          name: String(opt.name || "Option"),
+          summary: String(opt.summary || ""),
+          recommended: opt.recommended ? 1 : 0,
+          subtotal,
+          tax_amount: taxAmount,
+          total: Math.round((subtotal + taxAmount) * 100) / 100,
+          items,
+        };
+      });
+
+    if (m.method === "POST" && m.url === "/api/quotes") {
+      const qid = `offline-quote-${m.id}`;
+      list.unshift({
+        id: qid,
+        identifier: "QUO-PENDING",
+        customer_id: String(body.customer_id || ""),
+        customer_name: custName || "Customer (pending sync)",
+        job_id: (body.job_id as string | null) ?? null,
+        asset_id: (body.asset_id as string | null) ?? null,
+        title: String(body.title || "Service Estimate"),
+        status: "draft",
+        approved_option_id: null,
+        converted_job_id: null,
+        converted_invoice_id: null,
+        tax_rate: taxRate,
+        notes: String(body.notes || ""),
+        sent_at: "",
+        approved_at: "",
+        created_at: new Date(m.createdAt).toISOString(),
+        options: mapOptions(qid),
+      });
+    } else if (m.method === "PUT" && /^\/api\/quotes\/([^/]+)$/.test(m.url)) {
+      const targetId = m.url.split("/")[3];
+      const idx = list.findIndex((q) => q.id === targetId);
+      if (idx >= 0) {
+        const cur = list[idx];
+        list[idx] = {
+          ...cur,
+          title: typeof body.title === "string" ? body.title : cur.title,
+          tax_rate: taxRate,
+          notes: typeof body.notes === "string" ? body.notes : cur.notes,
+          options: rawOpts.length > 0 ? mapOptions(targetId) : cur.options,
+        };
+      }
+    }
+  }
+
+  return list;
+}
+
 /**
  * Apply queued IndexedDB offline mutations as an optimistic overlay on a job packet.
  * Because mutations are read from IndexedDB, edits remain visible even after closing
@@ -120,7 +397,22 @@ export function applyOutboxToJob(
   mutations: ReadonlyArray<QueuedMutation>,
   lookups?: { technicians?: ReadonlyArray<TechnicianLookup>; materials?: ReadonlyArray<Material> },
 ): Job {
-  const relevant = mutations.filter((m) => m.entityKey === `job:${job.id}`);
+  const boxIds = new Set((job.parts_boxes || []).map((b) => b.id));
+  const unitIds = new Set(
+    (job.parts_boxes || []).flatMap((b) => b.items.map((it) => it.part_unit_id).filter(Boolean) as string[]),
+  );
+  const relevant = mutations.filter((m) => {
+    if (m.entityKey === `job:${job.id}`) return true;
+    if (m.method === "POST" && /^\/api\/parts-boxes\/([^/]+)\/tech-confirm$/.test(m.url)) {
+      return boxIds.has(m.url.split("/")[3]);
+    }
+    if (m.method === "POST" && /^\/api\/part-units\/([^/]+)\/use$/.test(m.url)) {
+      const bodyJobId =
+        m.body && typeof m.body === "object" ? (m.body as Record<string, unknown>).job_id : null;
+      return bodyJobId === job.id || unitIds.has(m.url.split("/")[3]);
+    }
+    return false;
+  });
   if (relevant.length === 0) return job;
 
   let next: Job = {
@@ -129,6 +421,7 @@ export function applyOutboxToJob(
     job_notes: job.job_notes ? job.job_notes.map((n) => ({ ...n })) : [],
     job_materials: job.job_materials ? job.job_materials.map((jm) => ({ ...jm })) : [],
     photos: job.photos ? job.photos.map((p) => ({ ...p })) : [],
+    parts_boxes: job.parts_boxes ? applyOutboxToBoxes(job.parts_boxes, relevant) : undefined,
   };
 
   for (const m of relevant) {
@@ -246,6 +539,66 @@ export function applyOutboxToJob(
             unit_cost: mat?.unit_cost ?? 0,
           },
         ];
+      }
+    } else if (m.method === "POST" && /^\/api\/part-units\/([^/]+)\/use$/.test(m.url)) {
+      const unitId = m.url.split("/")[3];
+      const matchedBoxItem = (job.parts_boxes || [])
+        .flatMap((b) => b.items)
+        .find((it) => it.part_unit_id === unitId);
+      const matId =
+        matchedBoxItem?.material_id ||
+        (typeof body.material_id === "string" ? body.material_id : "");
+      if (matId && !(next.job_materials || []).some((jm) => jm.part_unit_id === unitId)) {
+        const mat = lookups?.materials?.find((x) => x.id === matId);
+        next.job_materials = [
+          ...(next.job_materials || []),
+          {
+            id: `offline-unit-${m.id}`,
+            job_id: job.id,
+            material_id: matId,
+            part_unit_id: unitId,
+            unit_code: matchedBoxItem?.unit_code || (typeof body.unit_code === "string" ? body.unit_code : undefined),
+            material_name: matchedBoxItem?.part_name || mat?.name || "Part Unit (pending sync)",
+            material_part_number: matchedBoxItem?.part_number || mat?.part_number,
+            material_unit: matchedBoxItem?.unit || mat?.unit || "ea",
+            quantity: 1,
+            unit_cost: matchedBoxItem?.unit_cost ?? mat?.unit_cost ?? 0,
+          },
+        ];
+      }
+    } else if (m.method === "POST" && /^\/api\/parts-boxes\/([^/]+)\/tech-confirm$/.test(m.url)) {
+      const boxId = m.url.split("/")[3];
+      const sourceBox = (job.parts_boxes || []).find((b) => b.id === boxId);
+      const incoming = Array.isArray(body.items) ? (body.items as Array<Record<string, unknown>>) : [];
+      if (sourceBox) {
+        for (const row of incoming) {
+          const usedQty = Number(row.qty_used ?? 0);
+          if (usedQty <= 0 || typeof row.item_id !== "string") continue;
+          const boxItem = sourceBox.items.find((it) => it.id === row.item_id);
+          if (!boxItem) continue;
+          const alreadyLogged = (next.job_materials || []).some(
+            (jm) =>
+              (boxItem.part_unit_id && jm.part_unit_id === boxItem.part_unit_id) ||
+              jm.id === `offline-boxitem-${m.id}-${boxItem.id}`,
+          );
+          if (!alreadyLogged) {
+            next.job_materials = [
+              ...(next.job_materials || []),
+              {
+                id: `offline-boxitem-${m.id}-${boxItem.id}`,
+                job_id: job.id,
+                material_id: boxItem.material_id,
+                part_unit_id: boxItem.part_unit_id ?? null,
+                unit_code: boxItem.unit_code || undefined,
+                material_name: boxItem.part_name,
+                material_part_number: boxItem.part_number,
+                material_unit: boxItem.unit || "ea",
+                quantity: usedQty,
+                unit_cost: boxItem.unit_cost ?? 0,
+              },
+            ];
+          }
+        }
       }
     }
   }

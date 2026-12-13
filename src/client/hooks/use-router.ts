@@ -28,6 +28,8 @@ const VIEW_ROUTES: Record<string, View> = {
   "analytics": "analytics",
   "portal": "portal",
   "settings": "settings",
+  "users": "users",
+  "login": "login",
 };
 
 function parseRoute(path: string): RouteState {

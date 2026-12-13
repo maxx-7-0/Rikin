@@ -5,13 +5,16 @@ import { useAppState } from "./hooks/use-app";
 import { useConnectivity } from "./hooks/use-connectivity";
 import { useRouter } from "./hooks/use-router";
 import { shouldRedirectToScheduleOffline } from "./offline";
-import { api, setAuthToken } from "./api";
+import { AUTH_EXPIRED_EVENT, api, setAuthToken } from "./api";
+import { clearCachedSession, loadCachedSession, saveCachedSession } from "./offline-auth";
+import { getDefaultLandingRoute } from "../shared/permissions";
 import { Sidebar } from "./components/sidebar";
 import { Dashboard } from "./components/dashboard";
 import { DispatchBoard } from "./components/dispatch-board";
 import { FieldHud } from "./components/field-hud";
 import { TimesheetsView } from "./components/timesheets-view";
 import { SettingsView } from "./components/settings-view";
+import { UsersRolesView } from "./components/users-roles-view";
 import { ScheduleView } from "./components/schedule-view";
 import { JobList } from "./components/job-list";
 import { JobDetail } from "./components/job-detail";
@@ -32,17 +35,21 @@ import { PartsQueueView } from "./components/parts-queue-view";
 import { RecurringView } from "./components/recurring-view";
 import { RapidIntakeDrawer } from "./components/rapid-intake-drawer";
 import { AnalyticsView } from "./components/analytics-view";
-import { AuthModal, type AuthStatusState } from "./components/auth-modal";
+import { LoginView } from "./components/login-view";
+import { AdminPinModal } from "./components/admin-pin-modal";
 import { GlobalSearchModal } from "./components/global-search-modal";
 import { GMP_QUOTA_EVENT } from "./maps/google-loader";
-import { CalendarClock, Menu, Search, Zap } from "lucide-preact";
-import type { StaffSessionUser } from "./types";
+import { CalendarClock, Menu, Search, ShieldAlert, Zap } from "lucide-preact";
+import type { AuthStatusState, StaffSessionUser } from "./types";
 
 const INITIAL_AUTH: AuthStatusState = {
-  rbacEnabled: false,
+  rbacEnabled: true,
   envAdminConfigured: false,
-  needsAdminSetup: true,
+  needsAdminSetup: false,
   authenticated: false,
+  adminUnlocked: false,
+  adminUnlockedUntil: null,
+  sessionExpiresAt: null,
   user: null,
 };
 
@@ -69,36 +76,161 @@ export function App() {
   const [showGlobalScanner, setShowGlobalScanner] = useState(false);
   const [showGlobalSearch, setShowGlobalSearch] = useState(false);
   const [showRapidIntake, setShowRapidIntake] = useState(false);
-  const [showAuthModal, setShowAuthModal] = useState(false);
+  const [showAdminPinModal, setShowAdminPinModal] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [authReady, setAuthReady] = useState(false);
   const [authStatus, setAuthStatus] = useState<AuthStatusState>(INITIAL_AUTH);
+  const [loginNotice, setLoginNotice] = useState<string | null>(null);
   const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
-  const openAuthModal = useCallback(() => setShowAuthModal(true), []);
-  const appState = useAppState(isAgent, navigate, authStatus, openAuthModal);
 
-  const refreshAuthStatus = useCallback(async () => {
-    try {
-      const res = await api<AuthStatusState>("GET", "/api/auth/me");
-      setAuthStatus(res);
-    } catch {
-      // Offline or uninitialized
+  const openAdminPinModal = useCallback(() => setShowAdminPinModal(true), []);
+  const openAuthModal = useCallback(() => {
+    if (authStatus.user?.isSystemAdmin) {
+      setShowAdminPinModal(true);
+    } else {
+      navigate("/login");
     }
-  }, []);
+  }, [authStatus.user?.isSystemAdmin, navigate]);
 
+  const appState = useAppState(isAgent, navigate, authStatus, openAuthModal, openAdminPinModal);
+
+  const forceSignOutToLogin = useCallback(
+    async (notice?: string) => {
+      await clearCachedSession();
+      setAuthToken(null);
+      setAuthStatus(INITIAL_AUTH);
+      setShowAdminPinModal(false);
+      if (notice) setLoginNotice(notice);
+      if (window.location.pathname !== "/login") {
+        replace("/login");
+      }
+    },
+    [replace],
+  );
+
+  const refreshAuthStatus = useCallback(
+    async (opts?: { allowOfflineCache?: boolean; redirectIfUnauth?: boolean }) => {
+      try {
+        const res = await api<AuthStatusState>("GET", "/api/auth/me");
+        if (res.authenticated && res.user) {
+          await saveCachedSession(res.user);
+          setAuthStatus({
+            ...res,
+            offlineCached: false,
+            adminUnlocked: res.adminUnlocked ?? res.user.adminUnlocked,
+            adminUnlockedUntil: res.adminUnlockedUntil ?? res.user.adminUnlockedUntil,
+            sessionExpiresAt: res.sessionExpiresAt ?? res.user.sessionExpiresAt,
+          });
+          setLoginNotice(null);
+          if (window.location.pathname === "/login") {
+            const target =
+              res.landingRoute ||
+              getDefaultLandingRoute(res.user.effectivePermissions, res.user.roleName);
+            replace(target);
+          }
+          return true;
+        }
+        await clearCachedSession();
+        setAuthToken(null);
+        setAuthStatus({ ...INITIAL_AUTH, envAdminConfigured: res.envAdminConfigured });
+        if (opts?.redirectIfUnauth && !isAgent && view !== "portal") {
+          if (window.location.pathname !== "/login") {
+            replace("/login");
+          }
+        }
+        return false;
+      } catch {
+        // Network error / offline: allow PWA boot from valid IndexedDB cached session
+        if (opts?.allowOfflineCache) {
+          const cached = await loadCachedSession();
+          if (cached) {
+            setAuthStatus({
+              rbacEnabled: true,
+              envAdminConfigured: false,
+              needsAdminSetup: false,
+              authenticated: true,
+              offlineCached: true,
+              adminUnlocked: false,
+              adminUnlockedUntil: null,
+              sessionExpiresAt: cached.sessionExpiresAt,
+              user: cached,
+            });
+            return true;
+          }
+        }
+        if (opts?.redirectIfUnauth && !isAgent && view !== "portal") {
+          setAuthStatus(INITIAL_AUTH);
+          if (window.location.pathname !== "/login") {
+            replace("/login");
+          }
+        }
+        return false;
+      }
+    },
+    [isAgent, view, replace],
+  );
+
+  // Initial auth bootstrap (with offline IndexedDB continuity)
   useEffect(() => {
-    if (view !== "portal") {
-      void refreshAuthStatus();
+    if (isAgent || view === "portal") {
+      setAuthReady(true);
+      return;
     }
-  }, [view, refreshAuthStatus]);
+    let cancelled = false;
+    void refreshAuthStatus({ allowOfflineCache: true, redirectIfUnauth: true }).finally(() => {
+      if (!cancelled) setAuthReady(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isAgent]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Silent session revalidation when device reconnects online
+  useEffect(() => {
+    if (isAgent || view === "portal") return;
+    const onOnline = async () => {
+      try {
+        const res = await api<AuthStatusState>("GET", "/api/auth/me");
+        if (res.authenticated && res.user) {
+          await saveCachedSession(res.user);
+          setAuthStatus({
+            ...res,
+            offlineCached: false,
+            adminUnlocked: res.adminUnlocked ?? res.user.adminUnlocked,
+            adminUnlockedUntil: res.adminUnlockedUntil ?? res.user.adminUnlockedUntil,
+            sessionExpiresAt: res.sessionExpiresAt ?? res.user.sessionExpiresAt,
+          });
+        } else {
+          await forceSignOutToLogin("Your session expired or was revoked. Please sign in again.");
+        }
+      } catch {
+        // Still unreachable
+      }
+    };
+    window.addEventListener("online", onOnline);
+    return () => window.removeEventListener("online", onOnline);
+  }, [isAgent, view, forceSignOutToLogin]);
+
+  // Listen for global 401 session-expired events from API or offline outbox sync
+  useEffect(() => {
+    if (isAgent || view === "portal") return;
+    const onExpired = () => {
+      void forceSignOutToLogin("Your session expired or was signed out. Please sign in again.");
+    };
+    window.addEventListener(AUTH_EXPIRED_EVENT, onExpired);
+    return () => window.removeEventListener(AUTH_EXPIRED_EVENT, onExpired);
+  }, [isAgent, view, forceSignOutToLogin]);
 
   useEffect(() => {
     reportLocation(window.location.pathname + window.location.search);
   }, [view, id]);
 
+  const canRapidIntake = isAgent || appState.hasPermission("action.jobs.create_edit");
+
   // Global `Cmd/Ctrl + K` search & `N` quick intake shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (view === "portal") return;
+      if (view === "portal" || view === "login" || (!isAgent && !authStatus.authenticated)) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setShowGlobalSearch((prev) => !prev);
@@ -120,14 +252,14 @@ export function App() {
         return;
       }
       if (e.key === "n" || e.key === "N") {
-        if (authStatus.user?.role === "technician") return;
+        if (!canRapidIntake) return;
         e.preventDefault();
         setShowRapidIntake(true);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [view, authStatus.user?.role, mobileNavOpen]);
+  }, [view, isAgent, authStatus.authenticated, canRapidIntake, mobileNavOpen]);
 
   // Close mobile drawer automatically on route change
   useEffect(() => {
@@ -145,6 +277,8 @@ export function App() {
   useEffect(() => {
     if (
       view !== "portal" &&
+      view !== "login" &&
+      (isAgent || authStatus.authenticated) &&
       !appState.loading &&
       !appState.liveDataLoaded &&
       readOnly &&
@@ -153,10 +287,11 @@ export function App() {
     ) {
       replace("/schedule");
     }
-  }, [view, appState.loading, appState.liveDataLoaded, readOnly, replace]);
+  }, [view, isAgent, authStatus.authenticated, appState.loading, appState.liveDataLoaded, readOnly, replace]);
 
   // Load detail when URL has an ID
   useEffect(() => {
+    if (!isAgent && !authStatus.authenticated) return;
     setDetailError(null);
     if (view === "jobs" && id) {
       appState.selectJob(id).catch((err) => setDetailError((err as Error).message));
@@ -165,13 +300,29 @@ export function App() {
     } else if (view === "invoices" && id) {
       appState.selectInvoice(id).catch((err) => setDetailError((err as Error).message));
     }
-  }, [view, id]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [view, id, isAgent, authStatus.authenticated]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const handleAuthenticated = async (user: StaffSessionUser) => {
-    await refreshAuthStatus();
-    if (user.role === "technician" && (view === "analytics" || view === "dispatch" || view === "dashboard")) {
-      navigate("/field");
-    }
+  const handleLoginSuccess = async (payload: {
+    user: StaffSessionUser;
+    landingRoute?: string;
+  }) => {
+    const resolvedLanding =
+      payload.landingRoute ||
+      getDefaultLandingRoute(payload.user.effectivePermissions, payload.user.roleName);
+    setLoginNotice(null);
+    setAuthStatus({
+      rbacEnabled: true,
+      envAdminConfigured: authStatus.envAdminConfigured,
+      needsAdminSetup: false,
+      authenticated: true,
+      offlineCached: false,
+      adminUnlocked: payload.user.adminUnlocked,
+      adminUnlockedUntil: payload.user.adminUnlockedUntil,
+      sessionExpiresAt: payload.user.sessionExpiresAt,
+      landingRoute: resolvedLanding,
+      user: payload.user,
+    });
+    replace(resolvedLanding || "/");
   };
 
   const handleLogout = async () => {
@@ -180,7 +331,15 @@ export function App() {
     } catch {
       // Ignore network errors on sign out
     }
-    setAuthToken(null);
+    await forceSignOutToLogin();
+  };
+
+  const handleLockAdminPin = async () => {
+    try {
+      await api("POST", "/api/auth/lock-admin-pin", {});
+    } catch {
+      // Ignore error
+    }
     await refreshAuthStatus();
   };
 
@@ -189,24 +348,105 @@ export function App() {
     return <CustomerPortalView token={id} />;
   }
 
+  // Full-screen company Login View (unless in ?agent mode)
+  if (!isAgent) {
+    if (!authReady) {
+      return (
+        <div class="login-screen">
+          <div class="loading-text">Restoring workspace session...</div>
+        </div>
+      );
+    }
+    if (!authStatus.authenticated || view === "login") {
+      return (
+        <LoginView
+          companyName={appState.workspace.company_name || "OpenFieldService"}
+          notice={loginNotice}
+          onSuccess={(payload) => void handleLoginSuccess(payload)}
+        />
+      );
+    }
+  }
+
+  const landingFallback = authStatus.user
+    ? getDefaultLandingRoute(authStatus.user.effectivePermissions, authStatus.user.roleName)
+    : "/";
+  const hideCosts = !appState.hasPermission("action.financials.view_costs");
+
+  const renderRestricted = (title: string, message: string) => (
+    <div class="page">
+      <div class="empty-state">
+        <ShieldAlert size={34} />
+        <h2>{title}</h2>
+        <p>{message}</p>
+        <button type="button" class="btn btn-primary" onClick={() => navigate(landingFallback)}>
+          Return to Workspace
+        </button>
+      </div>
+    </div>
+  );
+
   const renderMain = () => {
-    if (view === "dispatch") return <DispatchBoard />;
+    if (view === "users") {
+      return (
+        <UsersRolesView
+          authStatus={authStatus}
+          onRequestAdminPin={openAdminPinModal}
+          onRefreshAuth={() => refreshAuthStatus().then(() => undefined)}
+        />
+      );
+    }
+    if (view === "dispatch") {
+      if (!appState.hasPermission("tab.dispatch")) {
+        return renderRestricted("Dispatch Access Restricted", "Your role does not include access to the Dispatch Board.");
+      }
+      return <DispatchBoard />;
+    }
     if (view === "field") return <FieldHud jobId={id} />;
     if (view === "timesheets") return <TimesheetsView />;
-    if (view === "pricebook") return <PricebookView />;
-    if (view === "quotes") return <QuotesView />;
-    if (view === "parts-queue") return <PartsQueueView />;
-    if (view === "recurring") return <RecurringView />;
-    if (view === "analytics") return <AnalyticsView />;
+    if (view === "pricebook") {
+      if (!appState.hasPermission("tab.pricebook")) {
+        return renderRestricted("Pricebook Restricted", "Your role does not include access to the Flat-Rate Pricebook.");
+      }
+      return <PricebookView hideCosts={hideCosts} />;
+    }
+    if (view === "quotes") {
+      if (!appState.hasPermission("tab.pricebook") && !appState.hasPermission("action.quotes.create_send")) {
+        return renderRestricted("Quotes Restricted", "Your role does not include access to Quotes & Estimates.");
+      }
+      return <QuotesView hideCosts={hideCosts} />;
+    }
+    if (view === "parts-queue") {
+      if (!appState.hasPermission("tab.inventory") && !appState.hasPermission("tab.boxes") && !appState.hasPermission("tab.rmas")) {
+        return renderRestricted("Inventory Restricted", "Your role does not include access to the Parts Queue.");
+      }
+      return <PartsQueueView />;
+    }
+    if (view === "recurring") {
+      if (!appState.hasPermission("tab.recurring")) {
+        return renderRestricted("Recurring Maintenance Restricted", "Your role does not include access to Recurring Maintenance.");
+      }
+      return <RecurringView />;
+    }
+    if (view === "analytics") {
+      if (!appState.hasPermission("tab.analytics")) {
+        return renderRestricted(
+          "Analytics & Financials Restricted",
+          "Executive KPIs and gross margin analytics are not enabled for your account.",
+        );
+      }
+      return <AnalyticsView />;
+    }
     if (view === "settings" || view === "services") {
-      const canManageAdmin = !authStatus.rbacEnabled || authStatus.user?.role === "admin";
+      const canManageSettings = isAgent || appState.hasPermission("tab.settings");
       return (
         <SettingsView
-          initialTab={view === "services" && canManageAdmin ? "services" : "appearance"}
+          initialTab={view === "services" && canManageSettings ? "services" : "appearance"}
           authStatus={authStatus}
-          onOpenAuth={() => setShowAuthModal(true)}
+          onRequestAdminPin={openAdminPinModal}
+          onLockAdminPin={handleLockAdminPin}
           onLogout={handleLogout}
-          onRefreshAuth={refreshAuthStatus}
+          onRefreshAuth={() => refreshAuthStatus().then(() => undefined)}
         />
       );
     }
@@ -224,6 +464,9 @@ export function App() {
       );
     }
     if (view === "customers" && id) {
+      if (!appState.hasPermission("tab.customers")) {
+        return renderRestricted("Customer Directory Restricted", "Your role does not include access to Customer records.");
+      }
       if (appState.selectedCustomer) return <CustomerDetail />;
       return (
         <div class="page">
@@ -236,6 +479,9 @@ export function App() {
       );
     }
     if (view === "invoices" && id) {
+      if (!appState.hasPermission("tab.jobs") && !appState.hasPermission("action.quotes.create_send")) {
+        return renderRestricted("Invoices Restricted", "Your role does not include access to Invoices.");
+      }
       if (appState.selectedInvoice) return <InvoiceDetail />;
       return (
         <div class="page">
@@ -248,17 +494,28 @@ export function App() {
       );
     }
     switch (view) {
-      case "schedule": return <ScheduleView />;
-      case "jobs": return <JobList />;
-      case "customers": return <CustomerList />;
-      case "technicians": return <TechnicianList />;
-      case "materials": return <MaterialList />;
-      case "invoices": return <InvoiceList />;
-      default: return <Dashboard />;
+      case "schedule":
+        return <ScheduleView />;
+      case "jobs":
+        return <JobList />;
+      case "customers":
+        return appState.hasPermission("tab.customers")
+          ? <CustomerList />
+          : renderRestricted("Customer Directory Restricted", "Your role does not include access to Customer records.");
+      case "technicians":
+        return <TechnicianList />;
+      case "materials":
+        return appState.hasPermission("tab.inventory") || appState.hasPermission("tab.boxes") || appState.hasPermission("tab.rmas")
+          ? <MaterialList />
+          : renderRestricted("Inventory Restricted", "Your role does not include access to Parts Inventory.");
+      case "invoices":
+        return appState.hasPermission("tab.jobs") || appState.hasPermission("action.quotes.create_send")
+          ? <InvoiceList />
+          : renderRestricted("Invoices Restricted", "Your role does not include access to Invoices.");
+      default:
+        return appState.hasPermission("tab.dispatch") ? <Dashboard /> : <FieldHud jobId={null} />;
     }
   };
-
-  const canRapidIntake = authStatus.user?.role !== "technician";
 
   return (
     <AppContext.Provider value={appState}>
@@ -276,7 +533,7 @@ export function App() {
           <button
             type="button"
             class="mobile-topbar-brand"
-            onClick={() => navigate("/")}
+            onClick={() => navigate(landingFallback)}
           >
             <span class="sidebar-brand-icon">
               <CalendarClock size={14} />
@@ -322,7 +579,9 @@ export function App() {
           onCloseMobile={() => setMobileNavOpen(false)}
           onOpenScanner={() => setShowGlobalScanner(true)}
           onOpenIntake={() => setShowRapidIntake(true)}
-          onOpenAuth={() => setShowAuthModal(true)}
+          onOpenAdminPin={openAdminPinModal}
+          onLockAdminPin={() => void handleLockAdminPin()}
+          onLogout={() => void handleLogout()}
           onOpenSearch={() => setShowGlobalSearch(true)}
         />
         <main class="main-content">
@@ -366,14 +625,16 @@ export function App() {
           onSelectMaterial={() => navigate("/materials")}
         />
       )}
-      {showRapidIntake && (
+      {showRapidIntake && canRapidIntake && (
         <RapidIntakeDrawer onClose={() => setShowRapidIntake(false)} />
       )}
-      {showAuthModal && (
-        <AuthModal
-          authStatus={authStatus}
-          onClose={() => setShowAuthModal(false)}
-          onAuthenticated={(u) => void handleAuthenticated(u)}
+      {showAdminPinModal && (
+        <AdminPinModal
+          onClose={() => setShowAdminPinModal(false)}
+          onUnlocked={() => {
+            setShowAdminPinModal(false);
+            void refreshAuthStatus();
+          }}
         />
       )}
       <ErrorBanner />

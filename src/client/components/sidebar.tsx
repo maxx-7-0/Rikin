@@ -18,8 +18,9 @@ import {
   Clock,
   FileSpreadsheet,
   FileText,
-  KeyRound,
   LayoutDashboard,
+  Lock,
+  LogOut,
   Map as MapIcon,
   Moon,
   Package,
@@ -27,16 +28,18 @@ import {
   QrCode,
   Search,
   Settings,
+  Shield,
   ShieldCheck,
   Smartphone,
   Sun,
+  Unlock,
   Users,
   Wrench,
   X,
   Zap,
 } from "lucide-preact";
-import type { StaffRole, View } from "../types";
-import type { AuthStatusState } from "./auth-modal";
+import type { PermissionKey } from "../../shared/permissions";
+import type { AuthStatusState, View } from "../types";
 import { PWAInstallButton } from "./pwa-install-button";
 
 interface NavItem {
@@ -45,7 +48,7 @@ interface NavItem {
   label: string;
   icon: typeof LayoutDashboard;
   appNavIcon: string;
-  roles?: StaffRole[];
+  permissions: PermissionKey[];
 }
 
 interface NavGroup {
@@ -57,36 +60,36 @@ const navGroups: NavGroup[] = [
   {
     title: "Dispatch",
     items: [
-      { view: "dashboard", path: "/", label: "Dashboard", icon: LayoutDashboard, appNavIcon: "home", roles: ["admin", "dispatcher"] },
-      { view: "dispatch", path: "/dispatch", label: "Dispatch Board", icon: MapIcon, appNavIcon: "map", roles: ["admin", "dispatcher"] },
-      { view: "schedule", path: "/schedule", label: "Schedule", icon: CalendarDays, appNavIcon: "calendar-days", roles: ["admin", "dispatcher", "technician"] },
-      { view: "field", path: "/field", label: "Field HUD", icon: Smartphone, appNavIcon: "smartphone", roles: ["admin", "dispatcher", "technician"] },
+      { view: "dashboard", path: "/", label: "Dashboard", icon: LayoutDashboard, appNavIcon: "home", permissions: ["tab.dispatch", "tab.jobs"] },
+      { view: "dispatch", path: "/dispatch", label: "Dispatch Board", icon: MapIcon, appNavIcon: "map", permissions: ["tab.dispatch"] },
+      { view: "schedule", path: "/schedule", label: "Schedule", icon: CalendarDays, appNavIcon: "calendar-days", permissions: ["tab.dispatch", "tab.jobs"] },
+      { view: "field", path: "/field", label: "Field HUD", icon: Smartphone, appNavIcon: "smartphone", permissions: ["tab.jobs"] },
     ],
   },
   {
     title: "Work",
     items: [
-      { view: "jobs", path: "/jobs", label: "Jobs", icon: Briefcase, appNavIcon: "briefcase", roles: ["admin", "dispatcher", "technician"] },
-      { view: "quotes", path: "/quotes", label: "Quotes & Estimates", icon: FileSpreadsheet, appNavIcon: "file-text", roles: ["admin", "dispatcher", "technician"] },
-      { view: "recurring", path: "/recurring", label: "Recurring PM", icon: CalendarSync, appNavIcon: "calendar-days", roles: ["admin", "dispatcher"] },
-      { view: "customers", path: "/customers", label: "Customers", icon: Users, appNavIcon: "users", roles: ["admin", "dispatcher"] },
-      { view: "timesheets", path: "/timesheets", label: "Timesheets", icon: Clock, appNavIcon: "clock", roles: ["admin", "dispatcher"] },
+      { view: "jobs", path: "/jobs", label: "Jobs", icon: Briefcase, appNavIcon: "briefcase", permissions: ["tab.jobs"] },
+      { view: "quotes", path: "/quotes", label: "Quotes & Estimates", icon: FileSpreadsheet, appNavIcon: "file-text", permissions: ["tab.jobs", "action.quotes.create_send"] },
+      { view: "recurring", path: "/recurring", label: "Recurring PM", icon: CalendarSync, appNavIcon: "calendar-days", permissions: ["tab.recurring"] },
+      { view: "customers", path: "/customers", label: "Customers", icon: Users, appNavIcon: "users", permissions: ["tab.customers"] },
+      { view: "timesheets", path: "/timesheets", label: "Timesheets", icon: Clock, appNavIcon: "clock", permissions: ["tab.jobs", "tab.dispatch"] },
     ],
   },
   {
     title: "Catalog",
     items: [
-      { view: "pricebook", path: "/pricebook", label: "Pricebook", icon: BookOpen, appNavIcon: "package", roles: ["admin", "dispatcher"] },
-      { view: "materials", path: "/materials", label: "Materials & Vans", icon: Package, appNavIcon: "package", roles: ["admin", "dispatcher", "technician"] },
-      { view: "parts-queue", path: "/parts-queue", label: "Parts Queue", icon: ClipboardList, appNavIcon: "package", roles: ["admin", "dispatcher"] },
-      { view: "technicians", path: "/technicians", label: "Technicians", icon: Wrench, appNavIcon: "settings", roles: ["admin", "dispatcher"] },
+      { view: "pricebook", path: "/pricebook", label: "Pricebook", icon: BookOpen, appNavIcon: "package", permissions: ["tab.pricebook"] },
+      { view: "materials", path: "/materials", label: "Materials & Vans", icon: Package, appNavIcon: "package", permissions: ["tab.inventory", "tab.boxes", "tab.rmas"] },
+      { view: "parts-queue", path: "/parts-queue", label: "Parts Queue", icon: ClipboardList, appNavIcon: "package", permissions: ["tab.inventory", "tab.boxes", "tab.rmas"] },
+      { view: "technicians", path: "/technicians", label: "Technicians", icon: Wrench, appNavIcon: "settings", permissions: ["tab.dispatch"] },
     ],
   },
   {
     title: "Finance",
     items: [
-      { view: "invoices", path: "/invoices", label: "Invoices", icon: FileText, appNavIcon: "file-text", roles: ["admin", "dispatcher"] },
-      { view: "analytics", path: "/analytics", label: "Executive KPIs", icon: BarChart3, appNavIcon: "home", roles: ["admin"] },
+      { view: "invoices", path: "/invoices", label: "Invoices", icon: FileText, appNavIcon: "file-text", permissions: ["tab.jobs", "action.quotes.create_send"] },
+      { view: "analytics", path: "/analytics", label: "Executive KPIs", icon: BarChart3, appNavIcon: "home", permissions: ["tab.analytics"] },
     ],
   },
 ];
@@ -98,7 +101,9 @@ export function Sidebar({
   onCloseMobile = () => {},
   onOpenScanner,
   onOpenIntake,
-  onOpenAuth,
+  onOpenAdminPin,
+  onLockAdminPin,
+  onLogout,
   onOpenSearch,
 }: {
   currentView: View;
@@ -107,10 +112,12 @@ export function Sidebar({
   onCloseMobile?: () => void;
   onOpenScanner: () => void;
   onOpenIntake: () => void;
-  onOpenAuth: () => void;
+  onOpenAdminPin: () => void;
+  onLockAdminPin: () => void;
+  onLogout: () => void;
   onOpenSearch: () => void;
 }) {
-  const { navigate, stats, liveDataLoaded, workspace } = useApp();
+  const { navigate, stats, liveDataLoaded, workspace, hasPermission } = useApp();
   const [collapsed, setCollapsed] = useState(false);
   const [resolvedTheme, setResolvedTheme] = useState<"light" | "dark">(() =>
     resolveEffectiveTheme(loadDisplayPreferences().theme),
@@ -122,18 +129,19 @@ export function Sidebar({
     });
   }, []);
 
-  const activeRole = authStatus.user?.role || null;
   const visibleGroups = navGroups
     .map((group) => ({
       ...group,
-      items: activeRole
-        ? group.items.filter((item) => !item.roles || item.roles.includes(activeRole))
-        : group.items,
+      items: group.items.filter((item) => item.permissions.some((p) => hasPermission(p))),
     }))
     .filter((group) => group.items.length > 0);
 
-  const canRapidIntake = !activeRole || activeRole === "admin" || activeRole === "dispatcher";
+  const canRapidIntake = hasPermission("action.jobs.create_edit");
+  const canSeeSettings = hasPermission("tab.settings");
+  const canManageUsers = Boolean(authStatus.user?.isSystemAdmin && hasPermission("action.users.manage"));
   const settingsActive = currentView === "settings" || currentView === "services";
+  const usersActive = currentView === "users";
+  const adminUnlocked = Boolean(authStatus.adminUnlocked || authStatus.user?.adminUnlocked);
 
   const getItemCount = (view: View) => {
     if (view === "jobs" && stats.jobs > 0) return stats.jobs;
@@ -165,9 +173,20 @@ export function Sidebar({
             count: getItemCount(item.view),
           })),
         })),
-        {
-          items: [{ id: "settings", label: "Settings", href: "/settings", icon: "settings" }],
-        },
+        ...(canManageUsers || canSeeSettings
+          ? [
+              {
+                items: [
+                  ...(canManageUsers
+                    ? [{ id: "users", label: "Users & Roles", href: "/users", icon: "users" }]
+                    : []),
+                  ...(canSeeSettings
+                    ? [{ id: "settings", label: "Settings", href: "/settings", icon: "settings" }]
+                    : []),
+                ],
+              },
+            ]
+          : []),
       ]}
       onNavigate={(item) => {
         navigate(item.href ?? "/");
@@ -261,11 +280,30 @@ export function Sidebar({
               </div>
             ))}
 
+            {canManageUsers && (
+              <div class="sidebar-group has-sep">
+                <div class="sidebar-section-title">Admin</div>
+                <button
+                  type="button"
+                  title="Users, Roles & Permissions"
+                  aria-current={usersActive ? "page" : undefined}
+                  class={`sidebar-item ${usersActive ? "active" : ""}`}
+                  onClick={() => {
+                    navigate("/users");
+                    onCloseMobile();
+                  }}
+                >
+                  <Shield size={15} />
+                  <span>Users &amp; Roles</span>
+                </button>
+              </div>
+            )}
+
             <div class="sidebar-group has-sep">
               <div class="sidebar-section-title">Tools</div>
               <button
                 type="button"
-                title="Scan Equipment / SKU"
+                title="Scan Equipment / Part Unit / Box QR"
                 class="sidebar-item"
                 onClick={() => {
                   onCloseMobile();
@@ -285,19 +323,35 @@ export function Sidebar({
 
           <div class="sidebar-utility-dock">
             <div class="sidebar-utility-row">
-              <button
-                type="button"
-                title="Settings & Customization"
-                aria-current={settingsActive ? "page" : undefined}
-                class={`sidebar-item sidebar-settings-link ${settingsActive ? "active" : ""}`}
-                onClick={() => {
-                  navigate("/settings");
-                  onCloseMobile();
-                }}
-              >
-                <Settings size={15} />
-                <span>Settings</span>
-              </button>
+              {canSeeSettings ? (
+                <button
+                  type="button"
+                  title="Settings & Customization"
+                  aria-current={settingsActive ? "page" : undefined}
+                  class={`sidebar-item sidebar-settings-link ${settingsActive ? "active" : ""}`}
+                  onClick={() => {
+                    navigate("/settings");
+                    onCloseMobile();
+                  }}
+                >
+                  <Settings size={15} />
+                  <span>Settings</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  title="Account & Display Preferences"
+                  aria-current={settingsActive ? "page" : undefined}
+                  class={`sidebar-item sidebar-settings-link ${settingsActive ? "active" : ""}`}
+                  onClick={() => {
+                    navigate("/settings");
+                    onCloseMobile();
+                  }}
+                >
+                  <Settings size={15} />
+                  <span>Preferences</span>
+                </button>
+              )}
               <button
                 type="button"
                 class="sidebar-theme-btn"
@@ -309,33 +363,51 @@ export function Sidebar({
               </button>
             </div>
 
-            <button
-              type="button"
-              class="sidebar-auth-btn"
-              onClick={() => {
-                onCloseMobile();
-                onOpenAuth();
-              }}
-              title="Staff Role / PIN Authentication"
-            >
-              {authStatus.authenticated && authStatus.user ? (
-                <>
-                  <ShieldCheck size={15} />
+            {authStatus.authenticated && authStatus.user && (
+              <div class="sidebar-user-card">
+                <div class="sidebar-user-main">
+                  <ShieldCheck size={15} style={{ flexShrink: 0, color: "var(--accent)" }} />
                   <span class="sidebar-auth-text">
-                    <strong>{authStatus.user.name}</strong>
-                    <small>{authStatus.user.role}</small>
+                    <strong title={authStatus.user.displayName}>{authStatus.user.displayName}</strong>
+                    <small>
+                      @{authStatus.user.username} · {authStatus.user.roleName}
+                    </small>
                   </span>
-                </>
-              ) : (
-                <>
-                  <KeyRound size={15} />
-                  <span class="sidebar-auth-text">
-                    <strong>{authStatus.needsAdminSetup ? "Set Admin PIN" : "Staff PIN Sign-In"}</strong>
-                    <small>{authStatus.rbacEnabled ? "Locked" : "Open Mode"}</small>
-                  </span>
-                </>
-              )}
-            </button>
+                  <button
+                    type="button"
+                    class="btn-icon sidebar-signout-btn"
+                    title="Sign Out"
+                    aria-label="Sign Out"
+                    onClick={() => {
+                      onCloseMobile();
+                      onLogout();
+                    }}
+                  >
+                    <LogOut size={14} />
+                  </button>
+                </div>
+
+                {authStatus.user.isSystemAdmin && (
+                  <button
+                    type="button"
+                    class={`sidebar-sudo-btn ${adminUnlocked ? "unlocked" : ""}`}
+                    onClick={() => {
+                      onCloseMobile();
+                      if (adminUnlocked) onLockAdminPin();
+                      else onOpenAdminPin();
+                    }}
+                    title={
+                      adminUnlocked
+                        ? "Admin settings unlocked (click to lock now)"
+                        : "Verify Admin PIN to unlock sensitive settings"
+                    }
+                  >
+                    {adminUnlocked ? <Unlock size={12} /> : <Lock size={12} />}
+                    <span>{adminUnlocked ? "Admin Unlocked · Lock" : "Unlock Admin PIN"}</span>
+                  </button>
+                )}
+              </div>
+            )}
 
             <div class="sidebar-footer">
               <div class="sidebar-stat">

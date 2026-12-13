@@ -20,10 +20,12 @@ import {
   DollarSign,
   Edit3,
   ExternalLink,
+  FileSpreadsheet,
   FileText,
   History,
   Link2,
   MapPin,
+  MonitorPlay,
   Navigation,
   Package,
   PenTool,
@@ -37,9 +39,13 @@ import {
   Wrench,
   X,
 } from "lucide-preact";
+import { useEffect } from "preact/hooks";
 import { ServiceReportModal } from "./service-report-modal";
 import { PartsBoxesPanel, PartsBoxActionModal } from "./parts-boxes-panel";
-import type { JobStatus, PartsBox, StockLocation } from "../types";
+import { QuoteBuilderModal, QuotePresentationModal } from "./quotes-view";
+import { AttachmentPreviewModal } from "./attachment-preview-modal";
+import { applyOutboxToQuotes } from "../offline";
+import type { JobStatus, PartsBox, PricebookItem, QuoteRecord, StockLocation } from "../types";
 import { useConnectivity } from "../hooks/use-connectivity";
 
 const ALL_STATUSES: JobStatus[] = [
@@ -65,6 +71,7 @@ export function JobDetail() {
   const {
     selectedJob: job,
     navigate,
+    hasPermission,
     updateJob,
     deleteJob,
     addJobNote,
@@ -84,6 +91,9 @@ export function JobDetail() {
     workspace,
     createInvoiceFromJob,
     selectJob,
+    usePartUnitOffline,
+    outboxMutations,
+    customerLookup,
     setError,
   } = useApp();
   const { readOnly, canEditOffline } = useConnectivity();
@@ -104,9 +114,38 @@ export function JobDetail() {
   const [showServiceReport, setShowServiceReport] = useState(false);
   const [scannedBox, setScannedBox] = useState<PartsBox | null>(null);
   const [boxLocations, setBoxLocations] = useState<StockLocation[]>([]);
+  const [rawJobQuotes, setRawJobQuotes] = useState<QuoteRecord[]>([]);
+  const [pricebook, setPricebook] = useState<PricebookItem[]>([]);
+  const [showQuoteBuilder, setShowQuoteBuilder] = useState(false);
+  const [editingQuote, setEditingQuote] = useState<QuoteRecord | null>(null);
+  const [presentingQuote, setPresentingQuote] = useState<QuoteRecord | null>(null);
+  const [previewDispatchFile, setPreviewDispatchFile] = useState(false);
+
+  const jobIdVal = job?.id || null;
+
+  const loadJobQuotes = async () => {
+    if (!jobIdVal) return;
+    try {
+      const [qRes, pbRes] = await Promise.all([
+        api<{ quotes: QuoteRecord[] }>("GET", `/api/quotes?job_id=${encodeURIComponent(jobIdVal)}`).catch(() => ({ quotes: [] })),
+        api<{ items: PricebookItem[] }>("GET", "/api/pricebook").catch(() => ({ items: [] })),
+      ]);
+      setRawJobQuotes(qRes.quotes || []);
+      setPricebook(pbRes.items || []);
+    } catch {
+      // Ignore offline fallback
+    }
+  };
+
+  useEffect(() => {
+    if (jobIdVal) void loadJobQuotes();
+  }, [jobIdVal]);
 
   if (!job) return null;
 
+  const jobQuotes = applyOutboxToQuotes(rawJobQuotes, outboxMutations, { customers: customerLookup }).filter(
+    (q) => q.job_id === job.id || q.converted_job_id === job.id,
+  );
   const effectivePortalPath = portalPath || (job.status === "en_route" ? job.portal_url || null : null);
 
   const handleSelectScannedBox = async (box: PartsBox) => {
@@ -231,6 +270,20 @@ export function JobDetail() {
           </button>
           <button type="button" class="btn btn-sm btn-primary" onClick={() => navigate(effectivePortalPath)}>
             <ExternalLink size={13} /> Preview Portal
+          </button>
+        </div>
+      )}
+
+      {job.attachment_id && (
+        <div class="job-attachment-bar">
+          <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0 }}>
+            <FileText size={15} />
+            <span>
+              Source Dispatch Sheet: <strong>{job.attachment_filename || "dispatch-file"}</strong>
+            </span>
+          </div>
+          <button type="button" class="btn btn-sm" onClick={() => setPreviewDispatchFile(true)}>
+            View Attached Dispatch File
           </button>
         </div>
       )}
@@ -385,7 +438,13 @@ export function JobDetail() {
               <div class="table-scroll" style={{ marginBottom: 12 }}>
                 <table class="table">
                   <thead>
-                    <tr><th>Material</th><th>Qty</th><th>Unit Cost</th><th>Total</th>{isAgent && <th></th>}</tr>
+                    <tr>
+                      <th>Material</th>
+                      <th>Qty</th>
+                      {hasPermission("action.financials.view_costs") && <th>Unit Cost</th>}
+                      {hasPermission("action.financials.view_costs") && <th>Total</th>}
+                      {isAgent && <th></th>}
+                    </tr>
                   </thead>
                   <tbody>
                     {(job.job_materials || []).map((jm) => (
@@ -396,8 +455,14 @@ export function JobDetail() {
                           {jm.material_name || "—"}
                         </td>
                         <td>{jm.quantity} {jm.material_unit}</td>
-                        <td>${jm.unit_cost.toFixed(2)}</td>
-                        <td class="text-bold">${(jm.quantity * jm.unit_cost).toFixed(2)}</td>
+                        {hasPermission("action.financials.view_costs") && (
+                          <td>{jm.unit_cost != null ? `$${Number(jm.unit_cost).toFixed(2)}` : "—"}</td>
+                        )}
+                        {hasPermission("action.financials.view_costs") && (
+                          <td class="text-bold">
+                            {jm.unit_cost != null ? `$${(jm.quantity * Number(jm.unit_cost)).toFixed(2)}` : "—"}
+                          </td>
+                        )}
                         {isAgent && (
                           <td><button class="btn-icon danger" disabled={readOnly || jm.id.startsWith("offline-")} onClick={() => deleteJobMaterial(jm.id)}><Trash2 size={12} /></button></td>
                         )}
@@ -412,7 +477,10 @@ export function JobDetail() {
                 <select disabled={editDisabled} value={materialId} onChange={(e) => setMaterialId((e.target as HTMLSelectElement).value)} style={{ flex: 2 }}>
                   <option value="">Select material...</option>
                   {materials.map((m) => (
-                    <option key={m.id} value={m.id}>{m.name} {m.sku ? `(${m.sku}) ` : ""}(${m.unit_cost}/{m.unit})</option>
+                    <option key={m.id} value={m.id}>
+                      {m.name} {m.sku ? `(${m.sku}) ` : ""}
+                      {hasPermission("action.financials.view_costs") && m.unit_cost != null ? `($${m.unit_cost}/${m.unit})` : ""}
+                    </option>
                   ))}
                 </select>
                 <input type="number" disabled={editDisabled} value={materialQty} onInput={(e) => setMaterialQty((e.target as HTMLInputElement).value)} style={{ width: 70 }} min="0.1" step="0.1" />
@@ -462,6 +530,62 @@ export function JobDetail() {
                 <button type="button" class="btn btn-sm" onClick={() => setShowRequestPart(false)}>
                   Cancel
                 </button>
+              </div>
+            )}
+          </div>
+
+          {/* Estimates & Good-Better-Best Quotes */}
+          <div class="detail-section">
+            <div class="customer-context-heading" style={{ marginBottom: 10 }}>
+              <h3 style={{ margin: 0 }}>
+                <FileSpreadsheet size={16} style={{ verticalAlign: "text-bottom" }} /> Estimates &amp; Proposals ({jobQuotes.length})
+              </h3>
+              <div class="action-btns">
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  disabled={editDisabled}
+                  onClick={() => {
+                    setEditingQuote(null);
+                    setShowQuoteBuilder(true);
+                  }}
+                >
+                  <Plus size={14} /> New Quote
+                </button>
+                <button type="button" class="btn btn-sm" onClick={() => navigate("/quotes")}>
+                  All Quotes
+                </button>
+              </div>
+            </div>
+            {jobQuotes.length === 0 ? (
+              <p class="text-muted">No quotes attached to this job yet.</p>
+            ) : (
+              <div class="notes-list">
+                {jobQuotes.map((q) => {
+                  const approved = q.options.find((o) => o.id === q.approved_option_id);
+                  const isPending = q.id.startsWith("offline-");
+                  return (
+                    <div key={q.id} class="note-item" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                      <div>
+                        <span class="identifier">{q.identifier}</span> <strong>{q.title}</strong>
+                        <div class="text-muted" style={{ fontSize: 12.5 }}>
+                          {isPending ? "Queued offline" : q.status.toUpperCase()} · {q.options.length} option{q.options.length === 1 ? "" : "s"}
+                          {approved ? ` · Approved ${approved.name} ($${approved.total.toFixed(2)})` : ""}
+                        </div>
+                      </div>
+                      <div class="action-btns">
+                        {!isPending && q.status !== "converted" && (
+                          <button type="button" class="btn btn-sm" onClick={() => { setEditingQuote(q); setShowQuoteBuilder(true); }}>
+                            <Edit3 size={13} /> Edit
+                          </button>
+                        )}
+                        <button type="button" class="btn btn-sm" onClick={() => setPresentingQuote(q)}>
+                          <MonitorPlay size={13} /> Present
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -604,8 +728,12 @@ export function JobDetail() {
           onSelectMaterial={(mat) => void addJobMaterial(job.id, mat.id, 1)}
           onSelectUnit={async (unit) => {
             try {
-              await api("POST", `/api/part-units/${unit.id}/use`, { job_id: job.id });
-              await selectJob(job.id);
+              await usePartUnitOffline(unit.id, {
+                job_id: job.id,
+                asset_id: job.asset_id,
+                material_id: unit.material_id,
+                unit_code: unit.unit_code,
+              });
             } catch (err) {
               setError((err as Error).message);
             }
@@ -639,6 +767,41 @@ export function JobDetail() {
         <EditCustomerModal
           customerId={job.customer_id}
           onClose={() => setShowEditCustomer(false)}
+        />
+      )}
+      {showQuoteBuilder && (
+        <QuoteBuilderModal
+          editingQuote={editingQuote}
+          initialCustomerId={job.customer_id}
+          initialJobId={job.id}
+          initialAssetId={job.asset_id}
+          pricebook={pricebook}
+          onClose={() => {
+            setShowQuoteBuilder(false);
+            setEditingQuote(null);
+          }}
+          onSaved={async () => {
+            await loadJobQuotes();
+          }}
+        />
+      )}
+      {presentingQuote && (
+        <QuotePresentationModal
+          quote={presentingQuote}
+          onApprove={async (quoteId, optionId) => {
+            await api("POST", `/api/quotes/${quoteId}/approve`, { option_id: optionId });
+            setPresentingQuote(null);
+            await loadJobQuotes();
+          }}
+          onClose={() => setPresentingQuote(null)}
+        />
+      )}
+      {previewDispatchFile && job.attachment_id && (
+        <AttachmentPreviewModal
+          attachmentId={job.attachment_id}
+          filename={job.attachment_filename}
+          mimeType={job.attachment_mime_type}
+          onClose={() => setPreviewDispatchFile(false)}
         />
       )}
     </div>

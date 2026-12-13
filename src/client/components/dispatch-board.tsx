@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Clock,
   ExternalLink,
+  FileUp,
   Loader2,
   MapPin,
   Navigation,
@@ -21,6 +22,7 @@ import type { Job, JobStatus, Technician } from "../types";
 import { DispatchMap, type RouteOverlay } from "./dispatch-map";
 import { StatusBadge, getDispatchStatusColor } from "./status-badge";
 import { CreateJob } from "./create-job";
+import { RapidIntakeDrawer } from "./rapid-intake-drawer";
 import { buildNativeNavigationUrl, notifyGmpQuotaExceeded } from "../maps/google-loader";
 
 const START_HOUR = 7;
@@ -87,6 +89,8 @@ export function DispatchBoard() {
   const [dropTargetTechId, setDropTargetTechId] = useState<string | null>(null);
   const [dropPreview, setDropPreview] = useState<{ techId: string; time: string; leftPct: number } | null>(null);
   const [showCreateJob, setShowCreateJob] = useState(false);
+  const [importDispatchFile, setImportDispatchFile] = useState<File | null>(null);
+  const dispatchFileInputRef = useRef<HTMLInputElement>(null);
 
   // Deduplicate lazy geocoding so existing addresses are geocoded at most once per session
   const lazyGeocodedIdsRef = useRef<Set<string>>(new Set());
@@ -454,6 +458,26 @@ export function DispatchBoard() {
               <span>Geocode ({unpinnedCount})</span>
             </button>
           )}
+
+          <input
+            ref={dispatchFileInputRef}
+            type="file"
+            accept="application/pdf,image/png,image/jpeg,image/webp"
+            style={{ display: "none" }}
+            onChange={(e) => {
+              const inp = e.target as HTMLInputElement;
+              const f = inp.files?.[0];
+              if (f) setImportDispatchFile(f);
+              inp.value = "";
+            }}
+          />
+          <button
+            type="button"
+            class="btn btn-sm"
+            onClick={() => dispatchFileInputRef.current?.click()}
+          >
+            <FileUp size={14} /> Import Dispatch File
+          </button>
 
           <button type="button" class="btn btn-primary btn-sm" onClick={() => setShowCreateJob(true)}>
             <Plus size={14} /> New Job
@@ -888,6 +912,20 @@ export function DispatchBoard() {
           initialDate={date}
           onClose={() => setShowCreateJob(false)}
           onCreated={() => void loadDispatch(date)}
+        />
+      )}
+
+      {importDispatchFile && (
+        <RapidIntakeDrawer
+          initialFile={importDispatchFile}
+          onClose={() => setImportDispatchFile(null)}
+          onCreated={(createdJob) => {
+            if (createdJob.scheduled_date && createdJob.scheduled_date !== date) {
+              setDate(createdJob.scheduled_date);
+            } else {
+              void loadDispatch(date);
+            }
+          }}
         />
       )}
     </div>

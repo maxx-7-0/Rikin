@@ -1,12 +1,13 @@
 import { calendarDate, weekRange } from "../calendar";
 import { useState, useCallback, useEffect, useMemo, useRef } from "preact/hooks";
-import { api, OfflineError } from "../api";
+import { api, AUTH_EXPIRED_EVENT, getAuthToken, OfflineError } from "../api";
+import { clearCachedSession } from "../offline-auth";
 import {
   announceOfflineSyncResult,
   applyOutboxToJob,
   applyOutboxToJobs,
   enqueueOfflineMutation,
-  flushOfflineOutbox,
+  flushOutboxWithBackoff,
   isOfflineOutboxSupported,
   isOfflineStorageEnabled,
   listOfflineMutations,
@@ -17,10 +18,11 @@ import {
   type FlushOutboxResult,
   type QueuedMutation,
 } from "../offline";
+import type { PermissionKey } from "../../shared/permissions";
 import type {
   Job, Customer, Technician, ServiceType, Material, Invoice, Stats, PaginatedState,
   CustomerLookup, TechnicianLookup, Priority, PhotoCategory, WorkspaceSettings,
-  AuthStatusState, PaymentMethod,
+  AuthStatusState, PaymentMethod, QuoteRecord,
 } from "../types";
 import type { AppContextValue } from "../context";
 
@@ -50,11 +52,13 @@ export function useAppState(
   navigate: (to: string) => void,
   authStatus: AuthStatusState = DEFAULT_AUTH,
   openAuthModal: () => void = () => {},
+  openAdminPinModal: () => void = () => {},
 ): AppContextValue {
+  const canAccessApi = isAgent || authStatus.authenticated;
   const [stats, setStats] = useState<Stats>({ jobs: 0, customers: 0, technicians: 0, service_types: 0, today_jobs: 0, upcoming_jobs: 0, completed_jobs: 0, revenue: 0, invoices_outstanding: 0, invoices_overdue: 0 });
   const [workspace, setWorkspace] = useState<WorkspaceSettings>(DEFAULT_WORKSPACE);
   const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [liveDataLoaded, setLiveDataLoaded] = useState(false);
   const [scheduleError, setScheduleError] = useState<string | null>(null);
 
@@ -99,21 +103,37 @@ export function useAppState(
   const selectedJobIdRef = useRef<string | null>(null);
   selectedJobIdRef.current = selectedJob?.id ?? null;
 
+  const fieldAssetsPrefetchedRef = useRef(false);
+
   const prefetchJobPackets = useCallback((ids: string[]) => {
     if (!navigator.onLine || ids.length === 0) return;
     void isOfflineStorageEnabled()
       .then((enabled) => {
         if (!enabled) return;
+        const tasks: Array<Promise<unknown>> = [];
+        if (!fieldAssetsPrefetchedRef.current) {
+          fieldAssetsPrefetchedRef.current = true;
+          for (const path of [
+            "/api/pricebook",
+            "/api/quotes",
+            "/api/parts-boxes",
+            "/api/part-units",
+            "/api/inventory/locations",
+          ]) {
+            tasks.push(api("GET", path).catch(() => undefined));
+          }
+        }
         const fresh = ids.filter((id) => !prefetchedJobIdsRef.current.has(id));
-        if (fresh.length === 0) return;
         for (const id of fresh) prefetchedJobIdsRef.current.add(id);
-        return Promise.allSettled(
-          fresh.map((id) =>
+        for (const id of fresh) {
+          tasks.push(
             api<{ job: Job }>("GET", `/api/jobs/${id}`).catch(() => {
               prefetchedJobIdsRef.current.delete(id);
             }),
-          ),
-        );
+          );
+        }
+        if (tasks.length === 0) return;
+        return Promise.allSettled(tasks);
       })
       .catch(() => undefined);
   }, []);
@@ -209,6 +229,10 @@ export function useAppState(
   scheduleRangeRef.current = { start: scheduleStart, end: scheduleEnd };
 
   const loadAll = useCallback(async (showSpinner: boolean): Promise<boolean> => {
+    if (!canAccessApi) {
+      setLoading(false);
+      return false;
+    }
     if (showSpinner) setLoading(true);
     try {
       const [scheduleResult, ...liveResults] = await Promise.allSettled([
@@ -230,7 +254,10 @@ export function useAppState(
       }
       const unexpectedError = [scheduleResult, ...liveResults].find(
         (r): r is PromiseRejectedResult =>
-          r.status === "rejected" && !(r.reason instanceof OfflineError) && navigator.onLine,
+          r.status === "rejected" &&
+          !(r.reason instanceof OfflineError) &&
+          navigator.onLine &&
+          !(r.reason && typeof r.reason === "object" && "status" in r.reason && (r.reason as { status: number }).status === 403),
       );
       if (unexpectedError) {
         setError((unexpectedError.reason as Error).message);
@@ -239,7 +266,7 @@ export function useAppState(
     } finally {
       if (showSpinner) setLoading(false);
     }
-  }, [fetchSchedule, fetchStats, fetchJobs, fetchCustomers, fetchTechnicians, fetchServiceTypes, fetchMaterials, fetchInvoices, fetchLookups, fetchWorkspace]);
+  }, [canAccessApi, fetchSchedule, fetchStats, fetchJobs, fetchCustomers, fetchTechnicians, fetchServiceTypes, fetchMaterials, fetchInvoices, fetchLookups, fetchWorkspace]);
 
   const retryLoad = useCallback(async (): Promise<boolean> => {
     return loadAll(false);
@@ -262,9 +289,17 @@ export function useAppState(
   }, [loadAll]);
 
   const flushAndRefresh = useCallback(async () => {
-    if (!isOfflineOutboxSupported() || !navigator.onLine) return false;
+    if (!canAccessApi || !isOfflineOutboxSupported() || !navigator.onLine) return false;
     try {
-      const res = await flushOfflineOutbox();
+      const res = await flushOutboxWithBackoff({
+        getToken: getAuthToken,
+        onAuthExpired: async () => {
+          await clearCachedSession();
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(new Event(AUTH_EXPIRED_EVENT));
+          }
+        },
+      });
       announceOfflineSyncResult(res);
       if (res.synced > 0) {
         await refreshAfterSync();
@@ -274,9 +309,10 @@ export function useAppState(
     } catch {
       return false;
     }
-  }, [refreshAfterSync]);
+  }, [canAccessApi, refreshAfterSync]);
 
   useEffect(() => {
+    if (!canAccessApi) return;
     let active = true;
     const reloadOutbox = () => {
       void listOfflineMutations()
@@ -312,27 +348,31 @@ export function useAppState(
       window.removeEventListener("online", onOnline);
       window.removeEventListener(OFFLINE_SYNC_COMPLETE_EVENT, onSyncComplete);
     };
-  }, [loadAll, flushAndRefresh, refreshAfterSync]);
+  }, [canAccessApi, authStatus.user?.userId, loadAll, flushAndRefresh, refreshAfterSync]);
 
   useEffect(() => {
+    if (!canAccessApi) return;
     if (!didMountJobs.current) { didMountJobs.current = true; return; }
     fetchJobs(jobsPag, jobsSearch, jobsStatusFilter).catch((err) => setError((err as Error).message));
-  }, [jobsPag.page, jobsSearch, jobsStatusFilter]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [canAccessApi, jobsPag.page, jobsSearch, jobsStatusFilter]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
+    if (!canAccessApi) return;
     if (!didMountCustomers.current) { didMountCustomers.current = true; return; }
     fetchCustomers(customersPag, customersSearch).catch((err) => setError((err as Error).message));
-  }, [customersPag.page, customersSearch]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [canAccessApi, customersPag.page, customersSearch]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
+    if (!canAccessApi) return;
     if (!didMountInvoices.current) { didMountInvoices.current = true; return; }
     fetchInvoices(invoicesPag, invoicesStatusFilter).catch((err) => setError((err as Error).message));
-  }, [invoicesPag.page, invoicesStatusFilter]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [canAccessApi, invoicesPag.page, invoicesStatusFilter]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
+    if (!canAccessApi) return;
     if (!didMountSchedule.current) { didMountSchedule.current = true; return; }
     fetchSchedule(scheduleStart, scheduleEnd).catch((err) => setError((err as Error).message));
-  }, [scheduleStart, scheduleEnd]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [canAccessApi, scheduleStart, scheduleEnd]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Jobs CRUD ──
 
@@ -343,6 +383,7 @@ export function useAppState(
     scheduled_date: string; scheduled_time?: string; duration?: number; price?: number;
     address?: string; lat?: number | null; lng?: number | null; place_id?: string;
     notes?: string; priority?: Priority; is_recurring?: number; recurrence_interval?: string;
+    attachment_id?: string | null;
   }) => {
     const job = await api<Job>("POST", "/api/jobs", data);
     try {
@@ -610,6 +651,131 @@ export function useAppState(
     }
   }, []);
 
+  // ── Serialized Box / P-xxxx Unit Usage & Quoting (Offline-First Queue) ──
+
+  const confirmPartsBoxTechOffline = useCallback(
+    async (
+      boxId: string,
+      payload: { items: Array<{ item_id: string; qty_used: number; qty_unused: number }>; notes?: string },
+      jobId?: string | null,
+    ): Promise<boolean> => {
+      let queued = false;
+      const entityKey = jobId ? `job:${jobId}` : `box:${boxId}`;
+      const runQueue = async () => {
+        await enqueueOfflineMutation({
+          method: "POST",
+          url: `/api/parts-boxes/${boxId}/tech-confirm`,
+          body: payload,
+          entityKey,
+          label: "Confirm Parts Box used/unused units",
+        });
+        queued = true;
+      };
+      if (!navigator.onLine && isOfflineOutboxSupported()) {
+        await runQueue();
+        return true;
+      }
+      try {
+        await api("POST", `/api/parts-boxes/${boxId}/tech-confirm`, payload);
+        if (selectedJobIdRef.current && (selectedJobIdRef.current === jobId || !jobId)) {
+          const res = await api<{ job: Job }>("GET", `/api/jobs/${selectedJobIdRef.current}`).catch(() => null);
+          if (res?.job) setSelectedJob(res.job);
+        }
+        await fetchMaterials().catch(() => undefined);
+      } catch (err) {
+        if (err instanceof OfflineError && err.kind === "write" && isOfflineOutboxSupported()) {
+          await runQueue();
+          return true;
+        }
+        throw err;
+      }
+      return queued;
+    },
+    [fetchMaterials],
+  );
+
+  const usePartUnitOffline = useCallback(
+    async (
+      unitId: string,
+      payload: { job_id: string; asset_id?: string | null; material_id?: string; unit_code?: string },
+    ): Promise<boolean> => {
+      const runQueue = async () => {
+        await enqueueOfflineMutation({
+          method: "POST",
+          url: `/api/part-units/${unitId}/use`,
+          body: payload,
+          entityKey: `job:${payload.job_id}`,
+          label: `Use unit ${payload.unit_code || unitId}`,
+        });
+      };
+      if (!navigator.onLine && isOfflineOutboxSupported()) {
+        await runQueue();
+        return true;
+      }
+      try {
+        await api("POST", `/api/part-units/${unitId}/use`, {
+          job_id: payload.job_id,
+          asset_id: payload.asset_id ?? null,
+        });
+        if (selectedJobIdRef.current === payload.job_id) {
+          const res = await api<{ job: Job }>("GET", `/api/jobs/${payload.job_id}`).catch(() => null);
+          if (res?.job) setSelectedJob(res.job);
+        }
+        await fetchMaterials().catch(() => undefined);
+      } catch (err) {
+        if (err instanceof OfflineError && err.kind === "write" && isOfflineOutboxSupported()) {
+          await runQueue();
+          return true;
+        }
+        throw err;
+      }
+      return false;
+    },
+    [fetchMaterials],
+  );
+
+  const saveQuoteOffline = useCallback(
+    async (input: {
+      quoteId?: string;
+      payload: {
+        customer_id: string;
+        job_id?: string | null;
+        asset_id?: string | null;
+        title: string;
+        tax_rate: number;
+        notes?: string;
+        options: unknown[];
+      };
+    }): Promise<{ offlineQueued: boolean; quote?: QuoteRecord; portal_url?: string }> => {
+      const isEdit = Boolean(input.quoteId);
+      const method = isEdit ? "PUT" : "POST";
+      const url = isEdit ? `/api/quotes/${input.quoteId}` : "/api/quotes";
+      const queueWrite = async () => {
+        await enqueueOfflineMutation({
+          method,
+          url,
+          body: input.payload,
+          entityKey: isEdit ? `quote:${input.quoteId}` : `quote:new:${Date.now()}`,
+          label: `${isEdit ? "Update" : "Create"} estimate: ${input.payload.title}`,
+        });
+        return { offlineQueued: true };
+      };
+      if (!navigator.onLine && isOfflineOutboxSupported()) {
+        return queueWrite();
+      }
+      try {
+        const res = await api<{ quote: QuoteRecord; portal_url: string }>(method, url, input.payload);
+        return { offlineQueued: false, quote: res.quote, portal_url: res.portal_url };
+      } catch (err) {
+        if (err instanceof OfflineError && err.kind === "write" && isOfflineOutboxSupported()) {
+          return queueWrite();
+        }
+        throw err;
+      }
+    },
+    [],
+  );
+
   // ── Invoice from job ──
 
   const createInvoiceFromJob = useCallback(async (jobId: string) => {
@@ -796,11 +962,19 @@ export function useAppState(
     setScheduleEnd(end);
   }, []);
 
-  const canAdminDelete = !authStatus.rbacEnabled || authStatus.user?.role === "admin";
+  const hasPermission = useCallback(
+    (key: PermissionKey): boolean => {
+      if (isAgent) return true;
+      return authStatus.user?.effectivePermissions?.[key] === true;
+    },
+    [isAgent, authStatus.user?.effectivePermissions],
+  );
+
+  const canAdminDelete = hasPermission("action.jobs.delete");
 
   return {
     navigate, isAgent, stats, workspace, refreshWorkspace: fetchWorkspace,
-    authStatus, canAdminDelete, openAuthModal,
+    authStatus, hasPermission, canAdminDelete, openAuthModal, openAdminPinModal,
     jobs: effectiveJobs, jobsPag, setJobsPage, jobsSearch, setJobsSearch, jobsStatusFilter, setJobsStatusFilter,
     addJob, updateJob, deleteJob,
     selectedJob: effectiveSelectedJob, selectJob, addJobNote, deleteJobNote,
@@ -819,6 +993,7 @@ export function useAppState(
     addInvoicePayment, deleteInvoicePayment,
     scheduleJobs: effectiveScheduleJobs, scheduleStart, scheduleEnd, setScheduleRange,
     customerLookup, technicianLookup,
+    outboxMutations, confirmPartsBoxTechOffline, usePartUnitOffline, saveQuoteOffline,
     loading, liveDataLoaded, scheduleError, retryLoad, refresh: retryLoad, refreshAll: retryLoad, error, setError,
   };
 }

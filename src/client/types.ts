@@ -1,3 +1,5 @@
+import type { EffectivePermissionsMap } from "../shared/permissions";
+
 export type View =
   | "assets"
   | "dashboard"
@@ -17,15 +19,29 @@ export type View =
   | "recurring"
   | "analytics"
   | "portal"
-  | "settings";
+  | "settings"
+  | "users"
+  | "login";
 
 export type StaffRole = "admin" | "dispatcher" | "technician";
 
 export interface StaffSessionUser {
   userId: string;
+  username: string;
+  displayName: string;
   name: string;
+  roleId: string;
+  roleName: string;
   role: StaffRole;
+  isSystemAdmin: boolean;
   technicianId: string | null;
+  assignedBoxId: string | null;
+  mustChangePassword?: boolean;
+  effectivePermissions: EffectivePermissionsMap;
+  adminUnlocked: boolean;
+  adminUnlockedUntil: string | null;
+  sessionExpiresAt: string;
+  offlineCached?: boolean;
 }
 
 export interface AuthStatusState {
@@ -33,7 +49,52 @@ export interface AuthStatusState {
   envAdminConfigured: boolean;
   needsAdminSetup: boolean;
   authenticated: boolean;
+  offlineCached?: boolean;
+  adminUnlocked?: boolean;
+  adminUnlockedUntil?: string | null;
+  sessionExpiresAt?: string | null;
+  landingRoute?: string;
   user: StaffSessionUser | null;
+}
+
+export interface AdminRoleRecord {
+  id: string;
+  name: string;
+  description: string;
+  is_system: boolean;
+  user_count: number;
+  permissions: EffectivePermissionsMap;
+  created_at: string;
+}
+
+export interface AdminUserRecord {
+  id: string;
+  username: string;
+  display_name: string;
+  role_id: string;
+  role_name: string;
+  is_system_admin: boolean;
+  is_active: boolean;
+  technician_id: string | null;
+  technician_name: string | null;
+  assigned_box_id: string | null;
+  assigned_box_identifier: string | null;
+  must_change_password: boolean;
+  has_admin_pin: boolean;
+  override_count: number;
+  active_session_count: number;
+  created_at: string;
+  last_login_at: string;
+}
+
+export interface AdminUserSessionRecord {
+  id: string;
+  user_agent: string;
+  ip_address: string;
+  admin_unlocked_until: string | null;
+  expires_at: string;
+  created_at: string;
+  is_current?: boolean;
 }
 
 export interface WorkspaceSettings {
@@ -49,6 +110,25 @@ export interface WorkspaceSettings {
   quote_prefix: string;
 }
 
+export interface PricebookLinkedPart {
+  id?: string;
+  material_id: string;
+  part_unit_id?: string | null;
+  resolved_part_unit_id?: string | null;
+  resolved_unit_code?: string | null;
+  material_name?: string;
+  part_number?: string;
+  sku?: string;
+  unit?: string;
+  quantity: number;
+  in_stock?: number;
+  cost_source?: "p_unit" | "mpn_default" | "manual";
+  resolved_unit_cost?: number;
+  line_cost?: number;
+  distributor_name?: string;
+  distributor_invoice_number?: string;
+}
+
 export interface PricebookItem {
   id: string;
   code: string;
@@ -56,19 +136,24 @@ export interface PricebookItem {
   description: string;
   category: string;
   labor_minutes: number;
-  labor_cost: number;
-  parts_cost: number;
-  unit_cost: number;
+  labor_cost?: number;
+  flat_fee?: number;
+  parts_cost?: number;
+  parts_cost_source?: "p_unit" | "mpn_default" | "manual";
+  unit_cost?: number;
   retail_price: number;
   taxable: number;
-  margin_dollars: number;
-  margin_percent: number;
+  margin_dollars?: number;
+  margin_percent?: number;
+  linked_parts?: PricebookLinkedPart[];
 }
 
 export interface QuoteOptionItem {
   id: string;
   option_id: string;
   pricebook_item_id: string | null;
+  material_id?: string | null;
+  part_unit_id?: string | null;
   description: string;
   quantity: number;
   unit_cost?: number;
@@ -260,6 +345,9 @@ export interface Job {
   signature?: JobSignature | null;
   edit_history?: JobEditHistoryEntry[];
   parts_boxes?: PartsBox[];
+  attachment_id?: string | null;
+  attachment_filename?: string | null;
+  attachment_mime_type?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -453,6 +541,9 @@ export interface PartUnit {
   received_at: string;
   used_at: string;
   notes: string;
+  attachment_id?: string | null;
+  attachment_filename?: string | null;
+  attachment_mime_type?: string | null;
   created_at: string;
   updated_at: string;
   events?: PartUnitEvent[];
@@ -758,6 +849,9 @@ export interface PurchaseOrder {
   created_by: string;
   ordered_at: string;
   received_at: string;
+  attachment_id?: string | null;
+  attachment_filename?: string | null;
+  attachment_mime_type?: string | null;
   created_at: string;
   updated_at: string;
   items: PurchaseOrderItem[];
@@ -778,4 +872,131 @@ export interface WarrantyAlert {
   days_remaining: number;
   alert_state: "expired" | "expiring_soon";
 }
+
+export type AiProviderMode = "openai_compat" | "ollama" | "cli";
+
+export interface AiPresetDefinition {
+  id: string;
+  label: string;
+  provider_mode: AiProviderMode;
+  base_url: string;
+  model: string;
+  cli_command: string;
+  requires_key: boolean;
+  notes: string;
+}
+
+export interface AiSettingsPublic {
+  enabled: boolean;
+  provider_mode: AiProviderMode;
+  base_url: string;
+  model: string;
+  cli_command: string;
+  timeout_sec: number;
+  has_saved_api_key: boolean;
+  has_env_override: boolean;
+  has_gemini_fallback: boolean;
+  configured: boolean;
+  cli_available: boolean;
+  allowed_cli_executables: string[];
+  presets: AiPresetDefinition[];
+}
+
+export interface AiIngestionLog {
+  id: string;
+  doc_type: "invoice" | "dispatch" | "test";
+  filename: string;
+  provider_mode: string;
+  model_used: string;
+  status: "success" | "failed" | "disabled" | "unconfigured";
+  duration_ms: number;
+  raw_json: string;
+  error_message: string;
+  attachment_id: string | null;
+  attachment_filename?: string | null;
+  attachment_mime_type?: string | null;
+  created_at: string;
+}
+
+export interface DocumentAttachmentRef {
+  id: string;
+  record_type: string;
+  record_id: string;
+  filename: string;
+  mime_type: string;
+  byte_size: number;
+  url: string;
+  created_at: string;
+}
+
+export interface ParsedInvoiceLineItem {
+  mpn: string;
+  description: string | null;
+  quantity: number;
+  unit_cost: number;
+  extended_cost: number | null;
+}
+
+export interface ParsedInvoiceLineMatch {
+  mpn: string;
+  match_kind: "exact_mpn" | "fuzzy" | "new_mpn";
+  material_id: string | null;
+  matched_name: string | null;
+  matched_part_number: string | null;
+  matched_unit: string;
+  current_stock: number;
+}
+
+export interface ParsedInvoiceResponse {
+  ai_status: "parsed" | "disabled" | "unconfigured" | "failed";
+  error?: string;
+  provider_mode: string;
+  model_used: string;
+  duration_ms: number;
+  attachment: DocumentAttachmentRef;
+  extracted: {
+    distributor_name: string | null;
+    distributor_invoice_number: string | null;
+    po_reference: string | null;
+    invoice_date: string | null;
+    tax_amount: number | null;
+    shipping_amount: number | null;
+    line_items: ParsedInvoiceLineItem[];
+  } | null;
+  line_matches: ParsedInvoiceLineMatch[];
+  duplicate_invoice: {
+    count: number;
+    unit_codes: string[];
+    po_identifiers: string[];
+  } | null;
+}
+
+export interface ParsedDispatchResponse {
+  ai_status: "parsed" | "disabled" | "unconfigured" | "failed";
+  error?: string;
+  provider_mode: string;
+  model_used: string;
+  duration_ms: number;
+  attachment: DocumentAttachmentRef;
+  extracted: IntakeExtractedDocument | null;
+  legacy_extracted: IntakeExtractedDocument | null;
+  structured?: {
+    customer_name: string | null;
+    phone: string | null;
+    email: string | null;
+    service_address: string | null;
+    dispatch_source: string | null;
+    external_reference_id: string | null;
+    scheduled_date: string | null;
+    arrival_window: string | null;
+    equipment_type: string | null;
+    brand: string | null;
+    model_number: string | null;
+    serial_number: string | null;
+    problem_description: string | null;
+  } | null;
+  matched_customer: Record<string, unknown> | null;
+  matched_service_type_id: string | null;
+}
+
 

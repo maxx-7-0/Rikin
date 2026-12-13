@@ -1,11 +1,15 @@
 import { useEffect, useState } from "preact/hooks";
 import {
+  AlertTriangle,
   Bell,
   Building2,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   CreditCard,
   Eye,
   EyeOff,
+  FileText,
   KeyRound,
   Lock,
   LogOut,
@@ -14,13 +18,17 @@ import {
   Monitor,
   Moon,
   Palette,
-  Plus,
+  RefreshCw,
   Save,
   Send,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
   Sun,
+  Terminal,
   Trash2,
+  Unlock,
+  UserCog,
   Wrench,
 } from "lucide-preact";
 import { api } from "../api";
@@ -36,12 +44,20 @@ import {
   type DisplayPreferences,
   type ThemeMode,
 } from "../preferences";
-import type { QuickNotePreset, StaffRole, WorkspaceSettings } from "../types";
-import type { AuthStatusState } from "./auth-modal";
+import type {
+  AiIngestionLog,
+  AiProviderMode,
+  AiSettingsPublic,
+  AuthStatusState,
+  QuickNotePreset,
+  WorkspaceSettings,
+} from "../types";
 import { ServiceTypeList } from "./service-type-list";
 import { ConfirmDeleteModal } from "./confirm-delete-modal";
+import { AttachmentPreviewModal } from "./attachment-preview-modal";
+import { UsersRolesView } from "./users-roles-view";
 
-export type SettingsTab = "appearance" | "branding" | "services" | "field" | "access";
+export type SettingsTab = "appearance" | "account" | "branding" | "services" | "field" | "access";
 
 interface MapSettingsResponse {
   preferredProvider: "osm" | "google";
@@ -76,52 +92,63 @@ interface PaymentSettingsResponse {
   hasEnvWebhookSecret: boolean;
 }
 
-interface StaffMember {
-  id: string;
-  name: string;
-  role: StaffRole;
-  technician_id: string | null;
-  technician_name: string | null;
-  active: number;
-}
-
 const SETTINGS_TABS: Array<{ id: SettingsTab; label: string; icon: typeof Palette }> = [
   { id: "appearance", label: "Appearance", icon: Palette },
+  { id: "account", label: "Account & Security", icon: UserCog },
   { id: "branding", label: "Branding & Defaults", icon: Building2 },
   { id: "services", label: "Service Types", icon: Wrench },
-  { id: "field", label: "Field Tools & Webhooks", icon: SlidersHorizontal },
-  { id: "access", label: "Access & PINs", icon: ShieldCheck },
+  { id: "field", label: "Field Tools & AI", icon: SlidersHorizontal },
+  { id: "access", label: "Users & Roles", icon: ShieldCheck },
 ];
 
 export function SettingsView({
   initialTab = "appearance",
   authStatus,
-  onOpenAuth,
+  onRequestAdminPin,
+  onLockAdminPin,
   onLogout,
   onRefreshAuth,
 }: {
   initialTab?: SettingsTab;
   authStatus: AuthStatusState;
-  onOpenAuth: () => void;
+  onRequestAdminPin: () => void;
+  onLockAdminPin: () => Promise<void>;
   onLogout: () => Promise<void>;
   onRefreshAuth: () => Promise<void>;
 }) {
-  const { setError, technicianLookup, workspace, refreshWorkspace } = useApp();
+  const { setError, hasPermission, workspace, refreshWorkspace } = useApp();
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [prefs, setPrefs] = useState<DisplayPreferences>(() => loadDisplayPreferences());
 
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [savingWorkspace, setSavingWorkspace] = useState(false);
   const [savedBanner, setSavedBanner] = useState<string | null>(null);
 
+  // Account & Security forms
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [savingPassword, setSavingPassword] = useState(false);
+  const [newAdminPin, setNewAdminPin] = useState("");
+  const [savingAdminPin, setSavingAdminPin] = useState(false);
+  const [dismissedDefaultPwBanner, setDismissedDefaultPwBanner] = useState(false);
+
   // Workspace branding & financial defaults form
   const [wsForm, setWsForm] = useState<WorkspaceSettings>(workspace);
 
-  const canManageAdmin = !authStatus.rbacEnabled || authStatus.user?.role === "admin";
-  const visibleTabs = canManageAdmin
-    ? SETTINGS_TABS
-    : SETTINGS_TABS.filter((t) => t.id === "appearance");
+  const isSystemAdmin = Boolean(authStatus.user?.isSystemAdmin);
+  const isAdminUnlocked = Boolean(authStatus.adminUnlocked);
+  const canManageSettings = hasPermission("tab.settings") || isSystemAdmin;
+  const canManageUsers = isSystemAdmin && hasPermission("action.users.manage");
+  const requiresPinUnlock = isSystemAdmin && !isAdminUnlocked;
+  const canLoadSensitiveSettings = canManageSettings && !requiresPinUnlock;
+
+  const visibleTabs = SETTINGS_TABS.filter((t) => {
+    if (t.id === "appearance" || t.id === "account") return true;
+    if (t.id === "access") return canManageUsers;
+    return canManageSettings;
+  });
 
   // Map settings (write-only server vault)
   const [provider, setProvider] = useState<"osm" | "google">("osm");
@@ -158,35 +185,59 @@ export function SettingsView({
   const [editingStripeWebhook, setEditingStripeWebhook] = useState(false);
   const [savingStripe, setSavingStripe] = useState(false);
 
-  // Staff RBAC
-  const [staff, setStaff] = useState<StaffMember[]>([]);
-  const [newStaff, setNewStaff] = useState({
-    name: "",
-    role: "dispatcher" as StaffRole,
-    pin: "",
-    technician_id: "",
+  // AI Document Parser (write-only server vault)
+  const [aiSettings, setAiSettings] = useState<AiSettingsPublic | null>(null);
+  const [aiForm, setAiForm] = useState({
+    enabled: true,
+    provider_mode: "openai_compat" as AiProviderMode,
+    base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+    model: "gemini-2.5-flash",
+    cli_command: "ollama run qwen3:8b --format json",
+    timeout_sec: 45,
   });
-  const [addingStaff, setAddingStaff] = useState(false);
+  const [aiKeyInput, setAiKeyInput] = useState("");
+  const [showAiKey, setShowAiKey] = useState(false);
+  const [editingAiKey, setEditingAiKey] = useState(false);
+  const [savingAi, setSavingAi] = useState(false);
+  const [testingAi, setTestingAi] = useState(false);
+  const [aiTestResult, setAiTestResult] = useState<{
+    ok: boolean;
+    message?: string;
+    error?: string;
+    durationMs?: number;
+    providerMode?: string;
+    modelUsed?: string;
+  } | null>(null);
+  const [aiLogs, setAiLogs] = useState<AiIngestionLog[]>([]);
+  const [showAiLogs, setShowAiLogs] = useState(false);
+  const [expandedAiLogId, setExpandedAiLogId] = useState<string | null>(null);
+  const [previewAttachment, setPreviewAttachment] = useState<{
+    id: string;
+    filename?: string | null;
+    mime_type?: string | null;
+  } | null>(null);
+
   const [removingBusy, setRemovingBusy] = useState(false);
   const [pendingRemoval, setPendingRemoval] = useState<
     | { kind: "mapsKey"; label: string }
     | { kind: "webhookUrl"; label: string }
     | { kind: "stripeKey"; label: string }
     | { kind: "stripeWebhook"; label: string }
+    | { kind: "aiKey"; label: string }
     | { kind: "preset"; id: string; label: string }
-    | { kind: "staff"; id: string; label: string }
     | null
   >(null);
 
   useEffect(() => {
-    setActiveTab(canManageAdmin ? initialTab : "appearance");
-  }, [initialTab, canManageAdmin]);
+    setActiveTab(canManageSettings ? initialTab : "appearance");
+  }, [initialTab, canManageSettings]);
 
   useEffect(() => {
-    if (!canManageAdmin && activeTab !== "appearance") {
+    const allowedIds = new Set(visibleTabs.map((t) => t.id));
+    if (!allowedIds.has(activeTab)) {
       setActiveTab("appearance");
     }
-  }, [canManageAdmin, activeTab]);
+  }, [canManageSettings, canManageUsers, activeTab]);
 
   useEffect(() => {
     setWsForm(workspace);
@@ -194,11 +245,36 @@ export function SettingsView({
 
   useEffect(() => subscribeDisplayPreferences(setPrefs), []);
 
+  const applyAiSettingsState = (res: AiSettingsPublic) => {
+    setAiSettings(res);
+    setAiForm({
+      enabled: res.enabled,
+      provider_mode: res.provider_mode,
+      base_url: res.base_url,
+      model: res.model,
+      cli_command: res.cli_command,
+      timeout_sec: res.timeout_sec,
+    });
+    setEditingAiKey(false);
+    setAiKeyInput("");
+    setShowAiKey(false);
+  };
+
+  const refreshAiLogs = async () => {
+    try {
+      const logsRes = await api<{ logs: AiIngestionLog[] }>("GET", "/api/ai/logs");
+      setAiLogs(logsRes.logs || []);
+    } catch {
+      setAiLogs([]);
+    }
+  };
+
   const loadSettings = async () => {
-    if (!canManageAdmin) {
+    if (!canLoadSensitiveSettings) {
       setLoading(false);
       setStripeStatus(null);
-      setStaff([]);
+      setAiSettings(null);
+      setAiLogs([]);
       setWebhookDeliveries([]);
       setPresets([]);
       return;
@@ -206,11 +282,13 @@ export function SettingsView({
 
     setLoading(true);
     try {
-      const [mapsRes, notesRes, webhookRes, payRes] = await Promise.all([
+      const [mapsRes, notesRes, webhookRes, payRes, aiRes, aiLogsRes] = await Promise.all([
         api<MapSettingsResponse>("GET", "/api/settings/maps"),
         api<{ presets: QuickNotePreset[] }>("GET", "/api/quick-notes"),
         api<WebhookSettingsResponse>("GET", "/api/settings/webhooks"),
         api<PaymentSettingsResponse>("GET", "/api/settings/payments"),
+        api<AiSettingsPublic>("GET", "/api/settings/ai").catch(() => null),
+        api<{ logs: AiIngestionLog[] }>("GET", "/api/ai/logs").catch(() => ({ logs: [] })),
       ]);
       setProvider(mapsRes.preferredProvider);
       setActiveProvider(mapsRes.activeProvider);
@@ -230,13 +308,8 @@ export function SettingsView({
       setEditingStripeWebhook(false);
       setStripeKeyInput("");
       setStripeWebhookInput("");
-
-      try {
-        const staffRes = await api<{ staff: StaffMember[] }>("GET", "/api/staff");
-        setStaff(staffRes.staff || []);
-      } catch {
-        setStaff([]);
-      }
+      if (aiRes) applyAiSettingsState(aiRes);
+      setAiLogs(aiLogsRes.logs || []);
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -246,7 +319,7 @@ export function SettingsView({
 
   useEffect(() => {
     void loadSettings();
-  }, [authStatus.authenticated, authStatus.user?.role, authStatus.rbacEnabled]);
+  }, [authStatus.authenticated, authStatus.user?.userId, authStatus.adminUnlocked, canLoadSensitiveSettings]);
 
   const updateAppearance = (patch: Partial<DisplayPreferences>, msg: string) => {
     const next = saveDisplayPreferences(patch);
@@ -450,36 +523,134 @@ export function SettingsView({
     }
   };
 
-  const handleAddStaff = async (e: Event) => {
+  const handleSaveAiSettings = async (e: Event) => {
     e.preventDefault();
-    if (!newStaff.name.trim() || newStaff.pin.length < 4 || addingStaff) return;
-    setAddingStaff(true);
+    if (savingAi) return;
+    setSavingAi(true);
     setSavedBanner(null);
+    setAiTestResult(null);
+    const trimmedKey = aiKeyInput.trim();
     try {
-      await api("POST", "/api/staff", {
-        name: newStaff.name.trim(),
-        role: newStaff.role,
-        pin: newStaff.pin.trim(),
-        technician_id: newStaff.role === "technician" ? newStaff.technician_id || null : null,
+      const updated = await api<AiSettingsPublic>("PUT", "/api/settings/ai", {
+        enabled: aiForm.enabled,
+        provider_mode: aiForm.provider_mode,
+        base_url: aiForm.base_url.trim(),
+        model: aiForm.model.trim(),
+        cli_command: aiForm.cli_command.trim(),
+        timeout_sec: Math.max(5, Math.min(180, Math.round(Number(aiForm.timeout_sec) || 45))),
+        ...(trimmedKey ? { api_key: trimmedKey } : {}),
       });
-      setNewStaff({ name: "", role: "dispatcher", pin: "", technician_id: "" });
-      await onRefreshAuth();
-      await loadSettings();
-      setSavedBanner("Staff PIN account added.");
+      applyAiSettingsState(updated);
+      setSavedBanner(
+        updated.enabled
+          ? trimmedKey
+            ? "AI Document Parser settings saved & API key encrypted on server."
+            : "AI Document Parser settings saved."
+          : "AI Document Parser disabled — all manual workflows and file attachments remain active.",
+      );
     } catch (err) {
       setError((err as Error).message);
     } finally {
-      setAddingStaff(false);
+      setSavingAi(false);
     }
   };
 
-  const handleDeleteStaff = async (id: string) => {
+  const handleClearAiKey = async () => {
+    setSavingAi(true);
+    setSavedBanner(null);
     try {
-      await api("DELETE", `/api/staff/${id}`);
-      setStaff((prev) => prev.filter((s) => s.id !== id));
-      await onRefreshAuth();
+      const updated = await api<AiSettingsPublic>("PUT", "/api/settings/ai", {
+        clear_api_key: true,
+      });
+      applyAiSettingsState(updated);
+      setSavedBanner("Removed saved AI Provider API key from server.");
     } catch (err) {
       setError((err as Error).message);
+    } finally {
+      setSavingAi(false);
+    }
+  };
+
+  const handleTestAiConnection = async () => {
+    if (testingAi) return;
+    setTestingAi(true);
+    setAiTestResult(null);
+    const trimmedKey = aiKeyInput.trim();
+    try {
+      const res = await api<{
+        ok: boolean;
+        provider_mode: string;
+        model_used: string;
+        duration_ms: number;
+        message?: string;
+        error?: string;
+      }>("POST", "/api/ai/test", {
+        provider_mode: aiForm.provider_mode,
+        base_url: aiForm.base_url.trim(),
+        model: aiForm.model.trim(),
+        cli_command: aiForm.cli_command.trim(),
+        timeout_sec: Math.max(5, Math.min(180, Math.round(Number(aiForm.timeout_sec) || 45))),
+        ...(trimmedKey ? { api_key: trimmedKey } : {}),
+      });
+      setAiTestResult({
+        ok: res.ok,
+        message: res.message,
+        error: res.error,
+        durationMs: res.duration_ms,
+        providerMode: res.provider_mode,
+        modelUsed: res.model_used,
+      });
+      await refreshAiLogs();
+    } catch (err) {
+      setAiTestResult({ ok: false, error: (err as Error).message });
+    } finally {
+      setTestingAi(false);
+    }
+  };
+
+  const handleChangePassword = async (e: Event) => {
+    e.preventDefault();
+    if (savingPassword) return;
+    if (newPassword.length < 6) {
+      setError("New password must be at least 6 characters.");
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setError("New password and confirmation do not match.");
+      return;
+    }
+    setSavingPassword(true);
+    setSavedBanner(null);
+    try {
+      await api("PUT", "/api/auth/password", {
+        current_password: currentPassword,
+        new_password: newPassword,
+      });
+      setCurrentPassword("");
+      setNewPassword("");
+      setConfirmPassword("");
+      await onRefreshAuth();
+      setSavedBanner("Password updated. Other device sessions were signed out.");
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSavingPassword(false);
+    }
+  };
+
+  const handleUpdateAdminPin = async (e: Event) => {
+    e.preventDefault();
+    if (savingAdminPin || newAdminPin.trim().length < 4) return;
+    setSavingAdminPin(true);
+    setSavedBanner(null);
+    try {
+      await api("PUT", "/api/auth/admin-pin", { new_pin: newAdminPin.trim() });
+      setNewAdminPin("");
+      setSavedBanner("Admin Step-Up PIN updated.");
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSavingAdminPin(false);
     }
   };
 
@@ -524,10 +695,10 @@ export function SettingsView({
         await handleClearStripeField("key");
       } else if (pendingRemoval.kind === "stripeWebhook") {
         await handleClearStripeField("webhook");
+      } else if (pendingRemoval.kind === "aiKey") {
+        await handleClearAiKey();
       } else if (pendingRemoval.kind === "preset") {
         await handleDeletePreset(pendingRemoval.id);
-      } else if (pendingRemoval.kind === "staff") {
-        await handleDeleteStaff(pendingRemoval.id);
       }
       setPendingRemoval(null);
     } finally {
@@ -535,26 +706,70 @@ export function SettingsView({
     }
   };
 
+  const renderSudoGate = (sectionLabel: string) => (
+    <div class="sudo-gate-card">
+      <div class="sudo-gate-icon">
+        <Lock size={24} />
+      </div>
+      <h2>Admin Step-Up PIN Required</h2>
+      <p class="text-muted">
+        Verify your Admin PIN to unlock <strong>{sectionLabel}</strong> and system credentials for 15 minutes.
+      </p>
+      <button type="button" class="btn btn-primary" onClick={onRequestAdminPin}>
+        <KeyRound size={15} /> Unlock with Admin PIN
+      </button>
+    </div>
+  );
+
   return (
     <div class="page settings-page">
       <div class="page-header">
         <div>
-          <h1>{canManageAdmin ? "Settings & Customization" : "Appearance"}</h1>
+          <h1>{canManageSettings ? "Settings & Customization" : "Preferences & Account"}</h1>
           <p class="text-muted">
-            {canManageAdmin
-              ? "Personalize workspace appearance, company branding, service rates, API integrations, and staff permissions."
-              : "Personalize workspace color mode, interface density, and accent color."}
+            {canManageSettings
+              ? "Personalize workspace appearance, manage your account password, and configure company settings, AI providers, and user permissions."
+              : "Personalize color mode, interface density, accent color, and manage your account password."}
           </p>
         </div>
-        {!canManageAdmin && (
+        {isSystemAdmin && (
           <div class="page-header-right">
-            <button type="button" class="btn btn-sm" onClick={onOpenAuth}>
-              <KeyRound size={14} />{" "}
-              {authStatus.authenticated ? "Switch to Admin PIN" : "Sign In with Admin PIN"}
-            </button>
+            {isAdminUnlocked ? (
+              <button type="button" class="btn btn-sm" onClick={() => void onLockAdminPin()}>
+                <Unlock size={14} /> Lock Admin PIN
+              </button>
+            ) : (
+              <button type="button" class="btn btn-primary btn-sm" onClick={onRequestAdminPin}>
+                <Lock size={14} /> Unlock Admin PIN
+              </button>
+            )}
           </div>
         )}
       </div>
+
+      {authStatus.user?.mustChangePassword && !dismissedDefaultPwBanner && (
+        <div class="default-password-banner" role="status">
+          <AlertTriangle size={16} />
+          <span>
+            You are signed in with the seeded default Admin password. Please update your password in{" "}
+            <button
+              type="button"
+              class="btn-link-inline"
+              onClick={() => setActiveTab("account")}
+            >
+              Account &amp; Security
+            </button>{" "}
+            before sharing this workspace.
+          </span>
+          <button
+            type="button"
+            class="btn btn-sm"
+            onClick={() => setDismissedDefaultPwBanner(true)}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {visibleTabs.length > 1 && (
         <nav class="settings-tabs" aria-label="Settings sections">
@@ -698,7 +913,164 @@ export function SettingsView({
         </div>
       )}
 
-      {canManageAdmin && activeTab === "branding" && (
+      {activeTab === "account" && (
+        <div class="settings-grid">
+          <section class="settings-card">
+            <div class="settings-card-head">
+              <UserCog size={18} />
+              <div>
+                <h2>Signed-In Profile</h2>
+                <p class="text-muted">30-day persistent session with offline PWA continuity.</p>
+              </div>
+            </div>
+            {authStatus.user ? (
+              <div class="account-profile-summary">
+                <div class="account-profile-row">
+                  <span class="text-muted">Name</span>
+                  <strong>{authStatus.user.displayName}</strong>
+                </div>
+                <div class="account-profile-row">
+                  <span class="text-muted">Username</span>
+                  <span class="mono-num">@{authStatus.user.username}</span>
+                </div>
+                <div class="account-profile-row">
+                  <span class="text-muted">Role</span>
+                  <span>{authStatus.user.roleName}</span>
+                </div>
+                {authStatus.sessionExpiresAt && (
+                  <div class="account-profile-row">
+                    <span class="text-muted">Session Valid Until</span>
+                    <span class="mono-num">
+                      {new Date(authStatus.sessionExpiresAt).toLocaleDateString()}
+                    </span>
+                  </div>
+                )}
+                <div class="settings-actions" style={{ marginTop: "14px" }}>
+                  <button type="button" class="btn btn-sm" onClick={() => void onLogout()}>
+                    <LogOut size={14} /> Sign Out This Device
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <p class="text-muted">Agent preview session.</p>
+            )}
+          </section>
+
+          <section class="settings-card">
+            <div class="settings-card-head">
+              <KeyRound size={18} />
+              <div>
+                <h2>Change Password</h2>
+                <p class="text-muted">Updating your password signs out all other devices immediately.</p>
+              </div>
+            </div>
+            <form class="settings-form" onSubmit={(e) => void handleChangePassword(e)}>
+              <div class="form-group">
+                <label htmlFor="acct-cur-pw">Current Password</label>
+                <input
+                  id="acct-cur-pw"
+                  type="password"
+                  required
+                  autoComplete="current-password"
+                  value={currentPassword}
+                  onInput={(e) => setCurrentPassword((e.target as HTMLInputElement).value)}
+                />
+              </div>
+              <div class="form-group">
+                <label htmlFor="acct-new-pw">New Password (min 6 characters)</label>
+                <input
+                  id="acct-new-pw"
+                  type="password"
+                  required
+                  minLength={6}
+                  autoComplete="new-password"
+                  value={newPassword}
+                  onInput={(e) => setNewPassword((e.target as HTMLInputElement).value)}
+                />
+              </div>
+              <div class="form-group">
+                <label htmlFor="acct-confirm-pw">Confirm New Password</label>
+                <input
+                  id="acct-confirm-pw"
+                  type="password"
+                  required
+                  minLength={6}
+                  autoComplete="new-password"
+                  value={confirmPassword}
+                  onInput={(e) => setConfirmPassword((e.target as HTMLInputElement).value)}
+                />
+              </div>
+              <div class="settings-actions">
+                <button
+                  type="submit"
+                  class="btn btn-primary btn-sm"
+                  disabled={savingPassword || !currentPassword || newPassword.length < 6}
+                >
+                  <Save size={14} /> {savingPassword ? "Updating..." : "Update Password"}
+                </button>
+              </div>
+            </form>
+          </section>
+
+          {isSystemAdmin && (
+            <section class="settings-card settings-card-full">
+              <div class="settings-card-head">
+                <ShieldCheck size={18} />
+                <div>
+                  <h2>Admin Step-Up PIN (Sudo Mode)</h2>
+                  <p class="text-muted">
+                    Required to unlock full system settings, AI provider credentials, and user/role administration.
+                  </p>
+                </div>
+              </div>
+              {!isAdminUnlocked ? (
+                <div class="settings-actions">
+                  <button type="button" class="btn btn-primary btn-sm" onClick={onRequestAdminPin}>
+                    <Lock size={14} /> Unlock Admin PIN to Change PIN
+                  </button>
+                </div>
+              ) : (
+                <form class="settings-form" onSubmit={(e) => void handleUpdateAdminPin(e)}>
+                  <div class="settings-form-grid">
+                    <div class="form-group">
+                      <label htmlFor="acct-admin-pin">New Admin PIN (4–16 characters)</label>
+                      <input
+                        id="acct-admin-pin"
+                        type="password"
+                        inputMode="numeric"
+                        required
+                        minLength={4}
+                        maxLength={16}
+                        autoComplete="new-password"
+                        placeholder="Enter new Admin PIN"
+                        value={newAdminPin}
+                        onInput={(e) => setNewAdminPin((e.target as HTMLInputElement).value)}
+                      />
+                    </div>
+                  </div>
+                  <div class="settings-actions">
+                    <button
+                      type="submit"
+                      class="btn btn-primary btn-sm"
+                      disabled={savingAdminPin || newAdminPin.trim().length < 4}
+                    >
+                      <Save size={14} /> {savingAdminPin ? "Updating..." : "Save New Admin PIN"}
+                    </button>
+                    <button type="button" class="btn btn-sm" onClick={() => void onLockAdminPin()}>
+                      <Lock size={14} /> Lock Sudo Mode Now
+                    </button>
+                  </div>
+                </form>
+              )}
+            </section>
+          )}
+        </div>
+      )}
+
+      {canManageSettings && activeTab === "branding" && (
+        requiresPinUnlock ? (
+          renderSudoGate("Company Branding & Financial Defaults")
+        ) : (
         <div class="settings-grid">
           <section class="settings-card settings-card-full">
             <div class="settings-card-head">
@@ -854,12 +1226,17 @@ export function SettingsView({
             </form>
           </section>
         </div>
+        )
       )}
 
-      {canManageAdmin && activeTab === "services" && <ServiceTypeList embedded />}
+      {canManageSettings && activeTab === "services" && (
+        requiresPinUnlock ? renderSudoGate("Service Types & Pricing") : <ServiceTypeList embedded />
+      )}
 
-      {canManageAdmin && activeTab === "field" && (
-        loading ? (
+      {canManageSettings && activeTab === "field" && (
+        requiresPinUnlock ? (
+          renderSudoGate("Field Tools, Webhooks & AI Provider Credentials")
+        ) : loading ? (
           <div class="loading-text">Loading field tools and API integrations...</div>
         ) : (
           <div class="settings-grid">
@@ -1401,139 +1778,364 @@ export function SettingsView({
                 </div>
               )}
             </section>
-          </div>
-        )
-      )}
 
-      {canManageAdmin && activeTab === "access" && (
-        loading ? (
-          <div class="loading-text">Loading access controls...</div>
-        ) : (
-          <div class="settings-grid">
+            {/* AI Document Parser (API, Ollama Local SLM, or Allowlisted Local CLI) */}
             <section class="settings-card settings-card-full">
               <div class="settings-card-head">
-                <ShieldCheck size={18} />
-                <div>
-                  <h2>Role-Based Access Control (PIN Auth)</h2>
+                <Sparkles size={18} />
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", flexWrap: "wrap" }}>
+                    <h2>AI Document Parser</h2>
+                    <label class="ai-master-toggle">
+                      <input
+                        type="checkbox"
+                        checked={aiForm.enabled}
+                        onChange={(e) => setAiForm({ ...aiForm, enabled: (e.target as HTMLInputElement).checked })}
+                      />
+                      <span>{aiForm.enabled ? "Enabled" : "Disabled (Manual Only)"}</span>
+                    </label>
+                  </div>
                   <p class="text-muted">
-                    {authStatus.authenticated && authStatus.user
-                      ? `Signed in as ${authStatus.user.name} (${authStatus.user.role})`
-                      : authStatus.rbacEnabled
-                        ? "RBAC is active — sign in with your PIN to manage restricted views."
-                        : "Open preview mode — claim an Admin PIN to enable role restrictions."}
+                    Optional AI extraction for distributor part invoices and dispatch sheets via OpenAI-compatible APIs, local Ollama SLMs, or allowlisted CLI tools.
+                    Manual forms and file attachments always work when AI is off or offline.
                   </p>
                 </div>
               </div>
 
-              <div class="action-btns" style={{ marginBottom: "14px", flexWrap: "wrap" }}>
-                <button type="button" class="btn btn-primary btn-sm" onClick={onOpenAuth}>
-                  <KeyRound size={14} />{" "}
-                  {authStatus.needsAdminSetup
-                    ? "Claim Admin PIN"
-                    : authStatus.authenticated
-                      ? "Switch Staff PIN"
-                      : "Sign In with PIN"}
-                </button>
-                {authStatus.authenticated && (
-                  <button type="button" class="btn btn-sm" onClick={() => void onLogout()}>
-                    <LogOut size={14} /> Sign Out
-                  </button>
-                )}
-              </div>
+              {(aiSettings?.has_env_override || aiSettings?.has_gemini_fallback) && (
+                <div class="ai-env-notice">
+                  {aiSettings.has_env_override ? (
+                    <span>
+                      Server environment variables (<code>AI_PROVIDER_MODE</code> / <code>AI_BASE_URL</code> / <code>AI_API_KEY</code>) override matching fields below at runtime.
+                    </span>
+                  ) : (
+                    <span>
+                      Server <code>GEMINI_API_KEY</code> is available as an automatic fallback when no custom provider key is configured.
+                    </span>
+                  )}
+                </div>
+              )}
 
-              {canManageAdmin ? (
-                <>
-                  <form class="settings-staff-form" onSubmit={(e) => void handleAddStaff(e)}>
-                    <input
-                      type="text"
-                      required
-                      placeholder="Staff name"
-                      value={newStaff.name}
-                      onInput={(e) => setNewStaff({ ...newStaff, name: (e.target as HTMLInputElement).value })}
-                    />
+              {aiSettings && aiSettings.presets.length > 0 && (
+                <div class="ai-presets-bar">
+                  <span class="ai-presets-label">Quick Presets:</span>
+                  <div class="ai-presets-list">
+                    {aiSettings.presets
+                      .filter((p) => aiSettings.cli_available || p.provider_mode !== "cli")
+                      .map((preset) => (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          class="btn btn-sm"
+                          title={preset.notes}
+                          onClick={() => {
+                            setAiTestResult(null);
+                            setAiForm((prev) => ({
+                              ...prev,
+                              provider_mode: preset.provider_mode,
+                              base_url: preset.base_url || prev.base_url,
+                              model: preset.model || prev.model,
+                              cli_command: preset.cli_command || prev.cli_command,
+                            }));
+                          }}
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                  </div>
+                </div>
+              )}
+
+              <form class="settings-form" onSubmit={(e) => void handleSaveAiSettings(e)}>
+                <div class="settings-form-grid">
+                  <div class="form-group">
+                    <label htmlFor="ai-provider-mode">Provider Transport Mode</label>
                     <select
-                      value={newStaff.role}
+                      id="ai-provider-mode"
+                      value={aiForm.provider_mode}
                       onChange={(e) =>
-                        setNewStaff({ ...newStaff, role: (e.target as HTMLSelectElement).value as StaffRole })
-                      }
-                    >
-                      <option value="admin">Admin (Full + Financials)</option>
-                      <option value="dispatcher">Dispatcher (Intake, Map, Parts, Quotes)</option>
-                      <option value="technician">Technician (Route, HUD, Van Stock)</option>
-                    </select>
-                    {newStaff.role === "technician" && (
-                      <select
-                        value={newStaff.technician_id}
-                        onChange={(e) =>
-                          setNewStaff({ ...newStaff, technician_id: (e.target as HTMLSelectElement).value })
-                        }
-                      >
-                        <option value="">Link to technician profile...</option>
-                        {technicianLookup.map((t) => (
-                          <option key={t.id} value={t.id}>
-                            {t.name}
-                          </option>
-                        ))}
-                      </select>
-                    )}
-                    <input
-                      type="password"
-                      inputMode="numeric"
-                      required
-                      maxLength={8}
-                      placeholder="4–8 digit PIN"
-                      value={newStaff.pin}
-                      onInput={(e) =>
-                        setNewStaff({
-                          ...newStaff,
-                          pin: (e.target as HTMLInputElement).value.replace(/\D/g, "").slice(0, 8),
+                        setAiForm({
+                          ...aiForm,
+                          provider_mode: (e.target as HTMLSelectElement).value as AiProviderMode,
                         })
                       }
-                    />
-                    <button
-                      type="submit"
-                      class="btn btn-sm btn-primary"
-                      disabled={addingStaff || !newStaff.name.trim() || newStaff.pin.length < 4}
                     >
-                      <Plus size={14} /> Add Staff PIN
-                    </button>
-                  </form>
+                      <option value="openai_compat">OpenAI-Compatible HTTP API (Gemini, OpenAI, OpenRouter, LM Studio)</option>
+                      <option value="ollama">Native Ollama HTTP API (Grammar-Constrained JSON)</option>
+                      {aiSettings?.cli_available && (
+                        <option value="cli">Local CLI Command Runner (Allowlisted Executable)</option>
+                      )}
+                    </select>
+                  </div>
 
-                  {staff.length > 0 && (
-                    <div class="settings-preset-list" style={{ marginTop: "12px" }}>
-                      {staff.map((member) => (
-                        <div key={member.id} class="settings-preset-row">
-                          <div>
-                            <strong>{member.name}</strong>
-                            <span class="meta-dot"> · </span>
-                            <span class="role-label">{member.role}</span>
-                            {member.technician_name && (
-                              <div class="text-muted" style={{ fontSize: "12px" }}>
-                                Linked technician: {member.technician_name}
-                              </div>
-                            )}
-                          </div>
+                  <div class="form-group">
+                    <label htmlFor="ai-timeout">Request Timeout (Seconds)</label>
+                    <input
+                      id="ai-timeout"
+                      type="number"
+                      min={5}
+                      max={180}
+                      value={aiForm.timeout_sec}
+                      onInput={(e) =>
+                        setAiForm({ ...aiForm, timeout_sec: parseInt((e.target as HTMLInputElement).value, 10) || 45 })
+                      }
+                    />
+                  </div>
+
+                  {aiForm.provider_mode === "cli" ? (
+                    <div class="form-group full-width">
+                      <label htmlFor="ai-cli-command">
+                        <span class="settings-label-row">
+                          <Terminal size={14} /> Local CLI Command Template
+                        </span>
+                      </label>
+                      <input
+                        id="ai-cli-command"
+                        type="text"
+                        class="mono-num"
+                        placeholder="ollama run qwen3:8b --format json"
+                        value={aiForm.cli_command}
+                        onInput={(e) => setAiForm({ ...aiForm, cli_command: (e.target as HTMLInputElement).value })}
+                      />
+                      <span class="settings-key-meta">
+                        Admin-only, executed without a shell. Allowed executables:{" "}
+                        <code>{(aiSettings?.allowed_cli_executables || ["ollama", "llm", "claude"]).join(", ")}</code>.
+                      </span>
+                    </div>
+                  ) : (
+                    <>
+                      <div class="form-group">
+                        <label htmlFor="ai-base-url">Base URL</label>
+                        <input
+                          id="ai-base-url"
+                          type="url"
+                          placeholder={
+                            aiForm.provider_mode === "ollama"
+                              ? "http://127.0.0.1:11434"
+                              : "https://generativelanguage.googleapis.com/v1beta/openai"
+                          }
+                          value={aiForm.base_url}
+                          onInput={(e) => setAiForm({ ...aiForm, base_url: (e.target as HTMLInputElement).value })}
+                        />
+                      </div>
+                      <div class="form-group">
+                        <label htmlFor="ai-model">Model Name</label>
+                        <input
+                          id="ai-model"
+                          type="text"
+                          class="mono-num"
+                          placeholder={aiForm.provider_mode === "ollama" ? "qwen3:8b" : "gemini-2.5-flash"}
+                          value={aiForm.model}
+                          onInput={(e) => setAiForm({ ...aiForm, model: (e.target as HTMLInputElement).value })}
+                        />
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                {aiForm.provider_mode !== "cli" && (
+                  aiSettings?.has_saved_api_key && !editingAiKey ? (
+                    <div class="vault-status-box">
+                      <div class="vault-status-info">
+                        <Lock size={15} class="vault-lock-icon" />
+                        <div>
+                          <strong>AI Provider API Key</strong>
+                          <span class="vault-status-text">Saved &amp; encrypted on server — hidden from view</span>
+                        </div>
+                      </div>
+                      <div class="vault-status-actions">
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          onClick={() => {
+                            setEditingAiKey(true);
+                            setAiKeyInput("");
+                            setShowAiKey(false);
+                          }}
+                        >
+                          Replace Key
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          disabled={savingAi}
+                          onClick={() => setPendingRemoval({ kind: "aiKey", label: "Saved AI Provider API Key" })}
+                        >
+                          <Trash2 size={14} /> Remove
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div class="settings-key-box">
+                      <label class="form-group" htmlFor="settings-ai-key">
+                        <span class="settings-label-row">
+                          <KeyRound size={14} />{" "}
+                          {editingAiKey
+                            ? "Replace AI Provider API Key"
+                            : "API Key (Write-Only Vault · Leave blank for local Ollama / LM Studio)"}
+                        </span>
+                        <div class="settings-key-input-row">
+                          <input
+                            id="settings-ai-key"
+                            type={showAiKey ? "text" : "password"}
+                            autoComplete="new-password"
+                            placeholder="sk-... or AIza... (encrypted on server once saved)"
+                            value={aiKeyInput}
+                            onInput={(e) => setAiKeyInput((e.target as HTMLInputElement).value)}
+                          />
                           <button
                             type="button"
-                            class="btn-icon danger"
-                            aria-label={`Remove ${member.name}`}
-                            onClick={() => setPendingRemoval({ kind: "staff", id: member.id, label: `${member.name} (${member.role})` })}
+                            class="btn btn-sm"
+                            onClick={() => setShowAiKey((s) => !s)}
+                            aria-label={showAiKey ? "Hide AI API key" : "Show AI API key"}
                           >
-                            <Trash2 size={14} />
+                            {showAiKey ? <EyeOff size={14} /> : <Eye size={14} />}
                           </button>
+                          {editingAiKey && (
+                            <button
+                              type="button"
+                              class="btn btn-sm"
+                              onClick={() => {
+                                setEditingAiKey(false);
+                                setAiKeyInput("");
+                                setShowAiKey(false);
+                              }}
+                            >
+                              Cancel
+                            </button>
+                          )}
                         </div>
-                      ))}
+                      </label>
                     </div>
-                  )}
-                </>
-              ) : (
-                <p class="text-muted" style={{ fontSize: "13px" }}>
-                  Sign in with an Admin PIN to manage staff accounts and role permissions.
-                </p>
+                  )
+                )}
+
+                <div class="settings-actions">
+                  <button type="submit" class="btn btn-primary btn-sm" disabled={savingAi}>
+                    <Save size={14} /> {savingAi ? "Saving..." : "Save AI Settings"}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    disabled={testingAi}
+                    onClick={() => void handleTestAiConnection()}
+                  >
+                    <Sparkles size={14} /> {testingAi ? "Testing Connection..." : "Test Connection"}
+                  </button>
+                </div>
+              </form>
+
+              {aiTestResult && (
+                <div class={aiTestResult.ok ? "settings-saved-banner" : "alert-error"} role="status">
+                  <span>
+                    {aiTestResult.ok
+                      ? `${aiTestResult.message || "Connected and validated JSON schema."} (${aiTestResult.providerMode} · ${aiTestResult.modelUsed} · ${aiTestResult.durationMs}ms)`
+                      : `Connection test failed: ${aiTestResult.error || "Unknown error"}`}
+                  </span>
+                </div>
               )}
+
+              <div class="ai-logs-section">
+                <div class="ai-logs-header">
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    onClick={() => setShowAiLogs((v) => !v)}
+                  >
+                    {showAiLogs ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                    Recent AI Ingestion Logs ({aiLogs.length})
+                  </button>
+                  {showAiLogs && (
+                    <button type="button" class="btn btn-sm" onClick={() => void refreshAiLogs()}>
+                      <RefreshCw size={13} /> Refresh
+                    </button>
+                  )}
+                </div>
+
+                {showAiLogs && (
+                  aiLogs.length === 0 ? (
+                    <div class="text-muted" style={{ fontSize: "12.5px", padding: "8px 2px" }}>
+                      No AI ingestion attempts logged yet.
+                    </div>
+                  ) : (
+                    <div class="ai-logs-list">
+                      {aiLogs.slice(0, 25).map((log) => {
+                        const expanded = expandedAiLogId === log.id;
+                        return (
+                          <div key={log.id} class="ai-log-item">
+                            <div class="ai-log-row">
+                              <div class="ai-log-meta">
+                                <span class="mono-num text-bold">{log.doc_type.toUpperCase()}</span>
+                                <span>{log.filename || "—"}</span>
+                                <span class="text-muted mono-num" style={{ fontSize: "11.5px" }}>
+                                  {log.provider_mode || "—"} · {log.model_used || "—"} · {log.duration_ms}ms
+                                </span>
+                                {log.error_message && (
+                                  <div class="text-danger" style={{ fontSize: "12px" }}>
+                                    {log.error_message}
+                                  </div>
+                                )}
+                              </div>
+                              <div class="action-btns">
+                                <span
+                                  class={`parts-status-tag tone-${
+                                    log.status === "success"
+                                      ? "received"
+                                      : log.status === "disabled"
+                                        ? "ordered"
+                                        : "requested"
+                                  }`}
+                                >
+                                  {log.status}
+                                </span>
+                                {log.attachment_id && (
+                                  <button
+                                    type="button"
+                                    class="btn btn-sm"
+                                    onClick={() =>
+                                      setPreviewAttachment({
+                                        id: log.attachment_id!,
+                                        filename: log.attachment_filename || log.filename,
+                                        mime_type: log.attachment_mime_type,
+                                      })
+                                    }
+                                  >
+                                    <FileText size={13} /> File
+                                  </button>
+                                )}
+                                {log.raw_json && (
+                                  <button
+                                    type="button"
+                                    class="btn btn-sm"
+                                    onClick={() => setExpandedAiLogId(expanded ? null : log.id)}
+                                  >
+                                    {expanded ? "Hide JSON" : "JSON"}
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            {expanded && log.raw_json && (
+                              <pre class="ai-log-json">{log.raw_json}</pre>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )
+                )}
+              </div>
             </section>
           </div>
         )
+      )}
+
+      {canManageUsers && activeTab === "access" && (
+        <UsersRolesView
+          embedded
+          authStatus={authStatus}
+          onRequestAdminPin={onRequestAdminPin}
+          onRefreshAuth={onRefreshAuth}
+        />
       )}
 
       {pendingRemoval && (
@@ -1547,9 +2149,9 @@ export function SettingsView({
                   ? "Remove Saved Stripe Secret Key"
                   : pendingRemoval.kind === "stripeWebhook"
                     ? "Remove Saved Stripe Webhook Secret"
-                    : pendingRemoval.kind === "preset"
-                      ? "Remove Quick-Note Preset"
-                      : "Remove Staff PIN Account"
+                    : pendingRemoval.kind === "aiKey"
+                      ? "Remove Saved AI Provider API Key"
+                      : "Remove Quick-Note Preset"
           }
           itemName={pendingRemoval.label}
           description={
@@ -1561,15 +2163,24 @@ export function SettingsView({
                   ? "Online Stripe Checkout payments in the Customer Portal will be disabled unless STRIPE_SECRET_KEY is configured on the server."
                   : pendingRemoval.kind === "stripeWebhook"
                     ? "Signed Stripe webhook verification will revert to STRIPE_WEBHOOK_SECRET from the server environment if present."
-                    : pendingRemoval.kind === "preset"
-                      ? "Technicians will no longer see this one-tap quick-note chip in the Field HUD or Job Detail."
-                      : "This staff account will immediately lose PIN sign-in access."
+                    : pendingRemoval.kind === "aiKey"
+                      ? "Saved AI provider credentials will be erased; local Ollama/LM Studio or server environment fallbacks will still work if configured."
+                      : "Technicians will no longer see this one-tap quick-note chip in the Field HUD or Job Detail."
           }
           confirmLabel="Remove"
           countdownSeconds={3}
           busy={removingBusy}
           onConfirm={handleConfirmRemoval}
           onCancel={() => !removingBusy && setPendingRemoval(null)}
+        />
+      )}
+
+      {previewAttachment && (
+        <AttachmentPreviewModal
+          attachmentId={previewAttachment.id}
+          filename={previewAttachment.filename}
+          mimeType={previewAttachment.mime_type}
+          onClose={() => setPreviewAttachment(null)}
         />
       )}
     </div>

@@ -23,6 +23,8 @@ import { getUnconfirmedBoxQuantitiesMap, nextBoxIdentifier } from "./fsm-parts-b
 import { ensurePartUnitsSchema, getPartUnitSummaryMap, mintPartUnits, recordPartUnitEvent } from "./fsm-part-units.js";
 import { ensureAiSchema } from "./lib/ai-provider.js";
 import { canViewWholesaleCosts, checkPermission, redactWholesaleFields } from "./middleware/permissions.js";
+import { getEntityTagsMap } from "./fsm-customization.js";
+import { parseCustomFieldsJson } from "../shared/field-rules.js";
 
 export const fsmSuiteApp = new OpenAPIHono({
   defaultHook: (result, c) => {
@@ -1854,10 +1856,12 @@ fsmSuiteApp.openapi(
       unit_cost: number;
       in_stock: number;
       reorder_point: number;
+      custom_fields: string;
     }>(
       `SELECT id, COALESCE(part_code, '') as part_code, name, COALESCE(sku, '') as sku,
          COALESCE(part_number, '') as part_number, COALESCE(supplier, '') as supplier,
-         unit, unit_cost, in_stock, COALESCE(reorder_point, 5) as reorder_point
+         unit, unit_cost, in_stock, COALESCE(reorder_point, 5) as reorder_point,
+         COALESCE(custom_fields, '{}') as custom_fields
        FROM materials ORDER BY name ASC`,
     );
     const stockRows = await query<{ location_id: string; material_id: string; quantity: number }>(
@@ -1865,6 +1869,7 @@ fsmSuiteApp.openapi(
     );
     const boxQtyMap = await getUnconfirmedBoxQuantitiesMap();
     const unitSummaryMap = await getPartUnitSummaryMap();
+    const tagsMap = await getEntityTagsMap("inventory", materials.map((m) => m.id));
 
     const stockByMat = new Map<string, Record<string, number>>();
     for (const s of stockRows) {
@@ -1886,6 +1891,8 @@ fsmSuiteApp.openapi(
       const unitSummary = unitSummaryMap.get(m.id);
       return {
         ...m,
+        custom_fields: parseCustomFieldsJson(m.custom_fields),
+        tags: tagsMap.get(m.id) || [],
         in_stock: totalStock,
         by_location: byLocation,
         low_stock: totalStock <= Number(m.reorder_point ?? 5),

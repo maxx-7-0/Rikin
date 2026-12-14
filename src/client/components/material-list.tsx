@@ -15,8 +15,11 @@ import {
   unitStatusClass,
 } from "./part-unit-modals";
 import { AiInvoiceModal, type InvoiceManualFallback } from "./ai-invoice-modal";
+import { EntityTagBadges, EntityTagsPicker } from "./entity-tags-picker";
+import { DynamicCustomFields } from "./dynamic-custom-fields";
+import { TagFilterBar } from "./tag-filter-bar";
 import { api } from "../api";
-import type { Material, PartsBox, PartUnit, StockLocation } from "../types";
+import type { EntityTagBadge, Material, PartsBox, PartUnit, StockLocation, TagMatchMode } from "../types";
 import {
   AlertTriangle,
   ArrowRightLeft,
@@ -58,6 +61,8 @@ interface StockMatrixItem {
   in_stock_units: number;
   rma_open_units: number;
   used_units: number;
+  custom_fields?: Record<string, unknown>;
+  tags?: EntityTagBadge[];
 }
 
 type UnitFilterTab = "on_hand" | "with_tech" | "used" | "rma" | "all";
@@ -83,6 +88,9 @@ export function MaterialList() {
     liveDataLoaded,
     navigate,
     refresh,
+    getCoreFieldMeta,
+    getAllowedTags,
+    getCustomFields,
   } = useApp();
   const { readOnly } = useConnectivity();
   const canViewCosts = hasPermission("action.financials.view_costs");
@@ -100,6 +108,8 @@ export function MaterialList() {
   const [assignedLocId, setAssignedLocId] = useState<string | null>(null);
   const [selectedLocId, setSelectedLocId] = useState<string>("all");
   const [searchQuery, setSearchQuery] = useState("");
+  const [inventoryTagFilter, setInventoryTagFilter] = useState<string[]>([]);
+  const [inventoryTagMatch, setInventoryTagMatch] = useState<TagMatchMode>("any");
   const [matchedUnits, setMatchedUnits] = useState<PartUnit[]>([]);
 
   // Expandable MPN -> individual P-xxxx units ledger state
@@ -140,6 +150,7 @@ export function MaterialList() {
     unit_cost: 0,
     in_stock: 0,
     reorder_point: 5,
+    custom_fields: {} as Record<string, unknown>,
   });
   const [newForm, setNewForm] = useState({
     name: "",
@@ -151,6 +162,8 @@ export function MaterialList() {
     unit_cost: 0,
     in_stock: 0,
     reorder_point: 5,
+    custom_fields: {} as Record<string, unknown>,
+    tag_ids: [] as string[],
   });
 
   const [locForm, setLocForm] = useState({
@@ -262,6 +275,7 @@ export function MaterialList() {
     unit_cost: number;
     in_stock: number;
     reorder_point?: number;
+    custom_fields?: Record<string, unknown>;
   }) => {
     setEditForm({
       part_code: m.part_code || "",
@@ -273,6 +287,7 @@ export function MaterialList() {
       unit_cost: m.unit_cost,
       in_stock: m.in_stock,
       reorder_point: m.reorder_point ?? 5,
+      custom_fields: { ...(m.custom_fields || {}) },
     });
     setEditingId(m.id);
   };
@@ -302,6 +317,8 @@ export function MaterialList() {
           unit_cost: newForm.unit_cost,
           in_stock: newForm.in_stock,
           reorder_point: newForm.reorder_point,
+          custom_fields: newForm.custom_fields,
+          tag_ids: newForm.tag_ids,
         },
       );
       setNewForm({
@@ -314,6 +331,8 @@ export function MaterialList() {
         unit_cost: 0,
         in_stock: 0,
         reorder_point: 5,
+        custom_fields: {},
+        tag_ids: [],
       });
       setShowCreate(false);
       await Promise.all([loadStockMatrix(), refresh()]);
@@ -415,11 +434,21 @@ export function MaterialList() {
           in_stock_units: m.in_stock_units ?? 0,
           rma_open_units: m.rma_open_units ?? 0,
           used_units: m.used_units ?? 0,
+          custom_fields: m.custom_fields || {},
+          tags: m.tags || [],
         }));
+
+  const mpnMeta = getCoreFieldMeta("inventory", "part_number");
+  const nameMeta = getCoreFieldMeta("inventory", "name");
+  const supplierMeta = getCoreFieldMeta("inventory", "supplier");
+  const skuMeta = getCoreFieldMeta("inventory", "sku");
+  const costMeta = getCoreFieldMeta("inventory", "unit_cost");
+  const allowedInventoryTags = getAllowedTags("inventory");
+  const inventoryCustomFieldDefs = getCustomFields("inventory");
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
   const matchedMaterialIdsFromUnits = new Set(matchedUnits.map((u) => u.material_id));
-  const displayItems = normalizedQuery
+  const queryFiltered = normalizedQuery
     ? allItems.filter(
         (m) =>
           m.part_number.toLowerCase().includes(normalizedQuery) ||
@@ -429,6 +458,15 @@ export function MaterialList() {
           matchedMaterialIdsFromUnits.has(m.id),
       )
     : allItems;
+  const displayItems =
+    inventoryTagFilter.length > 0
+      ? queryFiltered.filter((m) => {
+          const itemTagIds = new Set((m.tags || []).map((t) => t.id));
+          return inventoryTagMatch === "all"
+            ? inventoryTagFilter.every((id) => itemTagIds.has(id))
+            : inventoryTagFilter.some((id) => itemTagIds.has(id));
+        })
+      : queryFiltered;
 
   const visibleLocations = assignedLocId
     ? locations.filter((l) => l.id === assignedLocId)
@@ -767,6 +805,15 @@ export function MaterialList() {
             </div>
           </div>
 
+          <TagFilterBar
+            entityType="inventory"
+            selectedTagIds={inventoryTagFilter}
+            onChangeSelectedTagIds={setInventoryTagFilter}
+            matchMode={inventoryTagMatch}
+            onChangeMatchMode={setInventoryTagMatch}
+            compact
+          />
+
           {/* Direct Unit Matches Strip when searching by P-xxxx or Distributor Invoice # */}
           {normalizedQuery.length >= 2 && matchedUnits.length > 0 && (
             <div class="unit-search-matches">
@@ -829,9 +876,9 @@ export function MaterialList() {
                 <thead>
                   <tr>
                     <th style={{ width: "36px" }}></th>
-                    <th>Manufacturer Part # (MPN) &amp; Name</th>
-                    <th>Default Distributor / SKU</th>
-                    <th>Unit Cost</th>
+                    <th>{mpnMeta.label} &amp; {nameMeta.label}</th>
+                    <th>{supplierMeta.label} / {skuMeta.label}</th>
+                    <th>{costMeta.label}</th>
                     {visibleLocations.slice(0, 4).map((loc) => (
                       <th key={loc.id} class="text-right">{loc.name}</th>
                     ))}
@@ -841,85 +888,109 @@ export function MaterialList() {
                 </thead>
                 <tbody>
                   {showCreate && (
-                    <tr class="table-row">
-                      <td></td>
-                      <td>
-                        <div style={{ display: "flex", gap: "4px", flexDirection: "column" }}>
+                    <>
+                      <tr class="table-row">
+                        <td></td>
+                        <td>
+                          <div style={{ display: "flex", gap: "4px", flexDirection: "column" }}>
+                            <input
+                              type="text"
+                              value={newForm.part_number}
+                              onInput={(e) => setNewForm({ ...newForm, part_number: (e.target as HTMLInputElement).value })}
+                              class="inline-input mono-num"
+                              placeholder={mpnMeta.placeholder || "OEM MPN (e.g. ADH73150210) *"}
+                            />
+                            <input
+                              type="text"
+                              value={newForm.name}
+                              onInput={(e) => setNewForm({ ...newForm, name: (e.target as HTMLInputElement).value })}
+                              class="inline-input"
+                              placeholder={nameMeta.placeholder || "Part description *"}
+                            />
+                          </div>
+                        </td>
+                        <td>
+                          <div style={{ display: "flex", gap: "4px", flexDirection: "column" }}>
+                            <input
+                              type="text"
+                              value={newForm.supplier}
+                              onInput={(e) => setNewForm({ ...newForm, supplier: (e.target as HTMLInputElement).value })}
+                              class="inline-input"
+                              placeholder={supplierMeta.placeholder || "Source Distributor"}
+                            />
+                            <input
+                              type="text"
+                              value={newForm.distributor_invoice_number}
+                              onInput={(e) =>
+                                setNewForm({
+                                  ...newForm,
+                                  distributor_invoice_number: (e.target as HTMLInputElement).value,
+                                })
+                              }
+                              class="inline-input mono-num"
+                              placeholder="Dist. Invoice # (if adding stock)"
+                              style={{ fontSize: "12px" }}
+                            />
+                          </div>
+                        </td>
+                        <td>
                           <input
-                            type="text"
-                            value={newForm.part_number}
-                            onInput={(e) => setNewForm({ ...newForm, part_number: (e.target as HTMLInputElement).value })}
-                            class="inline-input mono-num"
-                            placeholder="OEM MPN (e.g. ADH73150210) *"
-                          />
-                          <input
-                            type="text"
-                            value={newForm.name}
-                            onInput={(e) => setNewForm({ ...newForm, name: (e.target as HTMLInputElement).value })}
-                            class="inline-input"
-                            placeholder="Part description *"
-                          />
-                        </div>
-                      </td>
-                      <td>
-                        <div style={{ display: "flex", gap: "4px", flexDirection: "column" }}>
-                          <input
-                            type="text"
-                            value={newForm.supplier}
-                            onInput={(e) => setNewForm({ ...newForm, supplier: (e.target as HTMLInputElement).value })}
-                            class="inline-input"
-                            placeholder="Source Distributor"
-                          />
-                          <input
-                            type="text"
-                            value={newForm.distributor_invoice_number}
+                            type="number"
+                            step="0.01"
+                            value={newForm.unit_cost}
                             onInput={(e) =>
-                              setNewForm({
-                                ...newForm,
-                                distributor_invoice_number: (e.target as HTMLInputElement).value,
-                              })
+                              setNewForm({ ...newForm, unit_cost: parseFloat((e.target as HTMLInputElement).value) || 0 })
                             }
-                            class="inline-input mono-num"
-                            placeholder="Dist. Invoice # (if adding stock)"
-                            style={{ fontSize: "12px" }}
+                            class="inline-input"
+                            style={{ width: 80 }}
                           />
-                        </div>
-                      </td>
-                      <td>
-                        <input
-                          type="number"
-                          step="0.01"
-                          value={newForm.unit_cost}
-                          onInput={(e) =>
-                            setNewForm({ ...newForm, unit_cost: parseFloat((e.target as HTMLInputElement).value) || 0 })
-                          }
-                          class="inline-input"
-                          style={{ width: 80 }}
-                        />
-                      </td>
-                      {visibleLocations.slice(0, 4).map((loc) => (
-                        <td key={loc.id} class="text-right text-muted">—</td>
-                      ))}
-                      <td class="text-right">
-                        <input
-                          type="number"
-                          min="0"
-                          value={newForm.in_stock}
-                          onInput={(e) =>
-                            setNewForm({ ...newForm, in_stock: parseFloat((e.target as HTMLInputElement).value) || 0 })
-                          }
-                          class="inline-input"
-                          style={{ width: 70 }}
-                          title="Initial qty received (mints P-xxxx units)"
-                        />
-                      </td>
-                      <td>
-                        <div class="action-btns">
-                          <button class="btn btn-sm btn-primary" onClick={() => void handleCreate()}>Add</button>
-                          <button class="btn btn-sm" onClick={() => setShowCreate(false)}>Cancel</button>
-                        </div>
-                      </td>
-                    </tr>
+                        </td>
+                        {visibleLocations.slice(0, 4).map((loc) => (
+                          <td key={loc.id} class="text-right text-muted">—</td>
+                        ))}
+                        <td class="text-right">
+                          <input
+                            type="number"
+                            min="0"
+                            value={newForm.in_stock}
+                            onInput={(e) =>
+                              setNewForm({ ...newForm, in_stock: parseFloat((e.target as HTMLInputElement).value) || 0 })
+                            }
+                            class="inline-input"
+                            style={{ width: 70 }}
+                            title="Initial qty received (mints P-xxxx units)"
+                          />
+                        </td>
+                        <td>
+                          <div class="action-btns">
+                            <button class="btn btn-sm btn-primary" onClick={() => void handleCreate()}>Add</button>
+                            <button class="btn btn-sm" onClick={() => setShowCreate(false)}>Cancel</button>
+                          </div>
+                        </td>
+                      </tr>
+                      {(allowedInventoryTags.length > 0 || inventoryCustomFieldDefs.length > 0) && (
+                        <tr class="mpn-expand-row">
+                          <td colSpan={colSpanTotal}>
+                            <div class="inventory-expanded-meta">
+                              <EntityTagsPicker
+                                entityType="inventory"
+                                selectedTagIds={newForm.tag_ids}
+                                onChangeTagIds={(nextIds) => setNewForm((prev) => ({ ...prev, tag_ids: nextIds }))}
+                                compact
+                              />
+                              <DynamicCustomFields
+                                entityType="inventory"
+                                values={newForm.custom_fields}
+                                onChange={(next) => setNewForm((prev) => ({ ...prev, custom_fields: next }))}
+                                coreValues={newForm as unknown as Record<string, unknown>}
+                                assignedTags={allowedInventoryTags.filter((t) => newForm.tag_ids.includes(t.id))}
+                                title={null}
+                              />
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </>
                   )}
                   {displayItems.map((m) => {
                     const isExpanded = Boolean(expandedIds[m.id]);
@@ -1024,11 +1095,17 @@ export function MaterialList() {
                                 >
                                   {m.part_number ? (
                                     <>
-                                      <span class="mpn-code mono-num">{m.part_number}</span>
+                                      <div class="table-cell-with-tags">
+                                        <span class="mpn-code mono-num">{m.part_number}</span>
+                                        <EntityTagBadges tags={m.tags} maxVisible={2} />
+                                      </div>
                                       <div class="mpn-desc">{m.name}</div>
                                     </>
                                   ) : (
-                                    <div class="text-bold">{m.name}</div>
+                                    <div class="table-cell-with-tags text-bold">
+                                      <span>{m.name}</span>
+                                      <EntityTagBadges tags={m.tags} maxVisible={2} />
+                                    </div>
                                   )}
                                   <div class="text-muted" style={{ fontSize: "11.5px", marginTop: "2px" }}>
                                     {m.total_units > 0
@@ -1147,11 +1224,64 @@ export function MaterialList() {
                           )}
                         </tr>
 
+                        {/* Inline Custom Fields & Tags Editor when editing an MPN */}
+                        {editingId === m.id && (allowedInventoryTags.length > 0 || inventoryCustomFieldDefs.length > 0) && (
+                          <tr class="mpn-expand-row">
+                            <td colSpan={colSpanTotal}>
+                              <div class="inventory-expanded-meta">
+                                <EntityTagsPicker
+                                  entityType="inventory"
+                                  entityId={m.id}
+                                  tags={m.tags}
+                                  onTagsUpdated={(nextTags) =>
+                                    setStockItems((prev) =>
+                                      prev.map((item) => (item.id === m.id ? { ...item, tags: nextTags } : item)),
+                                    )
+                                  }
+                                  compact
+                                />
+                                <DynamicCustomFields
+                                  entityType="inventory"
+                                  values={editForm.custom_fields}
+                                  onChange={(next) => setEditForm((prev) => ({ ...prev, custom_fields: next }))}
+                                  coreValues={editForm as unknown as Record<string, unknown>}
+                                  assignedTags={m.tags || []}
+                                  title={null}
+                                />
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+
                         {/* Expanded Indented P-xxxx Unit Ledger */}
                         {isExpanded && (
                           <tr class="mpn-expand-row">
                             <td colSpan={colSpanTotal}>
                               <div class="unit-ledger-wrap">
+                                {(allowedInventoryTags.length > 0 || inventoryCustomFieldDefs.length > 0) && (
+                                  <div class="inventory-expanded-meta">
+                                    <EntityTagsPicker
+                                      entityType="inventory"
+                                      entityId={m.id}
+                                      tags={m.tags}
+                                      onTagsUpdated={(nextTags) =>
+                                        setStockItems((prev) =>
+                                          prev.map((item) => (item.id === m.id ? { ...item, tags: nextTags } : item)),
+                                        )
+                                      }
+                                      label={null}
+                                      compact
+                                    />
+                                    <DynamicCustomFields
+                                      entityType="inventory"
+                                      values={m.custom_fields || {}}
+                                      coreValues={m as unknown as Record<string, unknown>}
+                                      assignedTags={m.tags || []}
+                                      readOnly
+                                      title={null}
+                                    />
+                                  </div>
+                                )}
                                 <div class="unit-ledger-toolbar">
                                   <div class="unit-ledger-tabs">
                                     {(
@@ -1348,6 +1478,11 @@ export function MaterialList() {
                     <div>
                       <strong class="mono-num">{m.part_number || m.name}</strong>
                       {m.part_number && <div style={{ fontSize: 13 }}>{m.name}</div>}
+                      {m.tags && m.tags.length > 0 && (
+                        <div style={{ marginTop: "3px" }}>
+                          <EntityTagBadges tags={m.tags} maxVisible={3} />
+                        </div>
+                      )}
                       <div class="text-muted" style={{ fontSize: 12 }}>
                         {[m.supplier || "", m.total_units ? `${m.total_units} P-units` : ""].filter(Boolean).join(" · ")}
                       </div>

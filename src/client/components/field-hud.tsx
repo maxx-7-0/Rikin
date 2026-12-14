@@ -50,6 +50,8 @@ import { SignaturePad } from "./signature-pad";
 import { ServiceReportModal } from "./service-report-modal";
 import { PartsBoxesPanel, PartsBoxActionModal } from "./parts-boxes-panel";
 import { QuoteBuilderModal, QuotePresentationModal } from "./quotes-view";
+import { EntityTagsPicker } from "./entity-tags-picker";
+import { DynamicCustomFields } from "./dynamic-custom-fields";
 import { buildNativeNavigationUrl } from "../maps/google-loader";
 
 const STORAGE_TECH_KEY = "openfieldservice:field-tech-id";
@@ -148,6 +150,9 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
   const [editingQuote, setEditingQuote] = useState<QuoteRecord | null>(null);
   const [presentingQuote, setPresentingQuote] = useState<QuoteRecord | null>(null);
   const [quoteNotice, setQuoteNotice] = useState<string | null>(null);
+  const [fieldCustomDraft, setFieldCustomDraft] = useState<Record<string, unknown>>({});
+  const [fieldCustomDirty, setFieldCustomDirty] = useState(false);
+  const [savingFieldCustom, setSavingFieldCustom] = useState(false);
 
   const photoSectionRef = useRef<HTMLDivElement>(null);
 
@@ -211,6 +216,11 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
       ? selectedJob
       : dayJobs.find((j) => j.id === jobId) || jobs.find((j) => j.id === jobId) || null
     : null;
+
+  useEffect(() => {
+    setFieldCustomDraft(activeJob?.custom_fields || {});
+    setFieldCustomDirty(false);
+  }, [activeJob?.id, activeJob?.updated_at]);
 
   const jobQuotes = useMemo(() => {
     if (!activeJob) return [];
@@ -600,6 +610,16 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                     </span>
                   </button>
                 )}
+
+                <div style={{ marginTop: "8px" }}>
+                  <EntityTagsPicker
+                    entityType="job"
+                    entityId={activeJob.id}
+                    tags={activeJob.tags}
+                    label={null}
+                    compact
+                  />
+                </div>
               </div>
 
               <div class="field-time-strip">
@@ -737,6 +757,54 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                 >
                   Ticket Details
                 </button>
+              </div>
+
+              <div class="field-custom-fields-wrap">
+                <DynamicCustomFields
+                  entityType="job"
+                  values={fieldCustomDraft}
+                  onChange={(next) => {
+                    setFieldCustomDraft(next);
+                    setFieldCustomDirty(true);
+                  }}
+                  coreValues={{
+                    customer_name: activeJob.customer_name || "",
+                    scheduled_date: activeJob.scheduled_date,
+                    scheduled_time: activeJob.scheduled_time,
+                    service_type: activeJob.service_type_name || "",
+                    priority: activeJob.priority,
+                    address: activeJob.address,
+                    duration: activeJob.duration,
+                    price: activeJob.price,
+                    notes: activeJob.notes,
+                    completion_notes: activeJob.completion_notes,
+                  }}
+                  assignedTags={activeJob.tags || []}
+                  readOnly={editDisabled}
+                  title="Job Custom Fields"
+                />
+                {fieldCustomDirty && !editDisabled && (
+                  <div style={{ marginTop: "8px", display: "flex", gap: "8px" }}>
+                    <button
+                      type="button"
+                      class="btn btn-primary btn-sm"
+                      disabled={savingFieldCustom}
+                      onClick={async () => {
+                        setSavingFieldCustom(true);
+                        try {
+                          await updateJob(activeJob.id, { custom_fields: fieldCustomDraft });
+                          setFieldCustomDirty(false);
+                        } catch (err) {
+                          setError((err as Error).message);
+                        } finally {
+                          setSavingFieldCustom(false);
+                        }
+                      }}
+                    >
+                      {savingFieldCustom ? "Saving..." : "Save Custom Fields"}
+                    </button>
+                  </div>
+                )}
               </div>
 
               {showRequestPartSheet && (

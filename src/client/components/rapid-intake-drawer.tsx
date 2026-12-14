@@ -24,6 +24,8 @@ import type {
   Priority,
 } from "../types";
 import { AttachmentPreviewModal } from "./attachment-preview-modal";
+import { EntityTagsPicker } from "./entity-tags-picker";
+import { DynamicCustomFields } from "./dynamic-custom-fields";
 
 interface IntakeAsset {
   id: string;
@@ -92,7 +94,17 @@ export function RapidIntakeDrawer({
   onCreated?: (job: Job) => void;
   onClose: () => void;
 }) {
-  const { serviceTypes, technicianLookup, addCustomer, addJob, navigate, setError } = useApp();
+  const {
+    serviceTypes,
+    technicianLookup,
+    addCustomer,
+    addJob,
+    navigate,
+    setError,
+    getCoreFieldMeta,
+    getAllowedTags,
+    hasPermission,
+  } = useApp();
   const [lookupQuery, setLookupQuery] = useState("");
   const [matches, setMatches] = useState<IntakeMatch[]>([]);
   const [searching, setSearching] = useState(false);
@@ -137,6 +149,9 @@ export function RapidIntakeDrawer({
   const [price, setPrice] = useState("0");
   const [priority, setPriority] = useState<Priority>("normal");
   const [notes, setNotes] = useState("");
+  const [jobCustomFields, setJobCustomFields] = useState<Record<string, unknown>>({});
+  const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
+  const [aiSuggestedCount, setAiSuggestedCount] = useState(0);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const docInputRef = useRef<HTMLInputElement>(null);
@@ -288,6 +303,18 @@ export function RapidIntakeDrawer({
         }
       }
 
+      let suggestedTotal = 0;
+      if (res.suggested_custom_fields && Object.keys(res.suggested_custom_fields).length > 0) {
+        setJobCustomFields((prev) => ({ ...prev, ...res.suggested_custom_fields }));
+        suggestedTotal += Object.keys(res.suggested_custom_fields).length;
+      }
+      if (res.suggested_tags && res.suggested_tags.length > 0 && hasPermission("action.tags.assign")) {
+        const nextTagIds = res.suggested_tags.map((t) => t.id);
+        setSelectedTagIds((prev) => Array.from(new Set([...prev, ...nextTagIds])));
+        suggestedTotal += res.suggested_tags.length;
+      }
+      setAiSuggestedCount(suggestedTotal);
+
       setExtractedSource(`${file.name} (${res.provider_mode})`);
     } catch (err) {
       setExtractError((err as Error).message);
@@ -371,6 +398,8 @@ export function RapidIntakeDrawer({
         address: address.trim(),
         notes: notes.trim(),
         attachment_id: attachment?.id || null,
+        custom_fields: jobCustomFields,
+        tag_ids: selectedTagIds,
       });
       onClose();
       if (onCreated && job) {
@@ -696,37 +725,41 @@ export function RapidIntakeDrawer({
           </div>
 
           <div class="form-grid">
+            {!getCoreFieldMeta("job", "service_type").is_hidden && (
+              <div class="form-group">
+                <label>{getCoreFieldMeta("job", "service_type").label}</label>
+                <select
+                  value={serviceTypeId}
+                  onChange={(e) => {
+                    const id = (e.target as HTMLSelectElement).value;
+                    const st = serviceTypes.find((s) => s.id === id);
+                    setServiceTypeId(id);
+                    if (st) {
+                      setDuration(String(st.default_duration));
+                      setPrice(String(st.default_price));
+                    }
+                  }}
+                >
+                  <option value="">{getCoreFieldMeta("job", "service_type").placeholder || "Select service..."}</option>
+                  {serviceTypes.map((st) => (
+                    <option key={st.id} value={st.id}>{st.name} (${st.default_price})</option>
+                  ))}
+                </select>
+              </div>
+            )}
+            {!getCoreFieldMeta("job", "priority").is_hidden && (
+              <div class="form-group">
+                <label>{getCoreFieldMeta("job", "priority").label}</label>
+                <select value={priority} onChange={(e) => setPriority((e.target as HTMLSelectElement).value as Priority)}>
+                  <option value="low">Low</option>
+                  <option value="normal">Normal</option>
+                  <option value="high">High</option>
+                  <option value="urgent">Urgent / Emergency</option>
+                </select>
+              </div>
+            )}
             <div class="form-group">
-              <label>Service Type</label>
-              <select
-                value={serviceTypeId}
-                onChange={(e) => {
-                  const id = (e.target as HTMLSelectElement).value;
-                  const st = serviceTypes.find((s) => s.id === id);
-                  setServiceTypeId(id);
-                  if (st) {
-                    setDuration(String(st.default_duration));
-                    setPrice(String(st.default_price));
-                  }
-                }}
-              >
-                <option value="">Select service...</option>
-                {serviceTypes.map((st) => (
-                  <option key={st.id} value={st.id}>{st.name} (${st.default_price})</option>
-                ))}
-              </select>
-            </div>
-            <div class="form-group">
-              <label>Priority</label>
-              <select value={priority} onChange={(e) => setPriority((e.target as HTMLSelectElement).value as Priority)}>
-                <option value="low">Low</option>
-                <option value="normal">Normal</option>
-                <option value="high">High</option>
-                <option value="urgent">Urgent / Emergency</option>
-              </select>
-            </div>
-            <div class="form-group">
-              <label>Date</label>
+              <label>{getCoreFieldMeta("job", "scheduled_date").label}</label>
               <input
                 type="date"
                 required
@@ -734,15 +767,17 @@ export function RapidIntakeDrawer({
                 onChange={(e) => setScheduledDate((e.target as HTMLInputElement).value)}
               />
             </div>
-            <div class="form-group">
-              <label>Arrival Time</label>
-              <input
-                type="time"
-                required
-                value={scheduledTime}
-                onChange={(e) => setScheduledTime((e.target as HTMLInputElement).value)}
-              />
-            </div>
+            {!getCoreFieldMeta("job", "scheduled_time").is_hidden && (
+              <div class="form-group">
+                <label>{getCoreFieldMeta("job", "scheduled_time").label}</label>
+                <input
+                  type="time"
+                  required={getCoreFieldMeta("job", "scheduled_time").is_required}
+                  value={scheduledTime}
+                  onChange={(e) => setScheduledTime((e.target as HTMLInputElement).value)}
+                />
+              </div>
+            )}
             <div class="form-group">
               <label>Assign Technician</label>
               <select value={technicianId} onChange={(e) => setTechnicianId((e.target as HTMLSelectElement).value)}>
@@ -752,26 +787,64 @@ export function RapidIntakeDrawer({
                 ))}
               </select>
             </div>
-            <div class="form-group">
-              <label>Price ($)</label>
-              <input
-                type="number"
-                min="0"
-                step="0.01"
-                value={price}
-                onInput={(e) => setPrice((e.target as HTMLInputElement).value)}
-              />
-            </div>
-            <div class="form-group full-width">
-              <label>Caller Symptoms / Notes</label>
-              <textarea
-                rows={2}
-                placeholder="No cooling, breaker tripped, gate code..."
-                value={notes}
-                onInput={(e) => setNotes((e.target as HTMLTextAreaElement).value)}
-              />
-            </div>
+            {!getCoreFieldMeta("job", "price").is_hidden && (
+              <div class="form-group">
+                <label>{getCoreFieldMeta("job", "price").label}</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={price}
+                  onInput={(e) => setPrice((e.target as HTMLInputElement).value)}
+                />
+              </div>
+            )}
+            {!getCoreFieldMeta("job", "notes").is_hidden && (
+              <div class="form-group full-width">
+                <label>{getCoreFieldMeta("job", "notes").label}</label>
+                <textarea
+                  rows={2}
+                  placeholder={getCoreFieldMeta("job", "notes").placeholder || "No cooling, breaker tripped, gate code..."}
+                  value={notes}
+                  onInput={(e) => setNotes((e.target as HTMLTextAreaElement).value)}
+                />
+              </div>
+            )}
           </div>
+
+          {aiSuggestedCount > 0 && (
+            <div class="intake-ai-notice" role="status" style={{ marginTop: "8px" }}>
+              <Sparkles size={14} />
+              <span>AI suggested {aiSuggestedCount} custom field/tag value{aiSuggestedCount === 1 ? "" : "s"} below — review before booking.</span>
+            </div>
+          )}
+
+          <div style={{ marginTop: "10px" }}>
+            <EntityTagsPicker
+              entityType="job"
+              selectedTagIds={selectedTagIds}
+              onChangeTagIds={setSelectedTagIds}
+              label="Job Tags"
+            />
+          </div>
+
+          <DynamicCustomFields
+            entityType="job"
+            values={jobCustomFields}
+            onChange={setJobCustomFields}
+            coreValues={{
+              customer_name: customerName,
+              scheduled_date: scheduledDate,
+              scheduled_time: scheduledTime,
+              service_type: serviceTypes.find((s) => s.id === serviceTypeId)?.name || "",
+              priority,
+              address,
+              duration,
+              price,
+              notes,
+            }}
+            assignedTags={getAllowedTags("job").filter((t) => selectedTagIds.includes(t.id))}
+          />
 
           <div class="intake-drawer-footer">
             <button type="button" class="btn" onClick={onClose}>Cancel</button>

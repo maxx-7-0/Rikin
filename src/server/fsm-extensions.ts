@@ -12,6 +12,8 @@ import {
   setEncryptedAppSetting,
 } from "./fsm-auth-webhooks.js";
 import { canViewWholesaleCosts, checkPermission, redactWholesaleFields } from "./middleware/permissions.js";
+import { buildEntityTagFilterSql, getEntityTagsMap } from "./fsm-customization.js";
+import { parseCustomFieldsJson } from "../shared/field-rules.js";
 
 const rootDir = fileURLToPath(new URL("../..", import.meta.url));
 const uploadsDir = resolve(rootDir, ".data", "uploads");
@@ -779,6 +781,8 @@ fsmExtensionsApp.openapi(
     request: {
       query: z.object({
         date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+        tag_ids: z.string().optional(),
+        tag_match: z.enum(["any", "all"]).optional(),
       }),
     },
     responses: {
@@ -793,7 +797,18 @@ fsmExtensionsApp.openapi(
     const session = await resolveAuthSession(c);
     const techFilterId = session?.role === "technician" && session.technicianId ? session.technicianId : null;
     const settings = await getMapSettings();
-    const jobs = await query<Record<string, unknown>>(
+    const tagFilter = buildEntityTagFilterSql("job", "j.id", q.tag_ids, q.tag_match);
+    const params: unknown[] = [date];
+    let extraWhere = "";
+    if (techFilterId) {
+      extraWhere += " AND j.technician_id = ?";
+      params.push(techFilterId);
+    }
+    if (tagFilter.clause) {
+      extraWhere += tagFilter.clause;
+      params.push(...tagFilter.params);
+    }
+    const rawJobs = await query<Record<string, unknown>>(
       `SELECT j.*,
          COALESCE(j.lat, s.lat, c.lat) as lat,
          COALESCE(j.lng, s.lng, c.lng) as lng,
@@ -809,10 +824,16 @@ fsmExtensionsApp.openapi(
        LEFT JOIN service_types st ON j.service_type_id = st.id
        LEFT JOIN assets a ON j.asset_id = a.id
        LEFT JOIN sites s ON a.site_id = s.id
-       WHERE j.scheduled_date = ? ${techFilterId ? "AND j.technician_id = ?" : ""}
+       WHERE j.scheduled_date = ? ${extraWhere}
        ORDER BY j.technician_id IS NULL DESC, j.route_order ASC, j.scheduled_time ASC`,
-      techFilterId ? [date, techFilterId] : [date],
+      params,
     );
+    const tagMap = await getEntityTagsMap("job", rawJobs.map((j) => String(j.id)));
+    const jobs = rawJobs.map((j) => ({
+      ...j,
+      custom_fields: parseCustomFieldsJson(j.custom_fields),
+      tags: tagMap.get(String(j.id)) || [],
+    }));
     const technicians = techFilterId
       ? await query<Record<string, unknown>>(
           "SELECT id, name, email, phone, color, active FROM technicians WHERE active = 1 AND id = ? ORDER BY name ASC",

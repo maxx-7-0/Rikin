@@ -7,6 +7,8 @@ import { CreateJob } from "./create-job";
 import { OfflineUnavailable } from "./offline-unavailable";
 import { Pagination } from "./pagination";
 import { StatusBadge } from "./status-badge";
+import { TagFilterBar } from "./tag-filter-bar";
+import { EntityTagBadges } from "./entity-tags-picker";
 import { Plus, Search } from "lucide-preact";
 
 const STATUSES: { value: string; label: string }[] = [
@@ -21,7 +23,8 @@ const STATUSES: { value: string; label: string }[] = [
 export function JobList() {
   const {
     jobs, jobsPag, setJobsPage, jobsSearch, setJobsSearch,
-    jobsStatusFilter, setJobsStatusFilter, isAgent, liveDataLoaded,
+    jobsStatusFilter, setJobsStatusFilter, jobsTagFilter, setJobsTagFilter,
+    jobsTagMatch, setJobsTagMatch, isAgent, liveDataLoaded,
     navigate, workspace,
   } = useApp();
   const { readOnly } = useConnectivity();
@@ -75,11 +78,33 @@ export function JobList() {
         </div>
       </div>
 
+      <TagFilterBar
+        entityType="job"
+        selectedTagIds={jobsTagFilter}
+        onChangeSelectedTagIds={(ids) => {
+          setJobsPage(1);
+          setJobsTagFilter(ids);
+        }}
+        matchMode={jobsTagMatch}
+        onChangeMatchMode={setJobsTagMatch}
+      />
+
       {jobs.length === 0 ? (
         <div class="empty-state">
-          <p>{jobsSearch || jobsStatusFilter ? "No jobs match these filters." : "Schedule your first service visit."}</p>
-          <button class="btn" onClick={() => { if (jobsSearch || jobsStatusFilter) { setJobsSearch(""); setJobsStatusFilter(""); } else setShowCreate(true); }}>
-            {jobsSearch || jobsStatusFilter ? "Clear filters" : "Create your first job"}
+          <p>{jobsSearch || jobsStatusFilter || jobsTagFilter.length > 0 ? "No jobs match these filters." : "Schedule your first service visit."}</p>
+          <button
+            class="btn"
+            onClick={() => {
+              if (jobsSearch || jobsStatusFilter || jobsTagFilter.length > 0) {
+                setJobsSearch("");
+                setJobsStatusFilter("");
+                setJobsTagFilter([]);
+              } else {
+                setShowCreate(true);
+              }
+            }}
+          >
+            {jobsSearch || jobsStatusFilter || jobsTagFilter.length > 0 ? "Clear filters" : "Create your first job"}
           </button>
         </div>
       ) : (
@@ -120,6 +145,11 @@ export function JobList() {
                   <span>{job.scheduled_date} · {job.scheduled_time}</span>
                   {job.service_type_name && <span> · {job.service_type_name}</span>}
                 </div>
+                {job.tags && job.tags.length > 0 && (
+                  <div style={{ marginTop: "6px" }}>
+                    <EntityTagBadges tags={job.tags} />
+                  </div>
+                )}
                 <div class="mobile-record-foot">
                   <span>{job.technician_name || "Unassigned"}</span>
                   <strong class="tabular-nums">{cur}{job.price.toFixed(2)}</strong>

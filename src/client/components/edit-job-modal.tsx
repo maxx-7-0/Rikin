@@ -3,7 +3,9 @@ import { X } from "lucide-preact";
 import { useApp } from "../context";
 import { AddressAutocomplete } from "./address-autocomplete";
 import { AssetPicker } from "./asset-picker";
-import type { Job, JobStatus, Priority } from "../types";
+import { EntityTagsPicker } from "./entity-tags-picker";
+import { DynamicCustomFields } from "./dynamic-custom-fields";
+import type { EntityTagBadge, Job, JobStatus, Priority } from "../types";
 
 const STATUS_OPTIONS: Array<{ value: JobStatus; label: string }> = [
   { value: "scheduled", label: "Scheduled" },
@@ -24,7 +26,7 @@ export function EditJobModal({
   onClose: () => void;
   onSaved?: () => void;
 }) {
-  const { updateJob, customerLookup, technicianLookup, serviceTypes, setError } = useApp();
+  const { updateJob, customerLookup, technicianLookup, serviceTypes, setError, getCoreFieldMeta } = useApp();
 
   const [customerId, setCustomerId] = useState(job.customer_id);
   const [assetId, setAssetId] = useState<string | null>(job.asset_id ?? null);
@@ -44,6 +46,8 @@ export function EditJobModal({
   const [completionNotes, setCompletionNotes] = useState(job.completion_notes || "");
   const [isRecurring, setIsRecurring] = useState(job.is_recurring === 1);
   const [recurrenceInterval, setRecurrenceInterval] = useState(job.recurrence_interval || "quarterly");
+  const [customFields, setCustomFields] = useState<Record<string, unknown>>(job.custom_fields || {});
+  const [jobTags, setJobTags] = useState<EntityTagBadge[]>(job.tags || []);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState("");
 
@@ -79,6 +83,7 @@ export function EditJobModal({
         completion_notes: completionNotes.trim(),
         is_recurring: isRecurring ? 1 : 0,
         recurrence_interval: isRecurring ? recurrenceInterval : "",
+        custom_fields: customFields,
       };
       if (address.trim() !== (job.address || "").trim() || lat !== (job.lat ?? null) || lng !== (job.lng ?? null)) {
         payload.lat = lat;
@@ -249,17 +254,55 @@ export function EditJobModal({
             </div>
 
             <div class="form-group full-width">
-              <label>Dispatch Notes / Customer Complaint</label>
-              <textarea rows={3} value={notes} onInput={(e) => setNotes((e.target as HTMLTextAreaElement).value)} />
+              <label>{getCoreFieldMeta("job", "notes").label}</label>
+              <textarea
+                rows={3}
+                placeholder={getCoreFieldMeta("job", "notes").placeholder}
+                value={notes}
+                onInput={(e) => setNotes((e.target as HTMLTextAreaElement).value)}
+              />
+            </div>
+
+            {!getCoreFieldMeta("job", "completion_notes").is_hidden && (
+              <div class="form-group full-width">
+                <label>{getCoreFieldMeta("job", "completion_notes").label}</label>
+                <textarea
+                  rows={2}
+                  value={completionNotes}
+                  onInput={(e) => setCompletionNotes((e.target as HTMLTextAreaElement).value)}
+                  placeholder={getCoreFieldMeta("job", "completion_notes").placeholder || "Technician findings or resolution summary..."}
+                />
+              </div>
+            )}
+
+            <div class="form-group full-width">
+              <EntityTagsPicker
+                entityType="job"
+                entityId={job.id}
+                tags={jobTags}
+                onTagsUpdated={setJobTags}
+                label="Tags"
+              />
             </div>
 
             <div class="form-group full-width">
-              <label>Completion Summary</label>
-              <textarea
-                rows={2}
-                value={completionNotes}
-                onInput={(e) => setCompletionNotes((e.target as HTMLTextAreaElement).value)}
-                placeholder="Technician findings or resolution summary..."
+              <DynamicCustomFields
+                entityType="job"
+                values={customFields}
+                onChange={setCustomFields}
+                coreValues={{
+                  customer_name: customerLookup.find((c) => c.id === customerId)?.name || job.customer_name || "",
+                  scheduled_date: scheduledDate,
+                  scheduled_time: scheduledTime,
+                  service_type: selectedServiceType?.name || job.service_type_name || "",
+                  priority,
+                  address,
+                  duration,
+                  price,
+                  notes,
+                  completion_notes: completionNotes,
+                }}
+                assignedTags={jobTags}
               />
             </div>
 

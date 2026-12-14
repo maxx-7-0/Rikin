@@ -1,5 +1,13 @@
 import { OpenAPIHono, createRoute, z } from "@clawnify/app";
 import { query, get, run } from "./db.js";
+import { getActorAttribution, getSessionFromContext } from "./middleware/permissions.js";
+import {
+  assignTagIdsToEntity,
+  getEntityTags,
+  getEntityTagsMap,
+  validateAndPrepareEntityCustomFields,
+} from "./fsm-customization.js";
+import { parseCustomFieldsJson } from "../shared/field-rules.js";
 
 export const equipmentApp = new OpenAPIHono({
   defaultHook: (result, c) => {
@@ -38,10 +46,13 @@ const assetFields = z.object({
   installation_date: date.default(""), commissioning_date: date.default(""),
   warranty_start: date.default(""), warranty_end: date.default(""),
   notes: z.string().trim().max(5000).default(""),
+  custom_fields: z.record(z.string(), z.any()).optional(),
+  tag_ids: z.array(z.string().uuid()).max(50).optional(),
 });
-const assetSchema = assetFields.extend({
+const assetSchema = assetFields.omit({ tag_ids: true }).extend({
   id, customer_id: id, created_at: z.string(), updated_at: z.string(),
   site_name: z.string(), site_address: z.string(), customer_name: z.string(),
+  tags: z.array(z.any()).optional(),
 });
 type Asset = z.infer<typeof assetSchema>;
 const assetSelect = `SELECT a.*, s.name AS site_name, s.address AS site_address, c.name AS customer_name
@@ -108,7 +119,14 @@ equipmentApp.openapi(createRoute({
   const where = " WHERE a.customer_id = ? AND (a.name LIKE ? OR a.serial_number LIKE ? OR a.model LIKE ?)";
   const values = [id, ...Array(3).fill(`%${search}%`)];
   const total = await get<{ n: number }>("SELECT COUNT(*) AS n FROM assets a" + where, values);
-  return c.json({ assets: await query<Asset>(assetSelect + where + " ORDER BY a.name, a.id LIMIT 50 OFFSET ?", [...values, (page - 1) * 50]), total: total!.n }, 200);
+  const rawAssets = await query<Record<string, unknown>>(assetSelect + where + " ORDER BY a.name, a.id LIMIT 50 OFFSET ?", [...values, (page - 1) * 50]);
+  const tagMap = await getEntityTagsMap("equipment", rawAssets.map((a) => String(a.id)));
+  const assets = rawAssets.map((a) => ({
+    ...a,
+    custom_fields: parseCustomFieldsJson(a.custom_fields),
+    tags: tagMap.get(String(a.id)) || [],
+  })) as Asset[];
+  return c.json({ assets, total: total!.n }, 200);
 });
 
 equipmentApp.openapi(createRoute({
@@ -121,9 +139,26 @@ equipmentApp.openapi(createRoute({
   if (!await get("SELECT id FROM sites WHERE id = ? AND customer_id = ?", [data.site_id, id])) return c.json({ error: "Site must belong to this customer" }, 400);
   const message = invalidDates(data);
   if (message) return c.json({ error: message }, 400);
+  const session = await getSessionFromContext(c);
+  const canAssignTags = !session || session.effectivePermissions["action.tags.assign"] === true;
+  const pendingTagIds = canAssignTags && Array.isArray(data.tag_ids) ? data.tag_ids : [];
+  const cfCheck = await validateAndPrepareEntityCustomFields("equipment", data.custom_fields, {
+    coreValues: data as unknown as Record<string, unknown>,
+    pendingTagIds,
+  });
+  if (!cfCheck.valid) return c.json({ error: Object.values(cfCheck.errors)[0] || "Invalid custom field values" }, 400);
+  const { tag_ids: _ignoredTags, custom_fields: _rawCf, ...dbCols } = data;
+  const insertData: Record<string, unknown> = { ...dbCols, custom_fields: cfCheck.sanitizedJson };
   try {
-    const asset = await get<Asset>(`INSERT INTO assets (customer_id, ${Object.keys(data).join(", ")}) VALUES (?, ${Object.keys(data).map(() => "?").join(", ")}) RETURNING *`, [id, ...Object.values(data)]);
-    return c.json((await get<Asset>(assetSelect + " WHERE a.id = ?", [asset!.id]))!, 201);
+    const asset = await get<Record<string, unknown>>(`INSERT INTO assets (customer_id, ${Object.keys(insertData).join(", ")}) VALUES (?, ${Object.keys(insertData).map(() => "?").join(", ")}) RETURNING *`, [id, ...Object.values(insertData)]);
+    const assetId = String(asset!.id);
+    if (pendingTagIds.length > 0) {
+      const actor = await getActorAttribution(c);
+      await assignTagIdsToEntity("equipment", assetId, pendingTagIds, actor.username);
+    }
+    const full = await get<Record<string, unknown>>(assetSelect + " WHERE a.id = ?", [assetId]);
+    const tags = await getEntityTags("equipment", assetId);
+    return c.json({ ...full!, custom_fields: parseCustomFieldsJson(full!.custom_fields), tags } as Asset, 201);
   } catch (err) {
     if (duplicateSerial(err)) return c.json({ error: "This customer already has equipment with that serial number" }, 409);
     throw err;
@@ -135,8 +170,10 @@ equipmentApp.openapi(createRoute({
   responses: { 200: { description: "Equipment and current site instructions", content: json(z.object({ asset: assetSchema, site: siteSchema })) }, ...errors },
 }), async (c) => {
   const { id } = c.req.valid("param");
-  const asset = await get<Asset>(assetSelect + " WHERE a.id = ?", [id]);
-  if (!asset) return c.json({ error: "Equipment not found" }, 404);
+  const rawAsset = await get<Record<string, unknown>>(assetSelect + " WHERE a.id = ?", [id]);
+  if (!rawAsset) return c.json({ error: "Equipment not found" }, 404);
+  const tags = await getEntityTags("equipment", id);
+  const asset = { ...rawAsset, custom_fields: parseCustomFieldsJson(rawAsset.custom_fields), tags } as Asset;
   return c.json({ asset, site: (await get<Site>("SELECT * FROM sites WHERE id = ?", [asset.site_id]))! }, 200);
 });
 
@@ -145,19 +182,32 @@ equipmentApp.openapi(createRoute({
   responses: { 200: { description: "Equipment updated; site moves and status changes retained in history", content: json(assetSchema) }, ...errors },
 }), async (c) => {
   const { id } = c.req.valid("param");
-  const existing = await get<Asset>(assetSelect + " WHERE a.id = ?", [id]);
+  const existing = await get<Record<string, unknown>>(assetSelect + " WHERE a.id = ?", [id]);
   if (!existing) return c.json({ error: "Equipment not found" }, 404);
   const data = c.req.valid("json");
   if (data.site_id !== undefined && !await get("SELECT id FROM sites WHERE id = ? AND customer_id = ?", [data.site_id, existing.customer_id])) return c.json({ error: "Site must belong to this customer" }, 400);
-  const message = invalidDates({ ...existing, ...data });
+  const message = invalidDates({ ...(existing as unknown as z.infer<typeof assetFields>), ...data });
   if (message) return c.json({ error: message }, 400);
+  const { tag_ids: _ignoredTags, custom_fields: incomingCf, ...restData } = data;
+  const updateData: Record<string, unknown> = { ...restData };
+  if (incomingCf !== undefined) {
+    const cfCheck = await validateAndPrepareEntityCustomFields("equipment", incomingCf, {
+      coreValues: { ...existing, ...restData },
+      existingCustomFieldsJson: typeof existing.custom_fields === "string" ? existing.custom_fields : "{}",
+      entityId: id,
+    });
+    if (!cfCheck.valid) return c.json({ error: Object.values(cfCheck.errors)[0] || "Invalid custom field values" }, 400);
+    updateData.custom_fields = cfCheck.sanitizedJson;
+  }
   try {
-    await update("assets", id, data);
+    await update("assets", id, updateData);
   } catch (err) {
     if (duplicateSerial(err)) return c.json({ error: "This customer already has equipment with that serial number" }, 409);
     throw err;
   }
-  return c.json((await get<Asset>(assetSelect + " WHERE a.id = ?", [id]))!, 200);
+  const full = await get<Record<string, unknown>>(assetSelect + " WHERE a.id = ?", [id]);
+  const tags = await getEntityTags("equipment", id);
+  return c.json({ ...full!, custom_fields: parseCustomFieldsJson(full!.custom_fields), tags } as Asset, 200);
 });
 
 equipmentApp.openapi(createRoute({

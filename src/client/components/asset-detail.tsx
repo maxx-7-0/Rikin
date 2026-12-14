@@ -8,9 +8,11 @@ import { Pagination } from "./pagination";
 import { CreateJob } from "./create-job";
 import { PhotoCapturePanel } from "./photo-capture";
 import { QrLabelModal } from "./qr-label-modal";
+import { EntityTagsPicker } from "./entity-tags-picker";
+import { DynamicCustomFields } from "./dynamic-custom-fields";
 
 export function AssetDetail({ id }: { id: string }) {
-  const { navigate } = useApp();
+  const { navigate, getCoreFieldMeta } = useApp();
   const [detail, setDetail] = useState<{ asset: Asset; site: Site } | null>(null);
   const [history, setHistory] = useState<AssetHistory[]>([]);
   const [photos, setPhotos] = useState<JobPhoto[]>([]);
@@ -76,6 +78,21 @@ export function AssetDetail({ id }: { id: string }) {
     setPhotos((prev) => prev.filter((p) => p.id !== photoId));
   };
 
+  const equipFacts = detail
+    ? [
+        { key: "serial_number", value: detail.asset.serial_number },
+        { key: "manufacturer", value: detail.asset.manufacturer },
+        { key: "model", value: detail.asset.model },
+        { key: "status", value: detail.asset.status.replaceAll("_", " ") },
+        { key: "installation_date", value: detail.asset.installation_date },
+        { key: "commissioning_date", value: detail.asset.commissioning_date },
+        { key: "warranty_start", value: detail.asset.warranty_start },
+        { key: "warranty_end", value: detail.asset.warranty_end },
+      ]
+        .map((row) => ({ ...row, meta: getCoreFieldMeta("equipment", row.key) }))
+        .filter((row) => !row.meta.is_hidden)
+    : [];
+
   return (
     <div class="page equipment-page">
       <div class="page-header">
@@ -97,6 +114,18 @@ export function AssetDetail({ id }: { id: string }) {
             <aside class="equipment-rail">
               <h1>{detail.asset.name}</h1>
               <p class="text-muted">{detail.asset.customer_name} · {detail.asset.site_name}</p>
+              <div style={{ margin: "6px 0 10px" }}>
+                <EntityTagsPicker
+                  entityType="equipment"
+                  entityId={detail.asset.id}
+                  tags={detail.asset.tags}
+                  onTagsUpdated={(nextTags) =>
+                    setDetail((d) => (d ? { ...d, asset: { ...d.asset, tags: nextTags } } : d))
+                  }
+                  label={null}
+                  compact
+                />
+              </div>
               {(() => {
                 const end = detail.asset.warranty_end;
                 if (detail.asset.status === "retired" || !end) return null;
@@ -118,18 +147,22 @@ export function AssetDetail({ id }: { id: string }) {
                 );
               })()}
               <dl class="equipment-facts">
-                {[
-                  ["Serial number", detail.asset.serial_number],
-                  ["Manufacturer", detail.asset.manufacturer],
-                  ["Model", detail.asset.model],
-                  ["Lifecycle status", detail.asset.status.replaceAll("_", " ")],
-                  ["Installed", detail.asset.installation_date],
-                  ["Commissioned", detail.asset.commissioning_date],
-                  ["Warranty start", detail.asset.warranty_start],
-                  ["Warranty end", detail.asset.warranty_end],
-                ].map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value || "Not recorded"}</dd></div>)}
+                {equipFacts.map((row) => (
+                  <div key={row.key}>
+                    <dt>{row.meta.label}</dt>
+                    <dd>{row.value || "Not recorded"}</dd>
+                  </div>
+                ))}
               </dl>
               {detail.asset.notes && <p class="detail-notes">{detail.asset.notes}</p>}
+              <DynamicCustomFields
+                entityType="equipment"
+                values={detail.asset.custom_fields || {}}
+                coreValues={detail.asset as unknown as Record<string, unknown>}
+                assignedTags={detail.asset.tags || []}
+                readOnly
+                title="Custom Fields"
+              />
               <section class="detail-section">
                 <h3>Current site</h3>
                 <p>{detail.site.name} · {detail.site.address || "No address recorded"}</p>

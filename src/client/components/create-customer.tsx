@@ -1,10 +1,12 @@
-import { useState } from "preact/hooks";
+import { useMemo, useState } from "preact/hooks";
 import { useApp } from "../context";
 import { X } from "lucide-preact";
 import { AddressAutocomplete } from "./address-autocomplete";
+import { EntityTagsPicker } from "./entity-tags-picker";
+import { DynamicCustomFields } from "./dynamic-custom-fields";
 
 export function CreateCustomer({ onClose }: { onClose: () => void }) {
-  const { addCustomer, setError } = useApp();
+  const { addCustomer, setError, getCoreFieldMeta, getAllowedTags } = useApp();
 
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
@@ -17,11 +19,28 @@ export function CreateCustomer({ onClose }: { onClose: () => void }) {
   const [lng, setLng] = useState<number | null>(null);
   const [placeId, setPlaceId] = useState("");
   const [notes, setNotes] = useState("");
+  const [customFields, setCustomFields] = useState<Record<string, unknown>>({});
+  const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
+
+  const nameMeta = getCoreFieldMeta("customer", "name");
+  const emailMeta = getCoreFieldMeta("customer", "email");
+  const phoneMeta = getCoreFieldMeta("customer", "phone");
+  const addressMeta = getCoreFieldMeta("customer", "address");
+  const cityMeta = getCoreFieldMeta("customer", "city");
+  const stateMeta = getCoreFieldMeta("customer", "state");
+  const zipMeta = getCoreFieldMeta("customer", "zip");
+  const notesMeta = getCoreFieldMeta("customer", "notes");
+
+  const allowedCustomerTags = useMemo(() => getAllowedTags("customer"), [getAllowedTags]);
+  const selectedTagBadges = useMemo(
+    () => allowedCustomerTags.filter((t) => selectedTagIds.includes(t.id)),
+    [allowedCustomerTags, selectedTagIds],
+  );
 
   const handleSubmit = async (e: Event) => {
     e.preventDefault();
-    if (!name.trim()) { setError("Name is required"); return; }
+    if (!name.trim()) { setError(`${nameMeta.label} is required`); return; }
     setSubmitting(true);
     try {
       await addCustomer({
@@ -36,7 +55,9 @@ export function CreateCustomer({ onClose }: { onClose: () => void }) {
         lat,
         lng,
         place_id: placeId,
-      });
+        custom_fields: customFields,
+        tag_ids: selectedTagIds,
+      } as Record<string, unknown>);
       onClose();
     } catch (err) {
       setError((err as Error).message);
@@ -55,55 +76,103 @@ export function CreateCustomer({ onClose }: { onClose: () => void }) {
         <form onSubmit={handleSubmit}>
           <div class="form-grid">
             <div class="form-group full-width">
-              <label>Name *</label>
-              <input type="text" value={name} onInput={(e) => setName((e.target as HTMLInputElement).value)} required placeholder="John Smith" />
-            </div>
-            <div class="form-group">
-              <label>Email</label>
-              <input type="email" value={email} onInput={(e) => setEmail((e.target as HTMLInputElement).value)} placeholder="john@example.com" />
-            </div>
-            <div class="form-group">
-              <label>Phone</label>
-              <input type="tel" value={phone} onInput={(e) => setPhone((e.target as HTMLInputElement).value)} placeholder="(555) 123-4567" />
-            </div>
-            <div class="form-group full-width">
-              <label>Address</label>
-              <AddressAutocomplete
-                value={address}
-                coords={{ lat, lng }}
-                placeholder="123 Main St"
-                onChange={(val) => {
-                  setAddress(val);
-                  setLat(null);
-                  setLng(null);
-                  setPlaceId("");
-                }}
-                onSelect={(res) => {
-                  setAddress(res.street || res.address);
-                  if (res.city) setCity(res.city);
-                  if (res.state) setState(res.state);
-                  if (res.zip) setZip(res.zip);
-                  setLat(res.lat);
-                  setLng(res.lng);
-                  setPlaceId(res.place_id);
-                }}
+              <label>{nameMeta.label} *</label>
+              <input
+                type="text"
+                value={name}
+                onInput={(e) => setName((e.target as HTMLInputElement).value)}
+                required
+                placeholder={nameMeta.placeholder || "John Smith"}
               />
             </div>
-            <div class="form-group">
-              <label>City</label>
-              <input type="text" value={city} onInput={(e) => setCity((e.target as HTMLInputElement).value)} />
-            </div>
-            <div class="form-group">
-              <label>State</label>
-              <input type="text" value={state} onInput={(e) => setState((e.target as HTMLInputElement).value)} />
-            </div>
-            <div class="form-group">
-              <label>ZIP</label>
-              <input type="text" value={zip} onInput={(e) => setZip((e.target as HTMLInputElement).value)} />
+            {!emailMeta.is_hidden && (
+              <div class="form-group">
+                <label>{emailMeta.label}{emailMeta.is_required ? " *" : ""}</label>
+                <input
+                  type="email"
+                  required={emailMeta.is_required}
+                  value={email}
+                  onInput={(e) => setEmail((e.target as HTMLInputElement).value)}
+                  placeholder={emailMeta.placeholder || "john@example.com"}
+                />
+              </div>
+            )}
+            {!phoneMeta.is_hidden && (
+              <div class="form-group">
+                <label>{phoneMeta.label}{phoneMeta.is_required ? " *" : ""}</label>
+                <input
+                  type="tel"
+                  required={phoneMeta.is_required}
+                  value={phone}
+                  onInput={(e) => setPhone((e.target as HTMLInputElement).value)}
+                  placeholder={phoneMeta.placeholder || "(555) 123-4567"}
+                />
+              </div>
+            )}
+            {!addressMeta.is_hidden && (
+              <div class="form-group full-width">
+                <label>{addressMeta.label}{addressMeta.is_required ? " *" : ""}</label>
+                <AddressAutocomplete
+                  value={address}
+                  coords={{ lat, lng }}
+                  placeholder={addressMeta.placeholder || "123 Main St"}
+                  onChange={(val) => {
+                    setAddress(val);
+                    setLat(null);
+                    setLng(null);
+                    setPlaceId("");
+                  }}
+                  onSelect={(res) => {
+                    setAddress(res.street || res.address);
+                    if (res.city) setCity(res.city);
+                    if (res.state) setState(res.state);
+                    if (res.zip) setZip(res.zip);
+                    setLat(res.lat);
+                    setLng(res.lng);
+                    setPlaceId(res.place_id);
+                  }}
+                />
+              </div>
+            )}
+            {!cityMeta.is_hidden && (
+              <div class="form-group">
+                <label>{cityMeta.label}{cityMeta.is_required ? " *" : ""}</label>
+                <input type="text" required={cityMeta.is_required} placeholder={cityMeta.placeholder} value={city} onInput={(e) => setCity((e.target as HTMLInputElement).value)} />
+              </div>
+            )}
+            {!stateMeta.is_hidden && (
+              <div class="form-group">
+                <label>{stateMeta.label}{stateMeta.is_required ? " *" : ""}</label>
+                <input type="text" required={stateMeta.is_required} placeholder={stateMeta.placeholder} value={state} onInput={(e) => setState((e.target as HTMLInputElement).value)} />
+              </div>
+            )}
+            {!zipMeta.is_hidden && (
+              <div class="form-group">
+                <label>{zipMeta.label}{zipMeta.is_required ? " *" : ""}</label>
+                <input type="text" required={zipMeta.is_required} placeholder={zipMeta.placeholder} value={zip} onInput={(e) => setZip((e.target as HTMLInputElement).value)} />
+              </div>
+            )}
+            {!notesMeta.is_hidden && (
+              <div class="form-group full-width">
+                <label>{notesMeta.label}{notesMeta.is_required ? " *" : ""}</label>
+                <textarea rows={3} required={notesMeta.is_required} placeholder={notesMeta.placeholder} value={notes} onInput={(e) => setNotes((e.target as HTMLTextAreaElement).value)} />
+              </div>
+            )}
+            <div class="form-group full-width">
+              <EntityTagsPicker
+                entityType="customer"
+                selectedTagIds={selectedTagIds}
+                onChangeTagIds={setSelectedTagIds}
+              />
             </div>
             <div class="form-group full-width">
-              <label>Notes</label>
-              <textarea rows={3} value={notes} onInput={(e) => setNotes((e.target as HTMLTextAreaElement).value)} />
+              <DynamicCustomFields
+                entityType="customer"
+                values={customFields}
+                onChange={setCustomFields}
+                coreValues={{ name, email, phone, address, city, state, zip, notes }}
+                assignedTags={selectedTagBadges}
+              />
             </div>
           </div>
           <div class="modal-footer">

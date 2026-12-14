@@ -1,0 +1,1290 @@
+import { OpenAPIHono, createRoute, z } from "@clawnify/app";
+import { get, query, run } from "./db.js";
+import { checkPermission, getActorAttribution, requirePermission } from "./middleware/permissions.js";
+import {
+  CORE_FIELD_REGISTRY,
+  ENTITY_TYPES,
+  isSystemLockedCoreField,
+  isValidEntityType,
+  normalizeVisibilityRules,
+  parseCustomFieldsJson,
+  slugifyCustomFieldKey,
+  validateCustomFields,
+  type CoreFieldOverride,
+  type CustomFieldDefinition,
+  type CustomFieldType,
+  type CustomizationBootstrap,
+  type EntityTagBadge,
+  type EntityType,
+  type TagDefinition,
+} from "../shared/field-rules.js";
+
+const UUID_DEFAULT_EXPR =
+  "(lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-' || substr('89ab', abs(random() % 4) + 1, 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6))))";
+
+const ENTITY_TABLE_MAP: Record<EntityType, "jobs" | "customers" | "assets" | "materials"> = {
+  job: "jobs",
+  customer: "customers",
+  equipment: "assets",
+  inventory: "materials",
+};
+
+const STARTER_TAGS: ReadonlyArray<{ name: string; color: string; sort_order: number }> = [
+  { name: "VIP", color: "#7c3aed", sort_order: 1 },
+  { name: "Warranty", color: "#0d9488", sort_order: 2 },
+  { name: "Commercial", color: "#2563eb", sort_order: 3 },
+  { name: "Parts Hold", color: "#d97706", sort_order: 4 },
+];
+
+const ErrorSchema = z.object({ error: z.string(), code: z.string().optional(), fieldErrors: z.record(z.string(), z.string()).optional() });
+const OkSchema = z.object({ ok: z.boolean() });
+const json = <T extends z.ZodTypeAny>(schema: T) => ({ "application/json": { schema } });
+
+const EntityTypeEnum = z.enum(["job", "customer", "equipment", "inventory"]);
+const FieldTypeEnum = z.enum(["text", "textarea", "number", "select", "multiselect", "checkbox", "date"]);
+const OperatorEnum = z.enum(["equals", "not_equals", "contains", "in", "is_checked", "is_empty"]);
+
+const VisibilityConditionSchema = z.object({
+  source_field: z.string().trim().min(1).max(80),
+  operator: OperatorEnum,
+  value: z.any().optional(),
+});
+
+const VisibilityRulesSchema = z
+  .object({
+    match: z.enum(["ALL", "ANY"]).default("ALL"),
+    conditions: z.array(VisibilityConditionSchema).max(20),
+  })
+  .nullable()
+  .optional();
+
+const HEX_OR_TOKEN_COLOR_RE = /^(#[0-9a-fA-F]{3,8}|[a-zA-Z0-9_-]{2,24})$/;
+
+let customizationSchemaPromise: Promise<void> | null = null;
+
+async function ensureColumn(table: string, column: string, definition: string): Promise<void> {
+  const existing = await get<{ name: string }>(
+    `SELECT name FROM pragma_table_info('${table}') WHERE name = ?`,
+    [column],
+  );
+  if (!existing) {
+    await run(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+}
+
+export async function ensureCustomizationSchema(): Promise<void> {
+  if (customizationSchemaPromise) return customizationSchemaPromise;
+  customizationSchemaPromise = (async () => {
+    // 1. Additive custom_fields JSON column on the four core operational tables (never dynamic per-field ALTER TABLE)
+    await ensureColumn("jobs", "custom_fields", "TEXT NOT NULL DEFAULT '{}'");
+    await ensureColumn("customers", "custom_fields", "TEXT NOT NULL DEFAULT '{}'");
+    await ensureColumn("assets", "custom_fields", "TEXT NOT NULL DEFAULT '{}'");
+    await ensureColumn("materials", "custom_fields", "TEXT NOT NULL DEFAULT '{}'");
+
+    // 2. Core field label / visibility / required overrides
+    await run(`
+      CREATE TABLE IF NOT EXISTS core_field_overrides (
+        id TEXT PRIMARY KEY NOT NULL DEFAULT ${UUID_DEFAULT_EXPR},
+        entity_type TEXT NOT NULL CHECK(entity_type IN ('job','customer','equipment','inventory')),
+        field_key TEXT NOT NULL,
+        custom_label TEXT,
+        placeholder TEXT,
+        is_required INTEGER NOT NULL DEFAULT 0,
+        is_hidden INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+        UNIQUE(entity_type, field_key)
+      )
+    `);
+    await run("CREATE INDEX IF NOT EXISTS idx_core_field_overrides_entity ON core_field_overrides(entity_type)");
+
+    // 3. Dynamic custom field definitions with conditional visibility rules
+    await run(`
+      CREATE TABLE IF NOT EXISTS custom_field_definitions (
+        id TEXT PRIMARY KEY NOT NULL DEFAULT ${UUID_DEFAULT_EXPR},
+        entity_type TEXT NOT NULL CHECK(entity_type IN ('job','customer','equipment','inventory')),
+        field_key TEXT NOT NULL,
+        display_label TEXT NOT NULL,
+        field_type TEXT NOT NULL CHECK(field_type IN ('text','textarea','number','select','multiselect','checkbox','date')),
+        options_json TEXT NOT NULL DEFAULT '[]',
+        default_value TEXT,
+        placeholder TEXT,
+        is_required INTEGER NOT NULL DEFAULT 0,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        visibility_rules_json TEXT NOT NULL DEFAULT 'null',
+        is_active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        UNIQUE(entity_type, field_key)
+      )
+    `);
+    await run(
+      "CREATE INDEX IF NOT EXISTS idx_custom_fields_entity_sort ON custom_field_definitions(entity_type, is_active, sort_order)",
+    );
+
+    // 4. Admin-curated tags
+    await run(`
+      CREATE TABLE IF NOT EXISTS tags (
+        id TEXT PRIMARY KEY NOT NULL DEFAULT ${UUID_DEFAULT_EXPR},
+        name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        color TEXT NOT NULL DEFAULT '#2563eb',
+        allowed_entities_json TEXT NOT NULL DEFAULT '["job","customer","equipment","inventory"]',
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        created_by_username TEXT NOT NULL DEFAULT 'system',
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )
+    `);
+    await ensureColumn("tags", "sort_order", "INTEGER NOT NULL DEFAULT 0");
+
+    // 5. Normalized entity tag assignments
+    await run(`
+      CREATE TABLE IF NOT EXISTS entity_tags (
+        tag_id TEXT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+        entity_type TEXT NOT NULL CHECK(entity_type IN ('job','customer','equipment','inventory')),
+        entity_id TEXT NOT NULL,
+        assigned_by_username TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        PRIMARY KEY (tag_id, entity_type, entity_id)
+      )
+    `);
+    await run("CREATE INDEX IF NOT EXISTS idx_entity_tags_lookup ON entity_tags(entity_type, entity_id)");
+    await run("CREATE INDEX IF NOT EXISTS idx_entity_tags_tag ON entity_tags(tag_id, entity_type)");
+
+    // 6. Seed starter common FSM tags once (VIP, Warranty, Commercial, Parts Hold)
+    const seededFlag = await get<{ value: string }>("SELECT value FROM _meta WHERE key = 'starter_tags_seeded'");
+    if (!seededFlag) {
+      const existingCount = await get<{ n: number }>("SELECT COUNT(*) AS n FROM tags");
+      if ((existingCount?.n ?? 0) === 0) {
+        const allEntitiesJson = JSON.stringify(ENTITY_TYPES);
+        for (const tag of STARTER_TAGS) {
+          await run(
+            `INSERT OR IGNORE INTO tags (name, color, allowed_entities_json, sort_order, is_active, created_by_username)
+             VALUES (?, ?, ?, ?, 1, 'system')`,
+            [tag.name, tag.color, allEntitiesJson, tag.sort_order],
+          );
+        }
+      }
+      await run("INSERT OR IGNORE INTO _meta (key, value) VALUES ('starter_tags_seeded', '1')");
+    }
+  })().catch((err) => {
+    customizationSchemaPromise = null;
+    throw err;
+  });
+  return customizationSchemaPromise;
+}
+
+// ════════════════════════════════════════════════════════════════════
+// ROW MAPPERS & SHARED LOADERS
+// ════════════════════════════════════════════════════════════════════
+
+function mapCoreOverrideRow(row: {
+  id: string;
+  entity_type: string;
+  field_key: string;
+  custom_label: string | null;
+  placeholder: string | null;
+  is_required: number;
+  is_hidden: number;
+  updated_at: string;
+}): CoreFieldOverride {
+  const entityType = (isValidEntityType(row.entity_type) ? row.entity_type : "job") as EntityType;
+  const locked = isSystemLockedCoreField(entityType, row.field_key);
+  return {
+    id: row.id,
+    entity_type: entityType,
+    field_key: row.field_key,
+    custom_label: row.custom_label,
+    placeholder: row.placeholder,
+    is_required: locked ? true : Number(row.is_required) === 1,
+    is_hidden: locked ? false : Number(row.is_hidden) === 1,
+    updated_at: row.updated_at,
+  };
+}
+
+function mapCustomFieldRow(row: {
+  id: string;
+  entity_type: string;
+  field_key: string;
+  display_label: string;
+  field_type: string;
+  options_json: string;
+  default_value: string | null;
+  placeholder: string | null;
+  is_required: number;
+  sort_order: number;
+  visibility_rules_json: string;
+  is_active: number;
+  created_at: string;
+}): CustomFieldDefinition {
+  let options: string[] = [];
+  try {
+    const parsed = JSON.parse(row.options_json || "[]");
+    if (Array.isArray(parsed)) {
+      options = parsed.map((v) => String(v).trim()).filter(Boolean);
+    }
+  } catch {
+    options = [];
+  }
+  return {
+    id: row.id,
+    entity_type: (isValidEntityType(row.entity_type) ? row.entity_type : "job") as EntityType,
+    field_key: row.field_key,
+    display_label: row.display_label,
+    field_type: row.field_type as CustomFieldType,
+    options,
+    default_value: row.default_value,
+    placeholder: row.placeholder,
+    is_required: Number(row.is_required) === 1,
+    sort_order: Number(row.sort_order || 0),
+    visibility_rules: normalizeVisibilityRules(row.visibility_rules_json),
+    is_active: Number(row.is_active) === 1,
+    created_at: row.created_at,
+  };
+}
+
+function mapTagRow(row: {
+  id: string;
+  name: string;
+  color: string;
+  allowed_entities_json: string;
+  sort_order: number;
+  is_active: number;
+  created_by_username: string;
+  created_at: string;
+}): TagDefinition {
+  let allowed: EntityType[] = [...ENTITY_TYPES];
+  try {
+    const parsed = JSON.parse(row.allowed_entities_json || "[]");
+    if (Array.isArray(parsed)) {
+      const filtered = parsed.filter((x): x is EntityType => typeof x === "string" && isValidEntityType(x));
+      allowed = filtered.length > 0 ? filtered : [...ENTITY_TYPES];
+    }
+  } catch {
+    allowed = [...ENTITY_TYPES];
+  }
+  return {
+    id: row.id,
+    name: row.name,
+    color: row.color || "#2563eb",
+    allowed_entities: allowed,
+    sort_order: Number(row.sort_order || 0),
+    is_active: Number(row.is_active) === 1,
+    created_by_username: row.created_by_username,
+    created_at: row.created_at,
+  };
+}
+
+export async function getCustomizationBootstrap(includeInactive = false): Promise<CustomizationBootstrap> {
+  await ensureCustomizationSchema();
+  const [overrideRows, fieldRows, tagRows] = await Promise.all([
+    query<{
+      id: string;
+      entity_type: string;
+      field_key: string;
+      custom_label: string | null;
+      placeholder: string | null;
+      is_required: number;
+      is_hidden: number;
+      updated_at: string;
+    }>("SELECT * FROM core_field_overrides ORDER BY entity_type ASC, field_key ASC"),
+    query<{
+      id: string;
+      entity_type: string;
+      field_key: string;
+      display_label: string;
+      field_type: string;
+      options_json: string;
+      default_value: string | null;
+      placeholder: string | null;
+      is_required: number;
+      sort_order: number;
+      visibility_rules_json: string;
+      is_active: number;
+      created_at: string;
+    }>(
+      includeInactive
+        ? "SELECT * FROM custom_field_definitions ORDER BY entity_type ASC, sort_order ASC, created_at ASC"
+        : "SELECT * FROM custom_field_definitions WHERE is_active = 1 ORDER BY entity_type ASC, sort_order ASC, created_at ASC",
+    ),
+    query<{
+      id: string;
+      name: string;
+      color: string;
+      allowed_entities_json: string;
+      sort_order: number;
+      is_active: number;
+      created_by_username: string;
+      created_at: string;
+    }>(
+      includeInactive
+        ? "SELECT * FROM tags ORDER BY sort_order ASC, lower(name) ASC"
+        : "SELECT * FROM tags WHERE is_active = 1 ORDER BY sort_order ASC, lower(name) ASC",
+    ),
+  ]);
+
+  return {
+    coreOverrides: overrideRows.map(mapCoreOverrideRow),
+    customFields: fieldRows.map(mapCustomFieldRow),
+    tags: tagRows.map(mapTagRow),
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export async function getActiveCustomFieldDefinitions(entityType: EntityType): Promise<CustomFieldDefinition[]> {
+  await ensureCustomizationSchema();
+  const rows = await query<{
+    id: string;
+    entity_type: string;
+    field_key: string;
+    display_label: string;
+    field_type: string;
+    options_json: string;
+    default_value: string | null;
+    placeholder: string | null;
+    is_required: number;
+    sort_order: number;
+    visibility_rules_json: string;
+    is_active: number;
+    created_at: string;
+  }>(
+    "SELECT * FROM custom_field_definitions WHERE entity_type = ? AND is_active = 1 ORDER BY sort_order ASC, created_at ASC",
+    [entityType],
+  );
+  return rows.map(mapCustomFieldRow);
+}
+
+export async function getActiveTagsForEntity(entityType: EntityType): Promise<TagDefinition[]> {
+  await ensureCustomizationSchema();
+  const rows = await query<{
+    id: string;
+    name: string;
+    color: string;
+    allowed_entities_json: string;
+    sort_order: number;
+    is_active: number;
+    created_by_username: string;
+    created_at: string;
+  }>("SELECT * FROM tags WHERE is_active = 1 ORDER BY sort_order ASC, lower(name) ASC");
+  return rows.map(mapTagRow).filter((t) => t.allowed_entities.includes(entityType));
+}
+
+export async function getEntityTagsMap(
+  entityType: EntityType,
+  entityIds: ReadonlyArray<string>,
+): Promise<Map<string, EntityTagBadge[]>> {
+  const map = new Map<string, EntityTagBadge[]>();
+  const cleanIds = Array.from(new Set(entityIds.filter(Boolean)));
+  if (cleanIds.length === 0) return map;
+  await ensureCustomizationSchema();
+  const placeholders = cleanIds.map(() => "?").join(", ");
+  const rows = await query<{
+    entity_id: string;
+    tag_id: string;
+    name: string;
+    color: string;
+    assigned_by_username: string;
+    created_at: string;
+  }>(
+    `SELECT et.entity_id, t.id AS tag_id, t.name, t.color, et.assigned_by_username, et.created_at
+     FROM entity_tags et
+     JOIN tags t ON t.id = et.tag_id
+     WHERE et.entity_type = ? AND et.entity_id IN (${placeholders}) AND t.is_active = 1
+     ORDER BY t.sort_order ASC, lower(t.name) ASC`,
+    [entityType, ...cleanIds],
+  );
+
+  for (const r of rows) {
+    const list = map.get(r.entity_id) || [];
+    list.push({
+      id: r.tag_id,
+      name: r.name,
+      color: r.color,
+      assigned_by_username: r.assigned_by_username,
+      created_at: r.created_at,
+    });
+    map.set(r.entity_id, list);
+  }
+  return map;
+}
+
+export async function getEntityTags(entityType: EntityType, entityId: string): Promise<EntityTagBadge[]> {
+  const map = await getEntityTagsMap(entityType, [entityId]);
+  return map.get(entityId) || [];
+}
+
+export async function verifyEntityExists(entityType: EntityType, entityId: string): Promise<boolean> {
+  const table = ENTITY_TABLE_MAP[entityType];
+  if (!table) return false;
+  const row = await get<{ id: string }>(`SELECT id FROM ${table} WHERE id = ?`, [entityId]);
+  return Boolean(row);
+}
+
+/**
+ * Assigns validated active Admin tags to an entity. Never creates ad-hoc tags.
+ */
+export async function assignTagIdsToEntity(
+  entityType: EntityType,
+  entityId: string,
+  tagIds: ReadonlyArray<string>,
+  username: string,
+): Promise<{ ok: boolean; error?: string; tags: EntityTagBadge[] }> {
+  await ensureCustomizationSchema();
+  const uniqueIds = Array.from(new Set(tagIds.map((x) => String(x || "").trim()).filter(Boolean)));
+  if (uniqueIds.length === 0) {
+    return { ok: true, tags: await getEntityTags(entityType, entityId) };
+  }
+
+  const placeholders = uniqueIds.map(() => "?").join(", ");
+  const tagRows = await query<{
+    id: string;
+    name: string;
+    color: string;
+    allowed_entities_json: string;
+    sort_order: number;
+    is_active: number;
+    created_by_username: string;
+    created_at: string;
+  }>(`SELECT * FROM tags WHERE id IN (${placeholders})`, uniqueIds);
+
+  const validTags = tagRows.map(mapTagRow);
+  const validById = new Map(validTags.map((t) => [t.id, t]));
+
+  for (const tid of uniqueIds) {
+    const tag = validById.get(tid);
+    if (!tag || !tag.is_active) {
+      return { ok: false, error: "Selected tag does not exist or has been archived.", tags: [] };
+    }
+    if (!tag.allowed_entities.includes(entityType)) {
+      return { ok: false, error: `Tag "${tag.name}" is not enabled for ${entityType} records.`, tags: [] };
+    }
+  }
+
+  for (const tid of uniqueIds) {
+    await run(
+      `INSERT OR IGNORE INTO entity_tags (tag_id, entity_type, entity_id, assigned_by_username)
+       VALUES (?, ?, ?, ?)`,
+      [tid, entityType, entityId, username || "staff"],
+    );
+  }
+
+  return { ok: true, tags: await getEntityTags(entityType, entityId) };
+}
+
+export async function validateAndPrepareEntityCustomFields(
+  entityType: EntityType,
+  incomingCustomFields: Record<string, unknown> | undefined,
+  options: {
+    coreValues?: Record<string, unknown>;
+    existingCustomFieldsJson?: string | null;
+    entityId?: string;
+    pendingTagIds?: ReadonlyArray<string>;
+  } = {},
+): Promise<{ valid: boolean; sanitizedJson: string; sanitized: Record<string, unknown>; errors: Record<string, string> }> {
+  const definitions = await getActiveCustomFieldDefinitions(entityType);
+  const existingValues = parseCustomFieldsJson(options.existingCustomFieldsJson);
+
+  // Gather active assigned tags (existing + pending tag IDs if creating) so __tags rules work identically server-side
+  const assignedTagTokens: Array<{ id: string; name: string }> = [];
+  if (options.entityId) {
+    const currentTags = await getEntityTags(entityType, options.entityId);
+    for (const t of currentTags) assignedTagTokens.push({ id: t.id, name: t.name });
+  }
+  if (options.pendingTagIds && options.pendingTagIds.length > 0) {
+    const allowedTags = await getActiveTagsForEntity(entityType);
+    const idSet = new Set(options.pendingTagIds);
+    for (const t of allowedTags) {
+      if (idSet.has(t.id) && !assignedTagTokens.some((x) => x.id === t.id)) {
+        assignedTagTokens.push({ id: t.id, name: t.name });
+      }
+    }
+  }
+
+  const res = validateCustomFields(definitions, incomingCustomFields, {
+    coreValues: options.coreValues,
+    assignedTags: assignedTagTokens,
+    existingValues,
+  });
+
+  return {
+    valid: res.valid,
+    sanitized: res.sanitized,
+    sanitizedJson: JSON.stringify(res.sanitized),
+    errors: res.errors,
+  };
+}
+
+/**
+ * Builds parameterized SQL WHERE clause for filtering list endpoints by tag_ids (OR / AND).
+ */
+export function buildEntityTagFilterSql(
+  entityType: EntityType,
+  entityIdExpr: string,
+  rawTagIds: string | undefined,
+  rawTagMatch: string | undefined,
+): { clause: string; params: unknown[] } {
+  const ids = String(rawTagIds || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (ids.length === 0) return { clause: "", params: [] };
+
+  const matchAll = String(rawTagMatch || "any").toLowerCase() === "all";
+  const placeholders = ids.map(() => "?").join(", ");
+
+  if (matchAll && ids.length > 1) {
+    return {
+      clause: ` AND (
+        SELECT COUNT(DISTINCT et_f.tag_id)
+        FROM entity_tags et_f
+        JOIN tags t_f ON t_f.id = et_f.tag_id AND t_f.is_active = 1
+        WHERE et_f.entity_type = ? AND et_f.entity_id = ${entityIdExpr} AND et_f.tag_id IN (${placeholders})
+      ) = ?`,
+      params: [entityType, ...ids, ids.length],
+    };
+  }
+
+  return {
+    clause: ` AND EXISTS (
+      SELECT 1
+      FROM entity_tags et_f
+      JOIN tags t_f ON t_f.id = et_f.tag_id AND t_f.is_active = 1
+      WHERE et_f.entity_type = ? AND et_f.entity_id = ${entityIdExpr} AND et_f.tag_id IN (${placeholders})
+    )`,
+    params: [entityType, ...ids],
+  };
+}
+
+/**
+ * Formats active custom fields & active Admin tags for Pass 3 AI Document Ingestion prompts.
+ */
+export async function buildAiCustomizationPromptContext(entityType: EntityType): Promise<{
+  promptInstructions: string;
+  customFields: CustomFieldDefinition[];
+  tags: TagDefinition[];
+}> {
+  const [customFields, tags] = await Promise.all([
+    getActiveCustomFieldDefinitions(entityType),
+    getActiveTagsForEntity(entityType),
+  ]);
+
+  const lines: string[] = [];
+  if (customFields.length > 0) {
+    lines.push(`Active workspace custom fields for ${entityType} records (populate matching keys inside "suggested_custom_fields" object ONLY when clearly stated in the document):`);
+    for (const f of customFields) {
+      const opts = f.options.length > 0 ? ` [allowed options: ${f.options.join(", ")}]` : "";
+      lines.push(`- "${f.field_key}" (label: "${f.display_label}", type: ${f.field_type}${opts})`);
+    }
+  }
+  if (tags.length > 0) {
+    lines.push(
+      `Active Admin-curated tags for ${entityType} records (return matching tag names inside "suggested_tags" array ONLY from this exact list; never invent new tags): ${tags.map((t) => `"${t.name}"`).join(", ")}`,
+    );
+  }
+
+  return {
+    promptInstructions: lines.join("\n"),
+    customFields,
+    tags,
+  };
+}
+
+// ════════════════════════════════════════════════════════════════════
+// HONO ROUTES (`/api/customization/*`, `/api/admin/fields/*`, `/api/admin/tags/*`, `/api/entities/*`)
+// ════════════════════════════════════════════════════════════════════
+
+export const fsmCustomizationApp = new OpenAPIHono();
+
+// 1. Public-to-authenticated-staff customization bootstrap (cached in IndexedDB for offline PWA)
+fsmCustomizationApp.openapi(
+  createRoute({
+    method: "get",
+    path: "/api/customization/bootstrap",
+    responses: {
+      200: { description: "Active core field overrides, custom field definitions, and active tags", content: json(z.any()) },
+    },
+  }),
+  async (c) => {
+    const data = await getCustomizationBootstrap(false);
+    return c.json(data, 200);
+  },
+);
+
+// 2. Admin-only + Step-Up PIN full customization dump (including archived fields/tags + usage counts)
+fsmCustomizationApp.openapi(
+  createRoute({
+    method: "get",
+    path: "/api/admin/customization",
+    responses: {
+      200: { description: "Full admin customization data", content: json(z.any()) },
+      403: { description: "Admin sudo required", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
+    if (errorResponse) return errorResponse as never;
+
+    const data = await getCustomizationBootstrap(true);
+    const usageRows = await query<{ tag_id: string; cnt: number }>(
+      "SELECT tag_id, COUNT(*) AS cnt FROM entity_tags GROUP BY tag_id",
+    );
+    const tagUsageCounts: Record<string, number> = {};
+    for (const r of usageRows) tagUsageCounts[r.tag_id] = Number(r.cnt || 0);
+
+    return c.json(
+      {
+        ...data,
+        coreRegistry: CORE_FIELD_REGISTRY,
+        tagUsageCounts,
+      },
+      200,
+    );
+  },
+);
+
+// 3. Upsert core field override (Admin + Step-Up PIN)
+fsmCustomizationApp.openapi(
+  createRoute({
+    method: "put",
+    path: "/api/admin/fields/core",
+    request: {
+      body: {
+        content: json(
+          z.object({
+            entity_type: EntityTypeEnum,
+            field_key: z.string().trim().min(1).max(64),
+            custom_label: z.string().trim().max(80).nullable().optional(),
+            placeholder: z.string().trim().max(160).nullable().optional(),
+            is_required: z.boolean().optional(),
+            is_hidden: z.boolean().optional(),
+          }),
+        ),
+      },
+    },
+    responses: {
+      200: { description: "Core field override saved", content: json(z.any()) },
+      400: { description: "Validation error or locked system field", content: json(ErrorSchema) },
+      403: { description: "Admin sudo required", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
+    if (errorResponse) return errorResponse as never;
+
+    await ensureCustomizationSchema();
+    const b = c.req.valid("json");
+    const spec = CORE_FIELD_REGISTRY[b.entity_type].find((f) => f.field_key === b.field_key);
+    if (!spec) {
+      return c.json({ error: `Unknown core field "${b.field_key}" for ${b.entity_type}.` }, 400);
+    }
+
+    if (spec.system_locked && b.is_hidden === true) {
+      return c.json(
+        { error: `"${spec.default_label}" is a required system field and cannot be hidden.` },
+        400,
+      );
+    }
+
+    const customLabel = b.custom_label && b.custom_label.trim() ? b.custom_label.trim() : null;
+    const placeholder = b.placeholder !== undefined ? (b.placeholder === null ? null : b.placeholder.trim()) : null;
+    const isRequired = spec.system_locked ? 1 : b.is_required ? 1 : 0;
+    const isHidden = spec.system_locked ? 0 : b.is_hidden ? 1 : 0;
+
+    await run(
+      `INSERT INTO core_field_overrides (entity_type, field_key, custom_label, placeholder, is_required, is_hidden, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+       ON CONFLICT(entity_type, field_key) DO UPDATE SET
+         custom_label = excluded.custom_label,
+         placeholder = excluded.placeholder,
+         is_required = excluded.is_required,
+         is_hidden = excluded.is_hidden,
+         updated_at = datetime('now')`,
+      [b.entity_type, b.field_key, customLabel, placeholder, isRequired, isHidden],
+    );
+
+    const row = await get<{
+      id: string;
+      entity_type: string;
+      field_key: string;
+      custom_label: string | null;
+      placeholder: string | null;
+      is_required: number;
+      is_hidden: number;
+      updated_at: string;
+    }>("SELECT * FROM core_field_overrides WHERE entity_type = ? AND field_key = ?", [b.entity_type, b.field_key]);
+
+    return c.json({ override: row ? mapCoreOverrideRow(row) : null }, 200);
+  },
+);
+
+// 4. Reset core field override to default (Admin + Step-Up PIN)
+fsmCustomizationApp.openapi(
+  createRoute({
+    method: "delete",
+    path: "/api/admin/fields/core/{entityType}/{fieldKey}",
+    request: {
+      params: z.object({
+        entityType: EntityTypeEnum,
+        fieldKey: z.string().trim().min(1).max(64),
+      }),
+    },
+    responses: {
+      200: { description: "Core field reset to default", content: json(OkSchema) },
+      403: { description: "Admin sudo required", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
+    if (errorResponse) return errorResponse as never;
+
+    await ensureCustomizationSchema();
+    const { entityType, fieldKey } = c.req.valid("param");
+    await run("DELETE FROM core_field_overrides WHERE entity_type = ? AND field_key = ?", [entityType, fieldKey]);
+    return c.json({ ok: true }, 200);
+  },
+);
+
+// 5. Create custom field definition (Admin + Step-Up PIN)
+fsmCustomizationApp.openapi(
+  createRoute({
+    method: "post",
+    path: "/api/admin/fields/custom",
+    request: {
+      body: {
+        content: json(
+          z.object({
+            entity_type: EntityTypeEnum,
+            display_label: z.string().trim().min(1, "Display label is required").max(80),
+            field_key: z.string().trim().max(64).optional(),
+            field_type: FieldTypeEnum,
+            options: z.array(z.string().trim().min(1).max(120)).max(100).optional().default([]),
+            default_value: z.string().max(500).nullable().optional(),
+            placeholder: z.string().max(160).nullable().optional(),
+            is_required: z.boolean().optional().default(false),
+            sort_order: z.number().int().min(0).max(9999).optional(),
+            visibility_rules: VisibilityRulesSchema,
+          }),
+        ),
+      },
+    },
+    responses: {
+      201: { description: "Custom field created", content: json(z.any()) },
+      400: { description: "Validation error", content: json(ErrorSchema) },
+      403: { description: "Admin sudo required", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
+    if (errorResponse) return errorResponse as never;
+
+    await ensureCustomizationSchema();
+    const b = c.req.valid("json");
+    const cleanOptions = Array.from(new Set((b.options || []).map((o) => o.trim()).filter(Boolean)));
+    if ((b.field_type === "select" || b.field_type === "multiselect") && cleanOptions.length === 0) {
+      return c.json({ error: "Select and Multi-Select fields require at least one option." }, 400);
+    }
+
+    const baseKey = slugifyCustomFieldKey(b.field_key || b.display_label);
+    let fieldKey = baseKey;
+    let suffix = 2;
+    while (
+      await get<{ id: string }>(
+        "SELECT id FROM custom_field_definitions WHERE entity_type = ? AND field_key = ?",
+        [b.entity_type, fieldKey],
+      )
+    ) {
+      fieldKey = `${baseKey.slice(0, 44)}_${suffix++}`;
+    }
+
+    const maxOrder = await get<{ m: number }>(
+      "SELECT COALESCE(MAX(sort_order), 0) AS m FROM custom_field_definitions WHERE entity_type = ?",
+      [b.entity_type],
+    );
+    const sortOrder = b.sort_order !== undefined ? b.sort_order : Number(maxOrder?.m || 0) + 1;
+    const normalizedRules = normalizeVisibilityRules(b.visibility_rules);
+
+    const row = await get<{
+      id: string;
+      entity_type: string;
+      field_key: string;
+      display_label: string;
+      field_type: string;
+      options_json: string;
+      default_value: string | null;
+      placeholder: string | null;
+      is_required: number;
+      sort_order: number;
+      visibility_rules_json: string;
+      is_active: number;
+      created_at: string;
+    }>(
+      `INSERT INTO custom_field_definitions (
+        entity_type, field_key, display_label, field_type, options_json,
+        default_value, placeholder, is_required, sort_order, visibility_rules_json, is_active
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1) RETURNING *`,
+      [
+        b.entity_type,
+        fieldKey,
+        b.display_label.trim(),
+        b.field_type,
+        JSON.stringify(cleanOptions),
+        b.default_value ?? null,
+        b.placeholder ?? null,
+        b.is_required ? 1 : 0,
+        sortOrder,
+        JSON.stringify(normalizedRules),
+      ],
+    );
+
+    return c.json({ field: mapCustomFieldRow(row!) }, 201);
+  },
+);
+
+// 6. Update custom field definition (Admin + Step-Up PIN; field_key & entity_type remain immutable)
+fsmCustomizationApp.openapi(
+  createRoute({
+    method: "put",
+    path: "/api/admin/fields/custom/{id}",
+    request: {
+      params: z.object({ id: z.string().uuid() }),
+      body: {
+        content: json(
+          z.object({
+            display_label: z.string().trim().min(1).max(80).optional(),
+            field_type: FieldTypeEnum.optional(),
+            options: z.array(z.string().trim().min(1).max(120)).max(100).optional(),
+            default_value: z.string().max(500).nullable().optional(),
+            placeholder: z.string().max(160).nullable().optional(),
+            is_required: z.boolean().optional(),
+            sort_order: z.number().int().min(0).max(9999).optional(),
+            visibility_rules: VisibilityRulesSchema,
+            is_active: z.boolean().optional(),
+          }),
+        ),
+      },
+    },
+    responses: {
+      200: { description: "Custom field updated", content: json(z.any()) },
+      400: { description: "Validation error", content: json(ErrorSchema) },
+      403: { description: "Admin sudo required", content: json(ErrorSchema) },
+      404: { description: "Not found", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
+    if (errorResponse) return errorResponse as never;
+
+    await ensureCustomizationSchema();
+    const { id } = c.req.valid("param");
+    const existing = await get<{
+      id: string;
+      entity_type: string;
+      field_key: string;
+      display_label: string;
+      field_type: string;
+      options_json: string;
+      default_value: string | null;
+      placeholder: string | null;
+      is_required: number;
+      sort_order: number;
+      visibility_rules_json: string;
+      is_active: number;
+      created_at: string;
+    }>("SELECT * FROM custom_field_definitions WHERE id = ?", [id]);
+    if (!existing) return c.json({ error: "Custom field not found." }, 404);
+
+    const b = c.req.valid("json");
+    const nextType = b.field_type || (existing.field_type as CustomFieldType);
+    const nextOptions =
+      b.options !== undefined
+        ? Array.from(new Set(b.options.map((o) => o.trim()).filter(Boolean)))
+        : mapCustomFieldRow(existing).options;
+
+    if ((nextType === "select" || nextType === "multiselect") && nextOptions.length === 0) {
+      return c.json({ error: "Select and Multi-Select fields require at least one option." }, 400);
+    }
+
+    const nextRules =
+      b.visibility_rules !== undefined
+        ? normalizeVisibilityRules(b.visibility_rules)
+        : normalizeVisibilityRules(existing.visibility_rules_json);
+
+    // Prevent self-referencing visibility rules
+    if (nextRules && nextRules.conditions.some((cond) => cond.source_field === existing.field_key)) {
+      return c.json({ error: "A custom field cannot reference itself in its own visibility rule." }, 400);
+    }
+
+    const updated = await get<{
+      id: string;
+      entity_type: string;
+      field_key: string;
+      display_label: string;
+      field_type: string;
+      options_json: string;
+      default_value: string | null;
+      placeholder: string | null;
+      is_required: number;
+      sort_order: number;
+      visibility_rules_json: string;
+      is_active: number;
+      created_at: string;
+    }>(
+      `UPDATE custom_field_definitions
+       SET display_label = ?, field_type = ?, options_json = ?, default_value = ?,
+           placeholder = ?, is_required = ?, sort_order = ?, visibility_rules_json = ?, is_active = ?
+       WHERE id = ? RETURNING *`,
+      [
+        b.display_label !== undefined ? b.display_label.trim() : existing.display_label,
+        nextType,
+        JSON.stringify(nextOptions),
+        b.default_value !== undefined ? b.default_value : existing.default_value,
+        b.placeholder !== undefined ? b.placeholder : existing.placeholder,
+        b.is_required !== undefined ? (b.is_required ? 1 : 0) : existing.is_required,
+        b.sort_order !== undefined ? b.sort_order : existing.sort_order,
+        JSON.stringify(nextRules),
+        b.is_active !== undefined ? (b.is_active ? 1 : 0) : existing.is_active,
+        id,
+      ],
+    );
+
+    return c.json({ field: mapCustomFieldRow(updated!) }, 200);
+  },
+);
+
+// 7. Reorder custom fields (Admin + Step-Up PIN)
+fsmCustomizationApp.openapi(
+  createRoute({
+    method: "post",
+    path: "/api/admin/fields/custom/reorder",
+    request: {
+      body: {
+        content: json(
+          z.object({
+            entity_type: EntityTypeEnum,
+            ordered_ids: z.array(z.string().uuid()).min(1).max(200),
+          }),
+        ),
+      },
+    },
+    responses: {
+      200: { description: "Custom fields reordered", content: json(OkSchema) },
+      403: { description: "Admin sudo required", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
+    if (errorResponse) return errorResponse as never;
+
+    await ensureCustomizationSchema();
+    const { entity_type, ordered_ids } = c.req.valid("json");
+    for (let i = 0; i < ordered_ids.length; i++) {
+      await run(
+        "UPDATE custom_field_definitions SET sort_order = ? WHERE id = ? AND entity_type = ?",
+        [i + 1, ordered_ids[i], entity_type],
+      );
+    }
+    return c.json({ ok: true }, 200);
+  },
+);
+
+// 8. Admin Tags CRUD (Strictly Admin + Step-Up PIN)
+fsmCustomizationApp.openapi(
+  createRoute({
+    method: "post",
+    path: "/api/admin/tags",
+    request: {
+      body: {
+        content: json(
+          z.object({
+            name: z.string().trim().min(1, "Tag name is required").max(40),
+            color: z.string().trim().regex(HEX_OR_TOKEN_COLOR_RE, "Invalid color").default("#2563eb"),
+            allowed_entities: z.array(EntityTypeEnum).min(1).default(["job", "customer", "equipment", "inventory"]),
+          }),
+        ),
+      },
+    },
+    responses: {
+      201: { description: "Admin tag created", content: json(z.any()) },
+      403: { description: "Admin sudo required", content: json(ErrorSchema) },
+      409: { description: "Duplicate tag name", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
+    if (errorResponse) return errorResponse as never;
+
+    await ensureCustomizationSchema();
+    const b = c.req.valid("json");
+    const dup = await get<{ id: string }>("SELECT id FROM tags WHERE lower(name) = lower(?)", [b.name.trim()]);
+    if (dup) {
+      return c.json({ error: `A tag named "${b.name.trim()}" already exists.` }, 409);
+    }
+
+    const actor = await getActorAttribution(c);
+    const maxOrder = await get<{ m: number }>("SELECT COALESCE(MAX(sort_order), 0) AS m FROM tags");
+    const allowedUnique = Array.from(new Set(b.allowed_entities));
+
+    const row = await get<{
+      id: string;
+      name: string;
+      color: string;
+      allowed_entities_json: string;
+      sort_order: number;
+      is_active: number;
+      created_by_username: string;
+      created_at: string;
+    }>(
+      `INSERT INTO tags (name, color, allowed_entities_json, sort_order, is_active, created_by_username)
+       VALUES (?, ?, ?, ?, 1, ?) RETURNING *`,
+      [b.name.trim(), b.color, JSON.stringify(allowedUnique), Number(maxOrder?.m || 0) + 1, actor.username],
+    );
+
+    return c.json({ tag: mapTagRow(row!) }, 201);
+  },
+);
+
+fsmCustomizationApp.openapi(
+  createRoute({
+    method: "put",
+    path: "/api/admin/tags/{id}",
+    request: {
+      params: z.object({ id: z.string().uuid() }),
+      body: {
+        content: json(
+          z.object({
+            name: z.string().trim().min(1).max(40).optional(),
+            color: z.string().trim().regex(HEX_OR_TOKEN_COLOR_RE).optional(),
+            allowed_entities: z.array(EntityTypeEnum).min(1).optional(),
+            sort_order: z.number().int().min(0).max(9999).optional(),
+            is_active: z.boolean().optional(),
+          }),
+        ),
+      },
+    },
+    responses: {
+      200: { description: "Admin tag updated", content: json(z.any()) },
+      403: { description: "Admin sudo required", content: json(ErrorSchema) },
+      404: { description: "Tag not found", content: json(ErrorSchema) },
+      409: { description: "Duplicate tag name", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
+    if (errorResponse) return errorResponse as never;
+
+    await ensureCustomizationSchema();
+    const { id } = c.req.valid("param");
+    const existing = await get<{
+      id: string;
+      name: string;
+      color: string;
+      allowed_entities_json: string;
+      sort_order: number;
+      is_active: number;
+      created_by_username: string;
+      created_at: string;
+    }>("SELECT * FROM tags WHERE id = ?", [id]);
+    if (!existing) return c.json({ error: "Tag not found." }, 404);
+
+    const b = c.req.valid("json");
+    if (b.name && b.name.trim().toLowerCase() !== existing.name.toLowerCase()) {
+      const dup = await get<{ id: string }>(
+        "SELECT id FROM tags WHERE lower(name) = lower(?) AND id != ?",
+        [b.name.trim(), id],
+      );
+      if (dup) return c.json({ error: `A tag named "${b.name.trim()}" already exists.` }, 409);
+    }
+
+    const updated = await get<{
+      id: string;
+      name: string;
+      color: string;
+      allowed_entities_json: string;
+      sort_order: number;
+      is_active: number;
+      created_by_username: string;
+      created_at: string;
+    }>(
+      `UPDATE tags
+       SET name = ?, color = ?, allowed_entities_json = ?, sort_order = ?, is_active = ?
+       WHERE id = ? RETURNING *`,
+      [
+        b.name !== undefined ? b.name.trim() : existing.name,
+        b.color !== undefined ? b.color : existing.color,
+        b.allowed_entities !== undefined
+          ? JSON.stringify(Array.from(new Set(b.allowed_entities)))
+          : existing.allowed_entities_json,
+        b.sort_order !== undefined ? b.sort_order : existing.sort_order,
+        b.is_active !== undefined ? (b.is_active ? 1 : 0) : existing.is_active,
+        id,
+      ],
+    );
+
+    return c.json({ tag: mapTagRow(updated!) }, 200);
+  },
+);
+
+fsmCustomizationApp.openapi(
+  createRoute({
+    method: "post",
+    path: "/api/admin/tags/reorder",
+    request: {
+      body: {
+        content: json(
+          z.object({
+            ordered_ids: z.array(z.string().uuid()).min(1).max(200),
+          }),
+        ),
+      },
+    },
+    responses: {
+      200: { description: "Tags reordered", content: json(OkSchema) },
+      403: { description: "Admin sudo required", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
+    if (errorResponse) return errorResponse as never;
+
+    await ensureCustomizationSchema();
+    const { ordered_ids } = c.req.valid("json");
+    for (let i = 0; i < ordered_ids.length; i++) {
+      await run("UPDATE tags SET sort_order = ? WHERE id = ?", [i + 1, ordered_ids[i]]);
+    }
+    return c.json({ ok: true }, 200);
+  },
+);
+
+// 9. Entity Tag Assignment Routes (Enforced by `requirePermission('action.tags.assign')`)
+fsmCustomizationApp.use("/api/entities/:entityType/:entityId/tags", async (c, next) => {
+  if (c.req.method.toUpperCase() === "POST") {
+    return requirePermission("action.tags.assign")(c, next);
+  }
+  await next();
+});
+
+fsmCustomizationApp.use("/api/entities/:entityType/:entityId/tags/:tagId", async (c, next) => {
+  if (c.req.method.toUpperCase() === "DELETE") {
+    return requirePermission("action.tags.assign")(c, next);
+  }
+  await next();
+});
+
+fsmCustomizationApp.openapi(
+  createRoute({
+    method: "get",
+    path: "/api/entities/{entityType}/{entityId}/tags",
+    request: {
+      params: z.object({
+        entityType: EntityTypeEnum,
+        entityId: z.string().trim().min(1).max(64),
+      }),
+    },
+    responses: {
+      200: { description: "Assigned tags for entity", content: json(z.any()) },
+    },
+  }),
+  async (c) => {
+    const { entityType, entityId } = c.req.valid("param");
+    const tags = await getEntityTags(entityType, entityId);
+    return c.json({ tags }, 200);
+  },
+);
+
+fsmCustomizationApp.openapi(
+  createRoute({
+    method: "post",
+    path: "/api/entities/{entityType}/{entityId}/tags",
+    request: {
+      params: z.object({
+        entityType: EntityTypeEnum,
+        entityId: z.string().trim().min(1).max(64),
+      }),
+      body: {
+        content: json(
+          z.object({
+            tag_id: z.string().uuid().optional(),
+            tag_ids: z.array(z.string().uuid()).max(50).optional(),
+          }),
+        ),
+      },
+    },
+    responses: {
+      200: { description: "Tag(s) assigned", content: json(z.any()) },
+      400: { description: "Invalid tag or entity mismatch", content: json(ErrorSchema) },
+      403: { description: "action.tags.assign required", content: json(ErrorSchema) },
+      404: { description: "Entity not found", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const { entityType, entityId } = c.req.valid("param");
+    const b = c.req.valid("json");
+    const ids = [...(b.tag_id ? [b.tag_id] : []), ...(b.tag_ids || [])];
+    if (ids.length === 0) {
+      return c.json({ error: "Provide tag_id or tag_ids to assign." }, 400);
+    }
+
+    const exists = await verifyEntityExists(entityType, entityId);
+    if (!exists) return c.json({ error: `${entityType} record not found.` }, 404);
+
+    const actor = await getActorAttribution(c);
+    const result = await assignTagIdsToEntity(entityType, entityId, ids, actor.username);
+    if (!result.ok) {
+      return c.json({ error: result.error || "Unable to assign tag." }, 400);
+    }
+    return c.json({ tags: result.tags }, 200);
+  },
+);
+
+fsmCustomizationApp.openapi(
+  createRoute({
+    method: "delete",
+    path: "/api/entities/{entityType}/{entityId}/tags/{tagId}",
+    request: {
+      params: z.object({
+        entityType: EntityTypeEnum,
+        entityId: z.string().trim().min(1).max(64),
+        tagId: z.string().uuid(),
+      }),
+    },
+    responses: {
+      200: { description: "Tag removed", content: json(z.any()) },
+      403: { description: "action.tags.assign required", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const { entityType, entityId, tagId } = c.req.valid("param");
+    await ensureCustomizationSchema();
+    await run(
+      "DELETE FROM entity_tags WHERE entity_type = ? AND entity_id = ? AND tag_id = ?",
+      [entityType, entityId, tagId],
+    );
+    const tags = await getEntityTags(entityType, entityId);
+    return c.json({ ok: true, tags }, 200);
+  },
+);

@@ -4,6 +4,7 @@ import { useApp } from "../context";
 import type { Asset, Site } from "../types";
 import { AssetForm, SiteForm } from "./equipment-forms";
 import { Pagination } from "./pagination";
+import { EntityTagBadges } from "./entity-tags-picker";
 
 function getWarrantyAlertLabel(asset: Asset): { text: string; expired: boolean } | null {
   if (asset.status === "retired" || !asset.warranty_end) return null;
@@ -65,6 +66,7 @@ export function CustomerEquipment({ customerId }: { customerId: string }) {
           const warrantyAlert = getWarrantyAlertLabel(asset);
           return <button key={asset.id} class="card equipment-card equipment-link" onClick={() => navigate(`/assets/${asset.id}`)}>
             <strong>{asset.name}</strong><span>Serial: {asset.serial_number}</span><span>{asset.site_name}</span><span class="text-muted">{asset.status.replaceAll("_", " ")}</span>
+            {asset.tags && asset.tags.length > 0 && <EntityTagBadges tags={asset.tags} maxVisible={2} />}
             {warrantyAlert && <span class={`warranty-status-text ${warrantyAlert.expired ? "is-expired" : "is-expiring"} tabular-nums`}>{warrantyAlert.text}</span>}
           </button>;
         })}</div>}

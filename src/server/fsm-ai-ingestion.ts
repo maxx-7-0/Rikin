@@ -7,6 +7,11 @@ import type { Context } from "hono";
 import { emitWebhookEvent } from "./fsm-auth-webhooks.js";
 import { mintPartUnits, recordPartUnitEvent, syncLocationAndMaterialStock } from "./fsm-part-units.js";
 import { checkPermission, getActorAttribution } from "./middleware/permissions.js";
+import {
+  assignTagIdsToEntity,
+  buildAiCustomizationPromptContext,
+  validateAndPrepareEntityCustomFields,
+} from "./fsm-customization.js";
 
 async function resolveActorFromContext(c: Context): Promise<{ actorName: string; actorRole: string }> {
   const actor = await getActorAttribution(c);
@@ -254,21 +259,27 @@ export async function parseAndAttachDispatchDocument(params: {
     dataBase64: params.dataBase64,
   });
 
+  const customPromptCtx = await buildAiCustomizationPromptContext("job");
+  const customBlock = customPromptCtx.promptInstructions ? `\n\n${customPromptCtx.promptInstructions}` : "";
+
   const userPrompt = prepared.kind === "text"
     ? [
         "Extract dispatch & work-order fields from this dispatch sheet text.",
         "Return ONLY JSON matching the schema. Use null for any field not explicitly stated.",
+        customBlock,
         "",
         "DOCUMENT TEXT:",
         prepared.extractedText,
-      ].join("\n")
-    : "Extract dispatch & work-order fields (customer contact, service address, dispatch source/reference, scheduled date YYYY-MM-DD, arrival window, equipment type/brand/model/serial, and problem description) from this attached dispatch image/PDF. Use null for any missing field.";
+      ]
+        .filter(Boolean)
+        .join("\n")
+    : `Extract dispatch & work-order fields (customer contact, service address, dispatch source/reference, scheduled date YYYY-MM-DD, arrival window, equipment type/brand/model/serial, and problem description) from this attached dispatch image/PDF. Use null for any missing field.${customBlock}`;
 
   const aiResult = await runStructuredExtraction<ParsedDispatchPayload>({
     docType: "dispatch",
     filename,
     systemPrompt:
-      "You are a field service dispatch intake parser. Extract only facts explicitly present in the document. Never invent phone numbers, serial numbers, or addresses. Format scheduled_date as YYYY-MM-DD when clearly stated.",
+      "You are a field service dispatch intake parser. Extract only facts explicitly present in the document. Never invent phone numbers, serial numbers, addresses, or tags not in the allowed list. Format scheduled_date as YYYY-MM-DD when clearly stated.",
     userPrompt,
     schemaName: "dispatch_sheet_extraction",
     jsonSchema: DISPATCH_JSON_SCHEMA,
@@ -360,6 +371,22 @@ export async function parseAndAttachDispatchDocument(params: {
     },
   };
 
+  // Strictly filter AI-suggested custom fields and Admin tags against active definitions
+  const validFieldKeys = new Set(customPromptCtx.customFields.map((f) => f.field_key));
+  const suggestedCustomFields: Record<string, unknown> = {};
+  if (ext.suggested_custom_fields && typeof ext.suggested_custom_fields === "object") {
+    for (const [k, v] of Object.entries(ext.suggested_custom_fields)) {
+      if (validFieldKeys.has(k) && v !== null && v !== undefined && v !== "") {
+        suggestedCustomFields[k] = v;
+      }
+    }
+  }
+  const activeTagByLower = new Map(customPromptCtx.tags.map((t) => [t.name.toLowerCase(), t]));
+  const matchedTags = (ext.suggested_tags || [])
+    .map((name) => activeTagByLower.get(String(name || "").trim().toLowerCase()))
+    .filter((t): t is NonNullable<typeof t> => Boolean(t));
+  const uniqueMatchedTags = Array.from(new Map(matchedTags.map((t) => [t.id, t])).values());
+
   return {
     ai_status: "parsed" as const,
     provider_mode: aiResult.providerMode,
@@ -368,6 +395,8 @@ export async function parseAndAttachDispatchDocument(params: {
     attachment,
     extracted: ext,
     legacy_extracted: legacyExtracted,
+    suggested_custom_fields: suggestedCustomFields,
+    suggested_tags: uniqueMatchedTags.map((t) => ({ id: t.id, name: t.name, color: t.color })),
     matched_customer: matchedCustomer,
     matched_service_type_id: matchedServiceTypeId,
   };
@@ -632,21 +661,27 @@ fsmAiIngestionApp.openapi(
       dataBase64: b.data_base64,
     });
 
+    const invCustomCtx = await buildAiCustomizationPromptContext("inventory");
+    const invCustomBlock = invCustomCtx.promptInstructions ? `\n\n${invCustomCtx.promptInstructions}` : "";
+
     const userPrompt = prepared.kind === "text"
       ? [
           "Extract distributor invoice header fields and every part line item from this distributor invoice.",
           "Return ONLY valid JSON matching the schema. Use null for missing scalar values.",
+          invCustomBlock,
           "",
           "INVOICE TEXT:",
           prepared.extractedText,
-        ].join("\n")
-      : "Extract distributor invoice details (distributor_name, distributor_invoice_number, po_reference, invoice_date YYYY-MM-DD, tax_amount, shipping_amount, and line_items with mpn, description, quantity, unit_cost, extended_cost) from this attached invoice image/PDF. Use null when unknown.";
+        ]
+          .filter(Boolean)
+          .join("\n")
+      : `Extract distributor invoice details (distributor_name, distributor_invoice_number, po_reference, invoice_date YYYY-MM-DD, tax_amount, shipping_amount, and line_items with mpn, description, quantity, unit_cost, extended_cost) from this attached invoice image/PDF. Use null when unknown.${invCustomBlock}`;
 
     const aiResult = await runStructuredExtraction<ParsedInvoicePayload>({
       docType: "invoice",
       filename,
       systemPrompt:
-        "You are an HVAC/plumbing/electrical parts distributor invoice parser. Extract exact Manufacturer Part Numbers (MPN / part #), quantities, unit costs, invoice numbers, and distributor names. Never invent part numbers or dollar amounts.",
+        "You are an HVAC/plumbing/electrical parts distributor invoice parser. Extract exact Manufacturer Part Numbers (MPN / part #), quantities, unit costs, invoice numbers, and distributor names. Never invent part numbers, dollar amounts, or tags outside the allowed list.",
       userPrompt,
       schemaName: "distributor_invoice_extraction",
       jsonSchema: INVOICE_JSON_SCHEMA,
@@ -734,6 +769,25 @@ fsmAiIngestionApp.openapi(
       }
     }
 
+    const validInvFieldKeys = new Set(invCustomCtx.customFields.map((f) => f.field_key));
+    const suggestedCustomFields: Record<string, unknown> = {};
+    if (extracted.suggested_custom_fields && typeof extracted.suggested_custom_fields === "object") {
+      for (const [k, v] of Object.entries(extracted.suggested_custom_fields)) {
+        if (validInvFieldKeys.has(k) && v !== null && v !== undefined && v !== "") {
+          suggestedCustomFields[k] = v;
+        }
+      }
+    }
+    const activeInvTagByLower = new Map(invCustomCtx.tags.map((t) => [t.name.toLowerCase(), t]));
+    const matchedInvTags = Array.from(
+      new Map(
+        (extracted.suggested_tags || [])
+          .map((name) => activeInvTagByLower.get(String(name || "").trim().toLowerCase()))
+          .filter((t): t is NonNullable<typeof t> => Boolean(t))
+          .map((t) => [t.id, t]),
+      ).values(),
+    );
+
     return c.json(
       {
         ai_status: "parsed",
@@ -742,6 +796,8 @@ fsmAiIngestionApp.openapi(
         duration_ms: aiResult.durationMs,
         attachment,
         extracted,
+        suggested_custom_fields: suggestedCustomFields,
+        suggested_tags: matchedInvTags.map((t) => ({ id: t.id, name: t.name, color: t.color })),
         line_matches: lineMatches,
         duplicate_invoice: duplicateInvoice,
       },
@@ -772,6 +828,8 @@ fsmAiIngestionApp.openapi(
             new_box_technician_id: z.string().uuid().nullable().optional(),
             attachment_id: z.string().uuid().nullable().optional(),
             notes: z.string().trim().max(400).optional(),
+            custom_fields: z.record(z.string(), z.any()).optional(),
+            tag_ids: z.array(z.string().uuid()).max(50).optional(),
             items: z
               .array(
                 z.object({
@@ -796,13 +854,15 @@ fsmAiIngestionApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await checkPermission(c, "action.inventory.receive_mint");
+    const { session, errorResponse } = await checkPermission(c, "action.inventory.receive_mint");
     if (errorResponse) return errorResponse as never;
     await ensureAiSchema();
     await ensurePartsBoxesSchema();
 
     const b = c.req.valid("json");
     const actor = await resolveActorFromContext(c);
+    const canAssignTags = !session || session.effectivePermissions["action.tags.assign"] === true;
+    const pendingTagIds = canAssignTags && Array.isArray(b.tag_ids) ? b.tag_ids : [];
 
     let warehouseLocId = b.location_id ?? null;
     if (!warehouseLocId) {
@@ -889,8 +949,8 @@ fsmAiIngestionApp.openapi(
         );
         materialId = createdMat!.id;
       } else {
-        const existingMat = await get<{ unit_cost: number; supplier: string }>(
-          "SELECT unit_cost, COALESCE(supplier,'') AS supplier FROM materials WHERE id = ?",
+        const existingMat = await get<{ unit_cost: number; supplier: string; custom_fields?: string }>(
+          "SELECT unit_cost, COALESCE(supplier,'') AS supplier, custom_fields FROM materials WHERE id = ?",
           [materialId],
         );
         if (existingMat && line.unit_cost > 0 && Number(existingMat.unit_cost || 0) === 0) {
@@ -899,6 +959,21 @@ fsmAiIngestionApp.openapi(
         if (existingMat && b.distributor_name?.trim() && !existingMat.supplier) {
           await run("UPDATE materials SET supplier = ? WHERE id = ?", [b.distributor_name.trim(), materialId]);
         }
+      }
+
+      if (b.custom_fields && Object.keys(b.custom_fields).length > 0) {
+        const curMat = await get<{ custom_fields?: string }>("SELECT custom_fields FROM materials WHERE id = ?", [materialId]);
+        const cfCheck = await validateAndPrepareEntityCustomFields("inventory", b.custom_fields, {
+          existingCustomFieldsJson: curMat?.custom_fields || "{}",
+          entityId: materialId,
+          pendingTagIds,
+        });
+        if (cfCheck.valid) {
+          await run("UPDATE materials SET custom_fields = ? WHERE id = ?", [cfCheck.sanitizedJson, materialId]);
+        }
+      }
+      if (pendingTagIds.length > 0) {
+        await assignTagIdsToEntity("inventory", materialId, pendingTagIds, actor.actorName);
       }
 
       await syncLocationAndMaterialStock(materialId, warehouseLocId, line.quantity);

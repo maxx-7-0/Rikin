@@ -157,6 +157,8 @@ export const INVOICE_JSON_SCHEMA: Record<string, unknown> = {
     invoice_date: { type: ["string", "null"] },
     tax_amount: { type: ["number", "null"] },
     shipping_amount: { type: ["number", "null"] },
+    suggested_custom_fields: { type: "object", additionalProperties: true },
+    suggested_tags: { type: "array", items: { type: "string" } },
     line_items: {
       type: "array",
       items: {
@@ -200,6 +202,17 @@ export const INVOICE_ZOD_SCHEMA = z
     invoice_date: z.preprocess(coerceIsoDateOrNull, z.string().nullable()),
     tax_amount: z.preprocess(coerceNullableNumber, z.number().min(0).nullable()),
     shipping_amount: z.preprocess(coerceNullableNumber, z.number().min(0).nullable()),
+    suggested_custom_fields: z
+      .preprocess((v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {}), z.record(z.string(), z.any()))
+      .optional()
+      .default({}),
+    suggested_tags: z
+      .preprocess(
+        (v) => (Array.isArray(v) ? v.map((x) => String(x || "").trim()).filter(Boolean) : []),
+        z.array(z.string()),
+      )
+      .optional()
+      .default([]),
     line_items: z.preprocess(
       (v) => (Array.isArray(v) ? v : []),
       z.array(InvoiceLineItemZod),
@@ -250,6 +263,8 @@ export const DISPATCH_JSON_SCHEMA: Record<string, unknown> = {
     model_number: { type: ["string", "null"] },
     serial_number: { type: ["string", "null"] },
     problem_description: { type: ["string", "null"] },
+    suggested_custom_fields: { type: "object", additionalProperties: true },
+    suggested_tags: { type: "array", items: { type: "string" } },
   },
   required: [
     "customer_name",
@@ -282,6 +297,17 @@ export const DISPATCH_ZOD_SCHEMA = z.object({
   model_number: z.preprocess(coerceNullableString, z.string().nullable()),
   serial_number: z.preprocess(coerceNullableString, z.string().nullable()),
   problem_description: z.preprocess(coerceNullableString, z.string().nullable()),
+  suggested_custom_fields: z
+    .preprocess((v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {}), z.record(z.string(), z.any()))
+    .optional()
+    .default({}),
+  suggested_tags: z
+    .preprocess(
+      (v) => (Array.isArray(v) ? v.map((x) => String(x || "").trim()).filter(Boolean) : []),
+      z.array(z.string()),
+    )
+    .optional()
+    .default([]),
 });
 
 export type ParsedDispatchPayload = z.infer<typeof DISPATCH_ZOD_SCHEMA>;

@@ -25,6 +25,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Sun,
+  Tag,
   Terminal,
   Trash2,
   Unlock,
@@ -56,8 +57,9 @@ import { ServiceTypeList } from "./service-type-list";
 import { ConfirmDeleteModal } from "./confirm-delete-modal";
 import { AttachmentPreviewModal } from "./attachment-preview-modal";
 import { UsersRolesView } from "./users-roles-view";
+import { FieldsTagsManager } from "./fields-tags-manager";
 
-export type SettingsTab = "appearance" | "account" | "branding" | "services" | "field" | "access";
+export type SettingsTab = "appearance" | "account" | "branding" | "services" | "field" | "customization" | "access";
 
 interface MapSettingsResponse {
   preferredProvider: "osm" | "google";
@@ -98,6 +100,7 @@ const SETTINGS_TABS: Array<{ id: SettingsTab; label: string; icon: typeof Palett
   { id: "branding", label: "Branding & Defaults", icon: Building2 },
   { id: "services", label: "Service Types", icon: Wrench },
   { id: "field", label: "Field Tools & AI", icon: SlidersHorizontal },
+  { id: "customization", label: "Fields & Tags", icon: Tag },
   { id: "access", label: "Users & Roles", icon: ShieldCheck },
 ];
 
@@ -147,6 +150,7 @@ export function SettingsView({
   const visibleTabs = SETTINGS_TABS.filter((t) => {
     if (t.id === "appearance" || t.id === "account") return true;
     if (t.id === "access") return canManageUsers;
+    if (t.id === "customization") return isSystemAdmin;
     return canManageSettings;
   });
 
@@ -2126,6 +2130,14 @@ export function SettingsView({
               </div>
             </section>
           </div>
+        )
+      )}
+
+      {isSystemAdmin && activeTab === "customization" && (
+        requiresPinUnlock ? (
+          renderSudoGate("Core Field Labels, Custom Fields & Admin Tags")
+        ) : (
+          <FieldsTagsManager onBanner={setSavedBanner} />
         )
       )}
 

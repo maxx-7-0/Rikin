@@ -4,6 +4,8 @@ import { useApp } from "../context";
 import { AssetPicker } from "./asset-picker";
 import { EquipmentDialog } from "./equipment-forms";
 import { AddressAutocomplete } from "./address-autocomplete";
+import { EntityTagsPicker } from "./entity-tags-picker";
+import { DynamicCustomFields } from "./dynamic-custom-fields";
 import type { Asset, Job } from "../types";
 
 export function CreateJob({
@@ -17,7 +19,7 @@ export function CreateJob({
   initialDate?: string;
   onCreated?: (job: Job) => void;
 }) {
-  const { addJob, customerLookup, technicianLookup, serviceTypes } = useApp();
+  const { addJob, customerLookup, technicianLookup, serviceTypes, getCoreFieldMeta, getAllowedTags } = useApp();
 
   const [customerId, setCustomerId] = useState(initialAsset ? String(initialAsset.customer_id) : "");
   const [assetId, setAssetId] = useState<string | null>(initialAsset?.id ?? null);
@@ -31,6 +33,8 @@ export function CreateJob({
   const [lng, setLng] = useState<number | null>(null);
   const [placeId, setPlaceId] = useState("");
   const [notes, setNotes] = useState("");
+  const [customFields, setCustomFields] = useState<Record<string, unknown>>({});
+  const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
 
   const [error, setError] = useState("");
@@ -56,6 +60,8 @@ export function CreateJob({
         lng,
         place_id: placeId || undefined,
         notes,
+        custom_fields: customFields,
+        tag_ids: selectedTagIds,
       });
       onClose();
       onCreated?.(job);
@@ -146,11 +152,42 @@ export function CreateJob({
                 />
               </div>
               <div class="form-group full-width">
-                <label htmlFor="job-notes">Notes</label>
-                <textarea id="job-notes" rows={3} value={notes} onInput={(e) => setNotes((e.target as HTMLTextAreaElement).value)} placeholder="Job notes..." />
+                <label htmlFor="job-notes">{getCoreFieldMeta("job", "notes").label}</label>
+                <textarea
+                  id="job-notes"
+                  rows={3}
+                  value={notes}
+                  onInput={(e) => setNotes((e.target as HTMLTextAreaElement).value)}
+                  placeholder={getCoreFieldMeta("job", "notes").placeholder || "Job notes..."}
+                />
               </div>
             </div>
           </details>
+          <div class="form-group full-width">
+            <EntityTagsPicker
+              entityType="job"
+              selectedTagIds={selectedTagIds}
+              onChangeTagIds={setSelectedTagIds}
+              label="Tags"
+            />
+          </div>
+          <div class="form-group full-width">
+            <DynamicCustomFields
+              entityType="job"
+              values={customFields}
+              onChange={setCustomFields}
+              coreValues={{
+                customer_name: customerLookup.find((c) => c.id === customerId)?.name || "",
+                scheduled_date: scheduledDate,
+                scheduled_time: scheduledTime,
+                service_type: serviceTypes.find((s) => s.id === serviceTypeId)?.name || "",
+                priority,
+                address,
+                notes,
+              }}
+              assignedTags={getAllowedTags("job").filter((t) => selectedTagIds.includes(t.id))}
+            />
+          </div>
           {error && <p class="equipment-error full-width" role="alert">{error}</p>}
         </fieldset>
         <div class="modal-footer">

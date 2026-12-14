@@ -46,6 +46,16 @@ import {
   redactWholesaleFields,
 } from "./middleware/permissions.js";
 import { fsmAdminUsersApp } from "./fsm-admin-users.js";
+import {
+  assignTagIdsToEntity,
+  buildEntityTagFilterSql,
+  ensureCustomizationSchema,
+  fsmCustomizationApp,
+  getEntityTags,
+  getEntityTagsMap,
+  validateAndPrepareEntityCustomFields,
+} from "./fsm-customization.js";
+import { parseCustomFieldsJson } from "../shared/field-rules.js";
 
 type Env = { Bindings: DBEnv };
 
@@ -70,6 +80,7 @@ const app = createApp<Env>({
       "/api/quick-notes",
       "/api/timesheets",
       "/api/stats",
+      "/api/customization/bootstrap",
     ],
   },
 });
@@ -89,6 +100,7 @@ app.use("*", async (c, next) => {
   await ensurePartUnitsSchema();
   await ensureAiSchema();
   await ensureAuthRbacSchema();
+  await ensureCustomizationSchema();
   await next();
 });
 
@@ -96,6 +108,7 @@ app.use("/api/*", globalApiAuthMiddleware);
 app.use("/api/*", idempotentMutationMiddleware);
 
 app.route("/", fsmAdminUsersApp);
+app.route("/", fsmCustomizationApp);
 app.route("/", equipmentApp);
 app.route("/", fsmExtensionsApp);
 app.route("/", fsmSuiteApp);
@@ -194,6 +207,8 @@ const CustomerSchema = z.object({
   place_id: z.string().nullable().optional(),
   geocoded_at: z.string().nullable().optional(),
   job_count: z.number().int().optional(),
+  custom_fields: z.record(z.string(), z.any()).optional(),
+  tags: z.array(z.any()).optional(),
   created_at: z.string(),
   updated_at: z.string(),
 }).openapi("Customer");
@@ -282,6 +297,8 @@ const JobSchema = z.object({
   attachment_id: z.string().uuid().nullable().optional(),
   attachment_filename: z.string().nullable().optional(),
   attachment_mime_type: z.string().nullable().optional(),
+  custom_fields: z.record(z.string(), z.any()).optional(),
+  tags: z.array(z.any()).optional(),
   created_at: z.string(),
   updated_at: z.string(),
 }).openapi("Job");
@@ -369,6 +386,8 @@ const listJobs = createRoute({
       status: z.string().optional(),
       date: z.string().optional(),
       technician_id: z.string().optional(),
+      tag_ids: z.string().optional(),
+      tag_match: z.enum(["any", "all"]).optional(),
     }),
   },
   responses: {
@@ -409,13 +428,18 @@ app.openapi(listJobs, async (c) => {
     where += " AND j.technician_id = ?";
     params.push(effectiveTechId);
   }
+  const tagFilter = buildEntityTagFilterSql("job", "j.id", q.tag_ids, q.tag_match);
+  if (tagFilter.clause) {
+    where += tagFilter.clause;
+    params.push(...tagFilter.params);
+  }
 
   const countRow = await get<{ count: number }>(
     `SELECT COUNT(*) as count FROM jobs j LEFT JOIN customers c ON j.customer_id = c.id ${where}`,
     params
   );
 
-  const jobs = await query<z.infer<typeof JobSchema>>(
+  const rawJobs = await query<Record<string, unknown>>(
     `SELECT j.*, c.name as customer_name, c.phone as customer_phone,
        t.name as technician_name, t.color as technician_color,
        st.name as service_type_name, st.color as service_type_color
@@ -428,6 +452,13 @@ app.openapi(listJobs, async (c) => {
      LIMIT ? OFFSET ?`,
     [...params, limit, offset]
   );
+
+  const tagMap = await getEntityTagsMap("job", rawJobs.map((j) => String(j.id)));
+  const jobs = rawJobs.map((j) => ({
+    ...j,
+    custom_fields: parseCustomFieldsJson(j.custom_fields),
+    tags: tagMap.get(String(j.id)) || [],
+  })) as z.infer<typeof JobSchema>[];
 
   return c.json({ jobs, total: countRow?.count || 0 }, 200);
 });
@@ -512,9 +543,12 @@ app.openapi(getJob, async (c) => {
   );
   const portalUrl = portalTokenRow?.token ? `/portal/${portalTokenRow.token}` : null;
   const allowCosts = await canViewWholesaleCosts(c);
+  const jobTags = await getEntityTags("job", id);
   return c.json({
     job: {
       ...job,
+      custom_fields: parseCustomFieldsJson((job as unknown as Record<string, unknown>).custom_fields),
+      tags: jobTags,
       portal_url: portalUrl,
       job_notes: notes,
       checklist,
@@ -551,21 +585,32 @@ const createJob = createRoute({
         is_recurring: z.number().int().optional(),
         recurrence_interval: z.string().optional(),
         attachment_id: z.string().uuid().nullable().optional(),
+        custom_fields: z.record(z.string(), z.any()).optional(),
+        tag_ids: z.array(z.string().uuid()).max(50).optional(),
       }) } },
     },
   },
   responses: {
-    400: { description: "Invalid equipment relationship", content: { "application/json": { schema: ErrorSchema } } },
+    400: { description: "Invalid equipment relationship or custom fields", content: { "application/json": { schema: ErrorSchema } } },
     201: { description: "Created", content: { "application/json": { schema: JobSchema } } },
   },
 });
 
 app.openapi(createJob, async (c) => {
-  const { errorResponse } = await checkPermission(c, "action.jobs.create_edit");
+  const { session, errorResponse } = await checkPermission(c, "action.jobs.create_edit");
   if (errorResponse) return errorResponse as never;
   const data = c.req.valid("json");
   if (data.asset_id != null && !await get("SELECT id FROM assets WHERE id = ? AND customer_id = ?", [data.asset_id, data.customer_id])) {
     return c.json({ error: "Equipment must belong to the job customer" }, 400);
+  }
+  const canAssignTags = !session || session.effectivePermissions["action.tags.assign"] === true;
+  const pendingTagIds = canAssignTags && Array.isArray(data.tag_ids) ? data.tag_ids : [];
+  const cfCheck = await validateAndPrepareEntityCustomFields("job", data.custom_fields, {
+    coreValues: data as unknown as Record<string, unknown>,
+    pendingTagIds,
+  });
+  if (!cfCheck.valid) {
+    return c.json({ error: Object.values(cfCheck.errors)[0] || "Invalid custom field values" }, 400);
   }
   const identifier = await nextIdentifier();
 
@@ -612,8 +657,8 @@ app.openapi(createJob, async (c) => {
 
   await run(
     `INSERT INTO jobs (identifier, customer_id, asset_id, technician_id, service_type_id, status, priority,
-       scheduled_date, scheduled_time, duration, price, address, lat, lng, place_id, geocoded_at, notes, is_recurring, recurrence_interval, attachment_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       scheduled_date, scheduled_time, duration, price, address, lat, lng, place_id, geocoded_at, notes, is_recurring, recurrence_interval, attachment_id, custom_fields)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       identifier,
       data.customer_id,
@@ -635,10 +680,11 @@ app.openapi(createJob, async (c) => {
       data.is_recurring || 0,
       data.recurrence_interval || "",
       data.attachment_id ?? null,
+      cfCheck.sanitizedJson,
     ]
   );
 
-  const job = await get<z.infer<typeof JobSchema>>(
+  const job = await get<Record<string, unknown>>(
     `SELECT j.*, c.name as customer_name, c.phone as customer_phone,
        t.name as technician_name, t.color as technician_color,
        st.name as service_type_name, st.color as service_type_color
@@ -649,26 +695,32 @@ app.openapi(createJob, async (c) => {
      WHERE j.identifier = ?`,
     [identifier]
   );
+  let assignedTags: unknown[] = [];
   if (job) {
+    const jobId = String(job.id);
     if (data.attachment_id) {
-      await linkAttachmentToRecord(data.attachment_id, "job", job.id);
+      await linkAttachmentToRecord(data.attachment_id, "job", jobId);
     }
-    await seedJobChecklistFromServiceType(job.id, data.service_type_id);
     const actor = await resolveActorFromContext(c);
+    if (pendingTagIds.length > 0) {
+      const tagRes = await assignTagIdsToEntity("job", jobId, pendingTagIds, actor.actorName);
+      if (tagRes.ok) assignedTags = tagRes.tags;
+    }
+    await seedJobChecklistFromServiceType(jobId, data.service_type_id);
     await recordJobAudit({
-      jobId: job.id,
+      jobId,
       actorName: actor.actorName,
       actorRole: actor.actorRole,
       action: "created",
       summary: `Ticket ${job.identifier} created`,
       changes: [
         { field: "scheduled_date", label: "Scheduled", before: "New", after: `${job.scheduled_date} at ${job.scheduled_time} (${job.duration} min)` },
-        ...(job.technician_name ? [{ field: "technician_id", label: "Technician", before: "Unassigned", after: job.technician_name }] : []),
-        ...(job.service_type_name ? [{ field: "service_type_id", label: "Service Type", before: "None", after: job.service_type_name }] : []),
+        ...(job.technician_name ? [{ field: "technician_id", label: "Technician", before: "Unassigned", after: String(job.technician_name) }] : []),
+        ...(job.service_type_name ? [{ field: "service_type_id", label: "Service Type", before: "None", after: String(job.service_type_name) }] : []),
       ],
     });
     void emitWebhookEvent("job.scheduled", {
-      job_id: job.id,
+      job_id: jobId,
       identifier: job.identifier,
       customer_id: job.customer_id,
       customer_name: job.customer_name,
@@ -678,7 +730,14 @@ app.openapi(createJob, async (c) => {
       address: job.address,
     });
   }
-  return c.json(job!, 201);
+  return c.json(
+    {
+      ...job!,
+      custom_fields: cfCheck.sanitized,
+      tags: assignedTags,
+    } as z.infer<typeof JobSchema>,
+    201,
+  );
 });
 
 const updateJob = createRoute({
@@ -711,11 +770,12 @@ const updateJob = createRoute({
         completion_notes: z.string().optional(),
         is_recurring: z.number().int().optional(),
         recurrence_interval: z.string().optional(),
+        custom_fields: z.record(z.string(), z.any()).optional(),
       }) } },
     },
   },
   responses: {
-    400: { description: "Invalid equipment relationship", content: { "application/json": { schema: ErrorSchema } } },
+    400: { description: "Invalid equipment relationship or custom fields", content: { "application/json": { schema: ErrorSchema } } },
     200: { description: "Updated", content: { "application/json": { schema: OkSchema } } },
     404: { description: "Not found", content: { "application/json": { schema: ErrorSchema } } },
   },
@@ -736,7 +796,7 @@ app.openapi(updateJob, async (c) => {
     const techFieldOnly =
       keys.length > 0 &&
       keys.every((k) =>
-        ["status", "en_route_at", "started_at", "completed_at", "completion_notes", "notes"].includes(k),
+        ["status", "en_route_at", "started_at", "completed_at", "completion_notes", "notes", "custom_fields"].includes(k),
       );
     const { errorResponse } = await checkPermission(
       c,
@@ -752,6 +812,17 @@ app.openapi(updateJob, async (c) => {
 
   // Automatic Drive vs. Wrench time tracking on status transitions (preserves explicit offline timestamps)
   const payload: Record<string, unknown> = { ...data };
+  if (data.custom_fields !== undefined) {
+    const cfCheck = await validateAndPrepareEntityCustomFields("job", data.custom_fields, {
+      coreValues: { ...existing, ...data },
+      existingCustomFieldsJson: typeof existing.custom_fields === "string" ? existing.custom_fields : "{}",
+      entityId: id,
+    });
+    if (!cfCheck.valid) {
+      return c.json({ error: Object.values(cfCheck.errors)[0] || "Invalid custom field values" }, 400);
+    }
+    payload.custom_fields = cfCheck.sanitizedJson;
+  }
   const nowIso = new Date().toISOString();
   if (payload.status === "en_route" && !payload.en_route_at && !existing.en_route_at) {
     payload.en_route_at = nowIso;
@@ -918,6 +989,8 @@ const listCustomers = createRoute({
       page: z.string().optional(),
       limit: z.string().optional(),
       search: z.string().optional(),
+      tag_ids: z.string().optional(),
+      tag_match: z.enum(["any", "all"]).optional(),
     }),
   },
   responses: {
@@ -934,16 +1007,21 @@ app.openapi(listCustomers, async (c) => {
   const limit = parseInt(q.limit || "50", 10);
   const offset = (page - 1) * limit;
 
-  let where = "";
+  let where = "WHERE 1=1";
   const params: unknown[] = [];
   if (q.search) {
-    where = "WHERE c.name LIKE ? OR c.email LIKE ? OR c.phone LIKE ? OR c.address LIKE ?";
+    where += " AND (c.name LIKE ? OR c.email LIKE ? OR c.phone LIKE ? OR c.address LIKE ?)";
     const s = `%${q.search}%`;
     params.push(s, s, s, s);
   }
+  const tagFilter = buildEntityTagFilterSql("customer", "c.id", q.tag_ids, q.tag_match);
+  if (tagFilter.clause) {
+    where += tagFilter.clause;
+    params.push(...tagFilter.params);
+  }
 
   const countRow = await get<{ count: number }>(`SELECT COUNT(*) as count FROM customers c ${where}`, params);
-  const customers = await query<z.infer<typeof CustomerSchema>>(
+  const rawCustomers = await query<Record<string, unknown>>(
     `SELECT c.*, COALESCE(jc.cnt, 0) as job_count
      FROM customers c
      LEFT JOIN (SELECT customer_id, COUNT(*) as cnt FROM jobs GROUP BY customer_id) jc ON jc.customer_id = c.id
@@ -952,6 +1030,12 @@ app.openapi(listCustomers, async (c) => {
      LIMIT ? OFFSET ?`,
     [...params, limit, offset]
   );
+  const tagMap = await getEntityTagsMap("customer", rawCustomers.map((row) => String(row.id)));
+  const customers = rawCustomers.map((row) => ({
+    ...row,
+    custom_fields: parseCustomFieldsJson(row.custom_fields),
+    tags: tagMap.get(String(row.id)) || [],
+  })) as z.infer<typeof CustomerSchema>[];
   return c.json({ customers, total: countRow?.count || 0 }, 200);
 });
 
@@ -983,9 +1067,9 @@ const getCustomer = createRoute({
 
 app.openapi(getCustomer, async (c) => {
   const { id } = c.req.valid("param");
-  const customer = await get<z.infer<typeof CustomerSchema>>("SELECT * FROM customers WHERE id = ?", [id]);
-  if (!customer) return c.json({ error: "Customer not found" }, 404);
-  const jobs = await query<z.infer<typeof JobSchema>>(
+  const rawCustomer = await get<Record<string, unknown>>("SELECT * FROM customers WHERE id = ?", [id]);
+  if (!rawCustomer) return c.json({ error: "Customer not found" }, 404);
+  const rawJobs = await query<Record<string, unknown>>(
     `SELECT j.*, t.name as technician_name, t.color as technician_color,
        st.name as service_type_name, st.color as service_type_color
      FROM jobs j
@@ -996,6 +1080,20 @@ app.openapi(getCustomer, async (c) => {
      LIMIT 50`,
     [id]
   );
+  const [custTags, jobTagMap] = await Promise.all([
+    getEntityTags("customer", id),
+    getEntityTagsMap("job", rawJobs.map((j) => String(j.id))),
+  ]);
+  const customer = {
+    ...rawCustomer,
+    custom_fields: parseCustomFieldsJson(rawCustomer.custom_fields),
+    tags: custTags,
+  } as z.infer<typeof CustomerSchema>;
+  const jobs = rawJobs.map((j) => ({
+    ...j,
+    custom_fields: parseCustomFieldsJson(j.custom_fields),
+    tags: jobTagMap.get(String(j.id)) || [],
+  })) as z.infer<typeof JobSchema>[];
   return c.json({ customer, jobs }, 200);
 });
 
@@ -1016,26 +1114,51 @@ const createCustomer = createRoute({
         lat: z.number().nullable().optional(),
         lng: z.number().nullable().optional(),
         place_id: z.string().optional(),
+        custom_fields: z.record(z.string(), z.any()).optional(),
+        tag_ids: z.array(z.string().uuid()).max(50).optional(),
       }) } },
     },
   },
   responses: {
     201: { description: "Created", content: { "application/json": { schema: CustomerSchema } } },
+    400: { description: "Invalid custom fields", content: { "application/json": { schema: ErrorSchema } } },
   },
 });
 
 app.openapi(createCustomer, async (c) => {
-  const { errorResponse } = await checkPermission(c, "action.jobs.create_edit");
+  const { session, errorResponse } = await checkPermission(c, "action.jobs.create_edit");
   if (errorResponse) return errorResponse as never;
   const data = c.req.valid("json");
+  const canAssignTags = !session || session.effectivePermissions["action.tags.assign"] === true;
+  const pendingTagIds = canAssignTags && Array.isArray(data.tag_ids) ? data.tag_ids : [];
+  const cfCheck = await validateAndPrepareEntityCustomFields("customer", data.custom_fields, {
+    coreValues: data as unknown as Record<string, unknown>,
+    pendingTagIds,
+  });
+  if (!cfCheck.valid) {
+    return c.json({ error: Object.values(cfCheck.errors)[0] || "Invalid custom field values" }, 400);
+  }
   const hasGeo = data.lat != null && data.lng != null;
-  const customer = await get<z.infer<typeof CustomerSchema>>(
-    "INSERT INTO customers (name, email, phone, address, city, state, zip, notes, lat, lng, place_id, geocoded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
+  const rawCustomer = await get<Record<string, unknown>>(
+    "INSERT INTO customers (name, email, phone, address, city, state, zip, notes, lat, lng, place_id, geocoded_at, custom_fields) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
     [data.name, data.email || "", data.phone || "", data.address || "",
     data.city || "", data.state || "", data.zip || "", data.notes || "",
-    data.lat ?? null, data.lng ?? null, data.place_id || "", hasGeo ? new Date().toISOString() : ""]
+    data.lat ?? null, data.lng ?? null, data.place_id || "", hasGeo ? new Date().toISOString() : "", cfCheck.sanitizedJson]
   );
-  return c.json(customer!, 201);
+  let assignedTags: unknown[] = [];
+  if (rawCustomer?.id && pendingTagIds.length > 0) {
+    const actor = await resolveActorFromContext(c);
+    const tagRes = await assignTagIdsToEntity("customer", String(rawCustomer.id), pendingTagIds, actor.actorName);
+    if (tagRes.ok) assignedTags = tagRes.tags;
+  }
+  return c.json(
+    {
+      ...rawCustomer!,
+      custom_fields: cfCheck.sanitized,
+      tags: assignedTags,
+    } as z.infer<typeof CustomerSchema>,
+    201,
+  );
 });
 
 const updateCustomer = createRoute({
@@ -1056,11 +1179,13 @@ const updateCustomer = createRoute({
         lat: z.number().nullable().optional(),
         lng: z.number().nullable().optional(),
         place_id: z.string().optional(),
+        custom_fields: z.record(z.string(), z.any()).optional(),
       }) } },
     },
   },
   responses: {
     200: { description: "Updated", content: { "application/json": { schema: OkSchema } } },
+    400: { description: "Invalid custom fields", content: { "application/json": { schema: ErrorSchema } } },
   },
 });
 
@@ -1070,6 +1195,18 @@ app.openapi(updateCustomer, async (c) => {
   const { id } = c.req.valid("param");
   const data = c.req.valid("json");
   const payload: Record<string, unknown> = { ...data };
+  if (data.custom_fields !== undefined) {
+    const existing = await get<Record<string, unknown>>("SELECT * FROM customers WHERE id = ?", [id]);
+    const cfCheck = await validateAndPrepareEntityCustomFields("customer", data.custom_fields, {
+      coreValues: { ...(existing || {}), ...data },
+      existingCustomFieldsJson: typeof existing?.custom_fields === "string" ? existing.custom_fields : "{}",
+      entityId: id,
+    });
+    if (!cfCheck.valid) {
+      return c.json({ error: Object.values(cfCheck.errors)[0] || "Invalid custom field values" }, 400);
+    }
+    payload.custom_fields = cfCheck.sanitizedJson;
+  }
   if (payload.lat != null && payload.lng != null) {
     payload.geocoded_at = new Date().toISOString();
   }
@@ -1510,8 +1647,11 @@ const listMaterials = createRoute({
 
 app.openapi(listMaterials, async (c) => {
   const rows = await query<Record<string, unknown>>("SELECT * FROM materials ORDER BY CASE WHEN COALESCE(part_number, '') != '' THEN 0 ELSE 1 END, name ASC");
-  const boxQtyMap = await getUnconfirmedBoxQuantitiesMap();
-  const unitSummaryMap = await getPartUnitSummaryMap();
+  const [boxQtyMap, unitSummaryMap, tagMap] = await Promise.all([
+    getUnconfirmedBoxQuantitiesMap(),
+    getPartUnitSummaryMap(),
+    getEntityTagsMap("inventory", rows.map((m) => String(m.id))),
+  ]);
   const materials = rows.map((m) => {
     const id = String(m.id);
     const boxSummary = boxQtyMap.get(id);
@@ -1520,6 +1660,8 @@ app.openapi(listMaterials, async (c) => {
     const awaitingReturnQty = Math.max(boxSummary?.awaiting_return_qty ?? 0, unitSummary?.awaiting_return_units ?? 0);
     return {
       ...m,
+      custom_fields: parseCustomFieldsJson(m.custom_fields),
+      tags: tagMap.get(id) || [],
       part_code: String(m.part_code || ""),
       part_number: String(m.part_number || ""),
       supplier: String(m.supplier || ""),
@@ -1552,22 +1694,40 @@ const createMaterial = createRoute({
       unit: z.string().optional(),
       unit_cost: z.number().optional(),
       in_stock: z.number().optional(),
+      custom_fields: z.record(z.string(), z.any()).optional(),
+      tag_ids: z.array(z.string().uuid()).max(50).optional(),
     }) } } },
   },
   responses: {
     201: { description: "Created", content: { "application/json": { schema: z.any() } } },
+    400: { description: "Invalid custom fields", content: { "application/json": { schema: ErrorSchema } } },
   },
 });
 
 app.openapi(createMaterial, async (c) => {
-  const { errorResponse } = await checkPermission(c, "action.inventory.receive_mint");
+  const { session, errorResponse } = await checkPermission(c, "action.inventory.receive_mint");
   if (errorResponse) return errorResponse as never;
   const data = c.req.valid("json");
+  const canAssignTags = !session || session.effectivePermissions["action.tags.assign"] === true;
+  const pendingTagIds = canAssignTags && Array.isArray(data.tag_ids) ? data.tag_ids : [];
+  const cfCheck = await validateAndPrepareEntityCustomFields("inventory", data.custom_fields, {
+    coreValues: data as unknown as Record<string, unknown>,
+    pendingTagIds,
+  });
+  if (!cfCheck.valid) {
+    return c.json({ error: Object.values(cfCheck.errors)[0] || "Invalid custom field values" }, 400);
+  }
   const partCode = data.part_code?.trim() || await nextPartCode();
   const created = await get<Record<string, unknown>>(
-    "INSERT INTO materials (part_code, name, sku, part_number, supplier, reorder_point, unit, unit_cost, in_stock) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
-    [partCode, data.name, data.sku || "", data.part_number || "", data.supplier || "", data.reorder_point ?? 5, data.unit || "ea", data.unit_cost || 0, data.in_stock || 0],
+    "INSERT INTO materials (part_code, name, sku, part_number, supplier, reorder_point, unit, unit_cost, in_stock, custom_fields) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
+    [partCode, data.name, data.sku || "", data.part_number || "", data.supplier || "", data.reorder_point ?? 5, data.unit || "ea", data.unit_cost || 0, data.in_stock || 0, cfCheck.sanitizedJson],
   );
+  const actor = await resolveActorFromContext(c);
+  let assignedTags: unknown[] = [];
+  if (created?.id && pendingTagIds.length > 0) {
+    const tagRes = await assignTagIdsToEntity("inventory", String(created.id), pendingTagIds, actor.actorName);
+    if (tagRes.ok) assignedTags = tagRes.tags;
+  }
   let mintedUnits: Array<Record<string, unknown>> = [];
   if (created?.id && (data.in_stock || 0) > 0) {
     let targetLocId = data.location_id ?? null;
@@ -1581,7 +1741,6 @@ app.openapi(createMaterial, async (c) => {
         [targetLocId, created.id, data.in_stock || 0],
       );
     }
-    const actor = await resolveActorFromContext(c);
     mintedUnits = await mintPartUnits({
       materialId: String(created.id),
       qty: Number(data.in_stock || 0),
@@ -1592,7 +1751,14 @@ app.openapi(createMaterial, async (c) => {
       actorName: actor.actorName,
     });
   }
-  return c.json({ ok: true, material: created, minted_units: mintedUnits }, 201);
+  return c.json(
+    {
+      ok: true,
+      material: { ...created!, custom_fields: cfCheck.sanitized, tags: assignedTags },
+      minted_units: mintedUnits,
+    },
+    201,
+  );
 });
 
 const updateMaterial = createRoute({
@@ -1610,10 +1776,12 @@ const updateMaterial = createRoute({
       unit: z.string().optional(),
       unit_cost: z.number().optional(),
       in_stock: z.number().optional(),
+      custom_fields: z.record(z.string(), z.any()).optional(),
     }) } } },
   },
   responses: {
     200: { description: "Updated", content: { "application/json": { schema: OkSchema } } },
+    400: { description: "Invalid custom fields", content: { "application/json": { schema: ErrorSchema } } },
   },
 });
 
@@ -1622,9 +1790,22 @@ app.openapi(updateMaterial, async (c) => {
   if (errorResponse) return errorResponse as never;
   const { id } = c.req.valid("param");
   const data = c.req.valid("json");
+  const payload: Record<string, unknown> = { ...data };
+  if (data.custom_fields !== undefined) {
+    const existing = await get<Record<string, unknown>>("SELECT * FROM materials WHERE id = ?", [id]);
+    const cfCheck = await validateAndPrepareEntityCustomFields("inventory", data.custom_fields, {
+      coreValues: { ...(existing || {}), ...data },
+      existingCustomFieldsJson: typeof existing?.custom_fields === "string" ? existing.custom_fields : "{}",
+      entityId: id,
+    });
+    if (!cfCheck.valid) {
+      return c.json({ error: Object.values(cfCheck.errors)[0] || "Invalid custom field values" }, 400);
+    }
+    payload.custom_fields = cfCheck.sanitizedJson;
+  }
   const fields: string[] = [];
   const vals: unknown[] = [];
-  for (const [k, v] of Object.entries(data)) {
+  for (const [k, v] of Object.entries(payload)) {
     if (v !== undefined) { fields.push(`${k} = ?`); vals.push(v); }
   }
   if (fields.length > 0) await run(`UPDATE materials SET ${fields.join(", ")} WHERE id = ?`, [...vals, id]);

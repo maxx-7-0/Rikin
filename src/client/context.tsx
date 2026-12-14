@@ -5,6 +5,8 @@ import type {
   Job, Customer, Technician, ServiceType, Material, Invoice, Stats, PaginatedState,
   CustomerLookup, TechnicianLookup, Priority, PhotoCategory, WorkspaceSettings,
   AuthStatusState, PaymentMethod, QuoteRecord,
+  CustomizationBootstrap, EntityType, ResolvedCoreFieldMeta, CustomFieldDefinition,
+  TagDefinition, EntityTagBadge, TagMatchMode,
 } from "./types";
 import type { QueuedMutation } from "./offline";
 
@@ -20,6 +22,15 @@ export interface AppContextValue {
   openAuthModal: () => void;
   openAdminPinModal: () => void;
 
+  // Dynamic Fields & Admin Tags Customization
+  customization: CustomizationBootstrap;
+  refreshCustomization: () => Promise<void>;
+  getCoreFieldMeta: (entityType: EntityType, fieldKey: string) => ResolvedCoreFieldMeta;
+  getCustomFields: (entityType: EntityType) => CustomFieldDefinition[];
+  getAllowedTags: (entityType: EntityType) => TagDefinition[];
+  assignEntityTag: (entityType: EntityType, entityId: string, tag: EntityTagBadge) => Promise<{ tags: EntityTagBadge[]; offlineQueued: boolean }>;
+  removeEntityTag: (entityType: EntityType, entityId: string, tagId: string) => Promise<{ tags?: EntityTagBadge[]; offlineQueued: boolean }>;
+
   // Jobs
   jobs: Job[];
   jobsPag: PaginatedState;
@@ -28,6 +39,10 @@ export interface AppContextValue {
   setJobsSearch: (s: string) => void;
   jobsStatusFilter: string;
   setJobsStatusFilter: (s: string) => void;
+  jobsTagFilter: string[];
+  setJobsTagFilter: (ids: string[]) => void;
+  jobsTagMatch: TagMatchMode;
+  setJobsTagMatch: (mode: TagMatchMode) => void;
   addJob: (data: {
     customer_id: string;
     asset_id?: string | null;
@@ -46,6 +61,8 @@ export interface AppContextValue {
     is_recurring?: number;
     recurrence_interval?: string;
     attachment_id?: string | null;
+    custom_fields?: Record<string, unknown>;
+    tag_ids?: string[];
   }) => Promise<Job>;
   updateJob: (id: string, data: Partial<Job>) => Promise<void>;
   deleteJob: (id: string) => Promise<void>;
@@ -78,7 +95,11 @@ export interface AppContextValue {
   setCustomersPage: (page: number) => void;
   customersSearch: string;
   setCustomersSearch: (s: string) => void;
-  addCustomer: (data: Partial<Customer>) => Promise<Customer>;
+  customersTagFilter: string[];
+  setCustomersTagFilter: (ids: string[]) => void;
+  customersTagMatch: TagMatchMode;
+  setCustomersTagMatch: (mode: TagMatchMode) => void;
+  addCustomer: (data: Partial<Customer> & { tag_ids?: string[] }) => Promise<Customer>;
   updateCustomer: (id: string, data: Partial<Customer>) => Promise<void>;
   deleteCustomer: (id: string) => Promise<void>;
   selectedCustomer: Customer | null;
@@ -101,7 +122,7 @@ export interface AppContextValue {
 
   // Materials
   materials: Material[];
-  addMaterial: (data: Partial<Material>) => Promise<void>;
+  addMaterial: (data: Partial<Material> & { tag_ids?: string[] }) => Promise<void>;
   updateMaterial: (id: string, data: Partial<Material>) => Promise<void>;
   deleteMaterial: (id: string) => Promise<void>;
 

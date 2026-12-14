@@ -1,4 +1,33 @@
 import type { EffectivePermissionsMap } from "../shared/permissions";
+import type {
+  CoreFieldOverride,
+  CustomFieldDefinition,
+  CustomFieldType,
+  CustomizationBootstrap,
+  EntityTagBadge,
+  EntityType,
+  ResolvedCoreFieldMeta,
+  TagDefinition,
+  TagMatchMode,
+  VisibilityCondition,
+  VisibilityOperator,
+  VisibilityRulesConfig,
+} from "../shared/field-rules";
+
+export type {
+  CoreFieldOverride,
+  CustomFieldDefinition,
+  CustomFieldType,
+  CustomizationBootstrap,
+  EntityTagBadge,
+  EntityType,
+  ResolvedCoreFieldMeta,
+  TagDefinition,
+  TagMatchMode,
+  VisibilityCondition,
+  VisibilityOperator,
+  VisibilityRulesConfig,
+};
 
 export type View =
   | "assets"
@@ -348,6 +377,8 @@ export interface Job {
   attachment_id?: string | null;
   attachment_filename?: string | null;
   attachment_mime_type?: string | null;
+  custom_fields?: Record<string, unknown>;
+  tags?: EntityTagBadge[];
   created_at: string;
   updated_at: string;
 }
@@ -423,6 +454,8 @@ export interface Customer {
   place_id?: string | null;
   geocoded_at?: string | null;
   job_count?: number;
+  custom_fields?: Record<string, unknown>;
+  tags?: EntityTagBadge[];
   created_at: string;
   updated_at: string;
 }
@@ -567,6 +600,8 @@ export interface Material {
   in_stock_units?: number;
   rma_open_units?: number;
   used_units?: number;
+  custom_fields?: Record<string, unknown>;
+  tags?: EntityTagBadge[];
   created_at: string;
 }
 
@@ -757,6 +792,8 @@ export interface Asset {
   site_name: string;
   site_address: string;
   customer_name: string;
+  custom_fields?: Record<string, unknown>;
+  tags?: EntityTagBadge[];
   created_at: string;
   updated_at: string;
 }
@@ -969,6 +1006,8 @@ export interface ParsedInvoiceResponse {
     unit_codes: string[];
     po_identifiers: string[];
   } | null;
+  suggested_custom_fields?: Record<string, unknown>;
+  suggested_tags?: EntityTagBadge[];
 }
 
 export interface ParsedDispatchResponse {
@@ -997,6 +1036,8 @@ export interface ParsedDispatchResponse {
   } | null;
   matched_customer: Record<string, unknown> | null;
   matched_service_type_id: string | null;
+  suggested_custom_fields?: Record<string, unknown>;
+  suggested_tags?: EntityTagBadge[];
 }
 
 

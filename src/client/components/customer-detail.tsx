@@ -3,11 +3,21 @@ import { useApp } from "../context";
 import { CustomerEquipment } from "./customer-equipment";
 import { AddressAutocomplete } from "./address-autocomplete";
 import { StatusBadge } from "./status-badge";
+import { EntityTagsPicker } from "./entity-tags-picker";
+import { DynamicCustomFields } from "./dynamic-custom-fields";
 import { api } from "../api";
 import { ArrowLeft, Copy, Edit3, ExternalLink, Link2, Save, Trash2, X } from "lucide-preact";
 
 export function CustomerDetail() {
-  const { selectedCustomer: customer, selectedCustomerJobs: jobs, navigate, updateCustomer, deleteCustomer, setError } = useApp();
+  const {
+    selectedCustomer: customer,
+    selectedCustomerJobs: jobs,
+    navigate,
+    updateCustomer,
+    deleteCustomer,
+    setError,
+    getCoreFieldMeta,
+  } = useApp();
   const [editing, setEditing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [portalPath, setPortalPath] = useState<string | null>(null);
@@ -24,9 +34,19 @@ export function CustomerDetail() {
     lat: null as number | null,
     lng: null as number | null,
     place_id: "",
+    custom_fields: {} as Record<string, unknown>,
   });
 
   if (!customer) return null;
+
+  const nameMeta = getCoreFieldMeta("customer", "name");
+  const emailMeta = getCoreFieldMeta("customer", "email");
+  const phoneMeta = getCoreFieldMeta("customer", "phone");
+  const addressMeta = getCoreFieldMeta("customer", "address");
+  const cityMeta = getCoreFieldMeta("customer", "city");
+  const stateMeta = getCoreFieldMeta("customer", "state");
+  const zipMeta = getCoreFieldMeta("customer", "zip");
+  const notesMeta = getCoreFieldMeta("customer", "notes");
 
   const handlePortalLink = async () => {
     try {
@@ -51,6 +71,7 @@ export function CustomerDetail() {
       lat: customer.lat ?? null,
       lng: customer.lng ?? null,
       place_id: customer.place_id || "",
+      custom_fields: { ...(customer.custom_fields || {}) },
     });
     setEditing(true);
   };
@@ -116,76 +137,129 @@ export function CustomerDetail() {
           {editing ? (
             <div class="form-grid">
               <div class="form-group full-width">
-                <label>Name</label>
-                <input type="text" value={form.name} onInput={(e) => setForm({ ...form, name: (e.target as HTMLInputElement).value })} />
+                <label>{nameMeta.label} *</label>
+                <input type="text" value={form.name} placeholder={nameMeta.placeholder} onInput={(e) => setForm({ ...form, name: (e.target as HTMLInputElement).value })} />
               </div>
-              <div class="form-group">
-                <label>Email</label>
-                <input type="email" value={form.email} onInput={(e) => setForm({ ...form, email: (e.target as HTMLInputElement).value })} />
-              </div>
-              <div class="form-group">
-                <label>Phone</label>
-                <input type="tel" value={form.phone} onInput={(e) => setForm({ ...form, phone: (e.target as HTMLInputElement).value })} />
-              </div>
+              {!emailMeta.is_hidden && (
+                <div class="form-group">
+                  <label>{emailMeta.label}{emailMeta.is_required ? " *" : ""}</label>
+                  <input type="email" value={form.email} placeholder={emailMeta.placeholder} onInput={(e) => setForm({ ...form, email: (e.target as HTMLInputElement).value })} />
+                </div>
+              )}
+              {!phoneMeta.is_hidden && (
+                <div class="form-group">
+                  <label>{phoneMeta.label}{phoneMeta.is_required ? " *" : ""}</label>
+                  <input type="tel" value={form.phone} placeholder={phoneMeta.placeholder} onInput={(e) => setForm({ ...form, phone: (e.target as HTMLInputElement).value })} />
+                </div>
+              )}
+              {!addressMeta.is_hidden && (
+                <div class="form-group full-width">
+                  <label>{addressMeta.label}{addressMeta.is_required ? " *" : ""}</label>
+                  <AddressAutocomplete
+                    value={form.address}
+                    coords={{ lat: form.lat, lng: form.lng }}
+                    placeholder={addressMeta.placeholder || "123 Main St"}
+                    onChange={(val) => setForm({ ...form, address: val, lat: null, lng: null, place_id: "" })}
+                    onSelect={(res) => setForm({
+                      ...form,
+                      address: res.street || res.address,
+                      city: res.city || form.city,
+                      state: res.state || form.state,
+                      zip: res.zip || form.zip,
+                      lat: res.lat,
+                      lng: res.lng,
+                      place_id: res.place_id,
+                    })}
+                  />
+                </div>
+              )}
+              {!cityMeta.is_hidden && (
+                <div class="form-group">
+                  <label>{cityMeta.label}{cityMeta.is_required ? " *" : ""}</label>
+                  <input type="text" value={form.city} placeholder={cityMeta.placeholder} onInput={(e) => setForm({ ...form, city: (e.target as HTMLInputElement).value })} />
+                </div>
+              )}
+              {!stateMeta.is_hidden && (
+                <div class="form-group">
+                  <label>{stateMeta.label}{stateMeta.is_required ? " *" : ""}</label>
+                  <input type="text" value={form.state} placeholder={stateMeta.placeholder} onInput={(e) => setForm({ ...form, state: (e.target as HTMLInputElement).value })} />
+                </div>
+              )}
+              {!zipMeta.is_hidden && (
+                <div class="form-group">
+                  <label>{zipMeta.label}{zipMeta.is_required ? " *" : ""}</label>
+                  <input type="text" value={form.zip} placeholder={zipMeta.placeholder} onInput={(e) => setForm({ ...form, zip: (e.target as HTMLInputElement).value })} />
+                </div>
+              )}
+              {!notesMeta.is_hidden && (
+                <div class="form-group full-width">
+                  <label>{notesMeta.label}{notesMeta.is_required ? " *" : ""}</label>
+                  <textarea rows={3} value={form.notes} placeholder={notesMeta.placeholder} onInput={(e) => setForm({ ...form, notes: (e.target as HTMLTextAreaElement).value })} />
+                </div>
+              )}
               <div class="form-group full-width">
-                <label>Address</label>
-                <AddressAutocomplete
-                  value={form.address}
-                  coords={{ lat: form.lat, lng: form.lng }}
-                  placeholder="123 Main St"
-                  onChange={(val) => setForm({ ...form, address: val, lat: null, lng: null, place_id: "" })}
-                  onSelect={(res) => setForm({
-                    ...form,
-                    address: res.street || res.address,
-                    city: res.city || form.city,
-                    state: res.state || form.state,
-                    zip: res.zip || form.zip,
-                    lat: res.lat,
-                    lng: res.lng,
-                    place_id: res.place_id,
-                  })}
+                <EntityTagsPicker
+                  entityType="customer"
+                  entityId={customer.id}
+                  tags={customer.tags}
                 />
               </div>
-              <div class="form-group">
-                <label>City</label>
-                <input type="text" value={form.city} onInput={(e) => setForm({ ...form, city: (e.target as HTMLInputElement).value })} />
-              </div>
-              <div class="form-group">
-                <label>State</label>
-                <input type="text" value={form.state} onInput={(e) => setForm({ ...form, state: (e.target as HTMLInputElement).value })} />
-              </div>
-              <div class="form-group">
-                <label>ZIP</label>
-                <input type="text" value={form.zip} onInput={(e) => setForm({ ...form, zip: (e.target as HTMLInputElement).value })} />
-              </div>
               <div class="form-group full-width">
-                <label>Notes</label>
-                <textarea rows={3} value={form.notes} onInput={(e) => setForm({ ...form, notes: (e.target as HTMLTextAreaElement).value })} />
+                <DynamicCustomFields
+                  entityType="customer"
+                  values={form.custom_fields}
+                  onChange={(next) => setForm((prev) => ({ ...prev, custom_fields: next }))}
+                  coreValues={form as unknown as Record<string, unknown>}
+                  assignedTags={customer.tags || []}
+                />
               </div>
             </div>
           ) : (
             <>
               <h2 class="detail-customer-name">{customer.name}</h2>
-              <div class="detail-meta-grid">
-                <div class="detail-meta-item">
-                  <span class="detail-meta-label">Phone</span>
-                  <span>{customer.phone || "—"}</span>
-                </div>
-                <div class="detail-meta-item">
-                  <span class="detail-meta-label">Email</span>
-                  <span>{customer.email || "—"}</span>
-                </div>
-                <div class="detail-meta-item">
-                  <span class="detail-meta-label">Address</span>
-                  <span>{[customer.address, customer.city, customer.state, customer.zip].filter(Boolean).join(", ") || "—"}</span>
-                </div>
+              <div style={{ marginBottom: "10px" }}>
+                <EntityTagsPicker
+                  entityType="customer"
+                  entityId={customer.id}
+                  tags={customer.tags}
+                  label={null}
+                  compact
+                />
               </div>
-              {customer.notes && (
+              <div class="detail-meta-grid">
+                {!phoneMeta.is_hidden && (
+                  <div class="detail-meta-item">
+                    <span class="detail-meta-label">{phoneMeta.label}</span>
+                    <span>{customer.phone || "—"}</span>
+                  </div>
+                )}
+                {!emailMeta.is_hidden && (
+                  <div class="detail-meta-item">
+                    <span class="detail-meta-label">{emailMeta.label}</span>
+                    <span>{customer.email || "—"}</span>
+                  </div>
+                )}
+                {!addressMeta.is_hidden && (
+                  <div class="detail-meta-item">
+                    <span class="detail-meta-label">{addressMeta.label}</span>
+                    <span>{[customer.address, customer.city, customer.state, customer.zip].filter(Boolean).join(", ") || "—"}</span>
+                  </div>
+                )}
+              </div>
+              {!notesMeta.is_hidden && customer.notes && (
                 <div class="detail-section">
-                  <h3>Notes</h3>
+                  <h3>{notesMeta.label}</h3>
                   <p class="detail-notes">{customer.notes}</p>
                 </div>
               )}
+              <DynamicCustomFields
+                entityType="customer"
+                values={customer.custom_fields || {}}
+                coreValues={customer as unknown as Record<string, unknown>}
+                assignedTags={customer.tags || []}
+                readOnly
+                title="Custom Fields"
+              />
             </>
           )}
 

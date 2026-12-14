@@ -25,6 +25,7 @@ export type PermissionKey =
   | "action.quotes.create_send"
   | "action.pricebook.edit"
   | "action.data.export"
+  | "action.tags.assign"
   | "action.users.manage";
 
 export interface PermissionDefinition {
@@ -174,6 +175,12 @@ export const PERMISSIONS_CATALOG: readonly PermissionDefinition[] = [
     description: "Download CSV exports, financial summaries, and printable PDF reports.",
   },
   {
+    key: "action.tags.assign",
+    group: "action",
+    label: "Assign & Remove Custom Tags",
+    description: "Assign or remove Admin-defined tags on jobs, customers, equipment, and inventory.",
+  },
+  {
     key: "action.users.manage",
     group: "action",
     label: "Manage Users, Roles & Permissions",
@@ -258,6 +265,7 @@ export const SYSTEM_ROLE_SEEDS: readonly SystemRoleSeed[] = [
       "action.inventory.manage_rmas",
       "action.quotes.create_send",
       "action.data.export",
+      "action.tags.assign",
     ]),
   },
   {

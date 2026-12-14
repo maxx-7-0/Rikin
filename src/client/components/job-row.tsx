@@ -1,5 +1,6 @@
 import { useApp } from "../context";
 import { StatusBadge } from "./status-badge";
+import { EntityTagBadges } from "./entity-tags-picker";
 import { Trash2 } from "lucide-preact";
 import type { Job } from "../types";
 
@@ -11,7 +12,12 @@ export function JobRow({ job }: { job: Job }) {
       <td><span class="identifier">{job.identifier}</span></td>
       <td>{job.scheduled_date}</td>
       <td class="text-muted">{job.scheduled_time}</td>
-      <td>{job.customer_name || "—"}</td>
+      <td>
+        <div class="table-cell-with-tags">
+          <span>{job.customer_name || "—"}</span>
+          <EntityTagBadges tags={job.tags} maxVisible={2} />
+        </div>
+      </td>
       <td>
         {job.service_type_name ? (
           <span class="service-pill" style={{ borderColor: job.service_type_color || "var(--text-muted)" }}>

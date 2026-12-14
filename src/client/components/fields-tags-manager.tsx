@@ -1,0 +1,1231 @@
+import { useEffect, useMemo, useState } from "preact/hooks";
+import {
+  Archive,
+  ArrowDown,
+  ArrowUp,
+  CheckCircle2,
+  Edit3,
+  Eye,
+  Lock,
+  Plus,
+  RotateCcw,
+  Save,
+  Sliders,
+  Tag,
+  Trash2,
+  X,
+} from "lucide-preact";
+import { api } from "../api";
+import { useApp } from "../context";
+import {
+  CORE_FIELD_REGISTRY,
+  CUSTOM_FIELD_TYPES,
+  ENTITY_LABELS,
+  ENTITY_TYPES,
+  slugifyCustomFieldKey,
+  TAG_COLOR_PRESETS,
+  VISIBILITY_OPERATORS,
+  type CoreFieldOverride,
+  type CustomFieldDefinition,
+  type CustomFieldType,
+  type EntityType,
+  type TagDefinition,
+  type VisibilityCondition,
+  type VisibilityOperator,
+  type VisibilityRulesConfig,
+} from "../../shared/field-rules";
+
+interface AdminCustomizationPayload {
+  coreOverrides: CoreFieldOverride[];
+  customFields: CustomFieldDefinition[];
+  tags: TagDefinition[];
+  tagUsageCounts: Record<string, number>;
+}
+
+interface CoreDraft {
+  custom_label: string;
+  placeholder: string;
+  is_required: boolean;
+  is_hidden: boolean;
+  dirty: boolean;
+}
+
+interface CustomFieldFormState {
+  id: string | null;
+  entity_type: EntityType;
+  display_label: string;
+  field_key: string;
+  field_type: CustomFieldType;
+  options: string[];
+  optionInput: string;
+  default_value: string;
+  placeholder: string;
+  is_required: boolean;
+  conditionalEnabled: boolean;
+  match: "ALL" | "ANY";
+  conditions: VisibilityCondition[];
+}
+
+function emptyCustomFieldForm(entityType: EntityType): CustomFieldFormState {
+  return {
+    id: null,
+    entity_type: entityType,
+    display_label: "",
+    field_key: "",
+    field_type: "text",
+    options: [],
+    optionInput: "",
+    default_value: "",
+    placeholder: "",
+    is_required: false,
+    conditionalEnabled: false,
+    match: "ALL",
+    conditions: [{ source_field: "__tags", operator: "contains", value: "" }],
+  };
+}
+
+function describeRule(rule: VisibilityRulesConfig | null): string {
+  if (!rule || rule.conditions.length === 0) return "Always visible";
+  const parts = rule.conditions.map((c) => {
+    const src = c.source_field === "__tags" ? "Tags" : c.source_field;
+    if (c.operator === "is_checked" || c.operator === "is_empty") {
+      return `${src} ${c.operator.replace("_", " ")}`;
+    }
+    const val = Array.isArray(c.value) ? c.value.join(", ") : String(c.value ?? "");
+    return `${src} ${c.operator.replace("_", " ")} "${val}"`;
+  });
+  return `Show if ${rule.match}: ${parts.join(rule.match === "ALL" ? " AND " : " OR ")}`;
+}
+
+export function FieldsTagsManager({
+  onBanner,
+}: {
+  onBanner?: (msg: string) => void;
+}) {
+  const { setError, refreshCustomization } = useApp();
+  const [subTab, setSubTab] = useState<"fields" | "tags">("fields");
+  const [entityType, setEntityType] = useState<EntityType>("job");
+  const [loading, setLoading] = useState(true);
+  const [savingKey, setSavingKey] = useState<string | null>(null);
+  const [banner, setBanner] = useState<string | null>(null);
+
+  const [data, setData] = useState<AdminCustomizationPayload>({
+    coreOverrides: [],
+    customFields: [],
+    tags: [],
+    tagUsageCounts: {},
+  });
+
+  // Inline drafts for core fields of the currently active entity
+  const [coreDrafts, setCoreDrafts] = useState<Record<string, CoreDraft>>({});
+
+  // Custom field builder modal/drawer state
+  const [fieldModalOpen, setFieldModalOpen] = useState(false);
+  const [fieldForm, setFieldForm] = useState<CustomFieldFormState>(() => emptyCustomFieldForm("job"));
+  const [savingField, setSavingField] = useState(false);
+
+  // Tag create/edit form state
+  const [editingTagId, setEditingTagId] = useState<string | null>(null);
+  const [tagName, setTagName] = useState("");
+  const [tagColor, setTagColor] = useState<string>(TAG_COLOR_PRESETS[1].value);
+  const [tagEntities, setTagEntities] = useState<EntityType[]>([...ENTITY_TYPES]);
+  const [savingTag, setSavingTag] = useState(false);
+
+  const notify = (msg: string) => {
+    setBanner(msg);
+    onBanner?.(msg);
+  };
+
+  const loadAdminCustomization = async () => {
+    setLoading(true);
+    try {
+      const res = await api<AdminCustomizationPayload>("GET", "/api/admin/customization");
+      setData({
+        coreOverrides: res.coreOverrides || [],
+        customFields: res.customFields || [],
+        tags: res.tags || [],
+        tagUsageCounts: res.tagUsageCounts || {},
+      });
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadAdminCustomization();
+  }, []);
+
+  // Rebuild core field drafts whenever entityType or server overrides change
+  useEffect(() => {
+    const specs = CORE_FIELD_REGISTRY[entityType] || [];
+    const next: Record<string, CoreDraft> = {};
+    for (const spec of specs) {
+      const ov = data.coreOverrides.find(
+        (o) => o.entity_type === entityType && o.field_key === spec.field_key,
+      );
+      next[spec.field_key] = {
+        custom_label: ov?.custom_label ?? "",
+        placeholder: ov?.placeholder ?? "",
+        is_required: spec.system_locked ? true : ov ? Boolean(ov.is_required) : spec.default_required,
+        is_hidden: spec.system_locked ? false : Boolean(ov?.is_hidden),
+        dirty: false,
+      };
+    }
+    setCoreDrafts(next);
+  }, [entityType, data.coreOverrides]);
+
+  const entityCustomFields = useMemo(
+    () =>
+      data.customFields
+        .filter((f) => f.entity_type === entityType)
+        .sort((a, b) => a.sort_order - b.sort_order),
+    [data.customFields, entityType],
+  );
+
+  const sortedTags = useMemo(
+    () => [...data.tags].sort((a, b) => a.sort_order - b.sort_order || a.name.localeCompare(b.name)),
+    [data.tags],
+  );
+
+  const activeTagsForEntity = useMemo(
+    () => sortedTags.filter((t) => t.is_active && t.allowed_entities.includes(entityType)),
+    [sortedTags, entityType],
+  );
+
+  const updateCoreDraft = (fieldKey: string, patch: Partial<CoreDraft>) => {
+    setCoreDrafts((prev) => ({
+      ...prev,
+      [fieldKey]: {
+        ...(prev[fieldKey] || { custom_label: "", placeholder: "", is_required: false, is_hidden: false, dirty: false }),
+        ...patch,
+        dirty: true,
+      },
+    }));
+  };
+
+  const handleSaveCoreField = async (fieldKey: string) => {
+    const draft = coreDrafts[fieldKey];
+    if (!draft) return;
+    setSavingKey(`core:${fieldKey}`);
+    setBanner(null);
+    try {
+      await api("PUT", "/api/admin/fields/core", {
+        entity_type: entityType,
+        field_key: fieldKey,
+        custom_label: draft.custom_label.trim() || null,
+        placeholder: draft.placeholder.trim() || null,
+        is_required: draft.is_required,
+        is_hidden: draft.is_hidden,
+      });
+      await Promise.all([loadAdminCustomization(), refreshCustomization()]);
+      notify(`Saved core field "${fieldKey}" for ${ENTITY_LABELS[entityType]}.`);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  const handleResetCoreField = async (fieldKey: string) => {
+    setSavingKey(`reset:${fieldKey}`);
+    setBanner(null);
+    try {
+      await api("DELETE", `/api/admin/fields/core/${entityType}/${encodeURIComponent(fieldKey)}`);
+      await Promise.all([loadAdminCustomization(), refreshCustomization()]);
+      notify(`Reset "${fieldKey}" back to default label and visibility.`);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  const openCreateField = () => {
+    setFieldForm(emptyCustomFieldForm(entityType));
+    setFieldModalOpen(true);
+  };
+
+  const openEditField = (field: CustomFieldDefinition) => {
+    const rules = field.visibility_rules;
+    setFieldForm({
+      id: field.id,
+      entity_type: field.entity_type,
+      display_label: field.display_label,
+      field_key: field.field_key,
+      field_type: field.field_type,
+      options: [...field.options],
+      optionInput: "",
+      default_value: field.default_value ?? "",
+      placeholder: field.placeholder ?? "",
+      is_required: field.is_required,
+      conditionalEnabled: Boolean(rules && rules.conditions.length > 0),
+      match: rules?.match || "ALL",
+      conditions:
+        rules && rules.conditions.length > 0
+          ? rules.conditions.map((c) => ({
+              source_field: c.source_field,
+              operator: c.operator,
+              value: Array.isArray(c.value) ? c.value.join(", ") : c.value ?? "",
+            }))
+          : [{ source_field: "__tags", operator: "contains", value: "" }],
+    });
+    setFieldModalOpen(true);
+  };
+
+  const handleAddOption = () => {
+    const val = fieldForm.optionInput.trim();
+    if (!val) return;
+    if (fieldForm.options.includes(val)) {
+      setFieldForm((f) => ({ ...f, optionInput: "" }));
+      return;
+    }
+    setFieldForm((f) => ({ ...f, options: [...f.options, val], optionInput: "" }));
+  };
+
+  const handleSaveCustomField = async (e: Event) => {
+    e.preventDefault();
+    if (savingField) return;
+    const label = fieldForm.display_label.trim();
+    if (!label) return;
+    if (
+      (fieldForm.field_type === "select" || fieldForm.field_type === "multiselect") &&
+      fieldForm.options.length === 0
+    ) {
+      setError("Add at least one option for Dropdown Select or Multi-Select fields.");
+      return;
+    }
+
+    let visibility_rules: VisibilityRulesConfig | null = null;
+    if (fieldForm.conditionalEnabled) {
+      const cleaned = fieldForm.conditions
+        .filter((c) => c.source_field.trim())
+        .map((c) => {
+          const opMeta = VISIBILITY_OPERATORS.find((o) => o.value === c.operator);
+          if (!opMeta?.needsValue) {
+            return { source_field: c.source_field, operator: c.operator };
+          }
+          if (c.operator === "in") {
+            const arr = String(c.value ?? "")
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean);
+            return { source_field: c.source_field, operator: c.operator, value: arr };
+          }
+          return { source_field: c.source_field, operator: c.operator, value: String(c.value ?? "").trim() };
+        });
+      if (cleaned.length > 0) {
+        visibility_rules = { match: fieldForm.match, conditions: cleaned };
+      }
+    }
+
+    setSavingField(true);
+    setBanner(null);
+    try {
+      const payload = {
+        entity_type: fieldForm.entity_type,
+        display_label: label,
+        field_type: fieldForm.field_type,
+        options: fieldForm.field_type === "select" || fieldForm.field_type === "multiselect" ? fieldForm.options : [],
+        default_value: fieldForm.default_value.trim() || null,
+        placeholder: fieldForm.placeholder.trim() || null,
+        is_required: fieldForm.is_required,
+        visibility_rules,
+      };
+      if (fieldForm.id) {
+        await api("PUT", `/api/admin/fields/custom/${fieldForm.id}`, payload);
+        notify(`Updated custom field "${label}".`);
+      } else {
+        await api("POST", "/api/admin/fields/custom", payload);
+        notify(`Created custom field "${label}" on ${ENTITY_LABELS[fieldForm.entity_type]}.`);
+      }
+      setFieldModalOpen(false);
+      await Promise.all([loadAdminCustomization(), refreshCustomization()]);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSavingField(false);
+    }
+  };
+
+  const handleToggleFieldActive = async (field: CustomFieldDefinition) => {
+    setSavingKey(`field:${field.id}`);
+    try {
+      await api("PUT", `/api/admin/fields/custom/${field.id}`, { is_active: !field.is_active });
+      await Promise.all([loadAdminCustomization(), refreshCustomization()]);
+      notify(field.is_active ? `Archived "${field.display_label}" (existing saved values preserved).` : `Restored "${field.display_label}".`);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  const handleMoveCustomField = async (index: number, delta: -1 | 1) => {
+    const target = index + delta;
+    if (target < 0 || target >= entityCustomFields.length) return;
+    const reordered = [...entityCustomFields];
+    const [moved] = reordered.splice(index, 1);
+    reordered.splice(target, 0, moved);
+    setSavingKey(`reorder:${moved.id}`);
+    try {
+      await api("POST", "/api/admin/fields/custom/reorder", {
+        entity_type: entityType,
+        ordered_ids: reordered.map((f) => f.id),
+      });
+      await Promise.all([loadAdminCustomization(), refreshCustomization()]);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  // ── Admin Tags Handlers ──
+
+  const resetTagForm = () => {
+    setEditingTagId(null);
+    setTagName("");
+    setTagColor(TAG_COLOR_PRESETS[1].value);
+    setTagEntities([...ENTITY_TYPES]);
+  };
+
+  const startEditTag = (tag: TagDefinition) => {
+    setEditingTagId(tag.id);
+    setTagName(tag.name);
+    setTagColor(tag.color);
+    setTagEntities([...tag.allowed_entities]);
+  };
+
+  const toggleTagEntity = (et: EntityType) => {
+    setTagEntities((prev) => {
+      if (prev.includes(et)) {
+        if (prev.length === 1) return prev; // Keep at least one entity selected
+        return prev.filter((x) => x !== et);
+      }
+      return [...prev, et];
+    });
+  };
+
+  const handleSaveTag = async (e: Event) => {
+    e.preventDefault();
+    if (savingTag || !tagName.trim()) return;
+    setSavingTag(true);
+    setBanner(null);
+    try {
+      if (editingTagId) {
+        await api("PUT", `/api/admin/tags/${editingTagId}`, {
+          name: tagName.trim(),
+          color: tagColor,
+          allowed_entities: tagEntities,
+        });
+        notify(`Updated Admin tag "${tagName.trim()}".`);
+      } else {
+        await api("POST", "/api/admin/tags", {
+          name: tagName.trim(),
+          color: tagColor,
+          allowed_entities: tagEntities,
+        });
+        notify(`Created Admin tag "${tagName.trim()}".`);
+      }
+      resetTagForm();
+      await Promise.all([loadAdminCustomization(), refreshCustomization()]);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSavingTag(false);
+    }
+  };
+
+  const handleToggleTagActive = async (tag: TagDefinition) => {
+    setSavingKey(`tag:${tag.id}`);
+    try {
+      await api("PUT", `/api/admin/tags/${tag.id}`, { is_active: !tag.is_active });
+      await Promise.all([loadAdminCustomization(), refreshCustomization()]);
+      notify(tag.is_active ? `Archived tag "${tag.name}".` : `Reactivated tag "${tag.name}".`);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  const handleMoveTag = async (index: number, delta: -1 | 1) => {
+    const target = index + delta;
+    if (target < 0 || target >= sortedTags.length) return;
+    const reordered = [...sortedTags];
+    const [moved] = reordered.splice(index, 1);
+    reordered.splice(target, 0, moved);
+    setSavingKey(`reorder-tag:${moved.id}`);
+    try {
+      await api("POST", "/api/admin/tags/reorder", {
+        ordered_ids: reordered.map((t) => t.id),
+      });
+      await Promise.all([loadAdminCustomization(), refreshCustomization()]);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  if (loading) {
+    return <div class="loading-text">Loading field definitions and Admin tags...</div>;
+  }
+
+  const otherCustomFieldsForRules = entityCustomFields.filter(
+    (f) => f.is_active && f.id !== fieldForm.id,
+  );
+  const coreSpecsForEntity = CORE_FIELD_REGISTRY[entityType] || [];
+
+  return (
+    <div class="customization-manager">
+      <div class="customization-subtabs" role="tablist" aria-label="Fields and Tags management">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subTab === "fields"}
+          class={`customization-subtab-btn${subTab === "fields" ? " active" : ""}`}
+          onClick={() => setSubTab("fields")}
+        >
+          <Sliders size={15} /> Core Labels &amp; Custom Fields
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subTab === "tags"}
+          class={`customization-subtab-btn${subTab === "tags" ? " active" : ""}`}
+          onClick={() => setSubTab("tags")}
+        >
+          <Tag size={15} /> Custom Tags ({sortedTags.filter((t) => t.is_active).length})
+        </button>
+      </div>
+
+      {banner && (
+        <div class="settings-saved-banner" role="status">
+          <CheckCircle2 size={16} />
+          <span>{banner}</span>
+        </div>
+      )}
+
+      {subTab === "fields" && (
+        <div class="customization-section-stack">
+          <div class="entity-switcher-bar" role="tablist" aria-label="Select entity type">
+            {ENTITY_TYPES.map((et) => (
+              <button
+                key={et}
+                type="button"
+                role="tab"
+                aria-selected={entityType === et}
+                class={`entity-switch-btn${entityType === et ? " active" : ""}`}
+                onClick={() => setEntityType(et)}
+              >
+                {ENTITY_LABELS[et]}
+              </button>
+            ))}
+          </div>
+
+          {/* ── Core Field Label & Visibility Customizer ── */}
+          <section class="settings-card settings-card-full">
+            <div class="settings-card-head">
+              <Sliders size={18} />
+              <div>
+                <h2>Core Field Labels — {ENTITY_LABELS[entityType]}</h2>
+                <p class="text-muted">
+                  Rename built-in labels, set custom placeholders, or hide optional fields across forms and details without altering database columns.
+                </p>
+              </div>
+            </div>
+
+            <div class="table-wrap">
+              <table class="data-table core-fields-table">
+                <thead>
+                  <tr>
+                    <th>Built-in Field</th>
+                    <th>Display Label Override</th>
+                    <th>Placeholder</th>
+                    <th style={{ width: "84px", textAlign: "center" }}>Required</th>
+                    <th style={{ width: "110px", textAlign: "center" }}>Hidden</th>
+                    <th style={{ width: "140px", textAlign: "right" }}>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {coreSpecsForEntity.map((spec) => {
+                    const draft = coreDrafts[spec.field_key] || {
+                      custom_label: "",
+                      placeholder: "",
+                      is_required: spec.default_required,
+                      is_hidden: false,
+                      dirty: false,
+                    };
+                    const hasOverride = data.coreOverrides.some(
+                      (o) => o.entity_type === entityType && o.field_key === spec.field_key,
+                    );
+                    const busy = savingKey === `core:${spec.field_key}` || savingKey === `reset:${spec.field_key}`;
+                    return (
+                      <tr key={spec.field_key}>
+                        <td>
+                          <div class="core-field-name">{spec.default_label}</div>
+                          <div class="mono-num text-muted" style={{ fontSize: "11.5px" }}>{spec.field_key}</div>
+                        </td>
+                        <td>
+                          <input
+                            type="text"
+                            class="compact-input"
+                            placeholder={spec.default_label}
+                            value={draft.custom_label}
+                            onInput={(e) =>
+                              updateCoreDraft(spec.field_key, { custom_label: (e.target as HTMLInputElement).value })
+                            }
+                          />
+                        </td>
+                        <td>
+                          <input
+                            type="text"
+                            class="compact-input"
+                            placeholder={spec.default_placeholder}
+                            value={draft.placeholder}
+                            onInput={(e) =>
+                              updateCoreDraft(spec.field_key, { placeholder: (e.target as HTMLInputElement).value })
+                            }
+                          />
+                        </td>
+                        <td style={{ textAlign: "center" }}>
+                          <input
+                            type="checkbox"
+                            checked={draft.is_required}
+                            disabled={Boolean(spec.system_locked)}
+                            aria-label={`Require ${spec.default_label}`}
+                            onChange={(e) =>
+                              updateCoreDraft(spec.field_key, { is_required: (e.target as HTMLInputElement).checked })
+                            }
+                          />
+                        </td>
+                        <td style={{ textAlign: "center" }}>
+                          {spec.system_locked ? (
+                            <span class="system-locked-hint" title="Mandatory system field cannot be hidden">
+                              <Lock size={12} /> System
+                            </span>
+                          ) : (
+                            <input
+                              type="checkbox"
+                              checked={draft.is_hidden}
+                              aria-label={`Hide ${spec.default_label}`}
+                              onChange={(e) =>
+                                updateCoreDraft(spec.field_key, { is_hidden: (e.target as HTMLInputElement).checked })
+                              }
+                            />
+                          )}
+                        </td>
+                        <td style={{ textAlign: "right" }}>
+                          <div class="action-btns" style={{ justifyContent: "flex-end" }}>
+                            <button
+                              type="button"
+                              class="btn btn-primary btn-sm"
+                              disabled={busy || (!draft.dirty && !hasOverride)}
+                              onClick={() => void handleSaveCoreField(spec.field_key)}
+                            >
+                              <Save size={13} /> Save
+                            </button>
+                            {hasOverride && (
+                              <button
+                                type="button"
+                                class="btn btn-sm"
+                                title="Reset to default"
+                                disabled={busy}
+                                onClick={() => void handleResetCoreField(spec.field_key)}
+                              >
+                                <RotateCcw size={13} />
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          {/* ── Dynamic Custom Fields Builder ── */}
+          <section class="settings-card settings-card-full">
+            <div class="settings-card-head" style={{ justifyContent: "space-between", alignItems: "center" }}>
+              <div style={{ display: "flex", gap: "10px", alignItems: "flex-start" }}>
+                <Eye size={18} />
+                <div>
+                  <h2>Custom Fields &amp; Conditional Visibility — {ENTITY_LABELS[entityType]}</h2>
+                  <p class="text-muted">
+                    Add custom inputs with live conditional show/hide rules driven by core fields, other custom fields, or assigned Admin tags.
+                  </p>
+                </div>
+              </div>
+              <button type="button" class="btn btn-primary btn-sm" onClick={openCreateField}>
+                <Plus size={14} /> Add Custom Field
+              </button>
+            </div>
+
+            {entityCustomFields.length === 0 ? (
+              <div class="empty-state-inline">
+                No custom fields configured for {ENTITY_LABELS[entityType]} yet. Click <strong>Add Custom Field</strong> to create one.
+              </div>
+            ) : (
+              <div class="custom-fields-admin-list">
+                {entityCustomFields.map((field, idx) => (
+                  <div
+                    key={field.id}
+                    class={`custom-field-admin-row${field.is_active ? "" : " is-archived"}`}
+                  >
+                    <div class="custom-field-admin-main">
+                      <div class="custom-field-admin-title">
+                        <strong>{field.display_label}</strong>
+                        <span class="mono-num text-muted">{field.field_key}</span>
+                        <span class="field-meta-chip">{field.field_type}</span>
+                        {field.is_required && <span class="field-meta-chip chip-required">Required</span>}
+                        {!field.is_active && <span class="field-meta-chip chip-archived">Archived</span>}
+                      </div>
+                      <div class="custom-field-admin-rule text-muted">
+                        {describeRule(field.visibility_rules)}
+                        {field.options.length > 0 && ` · Options: ${field.options.join(", ")}`}
+                      </div>
+                    </div>
+                    <div class="action-btns">
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        title="Move up"
+                        disabled={idx === 0 || savingKey !== null}
+                        onClick={() => void handleMoveCustomField(idx, -1)}
+                      >
+                        <ArrowUp size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        title="Move down"
+                        disabled={idx === entityCustomFields.length - 1 || savingKey !== null}
+                        onClick={() => void handleMoveCustomField(idx, 1)}
+                      >
+                        <ArrowDown size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        onClick={() => openEditField(field)}
+                      >
+                        <Edit3 size={13} /> Edit
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        disabled={savingKey === `field:${field.id}`}
+                        onClick={() => void handleToggleFieldActive(field)}
+                      >
+                        <Archive size={13} /> {field.is_active ? "Archive" : "Restore"}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {subTab === "tags" && (
+        <div class="customization-section-stack">
+          <section class="settings-card settings-card-full">
+            <div class="settings-card-head">
+              <Tag size={18} />
+              <div>
+                <h2>{editingTagId ? "Edit Admin Tag" : "Create Admin Tag"}</h2>
+                <p class="text-muted">
+                  Tags are strictly Admin-curated. Staff with the <strong>Assign / Remove Tags</strong> permission can apply these tags; users without it see read-only chips.
+                </p>
+              </div>
+            </div>
+
+            <form class="settings-form" onSubmit={(e) => void handleSaveTag(e)}>
+              <div class="tag-editor-grid">
+                <div class="form-group">
+                  <label htmlFor="admin-tag-name">Tag Name</label>
+                  <input
+                    id="admin-tag-name"
+                    type="text"
+                    required
+                    maxLength={40}
+                    placeholder="e.g., VIP, Warranty, Parts Hold, Commercial"
+                    value={tagName}
+                    onInput={(e) => setTagName((e.target as HTMLInputElement).value)}
+                  />
+                </div>
+                <div class="form-group">
+                  <label>Color</label>
+                  <div class="tag-color-picker-row">
+                    {TAG_COLOR_PRESETS.map((preset) => (
+                      <button
+                        key={preset.value}
+                        type="button"
+                        title={preset.label}
+                        class={`tag-color-swatch${tagColor.toLowerCase() === preset.value.toLowerCase() ? " is-selected" : ""}`}
+                        style={{ backgroundColor: preset.value }}
+                        onClick={() => setTagColor(preset.value)}
+                      />
+                    ))}
+                    <input
+                      type="color"
+                      aria-label="Custom tag color"
+                      class="tag-color-native"
+                      value={tagColor.startsWith("#") ? tagColor : "#2563eb"}
+                      onInput={(e) => setTagColor((e.target as HTMLInputElement).value)}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div class="form-group">
+                <label>Allowed Record Types</label>
+                <div class="tag-scope-checks">
+                  {ENTITY_TYPES.map((et) => (
+                    <label key={et} class="tag-scope-check-item">
+                      <input
+                        type="checkbox"
+                        checked={tagEntities.includes(et)}
+                        onChange={() => toggleTagEntity(et)}
+                      />
+                      <span>{ENTITY_LABELS[et]}</span>
+                    </label>
+                  ))}
+                </div>
+              </div>
+
+              <div class="settings-actions">
+                <button type="submit" class="btn btn-primary btn-sm" disabled={savingTag || !tagName.trim()}>
+                  <Save size={14} /> {savingTag ? "Saving..." : editingTagId ? "Update Tag" : "Create Tag"}
+                </button>
+                {editingTagId && (
+                  <button type="button" class="btn btn-sm" onClick={resetTagForm}>
+                    Cancel Edit
+                  </button>
+                )}
+              </div>
+            </form>
+          </section>
+
+          <section class="settings-card settings-card-full">
+            <div class="settings-card-head">
+              <Tag size={18} />
+              <div>
+                <h2>Admin-Curated Tag Library</h2>
+                <p class="text-muted">Reorder display priority, edit labels/colors, or archive tags without breaking historical assignments.</p>
+              </div>
+            </div>
+
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Tag Preview</th>
+                    <th>Allowed Entities</th>
+                    <th style={{ width: "90px", textAlign: "right" }}>Assigned</th>
+                    <th style={{ width: "95px" }}>Status</th>
+                    <th style={{ width: "210px", textAlign: "right" }}>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {sortedTags.map((tag, idx) => (
+                    <tr key={tag.id} class={tag.is_active ? "" : "row-archived"}>
+                      <td>
+                        <span class="entity-tag-chip" style={{ "--tag-color": tag.color } as Record<string, string>}>
+                          <span class="entity-tag-dot" />
+                          <span>{tag.name}</span>
+                        </span>
+                      </td>
+                      <td>
+                        <div class="tag-scope-pills">
+                          {tag.allowed_entities.map((et) => (
+                            <span key={et} class="field-meta-chip">{ENTITY_LABELS[et]}</span>
+                          ))}
+                        </div>
+                      </td>
+                      <td class="mono-num" style={{ textAlign: "right" }}>
+                        {data.tagUsageCounts[tag.id] ?? 0}
+                      </td>
+                      <td>
+                        <span class={`field-meta-chip${tag.is_active ? "" : " chip-archived"}`}>
+                          {tag.is_active ? "Active" : "Archived"}
+                        </span>
+                      </td>
+                      <td style={{ textAlign: "right" }}>
+                        <div class="action-btns" style={{ justifyContent: "flex-end" }}>
+                          <button
+                            type="button"
+                            class="btn btn-sm"
+                            title="Move up"
+                            disabled={idx === 0 || savingKey !== null}
+                            onClick={() => void handleMoveTag(idx, -1)}
+                          >
+                            <ArrowUp size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn-sm"
+                            title="Move down"
+                            disabled={idx === sortedTags.length - 1 || savingKey !== null}
+                            onClick={() => void handleMoveTag(idx, 1)}
+                          >
+                            <ArrowDown size={13} />
+                          </button>
+                          <button type="button" class="btn btn-sm" onClick={() => startEditTag(tag)}>
+                            <Edit3 size={13} /> Edit
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn-sm"
+                            disabled={savingKey === `tag:${tag.id}`}
+                            onClick={() => void handleToggleTagActive(tag)}
+                          >
+                            <Archive size={13} /> {tag.is_active ? "Archive" : "Restore"}
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {/* ── Custom Field Create / Edit Modal with Visual Rule Builder ── */}
+      {fieldModalOpen && (
+        <div class="modal-overlay" onClick={() => !savingField && setFieldModalOpen(false)}>
+          <div class="modal modal-wide" onClick={(e) => e.stopPropagation()}>
+            <div class="modal-header">
+              <h2>
+                {fieldForm.id ? "Edit Custom Field" : `Add Custom Field — ${ENTITY_LABELS[fieldForm.entity_type]}`}
+              </h2>
+              <button
+                type="button"
+                class="modal-close"
+                aria-label="Close"
+                onClick={() => !savingField && setFieldModalOpen(false)}
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <form class="form" onSubmit={(e) => void handleSaveCustomField(e)}>
+              <div class="form-row">
+                <div class="form-group">
+                  <label htmlFor="cf-label">Display Label *</label>
+                  <input
+                    id="cf-label"
+                    type="text"
+                    required
+                    maxLength={80}
+                    placeholder="e.g., Warranty Claim #, Refrigerant Type, Gate Code"
+                    value={fieldForm.display_label}
+                    onInput={(e) =>
+                      setFieldForm((f) => ({ ...f, display_label: (e.target as HTMLInputElement).value }))
+                    }
+                  />
+                  <span class="field-key-preview mono-num text-muted">
+                    Internal key:{" "}
+                    {fieldForm.id
+                      ? `${fieldForm.field_key} (immutable)`
+                      : slugifyCustomFieldKey(fieldForm.display_label || "custom_field")}
+                  </span>
+                </div>
+
+                <div class="form-group">
+                  <label htmlFor="cf-type">Field Type</label>
+                  <select
+                    id="cf-type"
+                    value={fieldForm.field_type}
+                    onChange={(e) =>
+                      setFieldForm((f) => ({
+                        ...f,
+                        field_type: (e.target as HTMLSelectElement).value as CustomFieldType,
+                      }))
+                    }
+                  >
+                    {CUSTOM_FIELD_TYPES.map((t) => (
+                      <option key={t.value} value={t.value}>{t.label}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {(fieldForm.field_type === "select" || fieldForm.field_type === "multiselect") && (
+                <div class="form-group">
+                  <label>Selectable Options *</label>
+                  <div class="option-input-row">
+                    <input
+                      type="text"
+                      placeholder="Type an option and press Add..."
+                      value={fieldForm.optionInput}
+                      onInput={(e) =>
+                        setFieldForm((f) => ({ ...f, optionInput: (e.target as HTMLInputElement).value }))
+                      }
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          handleAddOption();
+                        }
+                      }}
+                    />
+                    <button type="button" class="btn btn-sm" onClick={handleAddOption}>
+                      <Plus size={14} /> Add
+                    </button>
+                  </div>
+                  {fieldForm.options.length > 0 && (
+                    <div class="option-chips-list">
+                      {fieldForm.options.map((opt) => (
+                        <span key={opt} class="option-chip">
+                          <span>{opt}</span>
+                          <button
+                            type="button"
+                            aria-label={`Remove ${opt}`}
+                            onClick={() =>
+                              setFieldForm((f) => ({ ...f, options: f.options.filter((x) => x !== opt) }))
+                            }
+                          >
+                            <X size={12} />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div class="form-row">
+                <div class="form-group">
+                  <label htmlFor="cf-placeholder">Placeholder</label>
+                  <input
+                    id="cf-placeholder"
+                    type="text"
+                    maxLength={160}
+                    placeholder="Optional input hint"
+                    value={fieldForm.placeholder}
+                    onInput={(e) =>
+                      setFieldForm((f) => ({ ...f, placeholder: (e.target as HTMLInputElement).value }))
+                    }
+                  />
+                </div>
+                <div class="form-group">
+                  <label htmlFor="cf-default">Default Value</label>
+                  <input
+                    id="cf-default"
+                    type="text"
+                    maxLength={200}
+                    placeholder={fieldForm.field_type === "checkbox" ? "true or false" : "Optional default"}
+                    value={fieldForm.default_value}
+                    onInput={(e) =>
+                      setFieldForm((f) => ({ ...f, default_value: (e.target as HTMLInputElement).value }))
+                    }
+                  />
+                </div>
+              </div>
+
+              <label class="checkbox-inline-row">
+                <input
+                  type="checkbox"
+                  checked={fieldForm.is_required}
+                  onChange={(e) =>
+                    setFieldForm((f) => ({ ...f, is_required: (e.target as HTMLInputElement).checked }))
+                  }
+                />
+                <span>Required when visible (skipped automatically if hidden by a conditional rule)</span>
+              </label>
+
+              {/* ── Visual Conditional Visibility Rules Builder ── */}
+              <div class="rule-builder-panel">
+                <div class="rule-builder-header">
+                  <label class="checkbox-inline-row" style={{ margin: 0 }}>
+                    <input
+                      type="checkbox"
+                      checked={fieldForm.conditionalEnabled}
+                      onChange={(e) =>
+                        setFieldForm((f) => ({
+                          ...f,
+                          conditionalEnabled: (e.target as HTMLInputElement).checked,
+                        }))
+                      }
+                    />
+                    <strong>Conditional Visibility Rules</strong>
+                  </label>
+                  {fieldForm.conditionalEnabled && (
+                    <div class="rule-match-select">
+                      <span>Show when</span>
+                      <select
+                        value={fieldForm.match}
+                        onChange={(e) =>
+                          setFieldForm((f) => ({
+                            ...f,
+                            match: ((e.target as HTMLSelectElement).value === "ANY" ? "ANY" : "ALL"),
+                          }))
+                        }
+                      >
+                        <option value="ALL">ALL conditions match (AND)</option>
+                        <option value="ANY">ANY condition matches (OR)</option>
+                      </select>
+                    </div>
+                  )}
+                </div>
+
+                {fieldForm.conditionalEnabled && (
+                  <div class="rule-conditions-list">
+                    {fieldForm.conditions.map((cond, idx) => {
+                      const opSpec = VISIBILITY_OPERATORS.find((o) => o.value === cond.operator);
+                      const isTagSource = cond.source_field === "__tags";
+                      return (
+                        <div key={idx} class="rule-condition-row">
+                          <select
+                            aria-label="Rule source field"
+                            value={cond.source_field}
+                            onChange={(e) => {
+                              const val = (e.target as HTMLSelectElement).value;
+                              setFieldForm((f) => ({
+                                ...f,
+                                conditions: f.conditions.map((c, i) =>
+                                  i === idx ? { ...c, source_field: val } : c,
+                                ),
+                              }));
+                            }}
+                          >
+                            <optgroup label="Tags">
+                              <option value="__tags">Assigned Tags (__tags)</option>
+                            </optgroup>
+                            <optgroup label="Core Fields">
+                              {coreSpecsForEntity.map((spec) => (
+                                <option key={spec.field_key} value={spec.field_key}>
+                                  {spec.default_label} ({spec.field_key})
+                                </option>
+                              ))}
+                            </optgroup>
+                            {otherCustomFieldsForRules.length > 0 && (
+                              <optgroup label="Custom Fields">
+                                {otherCustomFieldsForRules.map((cf) => (
+                                  <option key={cf.field_key} value={cf.field_key}>
+                                    {cf.display_label} ({cf.field_key})
+                                  </option>
+                                ))}
+                              </optgroup>
+                            )}
+                          </select>
+
+                          <select
+                            aria-label="Rule operator"
+                            value={cond.operator}
+                            onChange={(e) => {
+                              const val = (e.target as HTMLSelectElement).value as VisibilityOperator;
+                              setFieldForm((f) => ({
+                                ...f,
+                                conditions: f.conditions.map((c, i) =>
+                                  i === idx ? { ...c, operator: val } : c,
+                                ),
+                              }));
+                            }}
+                          >
+                            {VISIBILITY_OPERATORS.map((op) => (
+                              <option key={op.value} value={op.value}>{op.label}</option>
+                            ))}
+                          </select>
+
+                          {opSpec?.needsValue && (
+                            isTagSource && cond.operator !== "in" ? (
+                              <select
+                                aria-label="Tag value"
+                                value={String(cond.value ?? "")}
+                                onChange={(e) => {
+                                  const val = (e.target as HTMLSelectElement).value;
+                                  setFieldForm((f) => ({
+                                    ...f,
+                                    conditions: f.conditions.map((c, i) =>
+                                      i === idx ? { ...c, value: val } : c,
+                                    ),
+                                  }));
+                                }}
+                              >
+                                <option value="">Select tag...</option>
+                                {activeTagsForEntity.map((t) => (
+                                  <option key={t.id} value={t.name}>{t.name}</option>
+                                ))}
+                              </select>
+                            ) : (
+                              <input
+                                type="text"
+                                placeholder={
+                                  cond.operator === "in"
+                                    ? "Value 1, Value 2"
+                                    : isTagSource
+                                      ? "Warranty, VIP..."
+                                      : "Expected value"
+                                }
+                                value={String(cond.value ?? "")}
+                                onInput={(e) => {
+                                  const val = (e.target as HTMLInputElement).value;
+                                  setFieldForm((f) => ({
+                                    ...f,
+                                    conditions: f.conditions.map((c, i) =>
+                                      i === idx ? { ...c, value: val } : c,
+                                    ),
+                                  }));
+                                }}
+                              />
+                            )
+                          )}
+
+                          <button
+                            type="button"
+                            class="btn btn-sm"
+                            aria-label="Remove condition"
+                            disabled={fieldForm.conditions.length <= 1}
+                            onClick={() =>
+                              setFieldForm((f) => ({
+                                ...f,
+                                conditions: f.conditions.filter((_, i) => i !== idx),
+                              }))
+                            }
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
+                      );
+                    })}
+
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      onClick={() =>
+                        setFieldForm((f) => ({
+                          ...f,
+                          conditions: [...f.conditions, { source_field: "__tags", operator: "contains", value: "" }],
+                        }))
+                      }
+                    >
+                      <Plus size={13} /> Add Condition
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div class="form-actions">
+                <button type="button" class="btn" disabled={savingField} onClick={() => setFieldModalOpen(false)}>
+                  Cancel
+                </button>
+                <button type="submit" class="btn btn-primary" disabled={savingField || !fieldForm.display_label.trim()}>
+                  <Save size={14} /> {savingField ? "Saving..." : fieldForm.id ? "Save Changes" : "Create Field"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

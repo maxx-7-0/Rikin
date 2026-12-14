@@ -6570,3 +6570,537 @@ button.stat-card:hover { background: var(--surface-sunken); box-shadow: var(--sh
     grid-template-columns: 1fr;
   }
 }
+
+/* ── Dynamic Custom Fields, Core Overrides & Admin Custom Tags ────────── */
+.customization-manager {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.customization-subtabs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.entity-switcher-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 6px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-sunken);
+  border: 1px solid var(--border);
+}
+.entity-switcher-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s, color 0.14s, border-color 0.14s;
+}
+.entity-switcher-btn:hover {
+  color: var(--text);
+  background: var(--card-bg);
+}
+.entity-switcher-btn.active {
+  background: var(--card-bg);
+  color: var(--accent);
+  border-color: var(--border);
+  font-weight: 600;
+}
+.core-fields-table td,
+.core-fields-table th {
+  vertical-align: middle;
+}
+.system-locked-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--surface-sunken);
+  border: 1px solid var(--border);
+}
+.custom-fields-admin-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.custom-field-admin-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 11px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--card-bg);
+}
+.custom-field-admin-row.is-archived {
+  opacity: 0.65;
+  background: var(--surface-sunken);
+}
+.custom-field-admin-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+.custom-field-admin-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13.5px;
+}
+.custom-field-admin-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.rule-builder-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-sunken);
+}
+.rule-builder-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+}
+.rule-condition-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.rule-condition-row {
+  display: grid;
+  grid-template-columns: minmax(140px, 1.3fr) minmax(130px, 1fr) minmax(140px, 1.3fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+.tag-color-picker-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.tag-color-swatch {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 2px solid transparent;
+  cursor: pointer;
+  padding: 0;
+  transition: transform 0.12s ease, border-color 0.12s ease;
+}
+.tag-color-swatch:hover {
+  transform: scale(1.08);
+}
+.tag-color-swatch.is-selected {
+  border-color: var(--text);
+  box-shadow: 0 0 0 2px var(--card-bg) inset;
+}
+.tag-scope-checks {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.checkbox-inline-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+}
+
+/* ── Entity Tags Picker & Inline Tag Badges ───────────────────────────── */
+.entity-tags-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.entity-tags-picker.is-compact {
+  gap: 4px;
+}
+.entity-tags-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.entity-tags-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.entity-tag-chip {
+  --tag-color: #2563eb;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 5px;
+  border: 1px solid color-mix(in srgb, var(--tag-color) 35%, var(--border));
+  background: color-mix(in srgb, var(--tag-color) 11%, var(--card-bg));
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.entity-tag-chip.is-mini {
+  padding: 2px 6px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.entity-tag-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+  background: var(--tag-color);
+  flex-shrink: 0;
+}
+.entity-tag-remove {
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px;
+  margin-left: 1px;
+  border-radius: 3px;
+  cursor: pointer;
+}
+.entity-tag-remove:hover {
+  color: var(--danger);
+  background: var(--danger-tint);
+}
+.entity-tag-dropdown-wrap {
+  position: relative;
+  display: inline-block;
+}
+.entity-tag-add-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 5px;
+  border: 1px dashed var(--border-strong);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.14s, color 0.14s, background 0.14s;
+}
+.entity-tag-add-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-tint);
+}
+.entity-tag-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 60;
+  min-width: 210px;
+  max-width: 260px;
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-lg);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.entity-tag-search {
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-sunken);
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 12.5px;
+}
+.entity-tag-menu-list {
+  max-height: 180px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.entity-tag-option {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.entity-tag-option:hover {
+  background: var(--surface-sunken);
+}
+.entity-tag-option-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+.entity-tag-empty {
+  padding: 8px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.entity-tag-badges-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.entity-tag-overflow {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  padding: 1px 4px;
+}
+.table-cell-with-tags {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* ── Tag Filter Bar (Dispatch Board, Jobs, Customers, Inventory) ──────── */
+.tag-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  margin-bottom: 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-sunken);
+  border: 1px solid var(--border);
+}
+.tag-filter-bar.is-compact {
+  padding: 6px 8px;
+  margin-bottom: 8px;
+}
+.tag-filter-prefix {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.tag-filter-chips {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.tag-filter-chip {
+  --tag-color: #2563eb;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--card-bg);
+  color: var(--text-secondary);
+  font-family: var(--font);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s, color 0.14s;
+}
+.tag-filter-chip:hover {
+  border-color: color-mix(in srgb, var(--tag-color) 50%, var(--border));
+  color: var(--text);
+}
+.tag-filter-chip.is-active {
+  border-color: var(--tag-color);
+  background: color-mix(in srgb, var(--tag-color) 16%, var(--card-bg));
+  color: var(--text);
+  font-weight: 600;
+}
+.tag-match-toggle {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  overflow: hidden;
+  background: var(--card-bg);
+  margin-left: auto;
+}
+.tag-match-btn {
+  padding: 3px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.tag-match-btn.active {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.tag-filter-clear {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px 7px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font);
+  font-size: 12px;
+  cursor: pointer;
+}
+.tag-filter-clear:hover {
+  color: var(--text);
+  background: var(--card-bg);
+}
+
+/* ── Dynamic Custom Fields Section & Read-Only Grid ───────────────────── */
+.dynamic-fields-section,
+.dynamic-fields-readonly {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+.dynamic-fields-heading {
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+.dynamic-fields-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 12px;
+}
+.dynamic-field-full {
+  grid-column: 1 / -1;
+}
+.dynamic-fields-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+  gap: 8px 14px;
+}
+.dynamic-fields-kv-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.dynamic-fields-kv-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.dynamic-fields-kv-val {
+  font-size: 13px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.dynamic-multiselect-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.dynamic-multiselect-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--card-bg);
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.dynamic-multiselect-chip.is-checked {
+  border-color: var(--accent);
+  background: var(--accent-tint);
+  color: var(--text);
+  font-weight: 600;
+}
+.field-error-text {
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--danger);
+}
+.inventory-expanded-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--card-bg);
+}
+
+@media (max-width: 680px) {
+  .dynamic-fields-grid {
+    grid-template-columns: 1fr;
+  }
+  .rule-condition-row {
+    grid-template-columns: 1fr;
+  }
+}
+

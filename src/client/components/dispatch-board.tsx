@@ -18,11 +18,13 @@ import {
 import { api } from "../api";
 import { calendarDate } from "../calendar";
 import { useApp } from "../context";
-import type { Job, JobStatus, Technician } from "../types";
+import type { Job, JobStatus, TagMatchMode, Technician } from "../types";
 import { DispatchMap, type RouteOverlay } from "./dispatch-map";
 import { StatusBadge, getDispatchStatusColor } from "./status-badge";
 import { CreateJob } from "./create-job";
 import { RapidIntakeDrawer } from "./rapid-intake-drawer";
+import { TagFilterBar } from "./tag-filter-bar";
+import { EntityTagBadges, EntityTagsPicker } from "./entity-tags-picker";
 import { buildNativeNavigationUrl, notifyGmpQuotaExceeded } from "../maps/google-loader";
 
 const START_HOUR = 7;
@@ -79,6 +81,8 @@ export function DispatchBoard() {
   const [jobs, setJobs] = useState<Job[]>([]);
   const [technicians, setTechnicians] = useState<Technician[]>([]);
   const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [tagFilterIds, setTagFilterIds] = useState<string[]>([]);
+  const [tagMatchMode, setTagMatchMode] = useState<TagMatchMode>("any");
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [optimizingTechId, setOptimizingTechId] = useState<string | null>(null);
@@ -95,12 +99,17 @@ export function DispatchBoard() {
   // Deduplicate lazy geocoding so existing addresses are geocoded at most once per session
   const lazyGeocodedIdsRef = useRef<Set<string>>(new Set());
 
-  const loadDispatch = useCallback(async (targetDate: string) => {
+  const loadDispatch = useCallback(async (targetDate: string, tags: string[] = tagFilterIds, match: TagMatchMode = tagMatchMode) => {
     setLoading(true);
     try {
+      const params = new URLSearchParams({ date: targetDate });
+      if (tags.length > 0) {
+        params.set("tag_ids", tags.join(","));
+        params.set("tag_match", match);
+      }
       const data = await api<{ date: string; jobs: Job[]; technicians: Technician[] }>(
         "GET",
-        `/api/dispatch?date=${targetDate}`,
+        `/api/dispatch?${params}`,
       );
       setJobs(data.jobs || []);
       setTechnicians(data.technicians || []);
@@ -109,14 +118,14 @@ export function DispatchBoard() {
     } finally {
       setLoading(false);
     }
-  }, [setError]);
+  }, [setError, tagFilterIds, tagMatchMode]);
 
   useEffect(() => {
     setRouteOverlays([]);
     setRouteNotice(null);
     setSelectedJobId(null);
-    void loadDispatch(date);
-  }, [date, loadDispatch]);
+    void loadDispatch(date, tagFilterIds, tagMatchMode);
+  }, [date, tagFilterIds, tagMatchMode, loadDispatch]);
 
   // Lazily geocode up to 5 ungeocoded jobs with text addresses when a day is opened
   useEffect(() => {
@@ -485,6 +494,15 @@ export function DispatchBoard() {
         </div>
       </div>
 
+      <TagFilterBar
+        entityType="job"
+        selectedTagIds={tagFilterIds}
+        onChangeSelectedTagIds={setTagFilterIds}
+        matchMode={tagMatchMode}
+        onChangeMatchMode={setTagMatchMode}
+        compact
+      />
+
       {/* Compact color-key legend */}
       <div class="dispatch-legend">
         {[
@@ -579,6 +597,11 @@ export function DispatchBoard() {
                     </div>
                     <div class="dispatch-card-customer">{job.customer_name}</div>
                     <div class="dispatch-card-meta">{job.service_type_name || "Service"} · {job.duration}m</div>
+                    {job.tags && job.tags.length > 0 && (
+                      <div style={{ marginTop: "4px" }}>
+                        <EntityTagBadges tags={job.tags} maxVisible={2} />
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
@@ -790,6 +813,17 @@ export function DispatchBoard() {
                   <Clock size={13} /> {selectedJob.scheduled_date} · {selectedJob.scheduled_time} ({selectedJob.duration} min)
                   {selectedJob.drive_minutes ? ` · ${selectedJob.drive_minutes}m drive` : ""}
                 </div>
+              </div>
+
+              <div style={{ marginBottom: "8px" }}>
+                <EntityTagsPicker
+                  entityType="job"
+                  entityId={selectedJob.id}
+                  tags={selectedJob.tags}
+                  onTagsUpdated={() => void loadDispatch(date, tagFilterIds, tagMatchMode)}
+                  label={null}
+                  compact
+                />
               </div>
 
               <div class="dispatch-popover-controls">

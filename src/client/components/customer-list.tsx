@@ -6,17 +6,21 @@ import { CreateCustomer } from "./create-customer";
 import { EditCustomerModal } from "./edit-customer-modal";
 import { OfflineUnavailable } from "./offline-unavailable";
 import { Pagination } from "./pagination";
+import { EntityTagBadges } from "./entity-tags-picker";
+import { TagFilterBar } from "./tag-filter-bar";
 import { Edit3, Plus, Search, Trash2 } from "lucide-preact";
 import type { Customer } from "../types";
 
 export function CustomerList() {
   const {
     customers, customersPag, setCustomersPage, customersSearch, setCustomersSearch,
+    customersTagFilter, setCustomersTagFilter, customersTagMatch, setCustomersTagMatch,
     navigate, deleteCustomer, isAgent, liveDataLoaded,
   } = useApp();
   const { readOnly } = useConnectivity();
   const [showCreate, setShowCreate] = useState(false);
   const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
+  const hasActiveFilters = Boolean(customersSearch || customersTagFilter.length > 0);
 
   if (isOfflineReadUnavailable(liveDataLoaded, readOnly)) {
     return (
@@ -53,11 +57,29 @@ export function CustomerList() {
         </div>
       </div>
 
+      <TagFilterBar
+        entityType="customer"
+        selectedTagIds={customersTagFilter}
+        onChangeSelectedTagIds={setCustomersTagFilter}
+        matchMode={customersTagMatch}
+        onChangeMatchMode={setCustomersTagMatch}
+      />
+
       {customers.length === 0 ? (
         <div class="empty-state">
-          <p>{customersSearch ? "No customers match your search." : "Add a customer to start scheduling service."}</p>
-          <button class="btn" onClick={() => customersSearch ? setCustomersSearch("") : setShowCreate(true)}>
-            {customersSearch ? "Clear search" : "Add your first customer"}
+          <p>{hasActiveFilters ? "No customers match your current filters." : "Add a customer to start scheduling service."}</p>
+          <button
+            class="btn"
+            onClick={() => {
+              if (hasActiveFilters) {
+                setCustomersSearch("");
+                setCustomersTagFilter([]);
+              } else {
+                setShowCreate(true);
+              }
+            }}
+          >
+            {hasActiveFilters ? "Clear filters" : "Add your first customer"}
           </button>
         </div>
       ) : (
@@ -77,7 +99,12 @@ export function CustomerList() {
               <tbody>
                 {customers.map((c) => (
                   <tr key={c.id} class="table-row clickable" onClick={() => navigate(`/customers/${c.id}`)}>
-                    <td class="text-bold">{c.name}</td>
+                    <td class="text-bold">
+                      <div class="table-cell-with-tags">
+                        <span>{c.name}</span>
+                        <EntityTagBadges tags={c.tags} maxVisible={2} />
+                      </div>
+                    </td>
                     <td class="text-muted">{c.phone || "—"}</td>
                     <td class="text-muted">{c.email || "—"}</td>
                     <td class="text-muted">{[c.address, c.city, c.state].filter(Boolean).join(", ") || "—"}</td>
@@ -124,6 +151,11 @@ export function CustomerList() {
                   <strong class="mobile-record-title">{c.name}</strong>
                   <span class="badge badge-muted tabular-nums">{c.job_count || 0} jobs</span>
                 </div>
+                {c.tags && c.tags.length > 0 && (
+                  <div style={{ marginTop: "2px" }}>
+                    <EntityTagBadges tags={c.tags} maxVisible={3} />
+                  </div>
+                )}
                 <div class="mobile-record-meta">
                   <span>{[c.address, c.city, c.state].filter(Boolean).join(", ") || "No address on file"}</span>
                 </div>

@@ -14,6 +14,7 @@ import {
 } from "@clawnify/app/offline";
 import type {
   CustomerLookup,
+  EntityTagBadge,
   Job,
   JobStatus,
   Material,
@@ -141,7 +142,8 @@ export function isOfflineDataRequest(method: string, path: string): boolean {
     pathname === "/api/technicians/all" ||
     pathname === "/api/quick-notes" ||
     pathname === "/api/timesheets" ||
-    pathname === "/api/stats"
+    pathname === "/api/stats" ||
+    pathname === "/api/customization/bootstrap"
   );
 }
 
@@ -395,7 +397,11 @@ export function applyOutboxToQuotes(
 export function applyOutboxToJob(
   job: Job,
   mutations: ReadonlyArray<QueuedMutation>,
-  lookups?: { technicians?: ReadonlyArray<TechnicianLookup>; materials?: ReadonlyArray<Material> },
+  lookups?: {
+    technicians?: ReadonlyArray<TechnicianLookup>;
+    materials?: ReadonlyArray<Material>;
+    tags?: ReadonlyArray<EntityTagBadge>;
+  },
 ): Job {
   const boxIds = new Set((job.parts_boxes || []).map((b) => b.id));
   const unitIds = new Set(
@@ -403,6 +409,8 @@ export function applyOutboxToJob(
   );
   const relevant = mutations.filter((m) => {
     if (m.entityKey === `job:${job.id}`) return true;
+    if (m.method === "POST" && m.url === `/api/entities/job/${job.id}/tags`) return true;
+    if (m.method === "DELETE" && m.url.startsWith(`/api/entities/job/${job.id}/tags/`)) return true;
     if (m.method === "POST" && /^\/api\/parts-boxes\/([^/]+)\/tech-confirm$/.test(m.url)) {
       return boxIds.has(m.url.split("/")[3]);
     }
@@ -422,6 +430,8 @@ export function applyOutboxToJob(
     job_materials: job.job_materials ? job.job_materials.map((jm) => ({ ...jm })) : [],
     photos: job.photos ? job.photos.map((p) => ({ ...p })) : [],
     parts_boxes: job.parts_boxes ? applyOutboxToBoxes(job.parts_boxes, relevant) : undefined,
+    custom_fields: job.custom_fields ? { ...job.custom_fields } : {},
+    tags: job.tags ? job.tags.map((t) => ({ ...t })) : [],
   };
 
   for (const m of relevant) {
@@ -436,6 +446,12 @@ export function applyOutboxToJob(
       if (typeof body.started_at === "string") next.started_at = body.started_at;
       if (typeof body.completed_at === "string") next.completed_at = body.completed_at;
       if (typeof body.completion_notes === "string") next.completion_notes = body.completion_notes;
+      if (body.custom_fields && typeof body.custom_fields === "object" && !Array.isArray(body.custom_fields)) {
+        next.custom_fields = {
+          ...(next.custom_fields || {}),
+          ...(body.custom_fields as Record<string, unknown>),
+        };
+      }
       if ("technician_id" in body) {
         const techId = typeof body.technician_id === "string" && body.technician_id ? body.technician_id : null;
         next.technician_id = techId;
@@ -450,6 +466,17 @@ export function applyOutboxToJob(
           }
         }
       }
+    } else if (m.method === "POST" && m.url === `/api/entities/job/${job.id}/tags`) {
+      const tagId = typeof body.tag_id === "string" ? body.tag_id : "";
+      if (tagId && !(next.tags || []).some((t) => t.id === tagId)) {
+        const found = lookups?.tags?.find((t) => t.id === tagId);
+        if (found) {
+          next.tags = [...(next.tags || []), { id: found.id, name: found.name, color: found.color }];
+        }
+      }
+    } else if (m.method === "DELETE" && m.url.startsWith(`/api/entities/job/${job.id}/tags/`)) {
+      const tagId = decodeURIComponent(m.url.slice(`/api/entities/job/${job.id}/tags/`.length));
+      next.tags = (next.tags || []).filter((t) => t.id !== tagId);
     } else if (m.method === "POST" && m.url === `/api/jobs/${job.id}/photos`) {
       const dataUrl = typeof body.data_url === "string" ? body.data_url : "";
       if (dataUrl) {
@@ -606,16 +633,22 @@ export function applyOutboxToJob(
   return next;
 }
 
-/** Apply queued job-level mutations (status / technician) onto job lists and schedule views. */
+/** Apply queued job-level mutations (status / technician / custom_fields / tags) onto job lists and schedule views. */
 export function applyOutboxToJobs(
   jobs: ReadonlyArray<Job>,
   mutations: ReadonlyArray<QueuedMutation>,
   technicians?: ReadonlyArray<TechnicianLookup>,
+  tags?: ReadonlyArray<EntityTagBadge>,
 ): Job[] {
   if (mutations.length === 0 || jobs.length === 0) return jobs as Job[];
-  const jobUpdates = mutations.filter((m) => m.method === "PUT" && /^\/api\/jobs\/[^/]+$/.test(m.url));
+  const jobUpdates = mutations.filter(
+    (m) =>
+      (m.method === "PUT" && /^\/api\/jobs\/[^/]+$/.test(m.url)) ||
+      (m.method === "POST" && /^\/api\/entities\/job\/[^/]+\/tags$/.test(m.url)) ||
+      (m.method === "DELETE" && /^\/api\/entities\/job\/[^/]+\/tags\/[^/]+$/.test(m.url)),
+  );
   if (jobUpdates.length === 0) return jobs as Job[];
-  return jobs.map((job) => applyOutboxToJob(job, jobUpdates, { technicians }));
+  return jobs.map((job) => applyOutboxToJob(job, jobUpdates, { technicians, tags }));
 }
 
 function requestFor(path: string): Request {

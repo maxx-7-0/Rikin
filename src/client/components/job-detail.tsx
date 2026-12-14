@@ -44,6 +44,8 @@ import { ServiceReportModal } from "./service-report-modal";
 import { PartsBoxesPanel, PartsBoxActionModal } from "./parts-boxes-panel";
 import { QuoteBuilderModal, QuotePresentationModal } from "./quotes-view";
 import { AttachmentPreviewModal } from "./attachment-preview-modal";
+import { EntityTagsPicker } from "./entity-tags-picker";
+import { DynamicCustomFields } from "./dynamic-custom-fields";
 import { applyOutboxToQuotes } from "../offline";
 import type { JobStatus, PartsBox, PricebookItem, QuoteRecord, StockLocation } from "../types";
 import { useConnectivity } from "../hooks/use-connectivity";
@@ -120,8 +122,16 @@ export function JobDetail() {
   const [editingQuote, setEditingQuote] = useState<QuoteRecord | null>(null);
   const [presentingQuote, setPresentingQuote] = useState<QuoteRecord | null>(null);
   const [previewDispatchFile, setPreviewDispatchFile] = useState(false);
+  const [customFieldsDraft, setCustomFieldsDraft] = useState<Record<string, unknown>>({});
+  const [customFieldsDirty, setCustomFieldsDirty] = useState(false);
+  const [savingCustomFields, setSavingCustomFields] = useState(false);
 
   const jobIdVal = job?.id || null;
+
+  useEffect(() => {
+    setCustomFieldsDraft(job?.custom_fields || {});
+    setCustomFieldsDirty(false);
+  }, [job?.id, job?.updated_at]);
 
   const loadJobQuotes = async () => {
     if (!jobIdVal) return;
@@ -296,6 +306,16 @@ export function JobDetail() {
             <PriorityBadge priority={job.priority} />
           </div>
 
+          <div style={{ marginBottom: "12px" }}>
+            <EntityTagsPicker
+              entityType="job"
+              entityId={job.id}
+              tags={job.tags}
+              label={null}
+              compact
+            />
+          </div>
+
           <div class="detail-meta-grid">
             <div class="detail-meta-item">
               <User size={14} />
@@ -390,6 +410,65 @@ export function JobDetail() {
               <p class="detail-notes">{job.completion_notes}</p>
             </div>
           )}
+
+          <div class="detail-section">
+            <DynamicCustomFields
+              entityType="job"
+              values={customFieldsDraft}
+              onChange={(next) => {
+                setCustomFieldsDraft(next);
+                setCustomFieldsDirty(true);
+              }}
+              coreValues={{
+                customer_name: job.customer_name || "",
+                scheduled_date: job.scheduled_date,
+                scheduled_time: job.scheduled_time,
+                service_type: job.service_type_name || "",
+                priority: job.priority,
+                address: job.address,
+                duration: job.duration,
+                price: job.price,
+                notes: job.notes,
+                completion_notes: job.completion_notes,
+              }}
+              assignedTags={job.tags || []}
+              readOnly={editDisabled}
+              title="Custom Fields"
+            />
+            {customFieldsDirty && !editDisabled && (
+              <div style={{ marginTop: "8px", display: "flex", gap: "8px" }}>
+                <button
+                  type="button"
+                  class="btn btn-primary btn-sm"
+                  disabled={savingCustomFields}
+                  onClick={async () => {
+                    setSavingCustomFields(true);
+                    try {
+                      await updateJob(job.id, { custom_fields: customFieldsDraft });
+                      setCustomFieldsDirty(false);
+                    } catch (err) {
+                      setError((err as Error).message);
+                    } finally {
+                      setSavingCustomFields(false);
+                    }
+                  }}
+                >
+                  {savingCustomFields ? "Saving..." : "Save Custom Fields"}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  disabled={savingCustomFields}
+                  onClick={() => {
+                    setCustomFieldsDraft(job.custom_fields || {});
+                    setCustomFieldsDirty(false);
+                  }}
+                >
+                  Reset
+                </button>
+              </div>
+            )}
+          </div>
 
           <JobEquipment key={job.id} job={job} />
 

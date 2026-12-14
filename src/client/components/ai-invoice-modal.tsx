@@ -26,6 +26,8 @@ import type {
   StockLocation,
 } from "../types";
 import { AttachmentPreviewModal } from "./attachment-preview-modal";
+import { EntityTagsPicker } from "./entity-tags-picker";
+import { DynamicCustomFields } from "./dynamic-custom-fields";
 
 const ACCEPTED_MIME_TYPES = new Set([
   "application/pdf",
@@ -89,8 +91,10 @@ export function AiInvoiceModal({
   onPrintBatch: (units: PartUnit[], title: string) => void;
   onSwitchToManual: (fallback: InvoiceManualFallback) => void;
 }) {
-  const { technicianLookup } = useApp();
+  const { technicianLookup, hasPermission, getAllowedTags } = useApp();
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const canAssignTags = hasPermission("action.tags.assign");
+  const allowedInventoryTags = getAllowedTags("inventory");
 
   const [dragOver, setDragOver] = useState(false);
   const [parsing, setParsing] = useState(false);
@@ -119,8 +123,10 @@ export function AiInvoiceModal({
   const [newBoxJobId, setNewBoxJobId] = useState("");
   const [newBoxTechId, setNewBoxTechId] = useState("");
 
-  // Editable line items
+  // Editable line items & inventory customization metadata
   const [lines, setLines] = useState<EditableInvoiceLine[]>([]);
+  const [customFields, setCustomFields] = useState<Record<string, unknown>>({});
+  const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
 
   // Approval state
   const [submitting, setSubmitting] = useState(false);
@@ -203,6 +209,12 @@ export function AiInvoiceModal({
                 },
               ],
         );
+        setCustomFields(res.suggested_custom_fields ? { ...res.suggested_custom_fields } : {});
+        if (canAssignTags && Array.isArray(res.suggested_tags)) {
+          setSelectedTagIds(res.suggested_tags.map((t) => t.id));
+        } else {
+          setSelectedTagIds([]);
+        }
       }
     } catch (err) {
       setParseError((err as Error).message);
@@ -277,6 +289,8 @@ export function AiInvoiceModal({
         new_box_technician_id: destType === "new_box" && newBoxTechId ? newBoxTechId : null,
         attachment_id: parseResult?.attachment?.id || null,
         notes: intakeNotes.trim() || undefined,
+        custom_fields: Object.keys(customFields).length > 0 ? customFields : undefined,
+        tag_ids: selectedTagIds.length > 0 ? selectedTagIds : undefined,
         items: preparedItems,
       });
       const result = { units: res.units || [], box: res.box || null };
@@ -702,6 +716,28 @@ export function AiInvoiceModal({
                       placeholder="Shelf bin, counter pickup, warranty reference..."
                       value={intakeNotes}
                       onInput={(e) => setIntakeNotes((e.target as HTMLInputElement).value)}
+                    />
+                  </div>
+                  <div class="form-group full-width">
+                    <EntityTagsPicker
+                      entityType="inventory"
+                      selectedTagIds={selectedTagIds}
+                      onChangeTagIds={setSelectedTagIds}
+                      label="Inventory Tags"
+                    />
+                  </div>
+                  <div class="form-group full-width">
+                    <DynamicCustomFields
+                      entityType="inventory"
+                      values={customFields}
+                      onChange={setCustomFields}
+                      coreValues={{
+                        supplier: distributorName,
+                        part_number: lines[0]?.mpn || "",
+                        name: lines[0]?.description || "",
+                      }}
+                      assignedTags={allowedInventoryTags.filter((t) => selectedTagIds.includes(t.id))}
+                      title="Inventory Custom Fields"
                     />
                   </div>
                 </div>

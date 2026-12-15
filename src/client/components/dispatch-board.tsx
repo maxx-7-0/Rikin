@@ -12,6 +12,7 @@ import {
   Loader2,
   MapPin,
   MessageSquare,
+  MessageSquareWarning,
   Navigation,
   Plus,
   Route,
@@ -40,6 +41,7 @@ import { TagFilterBar } from "./tag-filter-bar";
 import { EntityTagBadges, EntityTagsPicker } from "./entity-tags-picker";
 import { JobCommsPanel } from "./job-comms-panel";
 import { JobOperationalAlerts } from "./job-operational-alerts";
+import { CustomerFeedbackDrawer, type LowRatingFeedbackItem } from "./customer-feedback-drawer";
 import { buildNativeNavigationUrl, notifyGmpQuotaExceeded } from "../maps/google-loader";
 
 const START_HOUR = 7;
@@ -147,6 +149,43 @@ export function DispatchBoard() {
     return () => window.clearInterval(id);
   }, []);
 
+  const [showFeedbackDrawer, setShowFeedbackDrawer] = useState(false);
+  const [feedbackItems, setFeedbackItems] = useState<LowRatingFeedbackItem[]>([]);
+  const [feedbackOpenCount, setFeedbackOpenCount] = useState(0);
+  const [feedbackResolvedCount, setFeedbackResolvedCount] = useState(0);
+  const [loadingFeedback, setLoadingFeedback] = useState(false);
+
+  const loadCustomerFeedback = useCallback(async () => {
+    if (!navigator.onLine) return;
+    setLoadingFeedback(true);
+    try {
+      const res = await api<{
+        items: LowRatingFeedbackItem[];
+        open_count: number;
+        resolved_count: number;
+      }>("GET", "/api/reviews/feedback");
+      setFeedbackItems(res.items || []);
+      setFeedbackOpenCount(Number(res.open_count || 0));
+      setFeedbackResolvedCount(Number(res.resolved_count || 0));
+    } catch {
+      // Ignore offline/unavailable
+    } finally {
+      setLoadingFeedback(false);
+    }
+  }, []);
+
+  const handleResolveFeedback = useCallback(
+    async (feedbackId: number, resolved: boolean) => {
+      try {
+        await api("POST", `/api/reviews/feedback/${feedbackId}/resolve`, { resolved });
+        await loadCustomerFeedback();
+      } catch (err) {
+        setError((err as Error).message);
+      }
+    },
+    [loadCustomerFeedback, setError],
+  );
+
   const refreshCommsUnread = useCallback(() => {
     if (!navigator.onLine) return;
     void api<CommsUnreadSummary>("GET", "/api/comms/summary")
@@ -156,7 +195,8 @@ export function DispatchBoard() {
 
   useEffect(() => {
     refreshCommsUnread();
-  }, [refreshCommsUnread]);
+    void loadCustomerFeedback();
+  }, [refreshCommsUnread, loadCustomerFeedback]);
 
   useStaffRealtime(true, (ev) => {
     if (ev.type === "message:created" || ev.type === "message:read") {
@@ -691,6 +731,20 @@ export function DispatchBoard() {
               inp.value = "";
             }}
           />
+          <button
+            type="button"
+            class={`btn btn-sm feedback-header-btn${feedbackOpenCount > 0 ? " has-alerts" : ""}`}
+            onClick={() => {
+              setShowFeedbackDrawer(true);
+              void loadCustomerFeedback();
+            }}
+          >
+            <MessageSquareWarning size={14} /> Customer Feedback
+            {feedbackOpenCount > 0 && (
+              <span class="feedback-count-badge tabular-nums">{feedbackOpenCount}</span>
+            )}
+          </button>
+
           <button
             type="button"
             class="btn btn-sm"
@@ -1488,6 +1542,17 @@ export function DispatchBoard() {
           </div>
         </div>
       )}
+
+      <CustomerFeedbackDrawer
+        open={showFeedbackDrawer}
+        items={feedbackItems}
+        openCount={feedbackOpenCount}
+        resolvedCount={feedbackResolvedCount}
+        loading={loadingFeedback}
+        onClose={() => setShowFeedbackDrawer(false)}
+        onResolve={handleResolveFeedback}
+        onOpenJob={(jobId) => navigate(`/jobs/${jobId}`)}
+      />
     </div>
   );
 }

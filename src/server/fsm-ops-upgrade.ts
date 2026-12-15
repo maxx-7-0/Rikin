@@ -7,6 +7,7 @@ import {
   assignTagIdsToEntity,
   getEntityTags,
 } from "./fsm-customization.js";
+import { scheduleReviewRequestForWorkOrder } from "./routes/reviews.js";
 
 const UUID_DEFAULT_EXPR =
   "(lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-' || substr('89ab', abs(random() % 4) + 1, 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6))))";
@@ -419,6 +420,13 @@ fsmOpsUpgradeApp.openapi(
             action: "bulk_status",
             summary: `Bulk update: ${diff.summary}`,
             changes: diff.changes,
+          });
+        }
+        if (body.status === "completed") {
+          await scheduleReviewRequestForWorkOrder({
+            workOrderId: jobId,
+            triggerEvent: "work_order_completed",
+            origin: new URL(c.req.url).origin,
           });
         }
         updatedCount++;

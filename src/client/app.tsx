@@ -30,6 +30,7 @@ import { OfflineBanner } from "./components/offline-banner";
 import { PricebookView } from "./components/pricebook-view";
 import { QuotesView } from "./components/quotes-view";
 import { CustomerPortalView } from "./components/customer-portal";
+import { PublicRateView } from "./components/public-rate-view";
 import { PartsQueueView } from "./components/parts-queue-view";
 import { RecurringView } from "./components/recurring-view";
 import { RapidIntakeDrawer } from "./components/rapid-intake-drawer";
@@ -262,7 +263,7 @@ export function App() {
         await clearCachedSession();
         setAuthToken(null);
         setAuthStatus({ ...INITIAL_AUTH, envAdminConfigured: res.envAdminConfigured });
-        if (opts?.redirectIfUnauth && !isAgent && view !== "portal") {
+        if (opts?.redirectIfUnauth && !isAgent && view !== "portal" && view !== "rate") {
           if (window.location.pathname !== "/login") {
             replace("/login");
           }
@@ -287,7 +288,7 @@ export function App() {
             return true;
           }
         }
-        if (opts?.redirectIfUnauth && !isAgent && view !== "portal") {
+        if (opts?.redirectIfUnauth && !isAgent && view !== "portal" && view !== "rate") {
           setAuthStatus(INITIAL_AUTH);
           if (window.location.pathname !== "/login") {
             replace("/login");
@@ -301,7 +302,7 @@ export function App() {
 
   // Initial auth bootstrap (with offline IndexedDB continuity)
   useEffect(() => {
-    if (isAgent || view === "portal") {
+    if (isAgent || view === "portal" || view === "rate") {
       setAuthReady(true);
       return;
     }
@@ -316,7 +317,7 @@ export function App() {
 
   // Silent session revalidation when device reconnects online
   useEffect(() => {
-    if (isAgent || view === "portal") return;
+    if (isAgent || view === "portal" || view === "rate") return;
     const onOnline = async () => {
       try {
         const res = await api<AuthStatusState>("GET", "/api/auth/me");
@@ -342,7 +343,7 @@ export function App() {
 
   // Listen for global 401 session-expired events from API or offline outbox sync
   useEffect(() => {
-    if (isAgent || view === "portal") return;
+    if (isAgent || view === "portal" || view === "rate") return;
     const onExpired = () => {
       void forceSignOutToLogin("Your session expired or was signed out. Please sign in again.");
     };
@@ -364,7 +365,7 @@ export function App() {
   // Global `Cmd/Ctrl + K` search & `Alt + Shift + N` quick intake shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (view === "portal" || view === "login" || (!isAgent && !authStatus.authenticated)) return;
+      if (view === "portal" || view === "rate" || view === "login" || (!isAgent && !authStatus.authenticated)) return;
       if (e.key === "Escape" && mobileNavOpen) {
         setMobileNavOpen(false);
         return;
@@ -411,6 +412,7 @@ export function App() {
   useEffect(() => {
     if (
       view !== "portal" &&
+      view !== "rate" &&
       view !== "login" &&
       (isAgent || authStatus.authenticated) &&
       !appState.loading &&
@@ -477,9 +479,12 @@ export function App() {
     await refreshAuthStatus();
   };
 
-  // Zero-Login Standalone Customer Portal (/portal/:token)
+  // Zero-Login Standalone Customer Portal (/portal/:token) & Public Rating Page (/rate/:token)
   if (view === "portal" && id) {
     return <CustomerPortalView token={id} />;
+  }
+  if (view === "rate" && id) {
+    return <PublicRateView token={id} />;
   }
 
   // Full-screen company Login View (unless in ?agent mode)

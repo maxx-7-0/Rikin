@@ -26,6 +26,7 @@ import { canViewWholesaleCosts, checkPermission, redactWholesaleFields } from ".
 import { getEntityTagsMap } from "./fsm-customization.js";
 import { parseCustomFieldsJson } from "../shared/field-rules.js";
 import { computeEnhancedAnalytics, getKpiTargets, saveKpiTargets } from "./fsm-analytics.js";
+import { scheduleReviewRequestForInvoice } from "./routes/reviews.js";
 
 export const fsmSuiteApp = new OpenAPIHono({
   defaultHook: (result, c) => {
@@ -3277,6 +3278,13 @@ fsmSuiteApp.openapi(
       ],
     );
     const summary = await reconcileInvoiceBalance(id, paidDate);
+    if (summary?.status === "paid") {
+      await scheduleReviewRequestForInvoice({
+        invoiceId: id,
+        triggerEvent: "invoice_paid",
+        origin: new URL(c.req.url).origin,
+      });
+    }
     return c.json({ payment, ...summary }, 201);
   },
 );
@@ -3479,6 +3487,10 @@ async function recordVerifiedStripePayment(params: {
       amount_paid: summary.amount_paid,
       payment_method: "card",
       stripe_session_id: params.sessionId,
+    });
+    await scheduleReviewRequestForInvoice({
+      invoiceId: inv.id,
+      triggerEvent: "invoice_paid",
     });
   }
   return summary;

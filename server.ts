@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { getRequestListener } from "@hono/node-server";
 import { closeLocalDatabase, initDB, openLocalDatabase } from "./src/server/db.js";
 import { attachRealtimeWebSocket, closeRealtimeWebSocket } from "./src/server/lib/realtime-hub.js";
+import { startReviewQueueWorker, stopReviewQueueWorker } from "./src/server/routes/reviews.js";
 import app from "./src/server/index.js";
 
 const rootDir = fileURLToPath(new URL(".", import.meta.url));
@@ -130,6 +131,7 @@ async function start() {
   });
 
   attachRealtimeWebSocket(server);
+  startReviewQueueWorker();
 
   server.listen(port, host, () => {
     console.log(`Rikin listening on http://${host}:${port}`);
@@ -170,6 +172,7 @@ async function start() {
     }, 8000);
     forceTimer.unref?.();
 
+    stopReviewQueueWorker();
     closeRealtimeWebSocket();
     server.close(() => {
       closeLocalDatabase();

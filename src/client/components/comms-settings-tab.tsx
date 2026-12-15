@@ -11,6 +11,7 @@ import {
 import { api } from "../api";
 import { useApp } from "../context";
 import type { NotificationEventToggles, NotificationTemplate, SafeSmtpSettings } from "../types";
+import { GoogleReviewsSettingsCard } from "./google-reviews-settings-card";
 
 interface CommsHookSettings {
   sms: {
@@ -791,6 +792,8 @@ export function CommsSettingsTab({
           })}
         </div>
       </div>
+
+      <GoogleReviewsSettingsCard adminUnlocked={adminUnlocked} />
     </div>
   );
 }

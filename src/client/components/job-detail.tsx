@@ -14,6 +14,7 @@ import {
   AlertTriangle,
   ArrowLeft,
   Camera,
+  CheckCircle2,
   CheckSquare,
   Clock,
   Copy,
@@ -36,6 +37,7 @@ import {
   Search,
   Smartphone,
   Square,
+  Star,
   Trash2,
   User,
   Users,
@@ -161,8 +163,30 @@ export function JobDetail() {
     }
   };
 
+  const [reviewState, setReviewState] = useState<{
+    enabled: boolean;
+    request: { id: number; status: string; rating?: number | null; sent_at?: string | null } | null;
+  } | null>(null);
+  const [sendingReview, setSendingReview] = useState(false);
+
+  const loadReviewStatus = async () => {
+    if (!jobIdVal) return;
+    try {
+      const rRes = await api<{
+        enabled: boolean;
+        request: { id: number; status: string; rating?: number | null; sent_at?: string | null } | null;
+      }>("GET", `/api/jobs/${encodeURIComponent(jobIdVal)}/review-status`);
+      setReviewState(rRes);
+    } catch {
+      // Offline or unconfigured
+    }
+  };
+
   useEffect(() => {
-    if (jobIdVal) void loadJobQuotes();
+    if (jobIdVal) {
+      void loadJobQuotes();
+      void loadReviewStatus();
+    }
   }, [jobIdVal]);
 
   if (!job) return null;
@@ -214,6 +238,25 @@ export function JobDetail() {
     }
   };
 
+  const handleSendReviewRequest = async () => {
+    if (sendingReview || reviewState?.request) return;
+    setSendingReview(true);
+    try {
+      const res = await api<{
+        ok: boolean;
+        request: { id: number; status: string; rating?: number | null; sent_at?: string | null } | null;
+      }>("POST", `/api/jobs/${encodeURIComponent(job.id)}/review-request`, {});
+      setReviewState((prev) => ({
+        enabled: prev?.enabled ?? true,
+        request: res.request,
+      }));
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSendingReview(false);
+    }
+  };
+
   const handleStatusChange = async (status: JobStatus) => {
     const nowIso = new Date().toISOString();
     const patch: Partial<typeof job> = { status };
@@ -222,6 +265,7 @@ export function JobDetail() {
     if (status === "completed" && !job.completed_at) patch.completed_at = nowIso;
     await updateJob(job.id, patch);
     await selectJob(job.id);
+    await loadReviewStatus();
   };
 
   const handleAddChecklist = async () => {
@@ -261,6 +305,31 @@ export function JobDetail() {
           <button class="btn" disabled={readOnly} onClick={() => void handleGeneratePortalLink()}>
             <Link2 size={14} /> Customer Portal
           </button>
+          {reviewState?.enabled && (
+            reviewState.request ? (
+              <button
+                type="button"
+                class="btn review-sent-btn"
+                disabled
+                title={
+                  reviewState.request.status === "rated" && reviewState.request.rating
+                    ? `Rated ${reviewState.request.rating}/5`
+                    : `Review request status: ${reviewState.request.status}`
+                }
+              >
+                <CheckCircle2 size={14} /> Review Sent
+              </button>
+            ) : (
+              <button
+                type="button"
+                class="btn"
+                disabled={readOnly || sendingReview}
+                onClick={() => void handleSendReviewRequest()}
+              >
+                <Star size={14} /> {sendingReview ? "Sending..." : "Send Review Request"}
+              </button>
+            )
+          )}
           <button class="btn" onClick={() => navigate(`/field/${job.id}`)}>
             <Smartphone size={14} /> Field HUD
           </button>

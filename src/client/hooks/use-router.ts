@@ -28,6 +28,7 @@ const VIEW_ROUTES: Record<string, View> = {
   "analytics": "analytics",
   "messages": "messages",
   "portal": "portal",
+  "rate": "rate",
   "settings": "settings",
   "users": "users",
   "login": "login",

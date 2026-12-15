@@ -51,6 +51,7 @@ export type View =
   | "analytics"
   | "messages"
   | "portal"
+  | "rate"
   | "settings"
   | "users"
   | "login";

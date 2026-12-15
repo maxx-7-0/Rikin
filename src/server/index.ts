@@ -76,6 +76,12 @@ import { fsmBrandingApp } from "./fsm-branding.js";
 import { ensureLiveGpsSchema, fsmLiveGpsApp } from "./fsm-live-gps.js";
 import { bridgeApp, ensureBridgeSchema } from "./routes/bridge.js";
 import { ensureTutorialSchema, getActiveDemoOwnerForRequest, tutorialApp } from "./routes/tutorial.js";
+import {
+  ensureReviewSchema,
+  reviewsApp,
+  scheduleReviewRequestForInvoice,
+  scheduleReviewRequestForWorkOrder,
+} from "./routes/reviews.js";
 
 type Env = { Bindings: DBEnv };
 
@@ -127,6 +133,7 @@ app.use("*", async (c, next) => {
   await ensureLiveGpsSchema();
   await ensureBridgeSchema();
   await ensureTutorialSchema();
+  await ensureReviewSchema();
   await next();
   c.header("X-Content-Type-Options", "nosniff");
   c.header("Referrer-Policy", "strict-origin-when-cross-origin");
@@ -174,6 +181,7 @@ app.route("/", fsmBrandingApp);
 app.route("/", fsmLiveGpsApp);
 app.route("/", bridgeApp);
 app.route("/", tutorialApp);
+app.route("/", reviewsApp);
 
 // ── First-run data ─────────────────────────────────────────────────
 // A deploy applies `schema.sql` as DDL only — a seed INSERT there fails the
@@ -1163,6 +1171,11 @@ app.openapi(updateJob, async (c) => {
         triggeredByName: ws.company_name,
         triggeredByRole: "Automated Alert",
         postToPortalThread: true,
+      });
+      await scheduleReviewRequestForWorkOrder({
+        workOrderId: id,
+        triggerEvent: "work_order_completed",
+        origin: reqOrigin,
       });
     }
   }
@@ -2460,6 +2473,7 @@ app.openapi(updateInvoice, async (c) => {
     fields.push("updated_at = datetime('now')");
     await run(`UPDATE invoices SET ${fields.join(", ")} WHERE id = ?`, [...vals, id]);
   }
+  const reqOrigin = new URL(c.req.url).origin;
   if (existing && data.status === "sent" && existing.status !== "sent" && existing.job_id) {
     const ws = await getWorkspaceSettings();
     const cur = ws.currency_symbol || "$";
@@ -2467,10 +2481,22 @@ app.openapi(updateInvoice, async (c) => {
       jobId: existing.job_id,
       templateKey: "invoice_sent",
       amountDue: `${cur}${Number(existing.total || 0).toFixed(2)}`,
-      origin: new URL(c.req.url).origin,
+      origin: reqOrigin,
       triggeredBy: "system",
       onlyIfAutoEnabled: true,
       postToPortalThread: true,
+    });
+    await scheduleReviewRequestForInvoice({
+      invoiceId: id,
+      triggerEvent: "invoice_sent",
+      origin: reqOrigin,
+    });
+  }
+  if (existing && data.status === "paid" && existing.status !== "paid" && existing.job_id) {
+    await scheduleReviewRequestForInvoice({
+      invoiceId: id,
+      triggerEvent: "invoice_paid",
+      origin: reqOrigin,
     });
   }
   if (existing && data.status === "overdue" && existing.status !== "overdue") {

@@ -30,6 +30,7 @@ export function isPublicApiPath(pathname: string): boolean {
   if (PUBLIC_EXACT_PATHS.has(pathname)) return true;
   if (pathname.startsWith("/api/portal/")) return true;
   if (pathname.startsWith("/api/branding/")) return true;
+  if (pathname.startsWith("/api/bridge/")) return true;
   return false;
 }
 

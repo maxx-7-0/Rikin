@@ -50,6 +50,7 @@ import { AttachmentPreviewModal } from "./attachment-preview-modal";
 import { EntityTagsPicker } from "./entity-tags-picker";
 import { DynamicCustomFields } from "./dynamic-custom-fields";
 import { JobCommsPanel } from "./job-comms-panel";
+import { JobNotificationHistory } from "./job-notification-history";
 import { JobOperationalAlerts } from "./job-operational-alerts";
 import { applyOutboxToQuotes } from "../offline";
 import type { JobStatus, PartsBox, PricebookItem, QuoteRecord, StockLocation } from "../types";
@@ -712,6 +713,15 @@ export function JobDetail() {
               canClear={!readOnly}
               onSave={(payload) => saveJobSignature(job.id, payload)}
               onClear={() => clearJobSignature(job.id)}
+            />
+          </div>
+
+          {/* Email & SMS Notification History + Resend Receipt / Link */}
+          <div class="detail-section">
+            <JobNotificationHistory
+              jobId={job.id}
+              jobStatus={job.status}
+              readOnly={readOnly}
             />
           </div>
 

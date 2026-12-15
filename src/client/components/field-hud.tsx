@@ -32,6 +32,7 @@ import { api } from "../api";
 import { calendarDate } from "../calendar";
 import { useApp } from "../context";
 import { useConnectivity } from "../hooks/use-connectivity";
+import { useTechLocationTracker } from "../hooks/use-tech-location-tracker";
 import { applyOutboxToQuotes } from "../offline";
 import type {
   Asset,
@@ -110,7 +111,7 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
     canEditCoreField,
     setError,
   } = useApp();
-  const { readOnly, canEditOffline } = useConnectivity();
+  const { isOffline, readOnly, canEditOffline } = useConnectivity();
   const editDisabled = readOnly && !canEditOffline;
   const canEditCompletionNotes = canEditCoreField("job", "completion_notes");
 
@@ -126,6 +127,16 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
     }
   });
   const effectiveTechId = lockedTechId || selectedTechId;
+  const trackTechId = authStatus.rbacEnabled
+    ? authStatus.authenticated
+      ? authStatus.user?.technicianId || null
+      : null
+    : effectiveTechId || null;
+  const gpsTracker = useTechLocationTracker({
+    enabled: Boolean(trackTechId),
+    technicianId: trackTechId,
+    isOnline: !isOffline,
+  });
 
   const [date, setDate] = useState(() => calendarDate(new Date()));
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -443,6 +454,42 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
           )}
         </div>
         <div class="field-hud-topbar-right">
+          {trackTechId && (
+            <button
+              type="button"
+              class={`btn btn-sm field-gps-btn is-${gpsTracker.status}`}
+              onClick={() => {
+                if (gpsTracker.status === "denied" || gpsTracker.status === "unavailable") {
+                  gpsTracker.retry();
+                } else {
+                  gpsTracker.setPaused(!gpsTracker.paused);
+                }
+              }}
+              title={
+                gpsTracker.errorMessage ||
+                (gpsTracker.status === "active"
+                  ? `Sharing live GPS${gpsTracker.accuracyMeters != null ? ` (±${gpsTracker.accuracyMeters}m)` : ""}. Click to pause.`
+                  : gpsTracker.status === "paused"
+                    ? "Live GPS sharing paused. Click to resume."
+                    : "Live GPS location status")
+              }
+            >
+              <Navigation size={14} />
+              <span>
+                {gpsTracker.status === "active"
+                  ? "GPS Live"
+                  : gpsTracker.status === "requesting"
+                    ? "Locating..."
+                    : gpsTracker.status === "paused"
+                      ? "GPS Paused"
+                      : gpsTracker.status === "offline"
+                        ? "GPS Queued"
+                        : gpsTracker.status === "denied"
+                          ? "GPS Blocked"
+                          : "GPS Retry"}
+              </span>
+            </button>
+          )}
           <PWAInstallButton compact />
           <button
             type="button"
@@ -455,6 +502,16 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
           </button>
         </div>
       </div>
+
+      {trackTechId && (gpsTracker.status === "denied" || gpsTracker.status === "unavailable") && gpsTracker.errorMessage && (
+        <div class="field-gps-banner" role="status">
+          <AlertTriangle size={15} />
+          <span>{gpsTracker.errorMessage}</span>
+          <button type="button" class="btn btn-sm" onClick={gpsTracker.retry}>
+            Retry GPS
+          </button>
+        </div>
+      )}
 
       {/* ROUTE PACKET LIST VIEW (/field) */}
       {!jobId && (

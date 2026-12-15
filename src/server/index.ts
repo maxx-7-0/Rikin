@@ -58,6 +58,7 @@ import {
 } from "./fsm-customization.js";
 import { parseCustomFieldsJson } from "../shared/field-rules.js";
 import { ensureCommsSchema, fsmCommsApp, triggerCustomerNotification } from "./fsm-comms.js";
+import { dispatchLifecycleNotification } from "./lib/notifications.js";
 import {
   ensureJobTemplatesSchema,
   enrichJobsWithOperationalSignals,
@@ -72,6 +73,8 @@ import {
   setJobHelperTechnicians,
 } from "./fsm-ops-upgrade.js";
 import { fsmBrandingApp } from "./fsm-branding.js";
+import { ensureLiveGpsSchema, fsmLiveGpsApp } from "./fsm-live-gps.js";
+import { bridgeApp, ensureBridgeSchema } from "./routes/bridge.js";
 
 type Env = { Bindings: DBEnv };
 
@@ -120,6 +123,8 @@ app.use("*", async (c, next) => {
   await ensureCommsSchema();
   await ensureJobTemplatesSchema();
   await ensureOpsUpgradeSchema();
+  await ensureLiveGpsSchema();
+  await ensureBridgeSchema();
   await next();
 });
 
@@ -139,6 +144,8 @@ app.route("/", fsmPartsBoxesApp);
 app.route("/", fsmPartUnitsApp);
 app.route("/", fsmAiIngestionApp);
 app.route("/", fsmBrandingApp);
+app.route("/", fsmLiveGpsApp);
+app.route("/", bridgeApp);
 
 // ── First-run data ─────────────────────────────────────────────────
 // A deploy applies `schema.sql` as DDL only — a seed INSERT there fails the
@@ -229,6 +236,8 @@ const CustomerSchema = z.object({
   lng: z.number().nullable().optional(),
   place_id: z.string().nullable().optional(),
   geocoded_at: z.string().nullable().optional(),
+  email_opt_in: z.union([z.number().int(), z.boolean()]).optional(),
+  sms_opt_in: z.union([z.number().int(), z.boolean()]).optional(),
   job_count: z.number().int().optional(),
   custom_fields: z.record(z.string(), z.any()).optional(),
   tags: z.array(z.any()).optional(),
@@ -997,9 +1006,22 @@ app.openapi(updateJob, async (c) => {
       changes: diff.changes,
     });
   }
-  // Fire event-driven lifecycle webhooks + automated "On My Way" customer alert on status transitions
+  // Fire event-driven lifecycle webhooks + unified Email & SMS notifications on status transitions
   if (payload.status && payload.status !== existing.status) {
-    if (payload.status === "en_route") {
+    const reqOrigin = new URL(c.req.url).origin;
+    if (payload.status === "confirmed") {
+      const actor = await resolveActorFromContext(c);
+      const ws = await getWorkspaceSettings();
+      void dispatchLifecycleNotification({
+        jobId: id,
+        eventType: "booking_confirmed",
+        origin: reqOrigin,
+        triggeredBy: actor.actorName,
+        triggeredByName: ws.company_name,
+        triggeredByRole: "Automated Alert",
+        postToPortalThread: true,
+      });
+    } else if (payload.status === "en_route") {
       const etaMinutes = Number(payload.drive_minutes ?? existing.drive_minutes ?? 15) || 15;
       const techId = (payload.technician_id ?? existing.technician_id) as string | null;
       const cust = await get<{ name: string; phone: string; email: string }>(
@@ -1048,19 +1070,19 @@ app.openapi(updateJob, async (c) => {
         en_route_at: payload.en_route_at || existing.en_route_at || nowIso,
       });
 
-      void triggerCustomerNotification({
+      void dispatchLifecycleNotification({
         jobId: id,
-        templateKey: "tech_en_route",
+        eventType: "tech_en_route",
         etaMinutes,
-        origin: new URL(c.req.url).origin,
+        origin: reqOrigin,
         triggeredBy: actor.actorName,
         triggeredByName: ws.company_name,
         triggeredByRole: "Automated Alert",
-        onlyIfAutoEnabled: true,
         postToPortalThread: true,
       });
     } else if (payload.status === "completed") {
       const actor = await resolveActorFromContext(c);
+      const ws = await getWorkspaceSettings();
       void emitWebhookEvent("job.completed", {
         job_id: id,
         identifier: existing.identifier,
@@ -1069,12 +1091,13 @@ app.openapi(updateJob, async (c) => {
         completed_at: payload.completed_at || existing.completed_at || nowIso,
         completion_notes: payload.completion_notes ?? existing.completion_notes ?? "",
       });
-      void triggerCustomerNotification({
+      void dispatchLifecycleNotification({
         jobId: id,
-        templateKey: "job_completed",
-        origin: new URL(c.req.url).origin,
+        eventType: "job_completed",
+        origin: reqOrigin,
         triggeredBy: actor.actorName,
-        onlyIfAutoEnabled: true,
+        triggeredByName: ws.company_name,
+        triggeredByRole: "Automated Alert",
         postToPortalThread: true,
       });
     }
@@ -1270,6 +1293,8 @@ const createCustomer = createRoute({
         lat: z.number().nullable().optional(),
         lng: z.number().nullable().optional(),
         place_id: z.string().optional(),
+        email_opt_in: z.union([z.boolean(), z.number().int().min(0).max(1)]).optional(),
+        sms_opt_in: z.union([z.boolean(), z.number().int().min(0).max(1)]).optional(),
         custom_fields: z.record(z.string(), z.any()).optional(),
         tag_ids: z.array(z.string().uuid()).max(50).optional(),
       }) } },
@@ -1306,11 +1331,13 @@ app.openapi(createCustomer, async (c) => {
     return c.json({ error: Object.values(cfCheck.errors)[0] || "Invalid custom field values" }, 400);
   }
   const hasGeo = data.lat != null && data.lng != null;
+  const emailOptIn = data.email_opt_in === undefined ? 1 : (data.email_opt_in === true || data.email_opt_in === 1 ? 1 : 0);
+  const smsOptIn = data.sms_opt_in === undefined ? 1 : (data.sms_opt_in === true || data.sms_opt_in === 1 ? 1 : 0);
   const rawCustomer = await get<Record<string, unknown>>(
-    "INSERT INTO customers (name, email, phone, address, city, state, zip, notes, lat, lng, place_id, geocoded_at, custom_fields) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
+    "INSERT INTO customers (name, email, phone, address, city, state, zip, notes, lat, lng, place_id, geocoded_at, email_opt_in, sms_opt_in, custom_fields) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
     [data.name, data.email || "", data.phone || "", data.address || "",
     data.city || "", data.state || "", data.zip || "", data.notes || "",
-    data.lat ?? null, data.lng ?? null, data.place_id || "", hasGeo ? new Date().toISOString() : "", cfCheck.sanitizedJson]
+    data.lat ?? null, data.lng ?? null, data.place_id || "", hasGeo ? new Date().toISOString() : "", emailOptIn, smsOptIn, cfCheck.sanitizedJson]
   );
   let assignedTags: unknown[] = [];
   if (rawCustomer?.id && pendingTagIds.length > 0) {
@@ -1346,6 +1373,8 @@ const updateCustomer = createRoute({
         lat: z.number().nullable().optional(),
         lng: z.number().nullable().optional(),
         place_id: z.string().optional(),
+        email_opt_in: z.union([z.boolean(), z.number().int().min(0).max(1)]).optional(),
+        sms_opt_in: z.union([z.boolean(), z.number().int().min(0).max(1)]).optional(),
         custom_fields: z.record(z.string(), z.any()).optional(),
       }) } },
     },
@@ -1377,6 +1406,12 @@ app.openapi(updateCustomer, async (c) => {
     return c.json({ error: fieldPerm.error }, 403);
   }
   const payload: Record<string, unknown> = { ...data };
+  if (data.email_opt_in !== undefined) {
+    payload.email_opt_in = data.email_opt_in === true || data.email_opt_in === 1 ? 1 : 0;
+  }
+  if (data.sms_opt_in !== undefined) {
+    payload.sms_opt_in = data.sms_opt_in === true || data.sms_opt_in === 1 ? 1 : 0;
+  }
   if (data.custom_fields !== undefined) {
     const cfCheck = await validateAndPrepareEntityCustomFields("customer", data.custom_fields, {
       coreValues: { ...existing, ...data },

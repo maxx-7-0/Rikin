@@ -1,13 +1,14 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { getAuthToken } from "../api";
-import type { JobMessage, OutboundMessage } from "../types";
+import type { JobMessage, OutboundMessage, TechnicianLocationBroadcast } from "../types";
 
 export type RealtimeEvent =
   | { type: "connected"; kind: "staff" | "portal"; server_time: string }
   | { type: "message:created"; message: JobMessage }
   | { type: "message:pinned"; job_id: string; message_id: string; pinned: number }
   | { type: "message:read"; job_id: string; audience: "internal" | "customer" }
-  | { type: "outbound:logged"; entry: OutboundMessage };
+  | { type: "outbound:logged"; entry: OutboundMessage }
+  | { type: "technician:location"; location: TechnicianLocationBroadcast };
 
 type RealtimeListener = (ev: RealtimeEvent) => void;
 

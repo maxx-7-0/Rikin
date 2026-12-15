@@ -4,9 +4,22 @@ import { WebSocketServer, WebSocket } from "ws";
 import { get } from "../db.js";
 import {
   SESSION_COOKIE_NAME,
+  getUserEffectivePermissions,
   resolveUserSessionByRawToken,
   type AuthenticatedSession,
 } from "./auth-store.js";
+
+export interface TechnicianLocationPayload {
+  technician_id: string;
+  technician_name: string;
+  technician_color: string;
+  lat: number;
+  lng: number;
+  accuracy_m: number | null;
+  heading: number | null;
+  speed_mps: number | null;
+  updated_at: string;
+}
 
 export interface JobMessagePayload {
   id: string;
@@ -51,6 +64,7 @@ type ClientMeta =
       kind: "staff";
       ws: WebSocket;
       userId: string;
+      roleId: string;
       username: string;
       roleName: string;
       rooms: Set<string>;
@@ -184,6 +198,7 @@ export function attachRealtimeWebSocket(server: http.Server): void {
             ws,
             userId: auth.session.userId,
             username: auth.session.username,
+            roleId: auth.session.roleId,
             roleName: auth.session.roleName,
             rooms: new Set(["staff:all", `user:${auth.session.userId}`]),
             alive: true,
@@ -318,6 +333,21 @@ export function broadcastReadUpdated(userId: string, jobId: string, audience: "i
   for (const client of clients) {
     if (client.kind === "staff" && client.userId === userId) {
       safeSend(client.ws, payload);
+    }
+  }
+}
+
+export async function broadcastTechnicianLocation(location: TechnicianLocationPayload): Promise<void> {
+  const payload = { type: "technician:location", location };
+  const staffClients = [...clients].filter((c): c is Extract<ClientMeta, { kind: "staff" }> => c.kind === "staff");
+  for (const client of staffClients) {
+    try {
+      const { effectivePermissions } = await getUserEffectivePermissions(client.userId, client.roleId);
+      if (effectivePermissions["action.dispatch.view_live_location"] === true) {
+        safeSend(client.ws, payload);
+      }
+    } catch {
+      // Skip if user/role resolution fails transiently
     }
   }
 }

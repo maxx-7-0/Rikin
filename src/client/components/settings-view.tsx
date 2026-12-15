@@ -18,6 +18,7 @@ import {
   Monitor,
   Moon,
   Palette,
+  Plug,
   RefreshCw,
   Save,
   Send,
@@ -62,8 +63,18 @@ import { BrandStudioSection } from "./brand-studio-section";
 import { isValidHexColor } from "../branding";
 import { FieldsTagsManager } from "./fields-tags-manager";
 import { CommsSettingsTab } from "./comms-settings-tab";
+import { BrowserBridgeSettings } from "./browser-bridge-settings";
 
-export type SettingsTab = "appearance" | "account" | "branding" | "services" | "field" | "comms" | "customization" | "access";
+export type SettingsTab =
+  | "appearance"
+  | "account"
+  | "branding"
+  | "services"
+  | "field"
+  | "bridge"
+  | "comms"
+  | "customization"
+  | "access";
 
 interface MapSettingsResponse {
   preferredProvider: "osm" | "google";
@@ -104,6 +115,7 @@ const SETTINGS_TABS: Array<{ id: SettingsTab; label: string; icon: typeof Palett
   { id: "branding", label: "Branding & Defaults", icon: Building2 },
   { id: "services", label: "Service Types", icon: Wrench },
   { id: "field", label: "Field Tools & AI", icon: SlidersHorizontal },
+  { id: "bridge", label: "Browser Bridge", icon: Plug },
   { id: "comms", label: "Communications", icon: Bell },
   { id: "customization", label: "Fields & Tags", icon: Tag },
   { id: "access", label: "Users & Roles", icon: ShieldCheck },
@@ -155,7 +167,7 @@ export function SettingsView({
   const visibleTabs = SETTINGS_TABS.filter((t) => {
     if (t.id === "appearance" || t.id === "account") return true;
     if (t.id === "access") return canManageUsers;
-    if (t.id === "customization" || t.id === "comms") return isSystemAdmin;
+    if (t.id === "customization" || t.id === "comms" || t.id === "bridge") return isSystemAdmin;
     return canManageSettings;
   });
 
@@ -2156,6 +2168,14 @@ export function SettingsView({
               </div>
             </section>
           </div>
+        )
+      )}
+
+      {isSystemAdmin && activeTab === "bridge" && (
+        requiresPinUnlock ? (
+          renderSudoGate("Browser Bridge, Token Vault & Portal Profiles")
+        ) : (
+          <BrowserBridgeSettings onBanner={setSavedBanner} onError={setError} />
         )
       )}
 

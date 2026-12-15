@@ -486,6 +486,8 @@ export interface Customer {
   lng?: number | null;
   place_id?: string | null;
   geocoded_at?: string | null;
+  email_opt_in?: number | boolean;
+  sms_opt_in?: number | boolean;
   job_count?: number;
   custom_fields?: Record<string, unknown>;
   tags?: EntityTagBadge[];
@@ -501,7 +503,36 @@ export interface Technician {
   color: string;
   active: number;
   job_count?: number;
+  last_lat?: number | null;
+  last_lng?: number | null;
+  last_accuracy_m?: number | null;
+  last_heading?: number | null;
+  last_speed_mps?: number | null;
+  location_updated_at?: string | null;
   created_at: string;
+}
+
+export interface TechnicianLocationPoint {
+  id: string;
+  technician_id: string;
+  lat: number;
+  lng: number;
+  accuracy_m: number | null;
+  heading: number | null;
+  speed_mps: number | null;
+  captured_at: string;
+}
+
+export interface TechnicianLocationBroadcast {
+  technician_id: string;
+  technician_name: string;
+  technician_color: string;
+  lat: number;
+  lng: number;
+  accuracy_m: number | null;
+  heading: number | null;
+  speed_mps: number | null;
+  updated_at: string;
 }
 
 export interface ServiceTypeChecklistItem {
@@ -1154,6 +1185,37 @@ export interface OutboundMessage {
   triggered_by: string;
   created_at: string;
   sent_at: string;
+}
+
+export interface NotificationEventToggles {
+  booking_confirmed: { email: boolean; sms: boolean };
+  tech_en_route: { email: boolean; sms: boolean };
+  job_completed: { email: boolean; sms: boolean };
+}
+
+export interface SafeSmtpSettings {
+  email_enabled: boolean;
+  smtp_host: string;
+  smtp_port: number;
+  smtp_secure: boolean;
+  smtp_user: string;
+  smtp_pass_masked: string;
+  has_smtp_pass: boolean;
+  smtp_from_name: string;
+  event_toggles: NotificationEventToggles;
+}
+
+export interface NotificationLogRecord {
+  id: string;
+  job_id: string | null;
+  customer_id: string | null;
+  channel: "email" | "sms";
+  event_type: string;
+  recipient: string;
+  status: "sent" | "failed" | "skipped";
+  provider_message_id: string;
+  error_message: string;
+  created_at: string;
 }
 
 export interface CommsUnreadSummary {

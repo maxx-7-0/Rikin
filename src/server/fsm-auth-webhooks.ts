@@ -47,6 +47,27 @@ export async function ensureSuiteMigrations(): Promise<void> {
     await run("CREATE INDEX IF NOT EXISTS idx_customers_address ON customers(address)");
     await run("CREATE INDEX IF NOT EXISTS idx_invoices_due_status ON invoices(status, due_date)");
 
+    // ── Additive Customer Notification Opt-In Columns & Logs ─────────
+    await ensureColumn("customers", "email_opt_in", "INTEGER NOT NULL DEFAULT 1");
+    await ensureColumn("customers", "sms_opt_in", "INTEGER NOT NULL DEFAULT 1");
+    await run(`
+      CREATE TABLE IF NOT EXISTS notification_logs (
+        id TEXT PRIMARY KEY NOT NULL DEFAULT ${UUID_DEFAULT_EXPR},
+        job_id TEXT REFERENCES jobs(id) ON DELETE SET NULL,
+        customer_id TEXT REFERENCES customers(id) ON DELETE SET NULL,
+        channel TEXT NOT NULL CHECK(channel IN ('email','sms')),
+        event_type TEXT NOT NULL,
+        recipient TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL CHECK(status IN ('sent','failed','skipped')),
+        provider_message_id TEXT NOT NULL DEFAULT '',
+        error_message TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )
+    `);
+    await run("CREATE INDEX IF NOT EXISTS idx_notification_logs_job ON notification_logs(job_id, created_at DESC)");
+    await run("CREATE INDEX IF NOT EXISTS idx_notification_logs_customer ON notification_logs(customer_id, created_at DESC)");
+    await run("CREATE INDEX IF NOT EXISTS idx_notification_logs_created ON notification_logs(created_at DESC)");
+
     // ── Module 3: Flat-Rate Pricebook & Good-Better-Best Quoting ─────
     await run(`
       CREATE TABLE IF NOT EXISTS pricebook_items (

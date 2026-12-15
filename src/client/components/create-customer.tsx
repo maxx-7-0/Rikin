@@ -19,6 +19,8 @@ export function CreateCustomer({ onClose }: { onClose: () => void }) {
   const [lng, setLng] = useState<number | null>(null);
   const [placeId, setPlaceId] = useState("");
   const [notes, setNotes] = useState("");
+  const [emailOptIn, setEmailOptIn] = useState(true);
+  const [smsOptIn, setSmsOptIn] = useState(true);
   const [customFields, setCustomFields] = useState<Record<string, unknown>>({});
   const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
@@ -46,6 +48,8 @@ export function CreateCustomer({ onClose }: { onClose: () => void }) {
       const payload: Record<string, unknown> = {
         custom_fields: customFields,
         tag_ids: selectedTagIds,
+        email_opt_in: emailOptIn ? 1 : 0,
+        sms_opt_in: smsOptIn ? 1 : 0,
       };
       if (nameMeta.can_edit) payload.name = name.trim();
       if (emailMeta.can_edit) payload.email = email;
@@ -224,6 +228,27 @@ export function CreateCustomer({ onClose }: { onClose: () => void }) {
                 />
               </div>
             )}
+            <div class="form-group full-width">
+              <label>Notification Preferences</label>
+              <div class="customer-optin-row">
+                <label class="customer-optin-toggle">
+                  <input
+                    type="checkbox"
+                    checked={emailOptIn}
+                    onChange={(e) => setEmailOptIn((e.target as HTMLInputElement).checked)}
+                  />
+                  <span>Email Notifications</span>
+                </label>
+                <label class="customer-optin-toggle">
+                  <input
+                    type="checkbox"
+                    checked={smsOptIn}
+                    onChange={(e) => setSmsOptIn((e.target as HTMLInputElement).checked)}
+                  />
+                  <span>SMS Notifications</span>
+                </label>
+              </div>
+            </div>
             <div class="form-group full-width">
               <EntityTagsPicker
                 entityType="customer"

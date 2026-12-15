@@ -10,7 +10,7 @@ import {
 } from "lucide-preact";
 import { api } from "../api";
 import { useApp } from "../context";
-import type { NotificationTemplate } from "../types";
+import type { NotificationEventToggles, NotificationTemplate, SafeSmtpSettings } from "../types";
 
 interface CommsHookSettings {
   sms: {
@@ -27,7 +27,36 @@ interface CommsHookSettings {
     hasEnvUrl: boolean;
     fromAddress: string;
   };
+  smtp?: SafeSmtpSettings;
 }
+
+const DEFAULT_EVENT_TOGGLES: NotificationEventToggles = {
+  booking_confirmed: { email: true, sms: true },
+  tech_en_route: { email: true, sms: true },
+  job_completed: { email: true, sms: true },
+};
+
+const EVENT_ROWS: Array<{
+  key: keyof NotificationEventToggles;
+  label: string;
+  description: string;
+}> = [
+  {
+    key: "booking_confirmed",
+    label: "Booking Confirmed",
+    description: "Fires when job status changes to Confirmed (window, address, appliance info).",
+  },
+  {
+    key: "tech_en_route",
+    label: "Tech En Route",
+    description: "Fires when status moves to En Route (technician name and ETA).",
+  },
+  {
+    key: "job_completed",
+    label: "Job Completed & Invoice Link",
+    description: "Fires when Completed (Brand Studio HTML receipt, notes, and portal invoice link).",
+  },
+];
 
 const TOKEN_HINTS = [
   "{{customer_name}}",
@@ -64,6 +93,22 @@ export function CommsSettingsTab({
   const [savingHooks, setSavingHooks] = useState(false);
   const [testingChannel, setTestingChannel] = useState<"sms" | "email" | null>(null);
 
+  // SMTP Email & per-event toggle state (Titan Email defaults)
+  const [emailEnabled, setEmailEnabled] = useState(false);
+  const [smtpHost, setSmtpHost] = useState("smtp.titan.email");
+  const [smtpPort, setSmtpPort] = useState("465");
+  const [smtpSecure, setSmtpSecure] = useState(true);
+  const [smtpUser, setSmtpUser] = useState("");
+  const [smtpPass, setSmtpPass] = useState("");
+  const [hasSmtpPass, setHasSmtpPass] = useState(false);
+  const [smtpPassMasked, setSmtpPassMasked] = useState("");
+  const [smtpFromName, setSmtpFromName] = useState("Service Elite");
+  const [eventToggles, setEventToggles] = useState<NotificationEventToggles>(DEFAULT_EVENT_TOGGLES);
+  const [savingSmtp, setSavingSmtp] = useState(false);
+  const [testEmailTo, setTestEmailTo] = useState("");
+  const [testingSmtp, setTestingSmtp] = useState(false);
+  const [testSmtpResult, setTestSmtpResult] = useState<{ ok: boolean; text: string } | null>(null);
+
   // Template editing state
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const [tplDraft, setTplDraft] = useState<{
@@ -86,6 +131,17 @@ export function CommsSettingsTab({
       setHooks(hRes);
       setSmsFrom(hRes.sms.fromNumber || "");
       setEmailFrom(hRes.email.fromAddress || "");
+      if (hRes.smtp) {
+        setEmailEnabled(Boolean(hRes.smtp.email_enabled));
+        setSmtpHost(hRes.smtp.smtp_host || "smtp.titan.email");
+        setSmtpPort(String(hRes.smtp.smtp_port || 465));
+        setSmtpSecure(Boolean(hRes.smtp.smtp_secure));
+        setSmtpUser(hRes.smtp.smtp_user || "");
+        setHasSmtpPass(Boolean(hRes.smtp.has_smtp_pass));
+        setSmtpPassMasked(hRes.smtp.smtp_pass_masked || "");
+        setSmtpFromName(hRes.smtp.smtp_from_name || "Service Elite");
+        setEventToggles(hRes.smtp.event_toggles || DEFAULT_EVENT_TOGGLES);
+      }
       setTemplates(tRes.templates || []);
     } catch (err) {
       setError((err as Error).message);
@@ -173,6 +229,94 @@ export function CommsSettingsTab({
     } finally {
       setTestingChannel(null);
     }
+  };
+
+  const handleSaveSmtp = async (e: Event) => {
+    e.preventDefault();
+    setSavingSmtp(true);
+    setBanner(null);
+    setTestSmtpResult(null);
+    try {
+      const parsedPort = parseInt(smtpPort, 10);
+      const res = await api<{ ok: boolean; smtp: SafeSmtpSettings }>("PUT", "/api/settings/comms/smtp", {
+        email_enabled: emailEnabled,
+        smtp_host: smtpHost.trim() || "smtp.titan.email",
+        smtp_port: Number.isFinite(parsedPort) ? parsedPort : 465,
+        smtp_secure: smtpSecure,
+        smtp_user: smtpUser.trim(),
+        smtp_pass: smtpPass.trim() ? smtpPass.trim() : undefined,
+        smtp_from_name: smtpFromName.trim() || "Service Elite",
+        event_toggles: eventToggles,
+      });
+      setSmtpPass("");
+      if (res.smtp) {
+        setHasSmtpPass(res.smtp.has_smtp_pass);
+        setSmtpPassMasked(res.smtp.smtp_pass_masked);
+        setEventToggles(res.smtp.event_toggles);
+      }
+      setBanner("SMTP Email & notification event settings saved — live immediately without restarting.");
+      await loadData();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSavingSmtp(false);
+    }
+  };
+
+  const handleClearSmtpPassword = async () => {
+    setSavingSmtp(true);
+    setBanner(null);
+    try {
+      await api("PUT", "/api/settings/comms/smtp", { clear_smtp_pass: true });
+      setSmtpPass("");
+      setHasSmtpPass(false);
+      setSmtpPassMasked("");
+      setBanner("Cleared saved SMTP password from the encrypted vault.");
+      await loadData();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSavingSmtp(false);
+    }
+  };
+
+  const handleSendTestEmail = async () => {
+    const recipient = testEmailTo.trim() || smtpUser.trim();
+    if (!recipient) {
+      setError("Enter a recipient email address to send a test email.");
+      return;
+    }
+    setTestingSmtp(true);
+    setTestSmtpResult(null);
+    setBanner(null);
+    try {
+      const res = await api<{
+        ok: boolean;
+        status: string;
+        provider: string;
+        providerMessageId: string;
+        errorMessage: string;
+      }>("POST", "/api/settings/comms/test-email", { to: recipient });
+      setTestSmtpResult({
+        ok: true,
+        text: `Test email sent to ${recipient}${res.providerMessageId ? ` (ID: ${res.providerMessageId})` : ""}.`,
+      });
+    } catch (err) {
+      const msg = (err as Error).message || "Failed to send test email";
+      setTestSmtpResult({ ok: false, text: msg });
+    } finally {
+      setTestingSmtp(false);
+    }
+  };
+
+  const toggleEventChannel = (eventKey: keyof NotificationEventToggles, ch: "email" | "sms") => {
+    setEventToggles((prev) => ({
+      ...prev,
+      [eventKey]: {
+        ...prev[eventKey],
+        [ch]: !prev[eventKey][ch],
+      },
+    }));
   };
 
   const startEditTemplate = (tpl: NotificationTemplate) => {
@@ -355,6 +499,175 @@ export function CommsSettingsTab({
             <Save size={13} /> {savingHooks ? "Saving..." : "Save Delivery Hooks"}
           </button>
         </div>
+      </form>
+
+      {/* Email Notifications (SMTP) Card — Pre-filled with Titan Email Defaults */}
+      <form class="settings-section-card" onSubmit={handleSaveSmtp}>
+        <div class="settings-section-head">
+          <div>
+            <h2>Email Notifications (SMTP)</h2>
+            <p class="text-muted">
+              Direct SMTP email delivery (pre-configured for Titan Email SSL/TLS on 465 or STARTTLS on 587). When
+              enabled, SMTP is preferred for outbound emails and falls back to the Email Delivery Hook above when
+              disabled. Changes apply live on the next trigger.
+            </p>
+          </div>
+          <label class="comms-master-toggle">
+            <input
+              type="checkbox"
+              checked={emailEnabled}
+              onChange={(e) => setEmailEnabled((e.target as HTMLInputElement).checked)}
+            />
+            <span>{emailEnabled ? "SMTP Enabled" : "SMTP Disabled"}</span>
+          </label>
+        </div>
+
+        <div class="smtp-config-grid">
+          <div class="form-group">
+            <label>SMTP Host</label>
+            <input
+              type="text"
+              placeholder="smtp.titan.email"
+              value={smtpHost}
+              onInput={(e) => setSmtpHost((e.target as HTMLInputElement).value)}
+              required
+            />
+          </div>
+          <div class="form-group">
+            <label>SMTP Port</label>
+            <input
+              type="number"
+              min={1}
+              max={65535}
+              value={smtpPort}
+              onInput={(e) => setSmtpPort((e.target as HTMLInputElement).value)}
+              required
+            />
+          </div>
+          <div class="form-group">
+            <label>Connection Security</label>
+            <select
+              value={smtpSecure ? "ssl" : "starttls"}
+              onChange={(e) => {
+                const isSsl = (e.target as HTMLSelectElement).value === "ssl";
+                setSmtpSecure(isSsl);
+                if (isSsl && smtpPort === "587") setSmtpPort("465");
+                if (!isSsl && smtpPort === "465") setSmtpPort("587");
+              }}
+            >
+              <option value="ssl">SSL / TLS (Port 465)</option>
+              <option value="starttls">STARTTLS (Port 587)</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label>From Display Name</label>
+            <input
+              type="text"
+              placeholder="Service Elite"
+              value={smtpFromName}
+              onInput={(e) => setSmtpFromName((e.target as HTMLInputElement).value)}
+            />
+          </div>
+          <div class="form-group">
+            <label>SMTP Username / Sender Email</label>
+            <input
+              type="email"
+              placeholder="service@yourdomain.com"
+              value={smtpUser}
+              onInput={(e) => setSmtpUser((e.target as HTMLInputElement).value)}
+            />
+          </div>
+          <div class="form-group">
+            <label>
+              SMTP Password (Encrypted)
+              {hasSmtpPass && <span class="text-muted"> · Saved ({smtpPassMasked || "••••••••"})</span>}
+            </label>
+            <div class="smtp-pass-row">
+              <input
+                type="password"
+                autoComplete="new-password"
+                placeholder={hasSmtpPass ? "•••••••• (leave blank to keep saved password)" : "Enter SMTP mailbox password"}
+                value={smtpPass}
+                onInput={(e) => setSmtpPass((e.target as HTMLInputElement).value)}
+              />
+              {hasSmtpPass && (
+                <button
+                  type="button"
+                  class="btn btn-sm btn-danger"
+                  disabled={savingSmtp}
+                  onClick={() => void handleClearSmtpPassword()}
+                  title="Remove stored SMTP password"
+                >
+                  <Trash2 size={12} /> Clear
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Per-Event Email & SMS Toggle Matrix */}
+        <div class="smtp-event-matrix">
+          <div class="smtp-event-matrix-head">
+            <span>Automated Lifecycle Event</span>
+            <span class="smtp-matrix-col">Email</span>
+            <span class="smtp-matrix-col">SMS</span>
+          </div>
+          {EVENT_ROWS.map((ev) => (
+            <div key={ev.key} class="smtp-event-matrix-row">
+              <div class="smtp-event-label-cell">
+                <strong>{ev.label}</strong>
+                <span class="text-muted">{ev.description}</span>
+              </div>
+              <label class="smtp-matrix-col smtp-matrix-check" aria-label={`${ev.label} Email`}>
+                <input
+                  type="checkbox"
+                  checked={eventToggles[ev.key].email}
+                  onChange={() => toggleEventChannel(ev.key, "email")}
+                />
+              </label>
+              <label class="smtp-matrix-col smtp-matrix-check" aria-label={`${ev.label} SMS`}>
+                <input
+                  type="checkbox"
+                  checked={eventToggles[ev.key].sms}
+                  onChange={() => toggleEventChannel(ev.key, "sms")}
+                />
+              </label>
+            </div>
+          ))}
+        </div>
+
+        {/* Test Email & Save Footer */}
+        <div class="smtp-footer-bar">
+          <div class="smtp-test-group">
+            <input
+              type="email"
+              placeholder={smtpUser || "recipient@example.com"}
+              value={testEmailTo}
+              onInput={(e) => setTestEmailTo((e.target as HTMLInputElement).value)}
+              aria-label="Test email recipient"
+            />
+            <button
+              type="button"
+              class="btn btn-sm"
+              disabled={testingSmtp || savingSmtp}
+              onClick={() => void handleSendTestEmail()}
+            >
+              <Send size={12} /> {testingSmtp ? "Sending..." : "Send Test Email"}
+            </button>
+          </div>
+          <button type="submit" class="btn btn-primary btn-sm" disabled={savingSmtp}>
+            <Save size={13} /> {savingSmtp ? "Saving..." : "Save SMTP Settings"}
+          </button>
+        </div>
+
+        {testSmtpResult && (
+          <div
+            class={`smtp-test-feedback ${testSmtpResult.ok ? "is-ok" : "is-error"}`}
+            role={testSmtpResult.ok ? "status" : "alert"}
+          >
+            {testSmtpResult.text}
+          </div>
+        )}
       </form>
 
       {/* Notification Templates Card */}

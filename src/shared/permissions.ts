@@ -16,6 +16,7 @@ export type PermissionKey =
   // Group B: Operational & Financial Actions
   | "action.jobs.create_edit"
   | "action.jobs.assign_dispatch"
+  | "action.dispatch.view_live_location"
   | "action.jobs.delete"
   | "action.inventory.receive_mint"
   | "action.inventory.manage_boxes"
@@ -121,6 +122,12 @@ export const PERMISSIONS_CATALOG: readonly PermissionDefinition[] = [
     group: "action",
     label: "Assign & Optimize Dispatch",
     description: "Assign technicians, drag-and-drop jobs, and optimize geospatial routes.",
+  },
+  {
+    key: "action.dispatch.view_live_location",
+    group: "action",
+    label: "View Live Technician Locations",
+    description: "View live GPS pins and 24-hour route breadcrumbs for technicians on the Dispatch Board.",
   },
   {
     key: "action.jobs.delete",
@@ -273,6 +280,7 @@ export const SYSTEM_ROLE_SEEDS: readonly SystemRoleSeed[] = [
       "tab.ai_import",
       "action.jobs.create_edit",
       "action.jobs.assign_dispatch",
+      "action.dispatch.view_live_location",
       "action.inventory.receive_mint",
       "action.inventory.manage_boxes",
       "action.inventory.scan_use",

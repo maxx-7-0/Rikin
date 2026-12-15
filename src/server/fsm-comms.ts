@@ -26,6 +26,16 @@ import {
   type OutboundMessagePayload,
 } from "./lib/realtime-hub.js";
 import { recordJobAudit } from "./fsm-intake-audit.js";
+import {
+  deliverEmailWithFallback,
+  dispatchLifecycleNotification,
+  ensureNotificationSchema,
+  getJobNotificationLogs,
+  getLiveSmtpSettings,
+  getSafeSmtpSettingsForUi,
+  saveSmtpSettings,
+  sendTestSmtpEmail,
+} from "./lib/notifications.js";
 
 type Env = { Bindings: DBEnv };
 
@@ -144,6 +154,7 @@ export async function ensureCommsSchema(): Promise<void> {
   if (commsSchemaPromise) return commsSchemaPromise;
 
   commsSchemaPromise = (async () => {
+    await ensureNotificationSchema();
     await run(`
       CREATE TABLE IF NOT EXISTS notification_templates (
         id TEXT PRIMARY KEY NOT NULL DEFAULT ${UUID_DEFAULT_EXPR},
@@ -611,13 +622,35 @@ async function deliverSingleChannel(params: {
     }
   }
 
-  // Email / SMTP hook
+  // Email: prefer live SMTP when enabled & configured, fallback to existing Email Delivery Hook
+  const liveSmtp = await getLiveSmtpSettings();
+  if (liveSmtp.email_enabled && liveSmtp.smtp_host && liveSmtp.smtp_user && liveSmtp.smtp_pass) {
+    const smtpRes = await deliverEmailWithFallback({
+      to: params.recipient,
+      subject: params.subject,
+      text: params.body,
+      jobId: params.jobId,
+      jobIdentifier: params.jobIdentifier,
+      customerId: params.customerId,
+      customerName: params.customerName,
+      templateKey: params.templateKey,
+      portalUrl: params.portalUrl,
+      smtp: liveSmtp,
+    });
+    return {
+      status: smtpRes.status === "sent" ? "sent" : smtpRes.status === "failed" ? "failed" : "logged",
+      provider: smtpRes.provider,
+      responseText: smtpRes.errorMessage || smtpRes.providerMessageId || "Delivered via SMTP",
+    };
+  }
+
+  // Fallback to existing Email / SMTP Webhook Hook
   const cfg = await resolveEmailHookConfig();
   if (!cfg.url) {
     return {
       status: "logged",
       provider: "portal_only",
-      responseText: "Logged locally & shown in Customer Portal (configure Email/SMTP hook in Settings to send externally)",
+      responseText: "Logged locally & shown in Customer Portal (enable SMTP or configure Email hook in Settings to send externally)",
     };
   }
   const check = validateWebhookUrl(cfg.url);
@@ -1605,6 +1638,8 @@ fsmCommsApp.get("/api/settings/comms", async (c) => {
   const hasEnvSms = Boolean((process.env.SMS_WEBHOOK_URL || "").trim());
   const hasEnvEmail = Boolean((process.env.EMAIL_WEBHOOK_URL || "").trim());
 
+  const smtp = await getSafeSmtpSettingsForUi();
+
   return c.json({
     sms: {
       configured: hasSavedSmsUrl || hasEnvSms,
@@ -1620,7 +1655,222 @@ fsmCommsApp.get("/api/settings/comms", async (c) => {
       hasEnvUrl: hasEnvEmail,
       fromAddress: (emailFromRow?.value || process.env.EMAIL_FROM_ADDRESS || "").trim(),
     },
+    smtp,
   });
+});
+
+// ── Admin SMTP Email Settings & Per-Event Toggles (Step-Up PIN) ────
+
+const EventChannelToggleSchema = z.object({
+  email: z.boolean().optional(),
+  sms: z.boolean().optional(),
+});
+
+const UpdateSmtpSettingsSchema = z.object({
+  email_enabled: z.boolean().optional(),
+  smtp_host: z.string().trim().min(1, "SMTP host is required").max(255).optional(),
+  smtp_port: z.coerce.number().int().min(1).max(65535).optional(),
+  smtp_secure: z.boolean().optional(),
+  smtp_user: z.string().trim().max(255).optional(),
+  smtp_pass: z.string().max(500).optional(),
+  clear_smtp_pass: z.boolean().optional(),
+  smtp_from_name: z.string().trim().max(120).optional(),
+  event_toggles: z
+    .object({
+      booking_confirmed: EventChannelToggleSchema.optional(),
+      tech_en_route: EventChannelToggleSchema.optional(),
+      job_completed: EventChannelToggleSchema.optional(),
+    })
+    .optional(),
+});
+
+fsmCommsApp.get("/api/settings/comms/smtp", async (c) => {
+  await ensureCommsSchema();
+  const { errorResponse } = await checkPermission(c, "tab.settings", {
+    requireAdminRole: true,
+    requireAdminStepUp: true,
+  });
+  if (errorResponse) return errorResponse as never;
+
+  const smtp = await getSafeSmtpSettingsForUi();
+  return c.json({ smtp });
+});
+
+fsmCommsApp.put("/api/settings/comms/smtp", async (c) => {
+  await ensureCommsSchema();
+  const { errorResponse } = await checkPermission(c, "tab.settings", {
+    requireAdminRole: true,
+    requireAdminStepUp: true,
+  });
+  if (errorResponse) return errorResponse as never;
+
+  const parsed = UpdateSmtpSettingsSchema.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.issues[0]?.message || "Invalid SMTP settings" }, 400);
+  }
+  const d = parsed.data;
+  const saved = await saveSmtpSettings({
+    email_enabled: d.email_enabled,
+    smtp_host: d.smtp_host,
+    smtp_port: d.smtp_port,
+    smtp_secure: d.smtp_secure,
+    smtp_user: d.smtp_user,
+    smtp_pass: d.smtp_pass,
+    clear_smtp_pass: d.clear_smtp_pass,
+    smtp_from_name: d.smtp_from_name,
+    event_toggles: d.event_toggles
+      ? {
+          ...(d.event_toggles.booking_confirmed
+            ? {
+                booking_confirmed: {
+                  email: d.event_toggles.booking_confirmed.email ?? true,
+                  sms: d.event_toggles.booking_confirmed.sms ?? true,
+                },
+              }
+            : {}),
+          ...(d.event_toggles.tech_en_route
+            ? {
+                tech_en_route: {
+                  email: d.event_toggles.tech_en_route.email ?? true,
+                  sms: d.event_toggles.tech_en_route.sms ?? true,
+                },
+              }
+            : {}),
+          ...(d.event_toggles.job_completed
+            ? {
+                job_completed: {
+                  email: d.event_toggles.job_completed.email ?? true,
+                  sms: d.event_toggles.job_completed.sms ?? true,
+                },
+              }
+            : {}),
+        }
+      : undefined,
+  });
+
+  return c.json({ ok: true, smtp: saved });
+});
+
+const TestSmtpEmailSchema = z.object({
+  to: z.string().trim().email("Enter a valid recipient email address").max(254),
+});
+
+fsmCommsApp.post("/api/settings/comms/test-email", async (c) => {
+  await ensureCommsSchema();
+  const { errorResponse } = await checkPermission(c, "tab.settings", {
+    requireAdminRole: true,
+    requireAdminStepUp: true,
+  });
+  if (errorResponse) return errorResponse as never;
+
+  const parsed = TestSmtpEmailSchema.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.issues[0]?.message || "Valid test email address is required" }, 400);
+  }
+
+  const origin = new URL(c.req.url).origin;
+  const result = await sendTestSmtpEmail({ to: parsed.data.to, origin });
+  return c.json(result, result.ok ? 200 : 400);
+});
+
+// ── Job Notification History & Resend Receipt / Link ───────────────
+
+fsmCommsApp.get("/api/jobs/:id/notification-logs", async (c) => {
+  await ensureCommsSchema();
+  const { errorResponse } = await checkPermission(c, [
+    "action.comms.send_customer",
+    "action.comms.internal_chat",
+    "tab.jobs",
+    "tab.dispatch",
+  ]);
+  if (errorResponse) return errorResponse as never;
+
+  const jobId = c.req.param("id");
+  const job = await get<{
+    id: string;
+    identifier: string;
+    customer_id: string;
+    customer_email: string;
+    customer_phone: string;
+    email_opt_in: number;
+    sms_opt_in: number;
+  }>(
+    `SELECT j.id, j.identifier, j.customer_id,
+            COALESCE(c.email, '') AS customer_email,
+            COALESCE(c.phone, '') AS customer_phone,
+            COALESCE(c.email_opt_in, 1) AS email_opt_in,
+            COALESCE(c.sms_opt_in, 1) AS sms_opt_in
+     FROM jobs j
+     JOIN customers c ON c.id = j.customer_id
+     WHERE j.id = ?`,
+    [jobId],
+  );
+  if (!job) return c.json({ error: "Job not found" }, 404);
+
+  const logs = await getJobNotificationLogs(jobId);
+  return c.json({
+    job_id: job.id,
+    job_identifier: job.identifier,
+    customer: {
+      id: job.customer_id,
+      email: job.customer_email,
+      phone: job.customer_phone,
+      email_opt_in: Number(job.email_opt_in ?? 1) === 1,
+      sms_opt_in: Number(job.sms_opt_in ?? 1) === 1,
+    },
+    logs,
+  });
+});
+
+const ResendReceiptSchema = z.object({
+  channel: z.enum(["email", "sms", "both"]).default("both"),
+});
+
+fsmCommsApp.post("/api/jobs/:id/resend-receipt", async (c) => {
+  await ensureCommsSchema();
+  const { session, errorResponse } = await checkPermission(c, [
+    "action.comms.send_customer",
+    "action.jobs.create_edit",
+  ]);
+  if (errorResponse) return errorResponse as never;
+
+  const jobId = c.req.param("id");
+  const existing = await get<{ id: string; identifier: string }>("SELECT id, identifier FROM jobs WHERE id = ?", [
+    jobId,
+  ]);
+  if (!existing) return c.json({ error: "Job not found" }, 404);
+
+  const parsed = ResendReceiptSchema.safeParse(await c.req.json().catch(() => ({})));
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.issues[0]?.message || "Invalid channel selection" }, 400);
+  }
+
+  const actor = await getActorAttribution(c);
+  const origin = new URL(c.req.url).origin;
+
+  const result = await dispatchLifecycleNotification({
+    jobId,
+    eventType: "job_completed",
+    channels: parsed.data.channel,
+    manualResend: true,
+    origin,
+    triggeredBy: session?.username || actor.username || "staff",
+    triggeredByUserId: session?.userId ?? null,
+    triggeredByName: session?.displayName || actor.actorName,
+    triggeredByRole: session?.roleName || actor.actorRole,
+    postToPortalThread: true,
+  });
+
+  await recordJobAudit({
+    jobId,
+    actorName: session?.username || actor.actorName,
+    actorRole: session?.roleName || actor.actorRole,
+    action: "receipt_resent",
+    summary: `Resent receipt & Customer Portal link via ${parsed.data.channel.toUpperCase()}`,
+    changes: [],
+  });
+
+  return c.json({ ok: true, logs: result.logs, portal_url: result.portalUrl }, 201);
 });
 
 const UpdateCommsSettingsSchema = z.object({

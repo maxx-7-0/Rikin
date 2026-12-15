@@ -34,6 +34,8 @@ export function CustomerDetail() {
     lat: null as number | null,
     lng: null as number | null,
     place_id: "",
+    email_opt_in: 1,
+    sms_opt_in: 1,
     custom_fields: {} as Record<string, unknown>,
   });
 
@@ -71,6 +73,8 @@ export function CustomerDetail() {
       lat: customer.lat ?? null,
       lng: customer.lng ?? null,
       place_id: customer.place_id || "",
+      email_opt_in: customer.email_opt_in === undefined ? 1 : (Number(customer.email_opt_in) ? 1 : 0),
+      sms_opt_in: customer.sms_opt_in === undefined ? 1 : (Number(customer.sms_opt_in) ? 1 : 0),
       custom_fields: { ...(customer.custom_fields || {}) },
     });
     setEditing(true);
@@ -198,6 +202,31 @@ export function CustomerDetail() {
                 </div>
               )}
               <div class="form-group full-width">
+                <label>Notification Preferences</label>
+                <div class="customer-optin-row">
+                  <label class="customer-optin-toggle">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(form.email_opt_in)}
+                      onChange={(e) =>
+                        setForm({ ...form, email_opt_in: (e.target as HTMLInputElement).checked ? 1 : 0 })
+                      }
+                    />
+                    <span>Email Notifications</span>
+                  </label>
+                  <label class="customer-optin-toggle">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(form.sms_opt_in)}
+                      onChange={(e) =>
+                        setForm({ ...form, sms_opt_in: (e.target as HTMLInputElement).checked ? 1 : 0 })
+                      }
+                    />
+                    <span>SMS Notifications</span>
+                  </label>
+                </div>
+              </div>
+              <div class="form-group full-width">
                 <EntityTagsPicker
                   entityType="customer"
                   entityId={customer.id}
@@ -245,6 +274,13 @@ export function CustomerDetail() {
                     <span>{[customer.address, customer.city, customer.state, customer.zip].filter(Boolean).join(", ") || "—"}</span>
                   </div>
                 )}
+                <div class="detail-meta-item">
+                  <span class="detail-meta-label">Notifications</span>
+                  <span>
+                    Email: {customer.email_opt_in === undefined || Number(customer.email_opt_in) ? "On" : "Off"} · SMS:{" "}
+                    {customer.sms_opt_in === undefined || Number(customer.sms_opt_in) ? "On" : "Off"}
+                  </span>
+                </div>
               </div>
               {!notesMeta.is_hidden && customer.notes && (
                 <div class="detail-section">

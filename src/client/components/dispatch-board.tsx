@@ -24,7 +24,14 @@ import { api } from "../api";
 import { calendarDate } from "../calendar";
 import { useApp } from "../context";
 import { useStaffRealtime } from "../hooks/use-realtime";
-import type { CommsUnreadSummary, Job, JobStatus, TagMatchMode, Technician } from "../types";
+import type {
+  CommsUnreadSummary,
+  Job,
+  JobStatus,
+  TagMatchMode,
+  Technician,
+  TechnicianLocationPoint,
+} from "../types";
 import { DispatchMap, type RouteOverlay } from "./dispatch-map";
 import { StatusBadge, getDispatchStatusColor } from "./status-badge";
 import { CreateJob } from "./create-job";
@@ -73,6 +80,20 @@ function shiftDate(dateStr: string, deltaDays: number): string {
   return calendarDate(d);
 }
 
+function formatGpsFreshness(updatedAt?: string | null, nowMs = Date.now()): string | null {
+  if (!updatedAt) return null;
+  const norm = updatedAt.includes("T") ? updatedAt : updatedAt.replace(" ", "T");
+  const withTz = /[zZ]|[+-]\d{2}:\d{2}$/.test(norm) ? norm : `${norm}Z`;
+  const ts = Date.parse(withTz);
+  if (Number.isNaN(ts)) return null;
+  const diffSec = Math.max(0, Math.round((nowMs - ts) / 1000));
+  if (diffSec > 24 * 3600) return null;
+  if (diffSec < 60) return diffSec < 10 ? "Live just now" : `Live ${diffSec}s ago`;
+  const mins = Math.round(diffSec / 60);
+  if (mins < 60) return `${mins <= 5 ? "Live" : "GPS"} ${mins}m ago`;
+  return `GPS ${Math.round(mins / 60)}h ago`;
+}
+
 const STATUS_OPTIONS: Array<{ value: JobStatus; label: string }> = [
   { value: "scheduled", label: "Scheduled" },
   { value: "confirmed", label: "Confirmed" },
@@ -110,7 +131,21 @@ export function DispatchBoard() {
   const [seqStartTime, setSeqStartTime] = useState("08:00");
   const [seqRecalcTimes, setSeqRecalcTimes] = useState(true);
   const [savingSequence, setSavingSequence] = useState(false);
+  const [canViewLiveLocationServer, setCanViewLiveLocationServer] = useState(false);
+  const [selectedTechId, setSelectedTechId] = useState<string | null>(null);
+  const selectedTechIdRef = useRef<string | null>(null);
+  selectedTechIdRef.current = selectedTechId;
+  const [techTrailPoints, setTechTrailPoints] = useState<TechnicianLocationPoint[]>([]);
+  const [loadingTechTrail, setLoadingTechTrail] = useState(false);
+  const [nowTickMs, setNowTickMs] = useState(() => Date.now());
+
   const canAssignDispatch = hasPermission("action.jobs.assign_dispatch");
+  const canViewLiveLocation = canViewLiveLocationServer && hasPermission("action.dispatch.view_live_location");
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNowTickMs(Date.now()), 30_000);
+    return () => window.clearInterval(id);
+  }, []);
 
   const refreshCommsUnread = useCallback(() => {
     if (!navigator.onLine) return;
@@ -126,6 +161,44 @@ export function DispatchBoard() {
   useStaffRealtime(true, (ev) => {
     if (ev.type === "message:created" || ev.type === "message:read") {
       refreshCommsUnread();
+    } else if (ev.type === "technician:location" && hasPermission("action.dispatch.view_live_location")) {
+      const loc = ev.location;
+      setTechnicians((prev) =>
+        prev.map((t) =>
+          t.id === loc.technician_id
+            ? {
+                ...t,
+                last_lat: loc.lat,
+                last_lng: loc.lng,
+                last_accuracy_m: loc.accuracy_m,
+                last_heading: loc.heading,
+                last_speed_mps: loc.speed_mps,
+                location_updated_at: loc.updated_at,
+              }
+            : t,
+        ),
+      );
+      if (selectedTechIdRef.current === loc.technician_id) {
+        setTechTrailPoints((prev) => {
+          const last = prev[prev.length - 1];
+          if (last && last.captured_at === loc.updated_at && last.lat === loc.lat && last.lng === loc.lng) {
+            return prev;
+          }
+          return [
+            ...prev,
+            {
+              id: `ws-${Date.now()}`,
+              technician_id: loc.technician_id,
+              lat: loc.lat,
+              lng: loc.lng,
+              accuracy_m: loc.accuracy_m,
+              heading: loc.heading,
+              speed_mps: loc.speed_mps,
+              captured_at: loc.updated_at,
+            },
+          ];
+        });
+      }
     }
   });
 
@@ -140,18 +213,57 @@ export function DispatchBoard() {
         params.set("tag_ids", tags.join(","));
         params.set("tag_match", match);
       }
-      const data = await api<{ date: string; jobs: Job[]; technicians: Technician[] }>(
-        "GET",
-        `/api/dispatch?${params}`,
-      );
+      const data = await api<{
+        date: string;
+        jobs: Job[];
+        technicians: Technician[];
+        can_view_live_location?: boolean;
+      }>("GET", `/api/dispatch?${params}`);
       setJobs(data.jobs || []);
       setTechnicians(data.technicians || []);
+      setCanViewLiveLocationServer(Boolean(data.can_view_live_location));
     } catch (err) {
       setError((err as Error).message);
     } finally {
       setLoading(false);
     }
   }, [setError, tagFilterIds, tagMatchMode]);
+
+  const loadTechTrail = useCallback(
+    async (tech: Technician, forceRefresh = false) => {
+      if (!canViewLiveLocation) return;
+      if (!forceRefresh && selectedTechId === tech.id) {
+        setSelectedTechId(null);
+        setTechTrailPoints([]);
+        return;
+      }
+      setSelectedTechId(tech.id);
+      setLoadingTechTrail(true);
+      try {
+        const res = await api<{ technician: Technician; breadcrumbs: TechnicianLocationPoint[] }>(
+          "GET",
+          `/api/technicians/${tech.id}/locations?hours=24`,
+        );
+        setTechTrailPoints(res.breadcrumbs || []);
+        if (res.technician) {
+          setTechnicians((prev) => prev.map((t) => (t.id === tech.id ? { ...t, ...res.technician } : t)));
+        }
+      } catch (err) {
+        setError((err as Error).message);
+        setTechTrailPoints([]);
+      } finally {
+        setLoadingTechTrail(false);
+      }
+    },
+    [canViewLiveLocation, selectedTechId, setError],
+  );
+
+  useEffect(() => {
+    if (!canViewLiveLocation && selectedTechId) {
+      setSelectedTechId(null);
+      setTechTrailPoints([]);
+    }
+  }, [canViewLiveLocation, selectedTechId]);
 
   useEffect(() => {
     setRouteOverlays([]);
@@ -622,6 +734,24 @@ export function DispatchBoard() {
             <Sparkles size={13} /> {routeNotice}
           </span>
         )}
+        {canViewLiveLocation && selectedTechId && (
+          <span class="dispatch-route-notice">
+            <Navigation size={13} />{" "}
+            {technicians.find((t) => t.id === selectedTechId)?.name || "Technician"} · 24h GPS trail (
+            {techTrailPoints.length} pts)
+            <button
+              type="button"
+              class="btn-link"
+              style={{ marginLeft: "6px" }}
+              onClick={() => {
+                setSelectedTechId(null);
+                setTechTrailPoints([]);
+              }}
+            >
+              Clear
+            </button>
+          </span>
+        )}
       </div>
 
       {conflicts.length > 0 && (
@@ -744,6 +874,11 @@ export function DispatchBoard() {
                 const techJobs = jobsByTech.get(tech.id) || [];
                 const totalMins = techJobs.reduce((acc, j) => acc + (j.duration || 60), 0);
                 const isDropTarget = dropTargetTechId === tech.id;
+                const gpsAgeLabel = canViewLiveLocation
+                  ? formatGpsFreshness(tech.location_updated_at, nowTickMs)
+                  : null;
+                const hasLiveCoords = canViewLiveLocation && tech.last_lat != null && tech.last_lng != null;
+                const isTrailActive = selectedTechId === tech.id;
 
                 return (
                   <div key={tech.id} class={`dispatch-gantt-row${isDropTarget ? " is-drop-target" : ""}`}>
@@ -754,10 +889,25 @@ export function DispatchBoard() {
                           <div class="dispatch-tech-name">{tech.name}</div>
                           <div class="dispatch-tech-meta tabular-nums">
                             {techJobs.length} stop{techJobs.length === 1 ? "" : "s"} · {(totalMins / 60).toFixed(1)}h
+                            {gpsAgeLabel ? ` · ${gpsAgeLabel}` : ""}
                           </div>
                         </div>
                       </div>
                       <div class="dispatch-tech-actions">
+                        {hasLiveCoords && (
+                          <button
+                            type="button"
+                            class={`btn btn-sm dispatch-optimize-btn${isTrailActive ? " is-active" : ""}`}
+                            onClick={() => {
+                              setSelectedJobId(null);
+                              void loadTechTrail(tech);
+                            }}
+                            title="View live position and 24-hour GPS route trail"
+                          >
+                            <Navigation size={13} />
+                            <span>{isTrailActive ? "Hide Trail" : "24h Trail"}</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           class="btn btn-sm dispatch-optimize-btn"
@@ -917,7 +1067,62 @@ export function DispatchBoard() {
             selectedJobId={selectedJobId}
             routeOverlays={routeOverlays}
             onSelectJob={(job) => setSelectedJobId(job.id)}
+            technicians={technicians}
+            canViewLiveLocation={canViewLiveLocation}
+            selectedTechId={selectedTechId}
+            techTrailPoints={techTrailPoints}
+            onSelectTechnician={(tech) => {
+              setSelectedJobId(null);
+              void loadTechTrail(tech);
+            }}
           />
+
+          {canViewLiveLocation && selectedTechId && !selectedJob && (() => {
+            const activeTech = technicians.find((t) => t.id === selectedTechId);
+            if (!activeTech) return null;
+            const freshness = formatGpsFreshness(activeTech.location_updated_at, nowTickMs);
+            return (
+              <div class="dispatch-popover dispatch-tech-trail-popover" role="dialog" aria-label={`Live GPS trail for ${activeTech.name}`}>
+                <div class="dispatch-popover-head">
+                  <div>
+                    <div class="dispatch-popover-id">
+                      <span class="tech-dot" style={{ background: activeTech.color }} />
+                      <strong>{activeTech.name}</strong>
+                    </div>
+                    <div class="dispatch-tech-meta tabular-nums" style={{ marginTop: "3px" }}>
+                      {freshness || "No recent fix"}
+                      {activeTech.last_accuracy_m != null ? ` · ±${Math.round(activeTech.last_accuracy_m)}m` : ""}
+                      {activeTech.last_speed_mps != null && activeTech.last_speed_mps > 0.5
+                        ? ` · ${Math.round(activeTech.last_speed_mps * 2.23694)} mph`
+                        : ""}
+                      {` · ${techTrailPoints.length} breadcrumb${techTrailPoints.length === 1 ? "" : "s"} (24h)`}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: "4px", alignItems: "center" }}>
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      disabled={loadingTechTrail}
+                      onClick={() => void loadTechTrail(activeTech, true)}
+                    >
+                      {loadingTechTrail ? "Loading..." : "Refresh"}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn-icon"
+                      aria-label="Close trail"
+                      onClick={() => {
+                        setSelectedTechId(null);
+                        setTechTrailPoints([]);
+                      }}
+                    >
+                      <X size={16} />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
 
           {selectedJob && (
             <div class="dispatch-popover" role="dialog" aria-label={`Quick actions for ${selectedJob.identifier}`}>

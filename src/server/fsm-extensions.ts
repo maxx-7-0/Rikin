@@ -11,11 +11,18 @@ import {
   resolveAuthSession,
   setEncryptedAppSetting,
 } from "./fsm-auth-webhooks.js";
-import { canViewWholesaleCosts, checkPermission, redactWholesaleFields } from "./middleware/permissions.js";
+import {
+  canViewWholesaleCosts,
+  checkPermission,
+  getSessionFromContext,
+  isAgentBypassRequest,
+  redactWholesaleFields,
+} from "./middleware/permissions.js";
 import { buildEntityTagFilterSql, getEntityTagsMap } from "./fsm-customization.js";
 import { parseCustomFieldsJson } from "../shared/field-rules.js";
 import { enrichJobsWithOperationalSignals } from "./fsm-templates-sla.js";
 import { attachHelpersToJobs } from "./fsm-ops-upgrade.js";
+import { ensureLiveGpsSchema, pruneExpiredTechnicianLocations } from "./fsm-live-gps.js";
 
 const rootDir = fileURLToPath(new URL("../..", import.meta.url));
 const uploadsDir = resolve(rootDir, ".data", "uploads");
@@ -843,19 +850,33 @@ fsmExtensionsApp.openapi(
       custom_fields: parseCustomFieldsJson(j.custom_fields),
       tags: tagMap.get(String(j.id)) || [],
     }));
+    await ensureLiveGpsSchema();
+    const canViewLiveLocation =
+      isAgentBypassRequest(c) ||
+      (await getSessionFromContext(c))?.effectivePermissions["action.dispatch.view_live_location"] === true;
+
+    if (canViewLiveLocation) {
+      await pruneExpiredTechnicianLocations();
+    }
+
+    const techCols = canViewLiveLocation
+      ? "id, name, email, phone, color, active, last_lat, last_lng, last_accuracy_m, last_heading, last_speed_mps, location_updated_at"
+      : "id, name, email, phone, color, active";
+
     const technicians = techFilterId
       ? await query<Record<string, unknown>>(
-          "SELECT id, name, email, phone, color, active FROM technicians WHERE active = 1 AND id = ? ORDER BY name ASC",
+          `SELECT ${techCols} FROM technicians WHERE active = 1 AND id = ? ORDER BY name ASC`,
           [techFilterId],
         )
       : await query<Record<string, unknown>>(
-          "SELECT id, name, email, phone, color, active FROM technicians WHERE active = 1 ORDER BY name ASC",
+          `SELECT ${techCols} FROM technicians WHERE active = 1 ORDER BY name ASC`,
         );
     return c.json(
       {
         date,
         jobs,
         technicians,
+        can_view_live_location: canViewLiveLocation,
         provider: settings.activeProvider,
       },
       200,

@@ -34,6 +34,12 @@ export function EditCustomerModal({
   const [lng, setLng] = useState<number | null>(initialCustomer?.lng ?? null);
   const [placeId, setPlaceId] = useState(initialCustomer?.place_id || "");
   const [notes, setNotes] = useState(initialCustomer?.notes || "");
+  const [emailOptIn, setEmailOptIn] = useState(
+    initialCustomer?.email_opt_in === undefined ? true : Boolean(Number(initialCustomer.email_opt_in)),
+  );
+  const [smsOptIn, setSmsOptIn] = useState(
+    initialCustomer?.sms_opt_in === undefined ? true : Boolean(Number(initialCustomer.sms_opt_in)),
+  );
   const [customFields, setCustomFields] = useState<Record<string, unknown>>(initialCustomer?.custom_fields || {});
   const [customerTags, setCustomerTags] = useState<EntityTagBadge[]>(initialCustomer?.tags || []);
 
@@ -65,6 +71,8 @@ export function EditCustomerModal({
         setLng(c.lng ?? null);
         setPlaceId(c.place_id || "");
         setNotes(c.notes || "");
+        setEmailOptIn(c.email_opt_in === undefined ? true : Boolean(Number(c.email_opt_in)));
+        setSmsOptIn(c.sms_opt_in === undefined ? true : Boolean(Number(c.sms_opt_in)));
         setCustomFields(c.custom_fields || {});
         setCustomerTags(c.tags || []);
       })
@@ -91,6 +99,8 @@ export function EditCustomerModal({
     try {
       const payload: Partial<Customer> & Record<string, unknown> = {
         custom_fields: customFields,
+        email_opt_in: emailOptIn ? 1 : 0,
+        sms_opt_in: smsOptIn ? 1 : 0,
       };
       if (nameMeta.can_edit) payload.name = name.trim();
       if (emailMeta.can_edit) payload.email = email.trim();
@@ -245,6 +255,27 @@ export function EditCustomerModal({
                   <textarea rows={3} disabled={!notesMeta.can_edit} required={notesMeta.is_required && notesMeta.can_edit} placeholder={notesMeta.placeholder} value={notes} onInput={(e) => setNotes((e.target as HTMLTextAreaElement).value)} />
                 </div>
               )}
+              <div class="form-group full-width">
+                <label>Notification Preferences</label>
+                <div class="customer-optin-row">
+                  <label class="customer-optin-toggle">
+                    <input
+                      type="checkbox"
+                      checked={emailOptIn}
+                      onChange={(e) => setEmailOptIn((e.target as HTMLInputElement).checked)}
+                    />
+                    <span>Email Notifications</span>
+                  </label>
+                  <label class="customer-optin-toggle">
+                    <input
+                      type="checkbox"
+                      checked={smsOptIn}
+                      onChange={(e) => setSmsOptIn((e.target as HTMLInputElement).checked)}
+                    />
+                    <span>SMS Notifications</span>
+                  </label>
+                </div>
+              </div>
               <div class="form-group full-width">
                 <EntityTagsPicker
                   entityType="customer"

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
-import type { Job } from "../types";
+import type { Job, Technician, TechnicianLocationPoint } from "../types";
 import { getDispatchStatusColor } from "./status-badge";
 import {
   canUseGoogleMapsJs,
@@ -22,6 +22,42 @@ export interface RouteOverlay {
 
 const DEFAULT_CENTER = { lat: 30.2672, lng: -97.7431 };
 
+function parseUtcMs(ts?: string | null): number {
+  if (!ts) return 0;
+  const norm = ts.includes("T") ? ts : ts.replace(" ", "T");
+  const withTz = /[zZ]|[+-]\d{2}:\d{2}$/.test(norm) ? norm : `${norm}Z`;
+  const ms = Date.parse(withTz);
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
+function getTechInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "T";
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+}
+
+function getTechFreshnessState(updatedAt?: string | null): { className: string; ageLabel: string } {
+  const ms = parseUtcMs(updatedAt);
+  if (!ms) return { className: "is-stale", ageLabel: "unknown" };
+  const diffSec = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  if (diffSec < 120) {
+    return {
+      className: "is-fresh",
+      ageLabel: diffSec < 10 ? "just now" : `${diffSec}s ago`,
+    };
+  }
+  const mins = Math.round(diffSec / 60);
+  if (mins <= 15) {
+    return { className: "is-recent", ageLabel: `${mins}m ago` };
+  }
+  const hrs = Math.round(mins / 60);
+  return {
+    className: "is-stale",
+    ageLabel: mins < 60 ? `${mins}m ago` : `${hrs}h ago`,
+  };
+}
+
 function buildPinElement(job: Job, selected: boolean): HTMLDivElement {
   const color = getDispatchStatusColor(job.status, job.technician_id);
   const el = document.createElement("div");
@@ -34,21 +70,59 @@ function buildPinElement(job: Job, selected: boolean): HTMLDivElement {
   return el;
 }
 
+function buildTechPinElement(tech: Technician, selected: boolean): HTMLDivElement {
+  const color = tech.color || "#2563eb";
+  const freshness = getTechFreshnessState(tech.location_updated_at);
+  const el = document.createElement("div");
+  el.className = `dispatch-tech-pin ${freshness.className}${selected ? " is-selected" : ""}`;
+  el.style.setProperty("--tech-pin-color", color);
+
+  if (tech.last_heading != null && Number.isFinite(tech.last_heading)) {
+    const arrow = document.createElement("span");
+    arrow.className = "dispatch-tech-pin-heading";
+    arrow.style.transform = `translate(-50%, -50%) rotate(${Math.round(tech.last_heading)}deg)`;
+    el.appendChild(arrow);
+  }
+
+  const label = document.createElement("span");
+  label.className = "dispatch-tech-pin-initials";
+  label.textContent = getTechInitials(tech.name);
+  el.appendChild(label);
+
+  const dot = document.createElement("span");
+  dot.className = "dispatch-tech-pin-status";
+  el.appendChild(dot);
+
+  return el;
+}
+
 export function DispatchMap({
   jobs,
   selectedJobId,
   routeOverlays,
   onSelectJob,
+  technicians = [],
+  canViewLiveLocation = false,
+  selectedTechId = null,
+  techTrailPoints = [],
+  onSelectTechnician,
 }: {
   jobs: Job[];
   selectedJobId: string | null;
   routeOverlays: RouteOverlay[];
   onSelectJob: (job: Job) => void;
+  technicians?: Technician[];
+  canViewLiveLocation?: boolean;
+  selectedTechId?: string | null;
+  techTrailPoints?: TechnicianLocationPoint[];
+  onSelectTechnician?: (tech: Technician) => void;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [engine, setEngine] = useState<"google" | "osm">(() => (canUseGoogleMapsJs() ? "google" : "osm"));
   const onSelectRef = useRef(onSelectJob);
   onSelectRef.current = onSelectJob;
+  const onSelectTechRef = useRef(onSelectTechnician);
+  onSelectTechRef.current = onSelectTechnician;
 
   // Imperative refs for Google Maps
   const gMapRef = useRef<google.maps.Map | null>(null);
@@ -60,13 +134,26 @@ export function DispatchMap({
   const lMapRef = useRef<L.Map | null>(null);
   const lLayerRef = useRef<L.LayerGroup | null>(null);
 
+  // Avoid snapping user zoom/pan back when only live GPS telemetry updates
+  const fittedViewportKeyRef = useRef<string>("");
+
   const geocodedJobs = jobs.filter((j) => j.lat != null && j.lng != null);
+  const liveTechs = canViewLiveLocation
+    ? technicians.filter((t) => t.last_lat != null && t.last_lng != null)
+    : [];
+
   const coordsKey = geocodedJobs
     .map((j) => `${j.id}:${j.lat}:${j.lng}:${j.status}:${j.technician_id || ""}:${j.route_order || 0}`)
     .join("|");
   const routesKey = routeOverlays
     .map((r) => `${r.technicianId}:${r.encodedPolyline || ""}:${r.points.length}`)
     .join("|");
+  const liveTechsKey = liveTechs
+    .map((t) => `${t.id}:${t.last_lat}:${t.last_lng}:${t.last_heading ?? ""}:${t.location_updated_at || ""}`)
+    .join("|");
+  const trailKey = canViewLiveLocation
+    ? `${selectedTechId || ""}:${techTrailPoints.length}:${techTrailPoints[techTrailPoints.length - 1]?.captured_at || ""}`
+    : "";
 
   // Sync with Settings map provider & listen for runtime quota fallback
   useEffect(() => {
@@ -89,6 +176,7 @@ export function DispatchMap({
     if (!el) return;
 
     let cancelled = false;
+    fittedViewportKeyRef.current = "";
 
     // Cleanup prior instances
     gMarkersRef.current.forEach((m) => {
@@ -125,7 +213,6 @@ export function DispatchMap({
           internalUsageAttributionIds: [GMP_ATTRIBUTION_ID],
         };
         gMapRef.current = new libs.mapsLib.Map(el, mapOptions);
-        // Trigger initial marker/polyline sync after async map init
         syncGoogleMap();
       })();
     } else {
@@ -186,6 +273,32 @@ export function DispatchMap({
       }
     }
 
+    if (canViewLiveLocation && selectedTechId && techTrailPoints.length >= 2) {
+      const trailTech = technicians.find((t) => t.id === selectedTechId);
+      const trailColor = trailTech?.color || "#0f766e";
+      const trailLine = new google.maps.Polyline({
+        path: techTrailPoints.map((pt) => ({ lat: pt.lat, lng: pt.lng })),
+        geodesic: true,
+        strokeColor: trailColor,
+        strokeOpacity: 0,
+        strokeWeight: 3,
+        icons: [
+          {
+            icon: {
+              path: "M 0,-1 0,1",
+              strokeOpacity: 0.85,
+              strokeColor: trailColor,
+              scale: 3,
+            },
+            offset: "0",
+            repeat: "12px",
+          },
+        ],
+        map,
+      });
+      gPolylinesRef.current.push(trailLine);
+    }
+
     for (const job of geocodedJobs) {
       const pos = { lat: job.lat!, lng: job.lng! };
       bounds.extend(pos);
@@ -197,17 +310,44 @@ export function DispatchMap({
         title: `${job.identifier} · ${job.customer_name || ""}`,
         content: pin,
         gmpClickable: true,
+        zIndex: job.id === selectedJobId ? 20 : 10,
       });
       marker.addListener("gmp-click", () => onSelectRef.current(job));
       gMarkersRef.current.push(marker);
     }
 
-    if (pointCount === 1) {
-      const only = geocodedJobs[0];
-      map.setCenter({ lat: only.lat!, lng: only.lng! });
-      map.setZoom(14);
-    } else if (pointCount > 1) {
-      map.fitBounds(bounds, 48);
+    for (const tech of liveTechs) {
+      const pos = { lat: tech.last_lat!, lng: tech.last_lng! };
+      if (pointCount === 0) bounds.extend(pos);
+      const freshness = getTechFreshnessState(tech.location_updated_at);
+      const accSuffix = tech.last_accuracy_m != null ? ` (±${Math.round(tech.last_accuracy_m)}m)` : "";
+      const marker = new markerLib.AdvancedMarkerElement({
+        map,
+        position: pos,
+        title: `${tech.name} · Live GPS (${freshness.ageLabel})${accSuffix}`,
+        content: buildTechPinElement(tech, tech.id === selectedTechId),
+        gmpClickable: true,
+        zIndex: tech.id === selectedTechId ? 40 : 30,
+      });
+      marker.addListener("gmp-click", () => onSelectTechRef.current?.(tech));
+      gMarkersRef.current.push(marker);
+    }
+
+    const viewportKey = `google|${coordsKey}|${routesKey}|${pointCount === 0 ? liveTechsKey : ""}`;
+    if (fittedViewportKeyRef.current !== viewportKey) {
+      fittedViewportKeyRef.current = viewportKey;
+      if (pointCount === 1) {
+        const only = geocodedJobs[0];
+        map.setCenter({ lat: only.lat!, lng: only.lng! });
+        map.setZoom(14);
+      } else if (pointCount > 1) {
+        map.fitBounds(bounds, 48);
+      } else if (liveTechs.length === 1) {
+        map.setCenter({ lat: liveTechs[0].last_lat!, lng: liveTechs[0].last_lng! });
+        map.setZoom(13);
+      } else if (liveTechs.length > 1) {
+        map.fitBounds(bounds, 48);
+      }
     }
   };
 
@@ -229,6 +369,15 @@ export function DispatchMap({
       }
     }
 
+    if (canViewLiveLocation && selectedTechId && techTrailPoints.length >= 2) {
+      const trailTech = technicians.find((t) => t.id === selectedTechId);
+      const trailColor = trailTech?.color || "#0f766e";
+      L.polyline(
+        techTrailPoints.map((pt) => [pt.lat, pt.lng] as L.LatLngExpression),
+        { color: trailColor, weight: 3, opacity: 0.85, dashArray: "6 8" },
+      ).addTo(layer);
+    }
+
     for (const job of geocodedJobs) {
       const pos: L.LatLngExpression = [job.lat!, job.lng!];
       latLngs.push(pos);
@@ -245,10 +394,42 @@ export function DispatchMap({
       marker.on("click", () => onSelectRef.current(job));
     }
 
-    if (latLngs.length === 1) {
-      map.setView(latLngs[0], 14);
-    } else if (latLngs.length > 1) {
-      map.fitBounds(L.latLngBounds(latLngs), { padding: [44, 44], maxZoom: 15 });
+    const techLatLngs: L.LatLngExpression[] = [];
+    for (const tech of liveTechs) {
+      const pos: L.LatLngExpression = [tech.last_lat!, tech.last_lng!];
+      techLatLngs.push(pos);
+      const freshness = getTechFreshnessState(tech.location_updated_at);
+      const isSelected = tech.id === selectedTechId;
+      const safeColor = (tech.color || "#2563eb").replace(/[^#a-zA-Z0-9(),.% -]/g, "");
+      const initials = getTechInitials(tech.name).replace(/[<>&"]/g, "");
+      const headingHtml =
+        tech.last_heading != null && Number.isFinite(tech.last_heading)
+          ? `<span class="dispatch-tech-pin-heading" style="transform:translate(-50%,-50%) rotate(${Math.round(tech.last_heading)}deg)"></span>`
+          : "";
+      const accSuffix = tech.last_accuracy_m != null ? ` (±${Math.round(tech.last_accuracy_m)}m)` : "";
+      const icon = L.divIcon({
+        className: "dispatch-leaflet-icon",
+        html: `<div class="dispatch-tech-pin ${freshness.className}${isSelected ? " is-selected" : ""}" style="--tech-pin-color:${safeColor}">${headingHtml}<span class="dispatch-tech-pin-initials">${initials}</span><span class="dispatch-tech-pin-status"></span></div>`,
+        iconSize: [34, 34],
+        iconAnchor: [17, 17],
+      });
+      const marker = L.marker(pos, { icon, zIndexOffset: isSelected ? 600 : 400 }).addTo(layer);
+      marker.bindTooltip(`${tech.name} · Live GPS (${freshness.ageLabel})${accSuffix}`, { direction: "top" });
+      marker.on("click", () => onSelectTechRef.current?.(tech));
+    }
+
+    const viewportKey = `osm|${coordsKey}|${routesKey}|${latLngs.length === 0 ? liveTechsKey : ""}`;
+    if (fittedViewportKeyRef.current !== viewportKey) {
+      fittedViewportKeyRef.current = viewportKey;
+      if (latLngs.length === 1) {
+        map.setView(latLngs[0], 14);
+      } else if (latLngs.length > 1) {
+        map.fitBounds(L.latLngBounds(latLngs), { padding: [44, 44], maxZoom: 15 });
+      } else if (techLatLngs.length === 1) {
+        map.setView(techLatLngs[0], 13);
+      } else if (techLatLngs.length > 1) {
+        map.fitBounds(L.latLngBounds(techLatLngs), { padding: [44, 44], maxZoom: 14 });
+      }
     }
   };
 
@@ -259,7 +440,7 @@ export function DispatchMap({
     } else {
       syncLeafletMap();
     }
-  }, [engine, coordsKey, routesKey, selectedJobId]);
+  }, [engine, coordsKey, routesKey, selectedJobId, liveTechsKey, trailKey, canViewLiveLocation]);
 
   const unpinnedCount = jobs.length - geocodedJobs.length;
 
@@ -270,6 +451,11 @@ export function DispatchMap({
         <span class="dispatch-engine-tag">
           {engine === "google" ? "Google Maps" : "OpenStreetMap"}
         </span>
+        {canViewLiveLocation && (
+          <span class="dispatch-engine-tag tabular-nums">
+            {liveTechs.length} live GPS
+          </span>
+        )}
         {unpinnedCount > 0 && (
           <span class="dispatch-unpinned-tag tabular-nums">
             {unpinnedCount} address{unpinnedCount === 1 ? "" : "es"} missing coordinates

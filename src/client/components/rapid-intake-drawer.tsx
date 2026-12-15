@@ -130,6 +130,8 @@ export function RapidIntakeDrawer({
   const [city, setCity] = useState("");
   const [state, setState] = useState("");
   const [zip, setZip] = useState("");
+  const [emailOptIn, setEmailOptIn] = useState(true);
+  const [smsOptIn, setSmsOptIn] = useState(true);
   const [assetId, setAssetId] = useState("");
 
   // Unit / Equipment quick-register fields (autofilled or manual)
@@ -413,6 +415,8 @@ export function RapidIntakeDrawer({
       if (!customerId) {
         const customerPayload: Record<string, unknown> = {
           name: cNameMeta.can_edit ? customerName.trim() : customerName.trim() || "Caller",
+          email_opt_in: emailOptIn ? 1 : 0,
+          sms_opt_in: smsOptIn ? 1 : 0,
         };
         if (cPhoneMeta.can_edit) customerPayload.phone = phone.trim();
         if (cEmailMeta.can_edit) customerPayload.email = email.trim();
@@ -700,6 +704,30 @@ export function RapidIntakeDrawer({
                 placeholder="Street, City, State"
               />
             </div>
+
+            {!selectedMatch && (
+              <div class="form-group full-width">
+                <label>Notification Preferences</label>
+                <div class="customer-optin-row">
+                  <label class="customer-optin-toggle">
+                    <input
+                      type="checkbox"
+                      checked={emailOptIn}
+                      onChange={(e) => setEmailOptIn((e.target as HTMLInputElement).checked)}
+                    />
+                    <span>Email Notifications</span>
+                  </label>
+                  <label class="customer-optin-toggle">
+                    <input
+                      type="checkbox"
+                      checked={smsOptIn}
+                      onChange={(e) => setSmsOptIn((e.target as HTMLInputElement).checked)}
+                    />
+                    <span>SMS Notifications</span>
+                  </label>
+                </div>
+              </div>
+            )}
 
             {selectedMatch && selectedMatch.assets.length > 0 && (
               <div class="form-group full-width">

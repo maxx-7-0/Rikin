@@ -1,0 +1,1134 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { resolve, sep } from "node:path";
+import type { Context } from "hono";
+import { OpenAPIHono, createRoute, z } from "../app-factory.js";
+import { get, query, run } from "../db.js";
+import { sha256Hex } from "../lib/crypto.js";
+import {
+  deleteAppSetting,
+  getEncryptedAppSetting,
+  setEncryptedAppSetting,
+} from "../fsm-auth-webhooks.js";
+import { checkPermission } from "../middleware/permissions.js";
+import { buildZipArchive } from "../lib/zip-packager.js";
+
+const ErrorSchema = z.object({ error: z.string(), code: z.string().optional() });
+const IdParam = z.object({ id: z.string().uuid() });
+const json = <T extends z.ZodTypeAny>(schema: T) => ({ "application/json": { schema } });
+
+const UUID_DEFAULT_EXPR =
+  "(lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-' || substr('89ab', abs(random() % 4) + 1, 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6))))";
+
+const BRIDGE_ENABLED_KEY = "bridge_enabled";
+const BRIDGE_TOKEN_HASH_KEY = "bridge_token_hash";
+const BRIDGE_TOKEN_HINT_KEY = "bridge_token_hint";
+const BRIDGE_TOKEN_UPDATED_AT_KEY = "bridge_token_updated_at";
+
+const DEFAULT_SERVICEPOWER_DISPATCH_SELECTORS = {
+  dispatchNumber: "#dispatchNumber, input[name='dispatchNumber'], [data-field='dispatchNumber']",
+  customerName: "#customerName, input[name='customerName'], [data-field='customerName']",
+  phone: "#customerPhone, input[name='phone'], [data-field='phone']",
+  email: "#customerEmail, input[name='email'], [data-field='email']",
+  address: "#serviceAddress, input[name='address'], [data-field='address']",
+  city: "#serviceCity, input[name='city'], [data-field='city']",
+  state: "#serviceState, input[name='state'], [data-field='state']",
+  zip: "#serviceZip, input[name='zip'], [data-field='zip']",
+  scheduledDate: "#scheduledDate, input[name='scheduledDate']",
+  scheduledTime: "#scheduledTime, input[name='scheduledTime']",
+  brand: "#applianceBrand, input[name='brand'], [data-field='brand']",
+  model: "#modelNumber, input[name='model'], [data-field='model']",
+  serial: "#serialNumber, input[name='serial'], [data-field='serial']",
+  issueDescription: "#problemDescription, textarea[name='issue'], [data-field='issueDescription']",
+};
+
+const DEFAULT_SERVICEPOWER_CLAIM_SELECTORS = {
+  dispatchNumber: "#claimDispatchNumber, input[name='dispatchNumber']",
+  customerName: "#claimCustomerName, input[name='customerName']",
+  brand: "#claimBrand, input[name='brand']",
+  model: "#claimModel, input[name='model']",
+  serial: "#claimSerial, input[name='serial']",
+  techNotes: "#claimTechNotes, textarea[name='techNotes']",
+  resolutionSummary: "#claimResolution, textarea[name='resolutionSummary']",
+  oemPartNumbers: "#claimPartNumbers, textarea[name='oemPartNumbers'], input[name='partNumbers']",
+};
+
+const EXTENSION_FILES = ["manifest.json", "background.js", "popup.html", "popup.js"] as const;
+
+let bridgeSchemaReady = false;
+
+export interface BridgeProfileRow {
+  id: string;
+  name: string;
+  url_pattern: string;
+  is_enabled: number;
+  dispatch_selectors_json: string;
+  claim_selectors_json: string;
+  default_tag: string;
+  updated_at: string;
+}
+
+export async function ensureBridgeSchema(): Promise<void> {
+  if (bridgeSchemaReady) return;
+  bridgeSchemaReady = true;
+  try {
+    await run(`
+      CREATE TABLE IF NOT EXISTS bridge_profiles (
+        id TEXT PRIMARY KEY NOT NULL DEFAULT ${UUID_DEFAULT_EXPR},
+        name TEXT NOT NULL,
+        url_pattern TEXT NOT NULL,
+        is_enabled INTEGER NOT NULL DEFAULT 1,
+        dispatch_selectors_json TEXT NOT NULL DEFAULT '{}',
+        claim_selectors_json TEXT NOT NULL DEFAULT '{}',
+        default_tag TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )
+    `);
+    await run("CREATE INDEX IF NOT EXISTS idx_bridge_profiles_enabled ON bridge_profiles(is_enabled, name)");
+
+    await run(`
+      CREATE TABLE IF NOT EXISTS bridge_dispatches (
+        id TEXT PRIMARY KEY NOT NULL DEFAULT ${UUID_DEFAULT_EXPR},
+        dispatch_number TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        profile_id TEXT REFERENCES bridge_profiles(id) ON DELETE SET NULL,
+        job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+        brand TEXT NOT NULL DEFAULT '',
+        model TEXT NOT NULL DEFAULT '',
+        serial TEXT NOT NULL DEFAULT '',
+        raw_payload_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )
+    `);
+    await run("CREATE INDEX IF NOT EXISTS idx_bridge_dispatches_job ON bridge_dispatches(job_id)");
+
+    await run(`
+      CREATE TABLE IF NOT EXISTS app_settings (
+        key TEXT PRIMARY KEY NOT NULL,
+        value TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )
+    `);
+    await run("INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, '0')", [BRIDGE_ENABLED_KEY]);
+
+    const seeded = await get<{ value: string }>(
+      "SELECT value FROM _meta WHERE key = 'bridge_servicepower_seeded'",
+    );
+    if (!seeded) {
+      const existingCount = await get<{ n: number }>("SELECT COUNT(*) AS n FROM bridge_profiles");
+      if ((existingCount?.n ?? 0) === 0) {
+        await run(
+          `INSERT INTO bridge_profiles (
+             name, url_pattern, is_enabled, dispatch_selectors_json, claim_selectors_json, default_tag
+           ) VALUES (?, ?, 0, ?, ?, ?)`,
+          [
+            "ServicePower",
+            "*://*.servicepower.com/*",
+            JSON.stringify(DEFAULT_SERVICEPOWER_DISPATCH_SELECTORS, null, 2),
+            JSON.stringify(DEFAULT_SERVICEPOWER_CLAIM_SELECTORS, null, 2),
+            "ServicePower",
+          ],
+        );
+      }
+      await run("INSERT OR IGNORE INTO _meta (key, value) VALUES ('bridge_servicepower_seeded', '1')");
+    }
+  } catch (err) {
+    console.error("Browser Bridge schema initialization error:", err);
+    bridgeSchemaReady = false;
+  }
+}
+
+function parseSelectorMapJson(raw: string): { ok: true; map: Record<string, string>; formatted: string } | { ok: false; error: string } {
+  const trimmed = (raw || "").trim() || "{}";
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, error: "Selector map must be a JSON object of field -> CSS selector strings." };
+    }
+    const clean: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      const key = k.trim();
+      if (!key) continue;
+      if (typeof v !== "string") {
+        return { ok: false, error: `Selector for "${key}" must be a CSS selector string.` };
+      }
+      clean[key] = v.trim();
+    }
+    return { ok: true, map: clean, formatted: JSON.stringify(clean, null, 2) };
+  } catch (err) {
+    return { ok: false, error: `Invalid JSON: ${(err as Error).message}` };
+  }
+}
+
+function safeParseSelectorMap(raw: string): Record<string, string> {
+  const res = parseSelectorMapJson(raw);
+  return res.ok ? res.map : {};
+}
+
+async function isBridgeEnabled(): Promise<boolean> {
+  const row = await get<{ value: string }>("SELECT value FROM app_settings WHERE key = ?", [BRIDGE_ENABLED_KEY]);
+  return row?.value === "1" || row?.value === "true";
+}
+
+async function setBridgeEnabled(enabled: boolean): Promise<void> {
+  await run(
+    "INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')",
+    [BRIDGE_ENABLED_KEY, enabled ? "1" : "0"],
+  );
+}
+
+async function getStoredBridgeTokenHash(): Promise<string> {
+  return (await getEncryptedAppSetting(BRIDGE_TOKEN_HASH_KEY)).trim();
+}
+
+function verifyBearerHashConstantTime(candidateToken: string, storedHexHash: string): boolean {
+  if (!candidateToken || !storedHexHash) return false;
+  const candidateBuf = Buffer.from(sha256Hex(candidateToken), "hex");
+  const expectedBuf = Buffer.from(storedHexHash, "hex");
+  if (candidateBuf.length !== 32 || expectedBuf.length !== 32) return false;
+  return timingSafeEqual(candidateBuf, expectedBuf);
+}
+
+function applyExtensionCorsHeaders(c: Context): void {
+  const origin = (c.req.header("origin") || "").trim();
+  if (origin.startsWith("chrome-extension://") && /^chrome-extension:\/\/[a-z]{32}$/i.test(origin)) {
+    c.header("Access-Control-Allow-Origin", origin);
+    c.header("Vary", "Origin");
+    c.header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    c.header("Access-Control-Allow-Headers", "Authorization, Content-Type");
+  }
+}
+
+async function requireBridgeBearerAuth(c: Context): Promise<Response | null> {
+  await ensureBridgeSchema();
+  applyExtensionCorsHeaders(c);
+
+  const enabled = await isBridgeEnabled();
+  if (!enabled) {
+    return c.json(
+      { error: "Browser Bridge is disabled. Enable it in System Settings → Browser Bridge.", code: "BRIDGE_DISABLED" },
+      403,
+    );
+  }
+
+  const storedHash = await getStoredBridgeTokenHash();
+  if (!storedHash) {
+    return c.json(
+      { error: "Browser Bridge token is not configured or has been revoked.", code: "BRIDGE_TOKEN_NOT_SET" },
+      401,
+    );
+  }
+
+  const authHeader = (c.req.header("authorization") || "").trim();
+  if (!authHeader.toLowerCase().startsWith("bearer ")) {
+    return c.json({ error: "Missing Authorization: Bearer token.", code: "BRIDGE_UNAUTHORIZED" }, 401);
+  }
+
+  const candidateToken = authHeader.slice(7).trim();
+  if (!verifyBearerHashConstantTime(candidateToken, storedHash)) {
+    return c.json({ error: "Invalid Browser Bridge token.", code: "BRIDGE_UNAUTHORIZED" }, 401);
+  }
+
+  return null;
+}
+
+async function nextJobIdentifier(): Promise<string> {
+  const counter = await get<{ value: string }>(
+    "INSERT INTO _meta (key, value) VALUES ('job_counter', '1') ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1 RETURNING value",
+  );
+  const prefixRow = await get<{ value: string }>("SELECT value FROM _meta WHERE key = 'identifier_prefix'");
+  const prefix = (prefixRow?.value || "JOB").trim() || "JOB";
+  const num = Number(counter?.value || 1);
+  return `${prefix}-${String(num).padStart(4, "0")}`;
+}
+
+function normalizePhoneDigits(phone: string): string {
+  return (phone || "").replace(/\D+/g, "");
+}
+
+/**
+ * Strips internal warehouse tracking labels like `P-1042` / `BO-0005` so warranty portals receive raw OEM MPNs.
+ */
+export function stripInternalPartCodeToOemMpn(raw: string | null | undefined): string {
+  const input = (raw || "").trim();
+  if (!input) return "";
+
+  // Remove parenthetical or delimited internal tracking tokens like "(P-0123)", "P-0123 /", "[P-0123]", "BO-0001"
+  let cleaned = input
+    .replace(/\(\s*(?:P|BO)-\d+\s*\)/gi, " ")
+    .replace(/\[\s*(?:P|BO)-\d+\s*\]/gi, " ")
+    .replace(/(?:^|[\s/|·:,-]+)(?:P|BO)-\d+(?=$|[\s/|·:,-]+)/gi, " ")
+    .replace(/^[\s/|·:,-]+|[\s/|·:,-]+$/g, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+
+  // If the entire string was just an internal code, return empty
+  if (/^(?:P|BO)-\d+$/i.test(cleaned)) {
+    return "";
+  }
+  return cleaned;
+}
+
+async function ensureAndAttachDefaultTag(jobId: string, tagNameRaw: string): Promise<string | null> {
+  const tagName = (tagNameRaw || "").trim().slice(0, 48);
+  if (!tagName) return null;
+
+  let tag = await get<{ id: string; name: string; allowed_entities_json: string; is_active: number }>(
+    "SELECT id, name, allowed_entities_json, is_active FROM tags WHERE lower(name) = lower(?)",
+    [tagName],
+  );
+
+  if (!tag) {
+    tag = await get<{ id: string; name: string; allowed_entities_json: string; is_active: number }>(
+      `INSERT INTO tags (name, color, allowed_entities_json, sort_order, is_active, created_by_username)
+       VALUES (?, '#2563eb', '["job","customer"]', 50, 1, 'browser-bridge')
+       RETURNING id, name, allowed_entities_json, is_active`,
+      [tagName],
+    );
+  } else {
+    let allowed: string[] = [];
+    try {
+      const parsed = JSON.parse(tag.allowed_entities_json || "[]");
+      if (Array.isArray(parsed)) allowed = parsed.map(String);
+    } catch {
+      allowed = [];
+    }
+    const needsJobScope = !allowed.includes("job");
+    if (needsJobScope || tag.is_active !== 1) {
+      const nextAllowed = needsJobScope ? [...allowed, "job"] : allowed;
+      await run(
+        "UPDATE tags SET is_active = 1, allowed_entities_json = ?, updated_at = datetime('now') WHERE id = ?",
+        [JSON.stringify(nextAllowed), tag.id],
+      );
+    }
+  }
+
+  if (tag) {
+    await run(
+      `INSERT OR IGNORE INTO entity_tags (tag_id, entity_type, entity_id, assigned_by_username)
+       VALUES (?, 'job', ?, 'browser-bridge')`,
+      [tag.id, jobId],
+    );
+    return tag.name;
+  }
+  return null;
+}
+
+function parseSafeHttpOrigin(candidate: string): string | null {
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    const origin = parsed.origin.replace(/\/+$/, "");
+    if (/["'\\<>\r\n\s]/.test(origin)) return null;
+    return origin;
+  } catch {
+    return null;
+  }
+}
+
+function resolveRequestOrigin(c: Context): string {
+  const originHeader = (c.req.header("origin") || "").trim();
+  const safeHeaderOrigin = originHeader ? parseSafeHttpOrigin(originHeader) : null;
+  if (safeHeaderOrigin) return safeHeaderOrigin;
+
+  const forwardedProto = (c.req.header("x-forwarded-proto") || "").split(",")[0]?.trim();
+  const forwardedHost = (c.req.header("x-forwarded-host") || c.req.header("host") || "").split(",")[0]?.trim();
+  if (forwardedHost) {
+    const proto = forwardedProto === "http" ? "http" : "https";
+    const safeForwarded = parseSafeHttpOrigin(`${proto}://${forwardedHost}`);
+    if (safeForwarded) return safeForwarded;
+  }
+
+  return parseSafeHttpOrigin(c.req.url) || "http://localhost:3000";
+}
+
+export const bridgeApp = new OpenAPIHono({
+  defaultHook: (result, c) => {
+    if (!result.success) {
+      return c.json({ error: result.error.issues.map((i) => i.message).join("; ") }, 400);
+    }
+  },
+});
+
+// Scoped CORS preflight for Chrome extension requests on /api/bridge/*
+bridgeApp.options("/api/bridge/*", (c) => {
+  applyExtensionCorsHeaders(c);
+  return c.body(null, 204);
+});
+
+// ════════════════════════════════════════════════════════════════════
+// 1. BRIDGE EXTENSION API (/api/bridge/*) — Bearer Token + Kill Switch
+// ════════════════════════════════════════════════════════════════════
+
+bridgeApp.openapi(
+  createRoute({
+    method: "get",
+    path: "/api/bridge/config",
+    responses: {
+      200: { description: "Enabled Browser Bridge portal profiles and JSON selector maps", content: json(z.any()) },
+      401: { description: "Unauthorized bridge token", content: json(ErrorSchema) },
+      403: { description: "Browser Bridge disabled", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const authErr = await requireBridgeBearerAuth(c);
+    if (authErr) return authErr as never;
+
+    const rows = await query<BridgeProfileRow>(
+      `SELECT id, name, url_pattern, is_enabled, dispatch_selectors_json, claim_selectors_json, default_tag, updated_at
+       FROM bridge_profiles
+       WHERE is_enabled = 1
+       ORDER BY lower(name) ASC`,
+    );
+
+    const profiles = rows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      url_pattern: row.url_pattern,
+      default_tag: row.default_tag,
+      dispatch_selectors: safeParseSelectorMap(row.dispatch_selectors_json),
+      claim_selectors: safeParseSelectorMap(row.claim_selectors_json),
+      dispatch_selectors_json: row.dispatch_selectors_json,
+      claim_selectors_json: row.claim_selectors_json,
+      updated_at: row.updated_at,
+    }));
+
+    return c.json({ ok: true, profiles }, 200);
+  },
+);
+
+bridgeApp.openapi(
+  createRoute({
+    method: "post",
+    path: "/api/bridge/import-dispatch",
+    request: {
+      body: {
+        content: json(
+          z.object({
+            dispatchNumber: z.string().trim().min(1, "dispatchNumber is required").max(120),
+            profileId: z.string().uuid().optional(),
+            profileName: z.string().trim().max(120).optional(),
+            defaultTag: z.string().trim().max(48).optional(),
+            customerName: z.string().trim().max(200).optional(),
+            phone: z.string().trim().max(64).optional(),
+            email: z.string().trim().max(200).optional(),
+            address: z.string().trim().max(300).optional(),
+            city: z.string().trim().max(120).optional(),
+            state: z.string().trim().max(64).optional(),
+            zip: z.string().trim().max(32).optional(),
+            scheduledDate: z.string().trim().max(32).optional(),
+            scheduledTime: z.string().trim().max(16).optional(),
+            brand: z.string().trim().max(120).optional(),
+            model: z.string().trim().max(120).optional(),
+            serial: z.string().trim().max(120).optional(),
+            issueDescription: z.string().trim().max(4000).optional(),
+            notes: z.string().trim().max(4000).optional(),
+          }),
+        ),
+      },
+    },
+    responses: {
+      200: { description: "Dispatch imported or matched existing ticket", content: json(z.any()) },
+      400: { description: "Invalid payload", content: json(ErrorSchema) },
+      401: { description: "Unauthorized bridge token", content: json(ErrorSchema) },
+      403: { description: "Browser Bridge disabled", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const authErr = await requireBridgeBearerAuth(c);
+    if (authErr) return authErr as never;
+
+    const body = c.req.valid("json");
+    const dispatchNumber = body.dispatchNumber.trim();
+
+    // 1. Deduplicate by dispatchNumber — return existing job without overwriting
+    const existingDispatch = await get<{ job_id: string; identifier: string }>(
+      `SELECT bd.job_id, j.identifier
+       FROM bridge_dispatches bd
+       JOIN jobs j ON j.id = bd.job_id
+       WHERE lower(bd.dispatch_number) = lower(?)`,
+      [dispatchNumber],
+    );
+    if (existingDispatch) {
+      return c.json(
+        {
+          ok: true,
+          jobId: existingDispatch.job_id,
+          identifier: existingDispatch.identifier,
+          deduplicated: true,
+        },
+        200,
+      );
+    }
+
+    // Resolve profile for default_tag if provided
+    let profile: BridgeProfileRow | undefined;
+    if (body.profileId) {
+      profile = await get<BridgeProfileRow>("SELECT * FROM bridge_profiles WHERE id = ?", [body.profileId]);
+    } else if (body.profileName) {
+      profile = await get<BridgeProfileRow>("SELECT * FROM bridge_profiles WHERE lower(name) = lower(?)", [
+        body.profileName,
+      ]);
+    }
+
+    // 2. Match or create customer
+    const customerName = (body.customerName || "").trim() || `Warranty Customer (${dispatchNumber})`;
+    const email = (body.email || "").trim();
+    const phone = (body.phone || "").trim();
+    const address = (body.address || "").trim();
+    const city = (body.city || "").trim();
+    const state = (body.state || "").trim();
+    const zip = (body.zip || "").trim();
+
+    let customerId: string | null = null;
+    if (email) {
+      const byEmail = await get<{ id: string }>(
+        "SELECT id FROM customers WHERE lower(email) = lower(?) AND email != '' LIMIT 1",
+        [email],
+      );
+      if (byEmail) customerId = byEmail.id;
+    }
+
+    if (!customerId && phone) {
+      const targetDigits = normalizePhoneDigits(phone);
+      if (targetDigits.length >= 7) {
+        const candidates = await query<{ id: string; phone: string }>(
+          "SELECT id, phone FROM customers WHERE phone != ''",
+        );
+        const matched = candidates.find((row) => {
+          const digits = normalizePhoneDigits(row.phone);
+          return digits.length >= 7 && (digits === targetDigits || digits.endsWith(targetDigits.slice(-10)));
+        });
+        if (matched) customerId = matched.id;
+      }
+    }
+
+    if (!customerId) {
+      const byNameAddr = address
+        ? await get<{ id: string }>(
+            "SELECT id FROM customers WHERE lower(name) = lower(?) AND lower(address) = lower(?) LIMIT 1",
+            [customerName, address],
+          )
+        : await get<{ id: string }>("SELECT id FROM customers WHERE lower(name) = lower(?) LIMIT 1", [customerName]);
+      if (byNameAddr) customerId = byNameAddr.id;
+    }
+
+    if (!customerId) {
+      const createdCustomer = await get<{ id: string }>(
+        `INSERT INTO customers (name, email, phone, address, city, state, zip, notes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         RETURNING id`,
+        [
+          customerName,
+          email,
+          phone,
+          address,
+          city,
+          state,
+          zip,
+          `Created via Browser Bridge (${profile?.name || body.profileName || "Portal"} · Dispatch ${dispatchNumber})`,
+        ],
+      );
+      customerId = createdCustomer!.id;
+    }
+
+    // Optional asset match if serial already belongs to this customer
+    let assetId: string | null = null;
+    if (body.serial) {
+      const asset = await get<{ id: string }>(
+        "SELECT id FROM assets WHERE customer_id = ? AND lower(serial_number) = lower(?) LIMIT 1",
+        [customerId, body.serial],
+      );
+      if (asset) assetId = asset.id;
+    }
+
+    // 3. Create ticket in existing jobs table
+    const identifier = await nextJobIdentifier();
+    const fullAddress = [address, [city, state, zip].filter(Boolean).join(" ")].filter(Boolean).join(", ");
+    const scheduledDate =
+      body.scheduledDate && /^\d{4}-\d{2}-\d{2}$/.test(body.scheduledDate)
+        ? body.scheduledDate
+        : new Date().toISOString().split("T")[0];
+    const scheduledTime =
+      body.scheduledTime && /^\d{2}:\d{2}$/.test(body.scheduledTime) ? body.scheduledTime : "09:00";
+
+    const noteLines: string[] = [`Dispatch #: ${dispatchNumber}`];
+    if (profile?.name || body.profileName) {
+      noteLines.push(`Portal: ${profile?.name || body.profileName}`);
+    }
+    const unitParts = [
+      body.brand ? `Brand: ${body.brand}` : "",
+      body.model ? `Model: ${body.model}` : "",
+      body.serial ? `Serial: ${body.serial}` : "",
+    ].filter(Boolean);
+    if (unitParts.length > 0) {
+      noteLines.push(unitParts.join(" · "));
+    }
+    if (body.issueDescription) {
+      noteLines.push(`Issue: ${body.issueDescription}`);
+    }
+    if (body.notes) {
+      noteLines.push(body.notes);
+    }
+
+    const createdJob = await get<{ id: string }>(
+      `INSERT INTO jobs (
+         identifier, customer_id, asset_id, status, priority,
+         scheduled_date, scheduled_time, duration, price, address, notes
+       ) VALUES (?, ?, ?, 'scheduled', 'normal', ?, ?, 60, 0, ?, ?)
+       RETURNING id`,
+      [identifier, customerId, assetId, scheduledDate, scheduledTime, fullAddress, noteLines.join("\n")],
+    );
+    const jobId = createdJob!.id;
+
+    await run(
+      `INSERT INTO bridge_dispatches (
+         dispatch_number, profile_id, job_id, brand, model, serial, raw_payload_json
+       ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [
+        dispatchNumber,
+        profile?.id || null,
+        jobId,
+        body.brand || "",
+        body.model || "",
+        body.serial || "",
+        JSON.stringify(body),
+      ],
+    );
+
+    // 4. Attach (and auto-create if missing) the profile default tag
+    const tagToApply = (body.defaultTag || profile?.default_tag || "").trim();
+    const tagApplied = tagToApply ? await ensureAndAttachDefaultTag(jobId, tagToApply) : null;
+
+    return c.json(
+      {
+        ok: true,
+        jobId,
+        identifier,
+        deduplicated: false,
+        tagApplied,
+      },
+      200,
+    );
+  },
+);
+
+bridgeApp.openapi(
+  createRoute({
+    method: "get",
+    path: "/api/bridge/sp-closeout/{jobIdOrDispatch}",
+    request: {
+      params: z.object({ jobIdOrDispatch: z.string().trim().min(1).max(120) }),
+    },
+    responses: {
+      200: { description: "Closeout payload formatted for warranty portal claim submission", content: json(z.any()) },
+      401: { description: "Unauthorized bridge token", content: json(ErrorSchema) },
+      403: { description: "Browser Bridge disabled", content: json(ErrorSchema) },
+      404: { description: "Job or dispatch not found", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const authErr = await requireBridgeBearerAuth(c);
+    if (authErr) return authErr as never;
+
+    const { jobIdOrDispatch } = c.req.valid("param");
+    const lookup = jobIdOrDispatch.trim();
+
+    let bridgeLink = await get<{
+      dispatch_number: string;
+      job_id: string;
+      brand: string;
+      model: string;
+      serial: string;
+    }>(
+      `SELECT dispatch_number, job_id, brand, model, serial
+       FROM bridge_dispatches
+       WHERE lower(dispatch_number) = lower(?) OR job_id = ?
+       LIMIT 1`,
+      [lookup, lookup],
+    );
+
+    let jobId = bridgeLink?.job_id || null;
+    if (!jobId) {
+      const matchedJob = await get<{ id: string }>(
+        "SELECT id FROM jobs WHERE id = ? OR lower(identifier) = lower(?) LIMIT 1",
+        [lookup, lookup],
+      );
+      if (matchedJob) {
+        jobId = matchedJob.id;
+        bridgeLink = await get<{
+          dispatch_number: string;
+          job_id: string;
+          brand: string;
+          model: string;
+          serial: string;
+        }>(
+          "SELECT dispatch_number, job_id, brand, model, serial FROM bridge_dispatches WHERE job_id = ? LIMIT 1",
+          [jobId],
+        );
+      }
+    }
+
+    if (!jobId) {
+      return c.json({ error: `No job or dispatch found for "${lookup}".`, code: "NOT_FOUND" }, 404);
+    }
+
+    const job = await get<{
+      id: string;
+      identifier: string;
+      notes: string;
+      completion_notes: string;
+      customer_name: string | null;
+      asset_manufacturer: string | null;
+      asset_model: string | null;
+      asset_serial: string | null;
+    }>(
+      `SELECT j.id, j.identifier, j.notes, j.completion_notes,
+              c.name AS customer_name,
+              a.manufacturer AS asset_manufacturer,
+              a.model AS asset_model,
+              a.serial_number AS asset_serial
+       FROM jobs j
+       LEFT JOIN customers c ON c.id = j.customer_id
+       LEFT JOIN assets a ON a.id = j.asset_id
+       WHERE j.id = ?`,
+      [jobId],
+    );
+
+    if (!job) {
+      return c.json({ error: "Job not found.", code: "NOT_FOUND" }, 404);
+    }
+
+    const jobNotes = await query<{ content: string }>(
+      "SELECT content FROM job_notes WHERE job_id = ? ORDER BY created_at ASC",
+      [jobId],
+    );
+    const techNotes =
+      jobNotes
+        .map((n) => (n.content || "").trim())
+        .filter(Boolean)
+        .join("\n\n") || (job.notes || "").trim();
+
+    const resolutionSummary =
+      (job.completion_notes || "").trim() ||
+      (jobNotes.length > 0 ? (jobNotes[jobNotes.length - 1].content || "").trim() : "");
+
+    // Gather all parts used on this job (serialized P-xxxx units + job_materials), stripping internal P-xxxx labels to raw OEM MPNs
+    const [unitRows, materialRows] = await Promise.all([
+      query<{ unit_part_number: string; mat_part_number: string; mat_sku: string; mat_name: string }>(
+        `SELECT pu.part_number AS unit_part_number,
+                COALESCE(m.part_number, '') AS mat_part_number,
+                COALESCE(m.sku, '') AS mat_sku,
+                COALESCE(m.name, '') AS mat_name
+         FROM part_units pu
+         LEFT JOIN materials m ON m.id = pu.material_id
+         WHERE pu.job_id = ?`,
+        [jobId],
+      ),
+      query<{ part_number: string; sku: string; name: string }>(
+        `SELECT COALESCE(m.part_number, '') AS part_number,
+                COALESCE(m.sku, '') AS sku,
+                COALESCE(m.name, '') AS name
+         FROM job_materials jm
+         JOIN materials m ON m.id = jm.material_id
+         WHERE jm.job_id = ?`,
+        [jobId],
+      ),
+    ]);
+
+    const seenMpns = new Set<string>();
+    const oemPartNumbers: string[] = [];
+    const pushMpn = (candidate: string) => {
+      const clean = stripInternalPartCodeToOemMpn(candidate);
+      if (!clean) return;
+      const key = clean.toLowerCase();
+      if (!seenMpns.has(key)) {
+        seenMpns.add(key);
+        oemPartNumbers.push(clean);
+      }
+    };
+
+    for (const u of unitRows) {
+      const candidate = u.unit_part_number || u.mat_part_number || u.mat_sku || "";
+      pushMpn(candidate);
+    }
+    for (const m of materialRows) {
+      const candidate = m.part_number || m.sku || "";
+      pushMpn(candidate);
+    }
+
+    return c.json(
+      {
+        dispatchNumber: bridgeLink?.dispatch_number || job.identifier,
+        customerName: (job.customer_name || "").trim(),
+        brand: (job.asset_manufacturer || bridgeLink?.brand || "").trim(),
+        model: (job.asset_model || bridgeLink?.model || "").trim(),
+        serial: (job.asset_serial || bridgeLink?.serial || "").trim(),
+        techNotes,
+        resolutionSummary,
+        oemPartNumbers,
+      },
+      200,
+    );
+  },
+);
+
+// ════════════════════════════════════════════════════════════════════
+// 2. ADMIN SETTINGS API (/api/settings/bridge/*) — PIN-Gated Admin Only
+// ════════════════════════════════════════════════════════════════════
+
+bridgeApp.openapi(
+  createRoute({
+    method: "get",
+    path: "/api/settings/bridge",
+    responses: {
+      200: { description: "Browser Bridge admin settings and selector profiles", content: json(z.any()) },
+      401: { description: "Authentication required", content: json(ErrorSchema) },
+      403: { description: "Admin role & Step-Up PIN required", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
+    if (errorResponse) return errorResponse as never;
+
+    await ensureBridgeSchema();
+    const [enabled, tokenHash, hintRow, updatedRow, profiles] = await Promise.all([
+      isBridgeEnabled(),
+      getStoredBridgeTokenHash(),
+      get<{ value: string }>("SELECT value FROM app_settings WHERE key = ?", [BRIDGE_TOKEN_HINT_KEY]),
+      get<{ value: string }>("SELECT value FROM app_settings WHERE key = ?", [BRIDGE_TOKEN_UPDATED_AT_KEY]),
+      query<BridgeProfileRow>(
+        `SELECT id, name, url_pattern, is_enabled, dispatch_selectors_json, claim_selectors_json, default_tag, updated_at
+         FROM bridge_profiles
+         ORDER BY lower(name) ASC`,
+      ),
+    ]);
+
+    return c.json(
+      {
+        bridge_enabled: enabled,
+        has_token: Boolean(tokenHash),
+        token_hint: tokenHash ? hintRow?.value || "" : "",
+        token_updated_at: tokenHash ? updatedRow?.value || "" : "",
+        profiles: profiles.map((p) => ({
+          ...p,
+          is_enabled: p.is_enabled === 1,
+        })),
+      },
+      200,
+    );
+  },
+);
+
+bridgeApp.openapi(
+  createRoute({
+    method: "put",
+    path: "/api/settings/bridge/toggle",
+    request: {
+      body: { content: json(z.object({ enabled: z.boolean() })) },
+    },
+    responses: {
+      200: { description: "Updated master Browser Bridge toggle", content: json(z.any()) },
+      403: { description: "Admin role & Step-Up PIN required", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
+    if (errorResponse) return errorResponse as never;
+
+    await ensureBridgeSchema();
+    const { enabled } = c.req.valid("json");
+    await setBridgeEnabled(enabled);
+    return c.json({ ok: true, bridge_enabled: enabled }, 200);
+  },
+);
+
+bridgeApp.openapi(
+  createRoute({
+    method: "post",
+    path: "/api/settings/bridge/token",
+    responses: {
+      200: { description: "Generated a new Bridge Token (displayed once)", content: json(z.any()) },
+      403: { description: "Admin role & Step-Up PIN required", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
+    if (errorResponse) return errorResponse as never;
+
+    await ensureBridgeSchema();
+    const rawToken = `ofs_br_${randomBytes(32).toString("base64url")}`;
+    const tokenHash = sha256Hex(rawToken);
+    const tokenHint = `ofs_br_••••${rawToken.slice(-4)}`;
+    const updatedAt = new Date().toISOString();
+
+    await setEncryptedAppSetting(BRIDGE_TOKEN_HASH_KEY, tokenHash);
+    await run(
+      "INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')",
+      [BRIDGE_TOKEN_HINT_KEY, tokenHint],
+    );
+    await run(
+      "INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')",
+      [BRIDGE_TOKEN_UPDATED_AT_KEY, updatedAt],
+    );
+
+    return c.json({ ok: true, token: rawToken, token_hint: tokenHint, token_updated_at: updatedAt }, 200);
+  },
+);
+
+bridgeApp.openapi(
+  createRoute({
+    method: "delete",
+    path: "/api/settings/bridge/token",
+    responses: {
+      200: { description: "Revoked active Bridge Token", content: json(z.any()) },
+      403: { description: "Admin role & Step-Up PIN required", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
+    if (errorResponse) return errorResponse as never;
+
+    await ensureBridgeSchema();
+    await Promise.all([
+      deleteAppSetting(BRIDGE_TOKEN_HASH_KEY),
+      deleteAppSetting(BRIDGE_TOKEN_HINT_KEY),
+      deleteAppSetting(BRIDGE_TOKEN_UPDATED_AT_KEY),
+    ]);
+    return c.json({ ok: true, has_token: false }, 200);
+  },
+);
+
+bridgeApp.openapi(
+  createRoute({
+    method: "post",
+    path: "/api/settings/bridge/profiles",
+    request: {
+      body: {
+        content: json(
+          z.object({
+            name: z.string().trim().min(1, "Profile name is required").max(80),
+            url_pattern: z.string().trim().min(1, "URL pattern is required").max(240),
+            is_enabled: z.boolean().optional(),
+            dispatch_selectors_json: z.string().max(16000).optional(),
+            claim_selectors_json: z.string().max(16000).optional(),
+            default_tag: z.string().trim().max(48).optional(),
+          }),
+        ),
+      },
+    },
+    responses: {
+      201: { description: "Created Browser Bridge profile", content: json(z.any()) },
+      400: { description: "Validation failed", content: json(ErrorSchema) },
+      403: { description: "Admin role & Step-Up PIN required", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
+    if (errorResponse) return errorResponse as never;
+
+    await ensureBridgeSchema();
+    const body = c.req.valid("json");
+    const parsedDispatch = parseSelectorMapJson(body.dispatch_selectors_json ?? "{}");
+    if (!parsedDispatch.ok) return c.json({ error: `Dispatch selectors: ${parsedDispatch.error}` }, 400);
+    const parsedClaim = parseSelectorMapJson(body.claim_selectors_json ?? "{}");
+    if (!parsedClaim.ok) return c.json({ error: `Claim selectors: ${parsedClaim.error}` }, 400);
+
+    const created = await get<BridgeProfileRow>(
+      `INSERT INTO bridge_profiles (
+         name, url_pattern, is_enabled, dispatch_selectors_json, claim_selectors_json, default_tag, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+       RETURNING id, name, url_pattern, is_enabled, dispatch_selectors_json, claim_selectors_json, default_tag, updated_at`,
+      [
+        body.name,
+        body.url_pattern,
+        body.is_enabled === false ? 0 : 1,
+        parsedDispatch.formatted,
+        parsedClaim.formatted,
+        body.default_tag || "",
+      ],
+    );
+
+    return c.json(
+      {
+        profile: {
+          ...created!,
+          is_enabled: created!.is_enabled === 1,
+        },
+      },
+      201,
+    );
+  },
+);
+
+bridgeApp.openapi(
+  createRoute({
+    method: "patch",
+    path: "/api/settings/bridge/profiles/{id}",
+    request: {
+      params: IdParam,
+      body: {
+        content: json(
+          z.object({
+            name: z.string().trim().min(1).max(80).optional(),
+            url_pattern: z.string().trim().min(1).max(240).optional(),
+            is_enabled: z.boolean().optional(),
+            dispatch_selectors_json: z.string().max(16000).optional(),
+            claim_selectors_json: z.string().max(16000).optional(),
+            default_tag: z.string().trim().max(48).optional(),
+          }),
+        ),
+      },
+    },
+    responses: {
+      200: { description: "Updated Browser Bridge profile", content: json(z.any()) },
+      400: { description: "Validation failed", content: json(ErrorSchema) },
+      403: { description: "Admin role & Step-Up PIN required", content: json(ErrorSchema) },
+      404: { description: "Profile not found", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
+    if (errorResponse) return errorResponse as never;
+
+    await ensureBridgeSchema();
+    const { id } = c.req.valid("param");
+    const existing = await get<BridgeProfileRow>("SELECT * FROM bridge_profiles WHERE id = ?", [id]);
+    if (!existing) return c.json({ error: "Bridge profile not found." }, 404);
+
+    const body = c.req.valid("json");
+    let dispatchJson = existing.dispatch_selectors_json;
+    let claimJson = existing.claim_selectors_json;
+
+    if (body.dispatch_selectors_json !== undefined) {
+      const parsed = parseSelectorMapJson(body.dispatch_selectors_json);
+      if (!parsed.ok) return c.json({ error: `Dispatch selectors: ${parsed.error}` }, 400);
+      dispatchJson = parsed.formatted;
+    }
+    if (body.claim_selectors_json !== undefined) {
+      const parsed = parseSelectorMapJson(body.claim_selectors_json);
+      if (!parsed.ok) return c.json({ error: `Claim selectors: ${parsed.error}` }, 400);
+      claimJson = parsed.formatted;
+    }
+
+    const nextName = body.name !== undefined ? body.name : existing.name;
+    const nextUrlPattern = body.url_pattern !== undefined ? body.url_pattern : existing.url_pattern;
+    const nextEnabled = body.is_enabled !== undefined ? (body.is_enabled ? 1 : 0) : existing.is_enabled;
+    const nextDefaultTag = body.default_tag !== undefined ? body.default_tag : existing.default_tag;
+
+    const updated = await get<BridgeProfileRow>(
+      `UPDATE bridge_profiles
+       SET name = ?, url_pattern = ?, is_enabled = ?,
+           dispatch_selectors_json = ?, claim_selectors_json = ?,
+           default_tag = ?, updated_at = datetime('now')
+       WHERE id = ?
+       RETURNING id, name, url_pattern, is_enabled, dispatch_selectors_json, claim_selectors_json, default_tag, updated_at`,
+      [nextName, nextUrlPattern, nextEnabled, dispatchJson, claimJson, nextDefaultTag, id],
+    );
+
+    return c.json(
+      {
+        profile: {
+          ...updated!,
+          is_enabled: updated!.is_enabled === 1,
+        },
+      },
+      200,
+    );
+  },
+);
+
+bridgeApp.openapi(
+  createRoute({
+    method: "delete",
+    path: "/api/settings/bridge/profiles/{id}",
+    request: { params: IdParam },
+    responses: {
+      200: { description: "Deleted Browser Bridge profile", content: json(z.any()) },
+      403: { description: "Admin role & Step-Up PIN required", content: json(ErrorSchema) },
+      404: { description: "Profile not found", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
+    if (errorResponse) return errorResponse as never;
+
+    await ensureBridgeSchema();
+    const { id } = c.req.valid("param");
+    const res = await run("DELETE FROM bridge_profiles WHERE id = ?", [id]);
+    if (res.changes === 0) return c.json({ error: "Bridge profile not found." }, 404);
+    return c.json({ ok: true }, 200);
+  },
+);
+
+bridgeApp.openapi(
+  createRoute({
+    method: "get",
+    path: "/api/settings/bridge/extension.zip",
+    responses: {
+      200: {
+        description: "Downloadable unpacked Manifest V3 Chrome Extension ZIP archive",
+        content: { "application/zip": { schema: z.any() } },
+      },
+      403: { description: "Admin role & Step-Up PIN required", content: json(ErrorSchema) },
+      500: { description: "Extension files missing", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
+    if (errorResponse) return errorResponse as never;
+
+    const extDir = resolve(process.cwd(), "chrome-extension");
+    const extDirPrefix = extDir.endsWith(sep) ? extDir : `${extDir}${sep}`;
+    const serverOrigin = resolveRequestOrigin(c);
+
+    const entries: Array<{ name: string; content: Buffer }> = [];
+    for (const fileName of EXTENSION_FILES) {
+      const fullPath = resolve(extDir, fileName);
+      if (!fullPath.startsWith(extDirPrefix) || !existsSync(fullPath)) {
+        return c.json({ error: `Extension asset "${fileName}" not found on server.` }, 500);
+      }
+      let raw = readFileSync(fullPath, "utf8");
+      // Pre-fill server origin into packaged JS files (never embeds any secret Bridge Token)
+      if (fileName === "background.js" || fileName === "popup.js") {
+        raw = raw.replace(/__OFS_DEFAULT_SERVER_URL__/g, serverOrigin);
+      }
+      entries.push({ name: `openfieldservice-bridge/${fileName}`, content: Buffer.from(raw, "utf8") });
+    }
+
+    const zipBuffer = buildZipArchive(entries);
+    return new Response(new Uint8Array(zipBuffer), {
+      status: 200,
+      headers: {
+        "Content-Type": "application/zip",
+        "Content-Disposition": 'attachment; filename="openfieldservice-chrome-bridge.zip"',
+        "Content-Length": String(zipBuffer.byteLength),
+        "Cache-Control": "no-store",
+      },
+    }) as never;
+  },
+);

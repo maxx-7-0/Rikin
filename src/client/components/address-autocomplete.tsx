@@ -43,6 +43,7 @@ export function AddressAutocomplete({
   onSelect,
   placeholder = "123 Main St, Austin, TX",
   coords,
+  disabled = false,
 }: {
   id?: string;
   name?: string;
@@ -51,6 +52,7 @@ export function AddressAutocomplete({
   onSelect: (result: SelectedAddress) => void;
   placeholder?: string;
   coords?: { lat?: number | null; lng?: number | null };
+  disabled?: boolean;
 }) {
   const [suggestions, setSuggestions] = useState<SuggestionItem[]>([]);
   const [open, setOpen] = useState(false);
@@ -309,18 +311,19 @@ export function AddressAutocomplete({
           name={name}
           type="text"
           value={value}
+          disabled={disabled}
           autoComplete="off"
           placeholder={placeholder}
-          onInput={(e) => handleInput((e.target as HTMLInputElement).value)}
+          onInput={(e) => !disabled && handleInput((e.target as HTMLInputElement).value)}
           onFocus={() => {
-            if (suggestions.length > 0) setOpen(true);
+            if (!disabled && suggestions.length > 0) setOpen(true);
           }}
         />
         <button
           type="button"
           class="btn btn-sm addr-pin-btn"
           onClick={() => void handleFallbackGeocode()}
-          disabled={geocoding || value.trim().length < 3}
+          disabled={disabled || geocoding || value.trim().length < 3}
           title="Verify and geocode address coordinates"
         >
           {geocoding ? <Loader2 size={14} class="spin" /> : hasCoords ? <CheckCircle2 size={14} /> : <Search size={14} />}

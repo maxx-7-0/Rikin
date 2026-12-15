@@ -26,6 +26,8 @@ export interface AppContextValue {
   customization: CustomizationBootstrap;
   refreshCustomization: () => Promise<void>;
   getCoreFieldMeta: (entityType: EntityType, fieldKey: string) => ResolvedCoreFieldMeta;
+  canEditCoreField: (entityType: EntityType, fieldKey: string) => boolean;
+  canEditCustomField: (entityType: EntityType, fieldKey: string) => boolean;
   getCustomFields: (entityType: EntityType) => CustomFieldDefinition[];
   getAllowedTags: (entityType: EntityType) => TagDefinition[];
   assignEntityTag: (entityType: EntityType, entityId: string, tag: EntityTagBadge) => Promise<{ tags: EntityTagBadge[]; offlineQueued: boolean }>;
@@ -39,15 +41,20 @@ export interface AppContextValue {
   setJobsSearch: (s: string) => void;
   jobsStatusFilter: string;
   setJobsStatusFilter: (s: string) => void;
+  jobsSlaFilter: string;
+  setJobsSlaFilter: (s: string) => void;
   jobsTagFilter: string[];
   setJobsTagFilter: (ids: string[]) => void;
   jobsTagMatch: TagMatchMode;
   setJobsTagMatch: (mode: TagMatchMode) => void;
+  refreshJobs: () => Promise<void>;
   addJob: (data: {
     customer_id: string;
     asset_id?: string | null;
     technician_id?: string | null;
+    helper_technician_ids?: string[];
     service_type_id?: string | null;
+    template_id?: string | null;
     scheduled_date: string;
     scheduled_time?: string;
     duration?: number;

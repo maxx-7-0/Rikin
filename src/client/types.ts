@@ -7,6 +7,7 @@ import type {
   EntityTagBadge,
   EntityType,
   ResolvedCoreFieldMeta,
+  RoleSummary,
   TagDefinition,
   TagMatchMode,
   VisibilityCondition,
@@ -22,6 +23,7 @@ export type {
   EntityTagBadge,
   EntityType,
   ResolvedCoreFieldMeta,
+  RoleSummary,
   TagDefinition,
   TagMatchMode,
   VisibilityCondition,
@@ -47,6 +49,7 @@ export type View =
   | "parts-queue"
   | "recurring"
   | "analytics"
+  | "messages"
   | "portal"
   | "settings"
   | "users"
@@ -352,6 +355,8 @@ export interface Job {
   customer_phone?: string;
   technician_name?: string | null;
   technician_color?: string | null;
+  helper_technician_ids?: string[];
+  helper_technicians?: TechnicianLookup[];
   service_type_name?: string | null;
   service_type_color?: string | null;
   asset_name?: string | null;
@@ -379,8 +384,28 @@ export interface Job {
   attachment_mime_type?: string | null;
   custom_fields?: Record<string, unknown>;
   tags?: EntityTagBadge[];
+  warranty_status?: WarrantyStatus;
+  warranty_end?: string | null;
+  warranty_provider?: string | null;
+  repeat_repair_job?: RepeatRepairRef | null;
+  sla_warning?: SlaWarningInfo;
   created_at: string;
   updated_at: string;
+}
+
+export interface SavedJobFilterView {
+  id: string;
+  user_id: string;
+  entity_type: "job";
+  name: string;
+  filters: {
+    search?: string;
+    status?: string;
+    sla?: string;
+    tag_ids?: string[];
+    tag_match?: TagMatchMode;
+  };
+  created_at: string;
 }
 
 export interface JobEditChange {
@@ -1039,5 +1064,131 @@ export interface ParsedDispatchResponse {
   suggested_custom_fields?: Record<string, unknown>;
   suggested_tags?: EntityTagBadge[];
 }
+
+export interface JobMessage {
+  id: string;
+  job_id: string;
+  job_identifier?: string;
+  customer_name?: string;
+  client_msg_id?: string | null;
+  audience: "internal" | "customer";
+  sender_type: "staff" | "customer" | "system";
+  sender_user_id: string | null;
+  sender_username: string;
+  sender_name: string;
+  sender_role: string;
+  body: string;
+  pinned: number;
+  mentions: string[];
+  created_at: string;
+  pending?: boolean;
+}
+
+export interface MentionableUser {
+  username: string;
+  display_name: string;
+  role_name: string;
+}
+
+export interface InboxThread {
+  job_id: string;
+  job_identifier: string;
+  job_status: JobStatus;
+  scheduled_date: string;
+  scheduled_time: string;
+  customer_id: string;
+  customer_name: string;
+  customer_phone: string;
+  customer_email: string;
+  technician_name: string | null;
+  internal_count: number;
+  customer_count: number;
+  pinned_count: number;
+  internal_unread: number;
+  customer_unread: number;
+  mention_unread: number;
+  total_unread: number;
+  last_message_body: string;
+  last_sender_name: string;
+  last_audience: "internal" | "customer";
+  last_message_at: string;
+}
+
+export interface NotificationTemplate {
+  id: string;
+  template_key: string;
+  name: string;
+  description: string;
+  channel: "sms" | "email" | "both";
+  subject: string;
+  body: string;
+  auto_send: number;
+  is_active: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OutboundMessage {
+  id: string;
+  job_id: string | null;
+  job_identifier?: string | null;
+  customer_id: string;
+  customer_name?: string;
+  template_key: string | null;
+  channel: "sms" | "email" | "webhook" | "portal";
+  recipient: string;
+  subject: string;
+  body: string;
+  status: "queued" | "sent" | "delivered" | "logged" | "failed" | "blocked";
+  provider: string;
+  provider_response: string;
+  retry_count: number;
+  triggered_by: string;
+  created_at: string;
+  sent_at: string;
+}
+
+export interface CommsUnreadSummary {
+  internal_unread: number;
+  customer_unread: number;
+  mentions_unread: number;
+  total_unread: number;
+  by_job: Record<string, { internal: number; customer: number; total: number }>;
+}
+
+export type WarrantyStatus = "active" | "expiring_soon" | "expired" | "none";
+
+export interface RepeatRepairRef {
+  id: string;
+  identifier: string;
+  scheduled_date: string;
+  status: string;
+  completed_at: string;
+}
+
+export interface SlaWarningInfo {
+  level: "on_track" | "due_soon" | "overdue";
+  reason: string;
+}
+
+export interface JobTemplate {
+  id: string;
+  name: string;
+  description: string;
+  service_type_id: string | null;
+  service_type_name?: string | null;
+  service_type_color?: string | null;
+  default_priority: Priority;
+  default_duration: number;
+  default_price: number;
+  default_notes: string;
+  custom_fields: Record<string, unknown>;
+  tag_ids: string[];
+  checklist_items: string[];
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
 
 

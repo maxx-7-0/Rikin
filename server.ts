@@ -4,6 +4,8 @@ import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { getRequestListener } from "@hono/node-server";
+import { initDB } from "./src/server/db.js";
+import { attachRealtimeWebSocket } from "./src/server/lib/realtime-hub.js";
 import app from "./src/server/index.js";
 
 const rootDir = fileURLToPath(new URL(".", import.meta.url));
@@ -153,6 +155,7 @@ function serveStatic(res: http.ServerResponse, pathname: string) {
 async function start() {
   const { port, host } = parseServerArgs();
   const db = initLocalDatabase();
+  initDB(db as never);
   const env = { DB: db, CLAWNIFY_LOCAL_OFFLINE_SCOPE: "open-fieldservice" };
   const honoListener = getRequestListener((request) => app.fetch(request, env as never));
 
@@ -181,6 +184,8 @@ async function start() {
       serveStatic(res, url.pathname);
     }
   });
+
+  attachRealtimeWebSocket(server);
 
   server.listen(port, host, () => {
     console.log(`OpenFieldService listening on http://${host}:${port}`);

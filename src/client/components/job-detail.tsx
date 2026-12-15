@@ -24,6 +24,7 @@ import {
   FileText,
   History,
   Link2,
+  Lock,
   MapPin,
   MonitorPlay,
   Navigation,
@@ -32,10 +33,12 @@ import {
   Plus,
   Printer,
   QrCode,
+  Search,
   Smartphone,
   Square,
   Trash2,
   User,
+  Users,
   Wrench,
   X,
 } from "lucide-preact";
@@ -46,6 +49,8 @@ import { QuoteBuilderModal, QuotePresentationModal } from "./quotes-view";
 import { AttachmentPreviewModal } from "./attachment-preview-modal";
 import { EntityTagsPicker } from "./entity-tags-picker";
 import { DynamicCustomFields } from "./dynamic-custom-fields";
+import { JobCommsPanel } from "./job-comms-panel";
+import { JobOperationalAlerts } from "./job-operational-alerts";
 import { applyOutboxToQuotes } from "../offline";
 import type { JobStatus, PartsBox, PricebookItem, QuoteRecord, StockLocation } from "../types";
 import { useConnectivity } from "../hooks/use-connectivity";
@@ -125,12 +130,20 @@ export function JobDetail() {
   const [customFieldsDraft, setCustomFieldsDraft] = useState<Record<string, unknown>>({});
   const [customFieldsDirty, setCustomFieldsDirty] = useState(false);
   const [savingCustomFields, setSavingCustomFields] = useState(false);
+  const [historyTab, setHistoryTab] = useState<"all" | "fields" | "dispatch" | "team">("all");
+  const [historySearch, setHistorySearch] = useState("");
+  const [editingHelpers, setEditingHelpers] = useState(false);
+  const [helperDraft, setHelperDraft] = useState<string[]>([]);
+  const [savingHelpers, setSavingHelpers] = useState(false);
 
   const jobIdVal = job?.id || null;
+  const canAssignDispatch = hasPermission("action.jobs.assign_dispatch");
 
   useEffect(() => {
     setCustomFieldsDraft(job?.custom_fields || {});
     setCustomFieldsDirty(false);
+    setEditingHelpers(false);
+    setHelperDraft(job?.helper_technician_ids || []);
   }, [job?.id, job?.updated_at]);
 
   const loadJobQuotes = async () => {
@@ -316,6 +329,8 @@ export function JobDetail() {
             />
           </div>
 
+          <JobOperationalAlerts job={job} />
+
           <div class="detail-meta-grid">
             <div class="detail-meta-item">
               <User size={14} />
@@ -331,7 +346,10 @@ export function JobDetail() {
             <div class="detail-meta-item">
               <Clock size={14} />
               <span class="detail-meta-label">Scheduled</span>
-              <span>{job.scheduled_date} at {job.scheduled_time}</span>
+              <span>
+                {job.scheduled_date} at {job.scheduled_time}
+                {job.route_order ? ` · Stop #${job.route_order}` : ""}
+              </span>
               <span class="text-muted">{job.duration} min</span>
             </div>
             <div class="detail-meta-item">
@@ -359,6 +377,11 @@ export function JobDetail() {
                 </span>
               ) : (
                 <span class="text-muted">Unassigned</span>
+              )}
+              {(job.helper_technicians || []).length > 0 && (
+                <span class="text-muted" style={{ fontSize: "12px" }}>
+                  Assisting: {job.helper_technicians!.map((h) => h.name).join(", ")}
+                </span>
               )}
             </div>
           </div>
@@ -692,6 +715,17 @@ export function JobDetail() {
             />
           </div>
 
+          {/* Internal Staff Messages & Customer Thread / Alerts */}
+          <div class="detail-section">
+            <h3>Staff Messages &amp; Customer Alerts</h3>
+            <JobCommsPanel
+              jobId={job.id}
+              jobIdentifier={job.identifier}
+              customerName={job.customer_name}
+              initialAudience="internal"
+            />
+          </div>
+
           {/* Activity / Voice Notes & Quick Chips */}
           <div class="detail-section">
             <h3>Activity & Voice Notes</h3>
@@ -715,34 +749,137 @@ export function JobDetail() {
 
           {/* Ticket Edit History Log */}
           <div class="detail-section">
-            <h3><History size={16} style={{ verticalAlign: "text-bottom" }} /> Ticket Edit History ({(job.edit_history || []).length})</h3>
+            <div class="customer-context-heading" style={{ marginBottom: 10 }}>
+              <h3 style={{ margin: 0 }}>
+                <History size={16} style={{ verticalAlign: "text-bottom" }} /> Ticket Edit History ({(job.edit_history || []).length})
+              </h3>
+            </div>
             {(job.edit_history || []).length === 0 ? (
               <p class="text-muted">No edits logged on this ticket yet. Future schedule, assignment, status, and detail changes will appear here.</p>
             ) : (
-              <div class="ticket-history-list">
-                {(job.edit_history || []).map((entry) => (
-                  <div key={entry.id} class="ticket-history-item">
-                    <div class="ticket-history-head">
-                      <strong class="ticket-history-summary">{entry.summary}</strong>
-                      <span class="ticket-history-meta tabular-nums">
-                        {new Date(entry.created_at.includes("T") ? entry.created_at : `${entry.created_at.replace(" ", "T")}Z`).toLocaleString()} · {entry.actor_name} ({entry.actor_role})
-                      </span>
-                    </div>
-                    {entry.changes && entry.changes.length > 0 && (
-                      <div class="ticket-history-diffs">
-                        {entry.changes.map((chg, idx) => (
-                          <div key={`${entry.id}-${chg.field}-${idx}`} class="ticket-history-diff">
-                            <span class="ticket-history-field">{chg.label}</span>
-                            <span class="ticket-history-before">{chg.before}</span>
-                            <span class="ticket-history-arrow">→</span>
-                            <span class="ticket-history-after">{chg.after}</span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
+              <>
+                <div class="ticket-history-controls">
+                  <div class="ticket-history-tabs" role="tablist">
+                    {(
+                      [
+                        ["all", "All"],
+                        ["fields", "Fields & Custom"],
+                        ["dispatch", "Schedule & Dispatch"],
+                        ["team", "Team & Tags"],
+                      ] as const
+                    ).map(([tabKey, label]) => (
+                      <button
+                        key={tabKey}
+                        type="button"
+                        role="tab"
+                        aria-selected={historyTab === tabKey}
+                        class={`filter-btn${historyTab === tabKey ? " active" : ""}`}
+                        onClick={() => setHistoryTab(tabKey)}
+                      >
+                        {label}
+                      </button>
+                    ))}
                   </div>
-                ))}
-              </div>
+                  <div class="search-input-wrap" style={{ flex: "1 1 200px", maxWidth: "280px" }}>
+                    <Search size={13} class="search-icon" />
+                    <input
+                      type="text"
+                      class="search-input"
+                      placeholder="Filter field, actor, or value..."
+                      value={historySearch}
+                      onInput={(e) => setHistorySearch((e.target as HTMLInputElement).value)}
+                    />
+                  </div>
+                </div>
+                {(() => {
+                  const FIELD_KEYS = new Set([
+                    "notes",
+                    "completion_notes",
+                    "priority",
+                    "price",
+                    "service_type_id",
+                    "address",
+                    "duration",
+                    "customer_id",
+                    "asset_id",
+                  ]);
+                  const DISPATCH_KEYS = new Set([
+                    "scheduled_date",
+                    "scheduled_time",
+                    "route_order",
+                    "status",
+                    "drive_minutes",
+                  ]);
+                  const TEAM_KEYS = new Set(["technician_id", "helper_technician_ids", "tags"]);
+                  const q = historySearch.trim().toLowerCase();
+
+                  const filteredHistory = (job.edit_history || []).filter((entry) => {
+                    const chgs = entry.changes || [];
+                    if (historyTab === "fields") {
+                      const matches =
+                        entry.action === "created" ||
+                        entry.action === "bulk_priority" ||
+                        chgs.some((c) => FIELD_KEYS.has(c.field) || c.field.startsWith("custom:"));
+                      if (!matches) return false;
+                    } else if (historyTab === "dispatch") {
+                      const matches =
+                        entry.action === "route_sequenced" ||
+                        entry.action === "rescheduled" ||
+                        entry.action === "bulk_status" ||
+                        chgs.some((c) => DISPATCH_KEYS.has(c.field));
+                      if (!matches) return false;
+                    } else if (historyTab === "team") {
+                      const matches =
+                        entry.action === "tag_added" ||
+                        entry.action === "tag_removed" ||
+                        entry.action === "bulk_reassigned" ||
+                        chgs.some((c) => TEAM_KEYS.has(c.field));
+                      if (!matches) return false;
+                    }
+                    if (!q) return true;
+                    const hay = [
+                      entry.summary,
+                      entry.actor_name,
+                      entry.actor_role,
+                      ...chgs.flatMap((c) => [c.label, c.before, c.after]),
+                    ]
+                      .join(" ")
+                      .toLowerCase();
+                    return hay.includes(q);
+                  });
+
+                  if (filteredHistory.length === 0) {
+                    return <p class="text-muted">No history entries match this filter.</p>;
+                  }
+
+                  return (
+                    <div class="ticket-history-list">
+                      {filteredHistory.map((entry) => (
+                        <div key={entry.id} class="ticket-history-item">
+                          <div class="ticket-history-head">
+                            <strong class="ticket-history-summary">{entry.summary}</strong>
+                            <span class="ticket-history-meta tabular-nums">
+                              {new Date(entry.created_at.includes("T") ? entry.created_at : `${entry.created_at.replace(" ", "T")}Z`).toLocaleString()} · {entry.actor_name} ({entry.actor_role})
+                            </span>
+                          </div>
+                          {entry.changes && entry.changes.length > 0 && (
+                            <div class="ticket-history-diffs">
+                              {entry.changes.map((chg, idx) => (
+                                <div key={`${entry.id}-${chg.field}-${idx}`} class="ticket-history-diff">
+                                  <span class="ticket-history-field">{chg.label}</span>
+                                  <span class="ticket-history-before">{chg.before}</span>
+                                  <span class="ticket-history-arrow">→</span>
+                                  <span class="ticket-history-after">{chg.after}</span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  );
+                })()}
+              </>
             )}
           </div>
         </div>
@@ -765,9 +902,13 @@ export function JobDetail() {
           </div>
 
           <div class="detail-sidebar-section">
-            <h4>Assign Technician</h4>
+            <h4 class="field-label-with-lock">
+              <span>Lead Technician</span>
+              {!canAssignDispatch && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+            </h4>
             <select
-              disabled={editDisabled}
+              class={!canAssignDispatch ? "is-field-locked" : undefined}
+              disabled={editDisabled || !canAssignDispatch}
               value={job.technician_id || ""}
               onChange={(e) => {
                 const val = (e.target as HTMLSelectElement).value;
@@ -779,6 +920,94 @@ export function JobDetail() {
                 <option key={t.id} value={t.id}>{t.name}</option>
               ))}
             </select>
+
+            <div style={{ marginTop: "12px" }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "6px" }}>
+                <span class="text-muted" style={{ fontSize: "12px", fontWeight: 600 }}>
+                  <Users size={12} style={{ verticalAlign: "-1px", marginRight: 4 }} />
+                  Assisting Crew
+                </span>
+                {!editDisabled && canAssignDispatch && !editingHelpers && (
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    onClick={() => {
+                      setHelperDraft((job.helper_technician_ids || []).filter((id) => id !== job.technician_id));
+                      setEditingHelpers(true);
+                    }}
+                  >
+                    Edit Crew
+                  </button>
+                )}
+              </div>
+
+              {editingHelpers ? (
+                <div>
+                  <div class="helper-tech-chips">
+                    {technicianLookup
+                      .filter((t) => t.id !== job.technician_id)
+                      .map((t) => {
+                        const checked = helperDraft.includes(t.id);
+                        return (
+                          <label key={t.id} class={`helper-tech-chip${checked ? " is-checked" : ""}`}>
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() =>
+                                setHelperDraft((prev) =>
+                                  prev.includes(t.id) ? prev.filter((x) => x !== t.id) : [...prev, t.id],
+                                )
+                              }
+                            />
+                            <span class="tech-dot" style={{ background: t.color || "var(--accent)" }} />
+                            <span>{t.name}</span>
+                          </label>
+                        );
+                      })}
+                  </div>
+                  <div class="action-btns" style={{ marginTop: "8px" }}>
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-primary"
+                      disabled={savingHelpers}
+                      onClick={async () => {
+                        setSavingHelpers(true);
+                        try {
+                          await updateJob(job.id, { helper_technician_ids: helperDraft });
+                          await selectJob(job.id);
+                          setEditingHelpers(false);
+                        } catch (err) {
+                          setError((err as Error).message);
+                        } finally {
+                          setSavingHelpers(false);
+                        }
+                      }}
+                    >
+                      {savingHelpers ? "Saving..." : "Save Crew"}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      disabled={savingHelpers}
+                      onClick={() => setEditingHelpers(false)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              ) : (job.helper_technicians || []).length === 0 ? (
+                <p class="text-muted" style={{ fontSize: "12px", margin: 0 }}>No assisting technicians</p>
+              ) : (
+                <div class="helper-tech-list">
+                  {job.helper_technicians!.map((h) => (
+                    <span key={h.id} class="tech-pill" style={{ borderColor: h.color || "var(--text-muted)" }}>
+                      <span class="tech-dot" style={{ background: h.color || "var(--text-muted)" }} />
+                      {h.name}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
 
           <div class="detail-sidebar-section">

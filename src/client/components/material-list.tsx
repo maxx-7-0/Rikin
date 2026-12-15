@@ -293,7 +293,18 @@ export function MaterialList() {
   };
 
   const saveEdit = async (id: string) => {
-    await updateMaterial(id, editForm);
+    const payload: Record<string, unknown> = {
+      custom_fields: editForm.custom_fields,
+      in_stock: editForm.in_stock,
+    };
+    if (mpnMeta.can_edit) payload.part_number = editForm.part_number;
+    if (nameMeta.can_edit) payload.name = editForm.name;
+    if (supplierMeta.can_edit) payload.supplier = editForm.supplier;
+    if (skuMeta.can_edit) payload.sku = editForm.sku;
+    if (costMeta.can_edit) payload.unit_cost = editForm.unit_cost;
+    if (unitMeta.can_edit) payload.unit = editForm.unit;
+    if (reorderMeta.can_edit) payload.reorder_point = editForm.reorder_point;
+    await updateMaterial(id, payload as Partial<Material>);
     setEditingId(null);
     await loadStockMatrix();
   };
@@ -304,22 +315,24 @@ export function MaterialList() {
       return;
     }
     try {
+      const payload: Record<string, unknown> = {
+        distributor_invoice_number: newForm.distributor_invoice_number.trim() || undefined,
+        in_stock: newForm.in_stock,
+        custom_fields: newForm.custom_fields,
+        tag_ids: newForm.tag_ids,
+      };
+      if (nameMeta.can_edit) payload.name = newForm.name.trim() || newForm.part_number.trim();
+      if (mpnMeta.can_edit) payload.part_number = newForm.part_number.trim();
+      if (skuMeta.can_edit) payload.sku = newForm.sku.trim();
+      if (supplierMeta.can_edit) payload.supplier = newForm.supplier.trim();
+      if (unitMeta.can_edit) payload.unit = newForm.unit || "ea";
+      if (costMeta.can_edit) payload.unit_cost = newForm.unit_cost;
+      if (reorderMeta.can_edit) payload.reorder_point = newForm.reorder_point;
+
       const res = await api<{ ok: boolean; material: Material; minted_units?: PartUnit[] }>(
         "POST",
         "/api/materials",
-        {
-          name: newForm.name.trim() || newForm.part_number.trim(),
-          part_number: newForm.part_number.trim(),
-          sku: newForm.sku.trim(),
-          supplier: newForm.supplier.trim(),
-          distributor_invoice_number: newForm.distributor_invoice_number.trim() || undefined,
-          unit: newForm.unit || "ea",
-          unit_cost: newForm.unit_cost,
-          in_stock: newForm.in_stock,
-          reorder_point: newForm.reorder_point,
-          custom_fields: newForm.custom_fields,
-          tag_ids: newForm.tag_ids,
-        },
+        payload,
       );
       setNewForm({
         name: "",
@@ -443,6 +456,8 @@ export function MaterialList() {
   const supplierMeta = getCoreFieldMeta("inventory", "supplier");
   const skuMeta = getCoreFieldMeta("inventory", "sku");
   const costMeta = getCoreFieldMeta("inventory", "unit_cost");
+  const unitMeta = getCoreFieldMeta("inventory", "unit");
+  const reorderMeta = getCoreFieldMeta("inventory", "reorder_point");
   const allowedInventoryTags = getAllowedTags("inventory");
   const inventoryCustomFieldDefs = getCustomFields("inventory");
 
@@ -896,15 +911,19 @@ export function MaterialList() {
                             <input
                               type="text"
                               value={newForm.part_number}
+                              disabled={!mpnMeta.can_edit}
+                              title={!mpnMeta.can_edit ? "Read-only for your role" : undefined}
                               onInput={(e) => setNewForm({ ...newForm, part_number: (e.target as HTMLInputElement).value })}
-                              class="inline-input mono-num"
+                              class={`inline-input mono-num${!mpnMeta.can_edit ? " is-field-locked" : ""}`}
                               placeholder={mpnMeta.placeholder || "OEM MPN (e.g. ADH73150210) *"}
                             />
                             <input
                               type="text"
                               value={newForm.name}
+                              disabled={!nameMeta.can_edit}
+                              title={!nameMeta.can_edit ? "Read-only for your role" : undefined}
                               onInput={(e) => setNewForm({ ...newForm, name: (e.target as HTMLInputElement).value })}
-                              class="inline-input"
+                              class={`inline-input${!nameMeta.can_edit ? " is-field-locked" : ""}`}
                               placeholder={nameMeta.placeholder || "Part description *"}
                             />
                           </div>
@@ -914,8 +933,10 @@ export function MaterialList() {
                             <input
                               type="text"
                               value={newForm.supplier}
+                              disabled={!supplierMeta.can_edit}
+                              title={!supplierMeta.can_edit ? "Read-only for your role" : undefined}
                               onInput={(e) => setNewForm({ ...newForm, supplier: (e.target as HTMLInputElement).value })}
-                              class="inline-input"
+                              class={`inline-input${!supplierMeta.can_edit ? " is-field-locked" : ""}`}
                               placeholder={supplierMeta.placeholder || "Source Distributor"}
                             />
                             <input
@@ -938,10 +959,12 @@ export function MaterialList() {
                             type="number"
                             step="0.01"
                             value={newForm.unit_cost}
+                            disabled={!costMeta.can_edit}
+                            title={!costMeta.can_edit ? "Read-only for your role" : undefined}
                             onInput={(e) =>
                               setNewForm({ ...newForm, unit_cost: parseFloat((e.target as HTMLInputElement).value) || 0 })
                             }
-                            class="inline-input"
+                            class={`inline-input${!costMeta.can_edit ? " is-field-locked" : ""}`}
                             style={{ width: 80 }}
                           />
                         </td>
@@ -1009,15 +1032,19 @@ export function MaterialList() {
                                   <input
                                     type="text"
                                     value={editForm.part_number}
+                                    disabled={!mpnMeta.can_edit}
+                                    title={!mpnMeta.can_edit ? "Read-only for your role" : undefined}
                                     onInput={(e) => setEditForm({ ...editForm, part_number: (e.target as HTMLInputElement).value })}
-                                    class="inline-input mono-num"
+                                    class={`inline-input mono-num${!mpnMeta.can_edit ? " is-field-locked" : ""}`}
                                     placeholder="Manufacturer Part # (MPN)"
                                   />
                                   <input
                                     type="text"
                                     value={editForm.name}
+                                    disabled={!nameMeta.can_edit}
+                                    title={!nameMeta.can_edit ? "Read-only for your role" : undefined}
                                     onInput={(e) => setEditForm({ ...editForm, name: (e.target as HTMLInputElement).value })}
-                                    class="inline-input"
+                                    class={`inline-input${!nameMeta.can_edit ? " is-field-locked" : ""}`}
                                     placeholder="Part name"
                                   />
                                 </div>
@@ -1027,15 +1054,19 @@ export function MaterialList() {
                                   <input
                                     type="text"
                                     value={editForm.supplier}
+                                    disabled={!supplierMeta.can_edit}
+                                    title={!supplierMeta.can_edit ? "Read-only for your role" : undefined}
                                     onInput={(e) => setEditForm({ ...editForm, supplier: (e.target as HTMLInputElement).value })}
-                                    class="inline-input"
+                                    class={`inline-input${!supplierMeta.can_edit ? " is-field-locked" : ""}`}
                                     placeholder="Default Distributor"
                                   />
                                   <input
                                     type="text"
                                     value={editForm.sku}
+                                    disabled={!skuMeta.can_edit}
+                                    title={!skuMeta.can_edit ? "Read-only for your role" : undefined}
                                     onInput={(e) => setEditForm({ ...editForm, sku: (e.target as HTMLInputElement).value })}
-                                    class="inline-input mono-num"
+                                    class={`inline-input mono-num${!skuMeta.can_edit ? " is-field-locked" : ""}`}
                                     placeholder="SKU"
                                   />
                                 </div>
@@ -1045,10 +1076,12 @@ export function MaterialList() {
                                   type="number"
                                   step="0.01"
                                   value={editForm.unit_cost}
+                                  disabled={!costMeta.can_edit}
+                                  title={!costMeta.can_edit ? "Read-only for your role" : undefined}
                                   onInput={(e) =>
                                     setEditForm({ ...editForm, unit_cost: parseFloat((e.target as HTMLInputElement).value) || 0 })
                                   }
-                                  class="inline-input"
+                                  class={`inline-input${!costMeta.can_edit ? " is-field-locked" : ""}`}
                                   style={{ width: 80 }}
                                 />
                               </td>
@@ -1059,12 +1092,13 @@ export function MaterialList() {
                                 <input
                                   type="number"
                                   value={editForm.reorder_point}
+                                  disabled={!reorderMeta.can_edit}
+                                  title={!reorderMeta.can_edit ? "Read-only for your role" : "Reorder point"}
                                   onInput={(e) =>
                                     setEditForm({ ...editForm, reorder_point: parseFloat((e.target as HTMLInputElement).value) || 0 })
                                   }
-                                  class="inline-input"
+                                  class={`inline-input${!reorderMeta.can_edit ? " is-field-locked" : ""}`}
                                   style={{ width: 64 }}
-                                  title="Reorder point"
                                 />
                               </td>
                               <td>

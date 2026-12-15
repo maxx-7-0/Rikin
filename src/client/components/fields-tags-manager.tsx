@@ -4,12 +4,14 @@ import {
   ArrowDown,
   ArrowUp,
   CheckCircle2,
+  ChevronDown,
   Edit3,
   Eye,
   Lock,
   Plus,
   RotateCcw,
   Save,
+  Shield,
   Sliders,
   Tag,
   Trash2,
@@ -29,6 +31,7 @@ import {
   type CustomFieldDefinition,
   type CustomFieldType,
   type EntityType,
+  type RoleSummary,
   type TagDefinition,
   type VisibilityCondition,
   type VisibilityOperator,
@@ -40,6 +43,7 @@ interface AdminCustomizationPayload {
   customFields: CustomFieldDefinition[];
   tags: TagDefinition[];
   tagUsageCounts: Record<string, number>;
+  roles?: RoleSummary[];
 }
 
 interface CoreDraft {
@@ -47,6 +51,7 @@ interface CoreDraft {
   placeholder: string;
   is_required: boolean;
   is_hidden: boolean;
+  editable_role_ids: string[];
   dirty: boolean;
 }
 
@@ -61,6 +66,7 @@ interface CustomFieldFormState {
   default_value: string;
   placeholder: string;
   is_required: boolean;
+  editable_role_ids: string[];
   conditionalEnabled: boolean;
   match: "ALL" | "ANY";
   conditions: VisibilityCondition[];
@@ -78,10 +84,43 @@ function emptyCustomFieldForm(entityType: EntityType): CustomFieldFormState {
     default_value: "",
     placeholder: "",
     is_required: false,
+    editable_role_ids: [],
     conditionalEnabled: false,
     match: "ALL",
     conditions: [{ source_field: "__tags", operator: "contains", value: "" }],
   };
+}
+
+function summarizeRoleScope(roleIds: string[] | undefined, roles: RoleSummary[]): string {
+  if (!roleIds || roleIds.length === 0) return "All Roles";
+  const names = roleIds
+    .map((id) => roles.find((r) => r.id === id)?.name)
+    .filter((n): n is string => Boolean(n));
+  if (names.length === 0) return "Admin only";
+  if (names.length === 1) return names[0];
+  if (names.length === 2) return `${names[0]}, ${names[1]}`;
+  return `${names[0]} +${names.length - 1}`;
+}
+
+function toggleRoleIdInScope(
+  current: string[],
+  targetRoleId: string,
+  checked: boolean,
+  allRoles: RoleSummary[],
+): string[] {
+  const adminIds = allRoles.filter((r) => r.is_system_admin).map((r) => r.id);
+  const allIds = allRoles.map((r) => r.id);
+  const effectiveSet = new Set(current.length === 0 ? allIds : [...current, ...adminIds]);
+  if (checked) {
+    effectiveSet.add(targetRoleId);
+  } else {
+    effectiveSet.delete(targetRoleId);
+  }
+  const allChecked = allRoles.length > 0 && allRoles.every((r) => effectiveSet.has(r.id));
+  if (allChecked) return [];
+  const next = Array.from(effectiveSet);
+  if (next.length === 0 && adminIds.length > 0) return adminIds;
+  return next;
 }
 
 function describeRule(rule: VisibilityRulesConfig | null): string {
@@ -102,18 +141,20 @@ export function FieldsTagsManager({
 }: {
   onBanner?: (msg: string) => void;
 }) {
-  const { setError, refreshCustomization } = useApp();
+  const { customization, setError, refreshCustomization } = useApp();
   const [subTab, setSubTab] = useState<"fields" | "tags">("fields");
   const [entityType, setEntityType] = useState<EntityType>("job");
   const [loading, setLoading] = useState(true);
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [banner, setBanner] = useState<string | null>(null);
+  const [openCoreRoleKey, setOpenCoreRoleKey] = useState<string | null>(null);
 
   const [data, setData] = useState<AdminCustomizationPayload>({
     coreOverrides: [],
     customFields: [],
     tags: [],
     tagUsageCounts: {},
+    roles: [],
   });
 
   // Inline drafts for core fields of the currently active entity
@@ -145,6 +186,7 @@ export function FieldsTagsManager({
         customFields: res.customFields || [],
         tags: res.tags || [],
         tagUsageCounts: res.tagUsageCounts || {},
+        roles: res.roles || [],
       });
     } catch (err) {
       setError((err as Error).message);
@@ -157,8 +199,14 @@ export function FieldsTagsManager({
     void loadAdminCustomization();
   }, []);
 
+  const availableRoles = useMemo(
+    () => (data.roles && data.roles.length > 0 ? data.roles : customization.roles) || [],
+    [data.roles, customization.roles],
+  );
+
   // Rebuild core field drafts whenever entityType or server overrides change
   useEffect(() => {
+    setOpenCoreRoleKey(null);
     const specs = CORE_FIELD_REGISTRY[entityType] || [];
     const next: Record<string, CoreDraft> = {};
     for (const spec of specs) {
@@ -170,6 +218,7 @@ export function FieldsTagsManager({
         placeholder: ov?.placeholder ?? "",
         is_required: spec.system_locked ? true : ov ? Boolean(ov.is_required) : spec.default_required,
         is_hidden: spec.system_locked ? false : Boolean(ov?.is_hidden),
+        editable_role_ids: Array.isArray(ov?.editable_role_ids) ? [...ov.editable_role_ids] : [],
         dirty: false,
       };
     }
@@ -198,7 +247,14 @@ export function FieldsTagsManager({
     setCoreDrafts((prev) => ({
       ...prev,
       [fieldKey]: {
-        ...(prev[fieldKey] || { custom_label: "", placeholder: "", is_required: false, is_hidden: false, dirty: false }),
+        ...(prev[fieldKey] || {
+          custom_label: "",
+          placeholder: "",
+          is_required: false,
+          is_hidden: false,
+          editable_role_ids: [],
+          dirty: false,
+        }),
         ...patch,
         dirty: true,
       },
@@ -218,7 +274,9 @@ export function FieldsTagsManager({
         placeholder: draft.placeholder.trim() || null,
         is_required: draft.is_required,
         is_hidden: draft.is_hidden,
+        editable_role_ids: draft.editable_role_ids,
       });
+      setOpenCoreRoleKey(null);
       await Promise.all([loadAdminCustomization(), refreshCustomization()]);
       notify(`Saved core field "${fieldKey}" for ${ENTITY_LABELS[entityType]}.`);
     } catch (err) {
@@ -233,8 +291,9 @@ export function FieldsTagsManager({
     setBanner(null);
     try {
       await api("DELETE", `/api/admin/fields/core/${entityType}/${encodeURIComponent(fieldKey)}`);
+      setOpenCoreRoleKey(null);
       await Promise.all([loadAdminCustomization(), refreshCustomization()]);
-      notify(`Reset "${fieldKey}" back to default label and visibility.`);
+      notify(`Reset "${fieldKey}" back to default label, permissions, and visibility.`);
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -260,6 +319,7 @@ export function FieldsTagsManager({
       default_value: field.default_value ?? "",
       placeholder: field.placeholder ?? "",
       is_required: field.is_required,
+      editable_role_ids: Array.isArray(field.editable_role_ids) ? [...field.editable_role_ids] : [],
       conditionalEnabled: Boolean(rules && rules.conditions.length > 0),
       match: rules?.match || "ALL",
       conditions:
@@ -331,6 +391,7 @@ export function FieldsTagsManager({
         default_value: fieldForm.default_value.trim() || null,
         placeholder: fieldForm.placeholder.trim() || null,
         is_required: fieldForm.is_required,
+        editable_role_ids: fieldForm.editable_role_ids,
         visibility_rules,
       };
       if (fieldForm.id) {
@@ -545,9 +606,10 @@ export function FieldsTagsManager({
                     <th>Built-in Field</th>
                     <th>Display Label Override</th>
                     <th>Placeholder</th>
-                    <th style={{ width: "84px", textAlign: "center" }}>Required</th>
-                    <th style={{ width: "110px", textAlign: "center" }}>Hidden</th>
-                    <th style={{ width: "140px", textAlign: "right" }}>Actions</th>
+                    <th style={{ width: "80px", textAlign: "center" }}>Required</th>
+                    <th style={{ width: "92px", textAlign: "center" }}>Hidden</th>
+                    <th style={{ width: "178px" }}>Editable By</th>
+                    <th style={{ width: "136px", textAlign: "right" }}>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -557,12 +619,17 @@ export function FieldsTagsManager({
                       placeholder: "",
                       is_required: spec.default_required,
                       is_hidden: false,
+                      editable_role_ids: [],
                       dirty: false,
                     };
                     const hasOverride = data.coreOverrides.some(
                       (o) => o.entity_type === entityType && o.field_key === spec.field_key,
                     );
                     const busy = savingKey === `core:${spec.field_key}` || savingKey === `reset:${spec.field_key}`;
+                    const roleMenuOpen = openCoreRoleKey === spec.field_key;
+                    const isRestricted = draft.editable_role_ids.length > 0;
+                    const roleSummary = summarizeRoleScope(draft.editable_role_ids, availableRoles);
+                    const adminIds = availableRoles.filter((r) => r.is_system_admin).map((r) => r.id);
                     return (
                       <tr key={spec.field_key}>
                         <td>
@@ -618,6 +685,85 @@ export function FieldsTagsManager({
                             />
                           )}
                         </td>
+                        <td>
+                          <div class="role-perm-cell">
+                            <button
+                              type="button"
+                              class={`btn btn-sm role-perm-trigger${isRestricted ? " is-restricted" : ""}`}
+                              aria-expanded={roleMenuOpen}
+                              onClick={() =>
+                                setOpenCoreRoleKey((prev) => (prev === spec.field_key ? null : spec.field_key))
+                              }
+                            >
+                              {isRestricted && <Lock size={12} />}
+                              <span class="role-perm-trigger-label">{roleSummary}</span>
+                              <ChevronDown size={12} />
+                            </button>
+                            {roleMenuOpen && (
+                              <div class="role-perm-popover" role="region" aria-label={`Editable roles for ${spec.default_label}`}>
+                                <div class="role-perm-popover-actions">
+                                  <button
+                                    type="button"
+                                    class="btn btn-sm"
+                                    onClick={() => updateCoreDraft(spec.field_key, { editable_role_ids: [] })}
+                                  >
+                                    All Roles
+                                  </button>
+                                  {adminIds.length > 0 && (
+                                    <button
+                                      type="button"
+                                      class="btn btn-sm"
+                                      onClick={() => updateCoreDraft(spec.field_key, { editable_role_ids: adminIds })}
+                                    >
+                                      Admin Only
+                                    </button>
+                                  )}
+                                </div>
+                                <div class="role-perm-checks">
+                                  {availableRoles.map((role) => {
+                                    const checked =
+                                      Boolean(role.is_system_admin) ||
+                                      draft.editable_role_ids.length === 0 ||
+                                      draft.editable_role_ids.includes(role.id);
+                                    return (
+                                      <label key={role.id} class="role-perm-check">
+                                        <input
+                                          type="checkbox"
+                                          checked={checked}
+                                          disabled={Boolean(role.is_system_admin)}
+                                          onChange={(e) =>
+                                            updateCoreDraft(spec.field_key, {
+                                              editable_role_ids: toggleRoleIdInScope(
+                                                draft.editable_role_ids,
+                                                role.id,
+                                                (e.target as HTMLInputElement).checked,
+                                                availableRoles,
+                                              ),
+                                            })
+                                          }
+                                        />
+                                        <span>
+                                          {role.name}
+                                          {role.is_system_admin ? " (always)" : ""}
+                                        </span>
+                                      </label>
+                                    );
+                                  })}
+                                </div>
+                                <div class="role-perm-popover-foot">
+                                  <span class="text-muted">Blocked roles see read-only.</span>
+                                  <button
+                                    type="button"
+                                    class="btn btn-sm"
+                                    onClick={() => setOpenCoreRoleKey(null)}
+                                  >
+                                    Done
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        </td>
                         <td style={{ textAlign: "right" }}>
                           <div class="action-btns" style={{ justifyContent: "flex-end" }}>
                             <button
@@ -657,7 +803,7 @@ export function FieldsTagsManager({
                 <div>
                   <h2>Custom Fields &amp; Conditional Visibility — {ENTITY_LABELS[entityType]}</h2>
                   <p class="text-muted">
-                    Add custom inputs with live conditional show/hide rules driven by core fields, other custom fields, or assigned Admin tags.
+                    Add custom inputs with per-role edit permissions and live conditional show/hide rules.
                   </p>
                 </div>
               </div>
@@ -672,7 +818,9 @@ export function FieldsTagsManager({
               </div>
             ) : (
               <div class="custom-fields-admin-list">
-                {entityCustomFields.map((field, idx) => (
+                {entityCustomFields.map((field, idx) => {
+                  const restrictedRoles = field.editable_role_ids || [];
+                  return (
                   <div
                     key={field.id}
                     class={`custom-field-admin-row${field.is_active ? "" : " is-archived"}`}
@@ -683,6 +831,11 @@ export function FieldsTagsManager({
                         <span class="mono-num text-muted">{field.field_key}</span>
                         <span class="field-meta-chip">{field.field_type}</span>
                         {field.is_required && <span class="field-meta-chip chip-required">Required</span>}
+                        {restrictedRoles.length > 0 && (
+                          <span class="field-meta-chip chip-role-lock">
+                            <Lock size={11} /> Editable: {summarizeRoleScope(restrictedRoles, availableRoles)}
+                          </span>
+                        )}
                         {!field.is_active && <span class="field-meta-chip chip-archived">Archived</span>}
                       </div>
                       <div class="custom-field-admin-rule text-muted">
@@ -726,7 +879,8 @@ export function FieldsTagsManager({
                       </button>
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </section>
@@ -1041,6 +1195,74 @@ export function FieldsTagsManager({
                 />
                 <span>Required when visible (skipped automatically if hidden by a conditional rule)</span>
               </label>
+
+              {/* ── Who Can Edit This Field (Role Permissions) ── */}
+              <div class="role-perm-modal-box">
+                <div class="role-perm-modal-head">
+                  <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                    <Shield size={15} />
+                    <strong>Who Can Edit This Field</strong>
+                  </div>
+                  <div class="action-btns">
+                    <button
+                      type="button"
+                      class={`btn btn-sm${fieldForm.editable_role_ids.length === 0 ? " btn-primary" : ""}`}
+                      onClick={() => setFieldForm((f) => ({ ...f, editable_role_ids: [] }))}
+                    >
+                      All Authorized Roles
+                    </button>
+                    {availableRoles.some((r) => r.is_system_admin) && (
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        onClick={() =>
+                          setFieldForm((f) => ({
+                            ...f,
+                            editable_role_ids: availableRoles.filter((r) => r.is_system_admin).map((r) => r.id),
+                          }))
+                        }
+                      >
+                        Admin Only
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <p class="text-muted" style={{ fontSize: "12px", margin: "2px 0 8px" }}>
+                  Blocked roles still see this field as read-only on tickets and record forms.
+                </p>
+                <div class="role-perm-modal-grid">
+                  {availableRoles.map((role) => {
+                    const checked =
+                      Boolean(role.is_system_admin) ||
+                      fieldForm.editable_role_ids.length === 0 ||
+                      fieldForm.editable_role_ids.includes(role.id);
+                    return (
+                      <label key={role.id} class="role-perm-check">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          disabled={Boolean(role.is_system_admin)}
+                          onChange={(e) =>
+                            setFieldForm((f) => ({
+                              ...f,
+                              editable_role_ids: toggleRoleIdInScope(
+                                f.editable_role_ids,
+                                role.id,
+                                (e.target as HTMLInputElement).checked,
+                                availableRoles,
+                              ),
+                            }))
+                          }
+                        />
+                        <span>
+                          {role.name}
+                          {role.is_system_admin ? " (always)" : ""}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
 
               {/* ── Visual Conditional Visibility Rules Builder ── */}
               <div class="rule-builder-panel">

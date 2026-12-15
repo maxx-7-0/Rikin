@@ -67,6 +67,13 @@ export interface CoreFieldSpec {
   system_locked?: boolean;
 }
 
+export interface RoleSummary {
+  id: string;
+  name: string;
+  is_system?: boolean;
+  is_system_admin?: boolean;
+}
+
 export interface CoreFieldOverride {
   id?: string;
   entity_type: EntityType;
@@ -75,6 +82,7 @@ export interface CoreFieldOverride {
   placeholder: string | null;
   is_required: boolean;
   is_hidden: boolean;
+  editable_role_ids?: string[];
   updated_at?: string;
 }
 
@@ -85,6 +93,9 @@ export interface ResolvedCoreFieldMeta {
   is_required: boolean;
   is_hidden: boolean;
   system_locked: boolean;
+  editable_role_ids: string[];
+  editable_role_names: string[];
+  can_edit: boolean;
 }
 
 export interface CustomFieldDefinition {
@@ -99,6 +110,7 @@ export interface CustomFieldDefinition {
   is_required: boolean;
   sort_order: number;
   visibility_rules: VisibilityRulesConfig | null;
+  editable_role_ids?: string[];
   is_active: boolean;
   created_at?: string;
 }
@@ -126,6 +138,7 @@ export interface CustomizationBootstrap {
   coreOverrides: CoreFieldOverride[];
   customFields: CustomFieldDefinition[];
   tags: TagDefinition[];
+  roles?: RoleSummary[];
   updatedAt: string;
 }
 
@@ -187,12 +200,106 @@ export const CORE_FIELD_REGISTRY: Record<EntityType, readonly CoreFieldSpec[]> =
   ],
 } as const;
 
+export const CORE_FIELD_DB_ALIAS_MAP: Record<EntityType, Record<string, string>> = {
+  job: {
+    customer_id: "customer_name",
+    customer_name: "customer_name",
+    service_type_id: "service_type",
+    service_type: "service_type",
+    scheduled_date: "scheduled_date",
+    scheduled_time: "scheduled_time",
+    priority: "priority",
+    dispatch_source: "dispatch_source",
+    address: "address",
+    duration: "duration",
+    price: "price",
+    notes: "notes",
+    completion_notes: "completion_notes",
+  },
+  customer: {
+    name: "customer_name",
+    customer_name: "customer_name",
+    phone: "phone",
+    email: "email",
+    address: "address",
+    city: "city",
+    state: "state",
+    zip: "zip",
+    notes: "notes",
+  },
+  equipment: {
+    name: "name",
+    serial_number: "serial_number",
+    manufacturer: "manufacturer",
+    model: "model",
+    status: "status",
+    installation_date: "installation_date",
+    commissioning_date: "commissioning_date",
+    warranty_start: "warranty_start",
+    warranty_end: "warranty_end",
+    notes: "notes",
+  },
+  inventory: {
+    name: "name",
+    part_number: "mpn",
+    mpn: "mpn",
+    sku: "sku",
+    supplier: "supplier",
+    unit: "unit",
+    unit_cost: "unit_cost",
+    reorder_point: "reorder_point",
+  },
+};
+
+export function resolveCoreFieldKeyAlias(entityType: EntityType, fieldKey: string): string {
+  return CORE_FIELD_DB_ALIAS_MAP[entityType]?.[fieldKey] || fieldKey;
+}
+
+export function normalizeEditableRoleIds(raw: unknown): string[] {
+  if (!raw) return [];
+  let parsed = raw;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === "[]" || trimmed === "null") return [];
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(parsed)) return [];
+  return Array.from(new Set(parsed.map((v) => String(v || "").trim()).filter(Boolean)));
+}
+
+export function canRoleEditField(params: {
+  editableRoleIds?: ReadonlyArray<string> | null;
+  roleId?: string | null;
+  isSystemAdmin?: boolean;
+  bypass?: boolean;
+}): boolean {
+  if (params.bypass || params.isSystemAdmin) return true;
+  const list = params.editableRoleIds;
+  if (!list || list.length === 0) return true;
+  if (!params.roleId) return false;
+  return list.includes(params.roleId);
+}
+
+export function resolveEditableRoleNames(
+  editableRoleIds: ReadonlyArray<string> | null | undefined,
+  roles: ReadonlyArray<RoleSummary> | null | undefined,
+): string[] {
+  if (!editableRoleIds || editableRoleIds.length === 0) return [];
+  const byId = new Map((roles || []).map((r) => [r.id, r.name]));
+  return editableRoleIds.map((id) => byId.get(id) || id).filter(Boolean);
+}
+
 export function isValidEntityType(value: string): value is EntityType {
   return value === "job" || value === "customer" || value === "equipment" || value === "inventory";
 }
 
 export function isSystemLockedCoreField(entityType: EntityType, fieldKey: string): boolean {
-  const spec = CORE_FIELD_REGISTRY[entityType]?.find((f) => f.field_key === fieldKey);
+  const canonical = resolveCoreFieldKeyAlias(entityType, fieldKey);
+  const spec = CORE_FIELD_REGISTRY[entityType]?.find((f) => f.field_key === canonical);
   return Boolean(spec?.system_locked);
 }
 
@@ -200,17 +307,33 @@ export function resolveCoreFieldMeta(
   entityType: EntityType,
   fieldKey: string,
   overrides: ReadonlyArray<CoreFieldOverride>,
+  roleCtx?: {
+    roleId?: string | null;
+    isSystemAdmin?: boolean;
+    bypass?: boolean;
+    roles?: ReadonlyArray<RoleSummary>;
+  },
 ): ResolvedCoreFieldMeta {
-  const spec = CORE_FIELD_REGISTRY[entityType]?.find((f) => f.field_key === fieldKey);
-  const ov = overrides.find((o) => o.entity_type === entityType && o.field_key === fieldKey);
+  const canonical = resolveCoreFieldKeyAlias(entityType, fieldKey);
+  const spec = CORE_FIELD_REGISTRY[entityType]?.find((f) => f.field_key === canonical);
+  const ov = overrides.find((o) => o.entity_type === entityType && o.field_key === canonical);
   const systemLocked = Boolean(spec?.system_locked);
+  const editableRoleIds = normalizeEditableRoleIds(ov?.editable_role_ids);
   return {
-    field_key: fieldKey,
-    label: (ov?.custom_label && ov.custom_label.trim()) || spec?.default_label || fieldKey,
+    field_key: canonical,
+    label: (ov?.custom_label && ov.custom_label.trim()) || spec?.default_label || canonical,
     placeholder: (ov?.placeholder !== null && ov?.placeholder !== undefined ? ov.placeholder : spec?.default_placeholder) || "",
     is_required: systemLocked ? true : ov ? Boolean(ov.is_required) : Boolean(spec?.default_required),
     is_hidden: systemLocked ? false : Boolean(ov?.is_hidden),
     system_locked: systemLocked,
+    editable_role_ids: editableRoleIds,
+    editable_role_names: resolveEditableRoleNames(editableRoleIds, roleCtx?.roles),
+    can_edit: canRoleEditField({
+      editableRoleIds,
+      roleId: roleCtx?.roleId,
+      isSystemAdmin: roleCtx?.isSystemAdmin,
+      bypass: roleCtx?.bypass,
+    }),
   };
 }
 

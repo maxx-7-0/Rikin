@@ -1,5 +1,5 @@
 import { useState } from "preact/hooks";
-import { X } from "lucide-preact";
+import { Lock, Users, X } from "lucide-preact";
 import { useApp } from "../context";
 import { AddressAutocomplete } from "./address-autocomplete";
 import { AssetPicker } from "./asset-picker";
@@ -17,6 +17,15 @@ const STATUS_OPTIONS: Array<{ value: JobStatus; label: string }> = [
   { value: "cancelled", label: "Cancelled" },
 ];
 
+function LockBadge({ show }: { show: boolean }) {
+  if (!show) return null;
+  return (
+    <span class="field-lock-hint" title="Read-only for your role">
+      <Lock size={11} /> Read-only
+    </span>
+  );
+}
+
 export function EditJobModal({
   job,
   onClose,
@@ -26,12 +35,15 @@ export function EditJobModal({
   onClose: () => void;
   onSaved?: () => void;
 }) {
-  const { updateJob, customerLookup, technicianLookup, serviceTypes, setError, getCoreFieldMeta } = useApp();
+  const { updateJob, customerLookup, technicianLookup, serviceTypes, setError, getCoreFieldMeta, hasPermission } = useApp();
 
   const [customerId, setCustomerId] = useState(job.customer_id);
   const [assetId, setAssetId] = useState<string | null>(job.asset_id ?? null);
   const [serviceTypeId, setServiceTypeId] = useState(job.service_type_id || "");
   const [technicianId, setTechnicianId] = useState(job.technician_id || "");
+  const [helperIds, setHelperIds] = useState<string[]>(() =>
+    (job.helper_technician_ids || []).filter((id) => id && id !== (job.technician_id || "")),
+  );
   const [status, setStatus] = useState<JobStatus>(job.status);
   const [priority, setPriority] = useState<Priority>(job.priority || "normal");
   const [scheduledDate, setScheduledDate] = useState(job.scheduled_date || "");
@@ -51,6 +63,18 @@ export function EditJobModal({
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState("");
 
+  const customerMeta = getCoreFieldMeta("job", "customer_name");
+  const dateMeta = getCoreFieldMeta("job", "scheduled_date");
+  const timeMeta = getCoreFieldMeta("job", "scheduled_time");
+  const durationMeta = getCoreFieldMeta("job", "duration");
+  const priceMeta = getCoreFieldMeta("job", "price");
+  const serviceMeta = getCoreFieldMeta("job", "service_type");
+  const priorityMeta = getCoreFieldMeta("job", "priority");
+  const addressMeta = getCoreFieldMeta("job", "address");
+  const notesMeta = getCoreFieldMeta("job", "notes");
+  const completionMeta = getCoreFieldMeta("job", "completion_notes");
+  const canAssignDispatch = hasPermission("action.jobs.assign_dispatch");
+
   const selectedServiceType = serviceTypes.find((st) => st.id === serviceTypeId);
 
   const handleSubmit = async (e: Event) => {
@@ -68,28 +92,38 @@ export function EditJobModal({
     setSaving(true);
     try {
       const payload: Partial<Job> = {
-        customer_id: customerId,
         asset_id: assetId,
-        service_type_id: serviceTypeId || null,
-        technician_id: technicianId || null,
         status,
-        priority,
-        scheduled_date: scheduledDate,
-        scheduled_time: scheduledTime || "09:00",
-        duration: Math.max(15, parseInt(duration, 10) || 60),
-        price: Math.max(0, parseFloat(price) || 0),
-        address: address.trim(),
-        notes: notes.trim(),
-        completion_notes: completionNotes.trim(),
         is_recurring: isRecurring ? 1 : 0,
         recurrence_interval: isRecurring ? recurrenceInterval : "",
         custom_fields: customFields,
       };
-      if (address.trim() !== (job.address || "").trim() || lat !== (job.lat ?? null) || lng !== (job.lng ?? null)) {
-        payload.lat = lat;
-        payload.lng = lng;
-        payload.place_id = placeId;
+      if (customerMeta.can_edit) payload.customer_id = customerId;
+      if (serviceMeta.can_edit) payload.service_type_id = serviceTypeId || null;
+      if (canAssignDispatch) payload.technician_id = technicianId || null;
+      if (priorityMeta.can_edit) payload.priority = priority;
+      if (dateMeta.can_edit) payload.scheduled_date = scheduledDate;
+      if (timeMeta.can_edit) payload.scheduled_time = scheduledTime || "09:00";
+      if (durationMeta.can_edit) payload.duration = Math.max(15, parseInt(duration, 10) || 60);
+      if (priceMeta.can_edit) payload.price = Math.max(0, parseFloat(price) || 0);
+      if (notesMeta.can_edit) payload.notes = notes.trim();
+      if (completionMeta.can_edit) payload.completion_notes = completionNotes.trim();
+      if (addressMeta.can_edit) {
+        payload.address = address.trim();
+        if (address.trim() !== (job.address || "").trim() || lat !== (job.lat ?? null) || lng !== (job.lng ?? null)) {
+          payload.lat = lat;
+          payload.lng = lng;
+          payload.place_id = placeId;
+        }
       }
+
+      const initialHelpersSorted = [...(job.helper_technician_ids || [])].sort().join(",");
+      const nextHelpers = helperIds.filter((id) => id && id !== technicianId);
+      const nextHelpersSorted = [...nextHelpers].sort().join(",");
+      if (canAssignDispatch && nextHelpersSorted !== initialHelpersSorted) {
+        payload.helper_technician_ids = nextHelpers;
+      }
+
       await updateJob(job.id, payload);
       onSaved?.();
       onClose();
@@ -114,16 +148,20 @@ export function EditJobModal({
 
         <form onSubmit={(e) => void handleSubmit(e)}>
           <div class="form-grid">
-            <div class="form-group">
-              <label>Customer *</label>
+            <div class={`form-group${!customerMeta.can_edit ? " is-field-locked" : ""}`}>
+              <label class="field-label-with-lock">
+                <span>{customerMeta.label} *</span>
+                <LockBadge show={!customerMeta.can_edit} />
+              </label>
               <select
                 value={customerId}
+                disabled={!customerMeta.can_edit}
                 onChange={(e) => {
                   const nextCust = (e.target as HTMLSelectElement).value;
                   setCustomerId(nextCust);
                   if (nextCust !== job.customer_id) setAssetId(null);
                 }}
-                required
+                required={customerMeta.can_edit}
               >
                 {!customerLookup.some((c) => c.id === customerId) && (
                   <option value={customerId}>{job.customer_name || "Current customer"}</option>
@@ -134,9 +172,20 @@ export function EditJobModal({
               </select>
             </div>
 
-            <div class="form-group">
-              <label>Technician</label>
-              <select value={technicianId} onChange={(e) => setTechnicianId((e.target as HTMLSelectElement).value)}>
+            <div class={`form-group${!canAssignDispatch ? " is-field-locked" : ""}`}>
+              <label class="field-label-with-lock">
+                <span>Lead Technician</span>
+                <LockBadge show={!canAssignDispatch} />
+              </label>
+              <select
+                value={technicianId}
+                disabled={!canAssignDispatch}
+                onChange={(e) => {
+                  const nextLead = (e.target as HTMLSelectElement).value;
+                  setTechnicianId(nextLead);
+                  if (nextLead) setHelperIds((prev) => prev.filter((id) => id !== nextLead));
+                }}
+              >
                 <option value="">Unassigned</option>
                 {technicianLookup.map((t) => (
                   <option key={t.id} value={t.id}>{t.name}</option>
@@ -144,82 +193,161 @@ export function EditJobModal({
               </select>
             </div>
 
-            <div class="form-group">
-              <label>Scheduled Date *</label>
+            {technicianLookup.length > 1 && (
+              <div class={`form-group full-width${!canAssignDispatch ? " is-field-locked" : ""}`}>
+                <label class="field-label-with-lock">
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: "5px" }}>
+                    <Users size={13} /> Assisting Technicians (Helpers)
+                  </span>
+                  <LockBadge show={!canAssignDispatch} />
+                </label>
+                <div class="helper-tech-chips">
+                  {technicianLookup
+                    .filter((t) => t.id !== technicianId)
+                    .map((t) => {
+                      const active = helperIds.includes(t.id);
+                      return (
+                        <label
+                          key={t.id}
+                          class={`helper-tech-chip${active ? " is-selected" : ""}${!canAssignDispatch ? " is-disabled" : ""}`}
+                        >
+                          <input
+                            type="checkbox"
+                            disabled={!canAssignDispatch}
+                            checked={active}
+                            onChange={(e) => {
+                              const checked = (e.target as HTMLInputElement).checked;
+                              setHelperIds((prev) =>
+                                checked ? Array.from(new Set([...prev, t.id])) : prev.filter((id) => id !== t.id),
+                              );
+                            }}
+                          />
+                          <span class="tech-dot" style={{ background: t.color || "var(--accent)" }} />
+                          <span>{t.name}</span>
+                        </label>
+                      );
+                    })}
+                </div>
+              </div>
+            )}
+
+            <div class={`form-group${!dateMeta.can_edit ? " is-field-locked" : ""}`}>
+              <label class="field-label-with-lock">
+                <span>{dateMeta.label} *</span>
+                <LockBadge show={!dateMeta.can_edit} />
+              </label>
               <input
                 type="date"
-                required
+                required={dateMeta.can_edit}
+                disabled={!dateMeta.can_edit}
                 value={scheduledDate}
                 onChange={(e) => setScheduledDate((e.target as HTMLInputElement).value)}
               />
             </div>
 
-            <div class="form-group">
-              <label>Arrival Time</label>
-              <input
-                type="time"
-                value={scheduledTime}
-                onChange={(e) => setScheduledTime((e.target as HTMLInputElement).value)}
-              />
-            </div>
+            {!timeMeta.is_hidden && (
+              <div class={`form-group${!timeMeta.can_edit ? " is-field-locked" : ""}`}>
+                <label class="field-label-with-lock">
+                  <span>{timeMeta.label}{timeMeta.is_required ? " *" : ""}</span>
+                  <LockBadge show={!timeMeta.can_edit} />
+                </label>
+                <input
+                  type="time"
+                  required={timeMeta.is_required && timeMeta.can_edit}
+                  disabled={!timeMeta.can_edit}
+                  value={scheduledTime}
+                  onChange={(e) => setScheduledTime((e.target as HTMLInputElement).value)}
+                />
+              </div>
+            )}
 
-            <div class="form-group">
-              <label>Duration (minutes)</label>
-              <input
-                type="number"
-                min={15}
-                max={720}
-                step={15}
-                value={duration}
-                onInput={(e) => setDuration((e.target as HTMLInputElement).value)}
-              />
-            </div>
+            {!durationMeta.is_hidden && (
+              <div class={`form-group${!durationMeta.can_edit ? " is-field-locked" : ""}`}>
+                <label class="field-label-with-lock">
+                  <span>{durationMeta.label}{durationMeta.is_required ? " *" : ""}</span>
+                  <LockBadge show={!durationMeta.can_edit} />
+                </label>
+                <input
+                  type="number"
+                  min={15}
+                  max={720}
+                  step={15}
+                  disabled={!durationMeta.can_edit}
+                  required={durationMeta.is_required && durationMeta.can_edit}
+                  value={duration}
+                  onInput={(e) => setDuration((e.target as HTMLInputElement).value)}
+                />
+              </div>
+            )}
 
-            <div class="form-group">
-              <label>Service Price ($)</label>
-              <input
-                type="number"
-                min={0}
-                step={0.01}
-                value={price}
-                onInput={(e) => setPrice((e.target as HTMLInputElement).value)}
-              />
-            </div>
+            {!priceMeta.is_hidden && (
+              <div class={`form-group${!priceMeta.can_edit ? " is-field-locked" : ""}`}>
+                <label class="field-label-with-lock">
+                  <span>{priceMeta.label} ($){priceMeta.is_required ? " *" : ""}</span>
+                  <LockBadge show={!priceMeta.can_edit} />
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step={0.01}
+                  disabled={!priceMeta.can_edit}
+                  required={priceMeta.is_required && priceMeta.can_edit}
+                  value={price}
+                  onInput={(e) => setPrice((e.target as HTMLInputElement).value)}
+                />
+              </div>
+            )}
 
-            <div class="form-group">
-              <label>Service Type</label>
-              <select value={serviceTypeId} onChange={(e) => setServiceTypeId((e.target as HTMLSelectElement).value)}>
-                <option value="">No service type</option>
-                {serviceTypes.map((st) => (
-                  <option key={st.id} value={st.id}>
-                    {st.name} (${st.default_price} · {st.default_duration}m)
-                  </option>
-                ))}
-              </select>
-              {selectedServiceType && (
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  style={{ marginTop: "6px", width: "fit-content" }}
-                  onClick={() => {
-                    setDuration(String(selectedServiceType.default_duration));
-                    setPrice(String(selectedServiceType.default_price));
-                  }}
+            {!serviceMeta.is_hidden && (
+              <div class={`form-group${!serviceMeta.can_edit ? " is-field-locked" : ""}`}>
+                <label class="field-label-with-lock">
+                  <span>{serviceMeta.label}</span>
+                  <LockBadge show={!serviceMeta.can_edit} />
+                </label>
+                <select
+                  value={serviceTypeId}
+                  disabled={!serviceMeta.can_edit}
+                  onChange={(e) => setServiceTypeId((e.target as HTMLSelectElement).value)}
                 >
-                  Apply {selectedServiceType.name} defaults (${selectedServiceType.default_price} / {selectedServiceType.default_duration}m)
-                </button>
-              )}
-            </div>
+                  <option value="">No service type</option>
+                  {serviceTypes.map((st) => (
+                    <option key={st.id} value={st.id}>
+                      {st.name} (${st.default_price} · {st.default_duration}m)
+                    </option>
+                  ))}
+                </select>
+                {selectedServiceType && serviceMeta.can_edit && (durationMeta.can_edit || priceMeta.can_edit) && (
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    style={{ marginTop: "6px", width: "fit-content" }}
+                    onClick={() => {
+                      if (durationMeta.can_edit) setDuration(String(selectedServiceType.default_duration));
+                      if (priceMeta.can_edit) setPrice(String(selectedServiceType.default_price));
+                    }}
+                  >
+                    Apply {selectedServiceType.name} defaults (${selectedServiceType.default_price} / {selectedServiceType.default_duration}m)
+                  </button>
+                )}
+              </div>
+            )}
 
             <div class="form-group">
-              <label>Status &amp; Priority</label>
+              <label class="field-label-with-lock">
+                <span>Status &amp; {priorityMeta.label}</span>
+                <LockBadge show={!priorityMeta.can_edit} />
+              </label>
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>
                 <select value={status} onChange={(e) => setStatus((e.target as HTMLSelectElement).value as JobStatus)}>
                   {STATUS_OPTIONS.map((opt) => (
                     <option key={opt.value} value={opt.value}>{opt.label}</option>
                   ))}
                 </select>
-                <select value={priority} onChange={(e) => setPriority((e.target as HTMLSelectElement).value as Priority)}>
+                <select
+                  value={priority}
+                  disabled={!priorityMeta.can_edit}
+                  onChange={(e) => setPriority((e.target as HTMLSelectElement).value as Priority)}
+                >
                   <option value="low">Low</option>
                   <option value="normal">Normal</option>
                   <option value="high">High</option>
@@ -228,49 +356,67 @@ export function EditJobModal({
               </div>
             </div>
 
-            <div class="form-group full-width">
-              <label>Service Address</label>
-              <AddressAutocomplete
-                value={address}
-                coords={{ lat, lng }}
-                placeholder="Street, City, State, ZIP"
-                onChange={(val) => {
-                  setAddress(val);
-                  setLat(null);
-                  setLng(null);
-                  setPlaceId("");
-                }}
-                onSelect={(res) => {
-                  setAddress(res.address);
-                  setLat(res.lat);
-                  setLng(res.lng);
-                  setPlaceId(res.place_id);
-                }}
-              />
-            </div>
+            {!addressMeta.is_hidden && (
+              <div class={`form-group full-width${!addressMeta.can_edit ? " is-field-locked" : ""}`}>
+                <label class="field-label-with-lock">
+                  <span>{addressMeta.label}{addressMeta.is_required ? " *" : ""}</span>
+                  <LockBadge show={!addressMeta.can_edit} />
+                </label>
+                <AddressAutocomplete
+                  value={address}
+                  disabled={!addressMeta.can_edit}
+                  coords={{ lat, lng }}
+                  placeholder={addressMeta.placeholder || "Street, City, State, ZIP"}
+                  onChange={(val) => {
+                    setAddress(val);
+                    setLat(null);
+                    setLng(null);
+                    setPlaceId("");
+                  }}
+                  onSelect={(res) => {
+                    setAddress(res.address);
+                    setLat(res.lat);
+                    setLng(res.lng);
+                    setPlaceId(res.place_id);
+                  }}
+                />
+              </div>
+            )}
 
             <div class="form-group full-width">
               <AssetPicker customerId={customerId} value={assetId} onChange={setAssetId} />
             </div>
 
-            <div class="form-group full-width">
-              <label>{getCoreFieldMeta("job", "notes").label}</label>
-              <textarea
-                rows={3}
-                placeholder={getCoreFieldMeta("job", "notes").placeholder}
-                value={notes}
-                onInput={(e) => setNotes((e.target as HTMLTextAreaElement).value)}
-              />
-            </div>
+            {!notesMeta.is_hidden && (
+              <div class={`form-group full-width${!notesMeta.can_edit ? " is-field-locked" : ""}`}>
+                <label class="field-label-with-lock">
+                  <span>{notesMeta.label}{notesMeta.is_required ? " *" : ""}</span>
+                  <LockBadge show={!notesMeta.can_edit} />
+                </label>
+                <textarea
+                  rows={3}
+                  disabled={!notesMeta.can_edit}
+                  required={notesMeta.is_required && notesMeta.can_edit}
+                  placeholder={notesMeta.placeholder}
+                  value={notes}
+                  onInput={(e) => setNotes((e.target as HTMLTextAreaElement).value)}
+                />
+              </div>
+            )}
 
-            {!getCoreFieldMeta("job", "completion_notes").is_hidden && (
-              <div class="form-group full-width">
-                <label>{getCoreFieldMeta("job", "completion_notes").label}</label>
+            {!completionMeta.is_hidden && (
+              <div class={`form-group full-width${!completionMeta.can_edit ? " is-field-locked" : ""}`}>
+                <label class="field-label-with-lock">
+                  <span>{completionMeta.label}{completionMeta.is_required ? " *" : ""}</span>
+                  <LockBadge show={!completionMeta.can_edit} />
+                </label>
                 <textarea
                   rows={2}
+                  disabled={!completionMeta.can_edit}
+                  required={completionMeta.is_required && completionMeta.can_edit}
                   value={completionNotes}
                   onInput={(e) => setCompletionNotes((e.target as HTMLTextAreaElement).value)}
-                  placeholder={getCoreFieldMeta("job", "completion_notes").placeholder || "Technician findings or resolution summary..."}
+                  placeholder={completionMeta.placeholder || "Technician findings or resolution summary..."}
                 />
               </div>
             )}
@@ -344,3 +490,4 @@ export function EditJobModal({
     </div>
   );
 }
+

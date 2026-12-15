@@ -828,7 +828,9 @@ export type WebhookEventType =
   | "job.completed"
   | "invoice.overdue"
   | "invoice.paid"
-  | "part.received";
+  | "part.received"
+  | "notification.sent"
+  | "message.customer_received";
 
 let lastOverdueSweepAt = 0;
 

@@ -1,4 +1,6 @@
-import { useState } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
+import { Lock, Users } from "lucide-preact";
+import { api } from "../api";
 import { calendarDate } from "../calendar";
 import { useApp } from "../context";
 import { AssetPicker } from "./asset-picker";
@@ -6,7 +8,7 @@ import { EquipmentDialog } from "./equipment-forms";
 import { AddressAutocomplete } from "./address-autocomplete";
 import { EntityTagsPicker } from "./entity-tags-picker";
 import { DynamicCustomFields } from "./dynamic-custom-fields";
-import type { Asset, Job } from "../types";
+import type { Asset, Job, JobTemplate } from "../types";
 
 export function CreateJob({
   onClose,
@@ -19,11 +21,12 @@ export function CreateJob({
   initialDate?: string;
   onCreated?: (job: Job) => void;
 }) {
-  const { addJob, customerLookup, technicianLookup, serviceTypes, getCoreFieldMeta, getAllowedTags } = useApp();
+  const { addJob, customerLookup, technicianLookup, serviceTypes, getCoreFieldMeta, getAllowedTags, hasPermission } = useApp();
 
   const [customerId, setCustomerId] = useState(initialAsset ? String(initialAsset.customer_id) : "");
   const [assetId, setAssetId] = useState<string | null>(initialAsset?.id ?? null);
   const [technicianId, setTechnicianId] = useState("");
+  const [helperIds, setHelperIds] = useState<string[]>([]);
   const [serviceTypeId, setServiceTypeId] = useState("");
   const [scheduledDate, setScheduledDate] = useState(() => initialDate ?? calendarDate(new Date()));
   const [scheduledTime, setScheduledTime] = useState("09:00");
@@ -33,11 +36,53 @@ export function CreateJob({
   const [lng, setLng] = useState<number | null>(null);
   const [placeId, setPlaceId] = useState("");
   const [notes, setNotes] = useState("");
+  const [durationOverride, setDurationOverride] = useState<number | undefined>(undefined);
+  const [priceOverride, setPriceOverride] = useState<number | undefined>(undefined);
+  const [templates, setTemplates] = useState<JobTemplate[]>([]);
+  const [templateId, setTemplateId] = useState("");
   const [customFields, setCustomFields] = useState<Record<string, unknown>>({});
   const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
-
   const [error, setError] = useState("");
+
+  const serviceMeta = getCoreFieldMeta("job", "service_type");
+  const dateMeta = getCoreFieldMeta("job", "scheduled_date");
+  const timeMeta = getCoreFieldMeta("job", "scheduled_time");
+  const priorityMeta = getCoreFieldMeta("job", "priority");
+  const addressMeta = getCoreFieldMeta("job", "address");
+  const notesMeta = getCoreFieldMeta("job", "notes");
+  const canAssignDispatch = hasPermission("action.jobs.assign_dispatch");
+
+  useEffect(() => {
+    let active = true;
+    void api<{ templates: JobTemplate[] }>("GET", "/api/job-templates?active=1")
+      .then((res) => {
+        if (active) setTemplates(res.templates || []);
+      })
+      .catch(() => undefined);
+    return () => { active = false; };
+  }, []);
+
+  const applyTemplate = (id: string) => {
+    setTemplateId(id);
+    const tpl = templates.find((t) => t.id === id);
+    if (!tpl) {
+      setDurationOverride(undefined);
+      setPriceOverride(undefined);
+      return;
+    }
+    if (tpl.service_type_id && serviceMeta.can_edit) setServiceTypeId(tpl.service_type_id);
+    if (tpl.default_priority && priorityMeta.can_edit) setPriority(tpl.default_priority);
+    setDurationOverride(tpl.default_duration || undefined);
+    setPriceOverride(typeof tpl.default_price === "number" ? tpl.default_price : undefined);
+    if (tpl.default_notes && notesMeta.can_edit) setNotes(tpl.default_notes);
+    if (tpl.custom_fields && Object.keys(tpl.custom_fields).length > 0) {
+      setCustomFields((prev) => ({ ...prev, ...tpl.custom_fields }));
+    }
+    if (tpl.tag_ids && tpl.tag_ids.length > 0) {
+      setSelectedTagIds((prev) => Array.from(new Set([...prev, ...tpl.tag_ids])));
+    }
+  };
 
   const handleSubmit = async (e: Event) => {
     e.preventDefault();
@@ -47,19 +92,24 @@ export function CreateJob({
     if (!scheduledDate) { setError("Please select a date"); return; }
     setSubmitting(true);
     try {
+      const cleanHelpers = helperIds.filter((id) => id && id !== technicianId);
       const job = await addJob({
         customer_id: customerId,
         asset_id: assetId,
         technician_id: technicianId ? technicianId : null,
+        helper_technician_ids: cleanHelpers.length > 0 ? cleanHelpers : undefined,
         service_type_id: serviceTypeId ? serviceTypeId : null,
+        template_id: templateId || null,
         scheduled_date: scheduledDate,
         scheduled_time: scheduledTime,
+        duration: durationOverride,
+        price: priceOverride,
         priority: priority as "low" | "normal" | "high" | "urgent",
-        address,
+        address: addressMeta.can_edit ? address : "",
         lat,
         lng,
         place_id: placeId || undefined,
-        notes,
+        notes: notesMeta.can_edit ? notes : "",
         custom_fields: customFields,
         tag_ids: selectedTagIds,
       });
@@ -76,8 +126,26 @@ export function CreateJob({
     <EquipmentDialog title="New job" onClose={onClose} busy={submitting}>
       <form onSubmit={handleSubmit}>
         <fieldset class="form-grid job-form-fields" disabled={submitting}>
+          {templates.length > 0 && (
+            <div class="form-group full-width template-picker-bar">
+              <label htmlFor="job-template">Start from Template (Optional)</label>
+              <select
+                id="job-template"
+                value={templateId}
+                onChange={(e) => applyTemplate((e.target as HTMLSelectElement).value)}
+              >
+                <option value="">Blank ticket...</option>
+                {templates.map((tpl) => (
+                  <option key={tpl.id} value={tpl.id}>
+                    {tpl.name} · {tpl.default_duration}m · ${tpl.default_price}
+                    {tpl.checklist_items.length > 0 ? ` (${tpl.checklist_items.length} steps)` : ""}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
           <div class="form-group">
-            <label htmlFor="job-customer">Customer *</label>
+            <label htmlFor="job-customer">{getCoreFieldMeta("job", "customer_name").label} *</label>
             <select id="job-customer" autoFocus value={customerId} onChange={(e) => { setCustomerId((e.target as HTMLSelectElement).value); setAssetId(null); }} required>
               <option value="">Select customer...</option>
               {initialAsset && !customerLookup.some((c) => c.id === initialAsset.customer_id) && <option value={initialAsset.customer_id}>{initialAsset.customer_name}</option>}
@@ -86,81 +154,181 @@ export function CreateJob({
               ))}
             </select>
           </div>
-          <div class="form-group">
-            <label htmlFor="job-service">Service Type</label>
-            <select id="job-service" value={serviceTypeId} onChange={(e) => setServiceTypeId((e.target as HTMLSelectElement).value)}>
-              <option value="">Select service...</option>
-              {serviceTypes.map((s) => (
-                <option key={s.id} value={s.id}>{s.name} (${s.default_price})</option>
-              ))}
-            </select>
-          </div>
-          <div class="form-group">
-            <label htmlFor="job-technician">Technician</label>
-            <select id="job-technician" value={technicianId} onChange={(e) => setTechnicianId((e.target as HTMLSelectElement).value)}>
+          {!serviceMeta.is_hidden && (
+            <div class={`form-group${!serviceMeta.can_edit ? " is-field-locked" : ""}`}>
+              <label htmlFor="job-service" class="field-label-with-lock">
+                <span>{serviceMeta.label}{serviceMeta.is_required ? " *" : ""}</span>
+                {!serviceMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+              </label>
+              <select
+                id="job-service"
+                disabled={!serviceMeta.can_edit}
+                required={serviceMeta.is_required && serviceMeta.can_edit}
+                value={serviceTypeId}
+                onChange={(e) => setServiceTypeId((e.target as HTMLSelectElement).value)}
+              >
+                <option value="">{serviceMeta.placeholder || "Select service..."}</option>
+                {serviceTypes.map((s) => (
+                  <option key={s.id} value={s.id}>{s.name} (${s.default_price})</option>
+                ))}
+              </select>
+            </div>
+          )}
+          <div class={`form-group${!canAssignDispatch ? " is-field-locked" : ""}`}>
+            <label htmlFor="job-technician" class="field-label-with-lock">
+              <span>Lead Technician</span>
+              {!canAssignDispatch && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+            </label>
+            <select
+              id="job-technician"
+              disabled={!canAssignDispatch}
+              value={technicianId}
+              onChange={(e) => {
+                const nextLead = (e.target as HTMLSelectElement).value;
+                setTechnicianId(nextLead);
+                if (nextLead) setHelperIds((prev) => prev.filter((id) => id !== nextLead));
+              }}
+            >
               <option value="">Unassigned</option>
               {technicianLookup.map((t) => (
                 <option key={t.id} value={t.id}>{t.name}</option>
               ))}
             </select>
           </div>
-          <div class="form-group">
-            <label htmlFor="job-date">Date *</label>
-            <input id="job-date" type="date" value={scheduledDate} onChange={(e) => setScheduledDate((e.target as HTMLInputElement).value)} required />
+          <div class={`form-group${!dateMeta.can_edit ? " is-field-locked" : ""}`}>
+            <label htmlFor="job-date" class="field-label-with-lock">
+              <span>{dateMeta.label} *</span>
+              {!dateMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+            </label>
+            <input
+              id="job-date"
+              type="date"
+              disabled={!dateMeta.can_edit}
+              value={scheduledDate}
+              onChange={(e) => setScheduledDate((e.target as HTMLInputElement).value)}
+              required={dateMeta.can_edit}
+            />
           </div>
-          <div class="form-group">
-            <label htmlFor="job-time">Time</label>
-            <input id="job-time" type="time" value={scheduledTime} onChange={(e) => setScheduledTime((e.target as HTMLInputElement).value)} />
-          </div>
+          {!timeMeta.is_hidden && (
+            <div class={`form-group${!timeMeta.can_edit ? " is-field-locked" : ""}`}>
+              <label htmlFor="job-time" class="field-label-with-lock">
+                <span>{timeMeta.label}{timeMeta.is_required ? " *" : ""}</span>
+                {!timeMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+              </label>
+              <input
+                id="job-time"
+                type="time"
+                disabled={!timeMeta.can_edit}
+                required={timeMeta.is_required && timeMeta.can_edit}
+                value={scheduledTime}
+                onChange={(e) => setScheduledTime((e.target as HTMLInputElement).value)}
+              />
+            </div>
+          )}
+          {technicianLookup.length > 1 && canAssignDispatch && (
+            <div class="form-group full-width">
+              <label class="field-label-with-lock">
+                <span style={{ display: "inline-flex", alignItems: "center", gap: "5px" }}>
+                  <Users size={13} /> Assisting Technicians (Helpers)
+                </span>
+              </label>
+              <div class="helper-tech-chips">
+                {technicianLookup
+                  .filter((t) => t.id !== technicianId)
+                  .map((t) => {
+                    const active = helperIds.includes(t.id);
+                    return (
+                      <label key={t.id} class={`helper-tech-chip${active ? " is-selected" : ""}`}>
+                        <input
+                          type="checkbox"
+                          checked={active}
+                          onChange={(e) => {
+                            const checked = (e.target as HTMLInputElement).checked;
+                            setHelperIds((prev) =>
+                              checked ? Array.from(new Set([...prev, t.id])) : prev.filter((id) => id !== t.id),
+                            );
+                          }}
+                        />
+                        <span class="tech-dot" style={{ background: t.color || "var(--accent)" }} />
+                        <span>{t.name}</span>
+                      </label>
+                    );
+                  })}
+              </div>
+            </div>
+          )}
           <details class="job-form-details full-width" open={!!initialAsset}>
             <summary>
               <span>Optional details</span>
               <small>Equipment, priority, address, and notes</small>
             </summary>
             <div class="job-form-details-grid">
-              <div class="form-group">
-                <label htmlFor="job-priority">Priority</label>
-                <select id="job-priority" value={priority} onChange={(e) => setPriority((e.target as HTMLSelectElement).value)}>
-                  <option value="low">Low</option>
-                  <option value="normal">Normal</option>
-                  <option value="high">High</option>
-                  <option value="urgent">Urgent</option>
-                </select>
-              </div>
+              {!priorityMeta.is_hidden && (
+                <div class={`form-group${!priorityMeta.can_edit ? " is-field-locked" : ""}`}>
+                  <label htmlFor="job-priority" class="field-label-with-lock">
+                    <span>{priorityMeta.label}</span>
+                    {!priorityMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+                  </label>
+                  <select
+                    id="job-priority"
+                    disabled={!priorityMeta.can_edit}
+                    value={priority}
+                    onChange={(e) => setPriority((e.target as HTMLSelectElement).value)}
+                  >
+                    <option value="low">Low</option>
+                    <option value="normal">Normal</option>
+                    <option value="high">High</option>
+                    <option value="urgent">Urgent</option>
+                  </select>
+                </div>
+              )}
               <div class="form-group full-width">
                 <AssetPicker key={customerId} customerId={customerId} value={assetId} onChange={setAssetId} initialAsset={initialAsset} />
               </div>
-              <div class="form-group full-width">
-                <label htmlFor="job-address">Address override</label>
-                <AddressAutocomplete
-                  id="job-address"
-                  value={address}
-                  coords={{ lat, lng }}
-                  placeholder="Uses the equipment site or customer address"
-                  onChange={(val) => {
-                    setAddress(val);
-                    setLat(null);
-                    setLng(null);
-                    setPlaceId("");
-                  }}
-                  onSelect={(res) => {
-                    setAddress(res.address);
-                    setLat(res.lat);
-                    setLng(res.lng);
-                    setPlaceId(res.place_id);
-                  }}
-                />
-              </div>
-              <div class="form-group full-width">
-                <label htmlFor="job-notes">{getCoreFieldMeta("job", "notes").label}</label>
-                <textarea
-                  id="job-notes"
-                  rows={3}
-                  value={notes}
-                  onInput={(e) => setNotes((e.target as HTMLTextAreaElement).value)}
-                  placeholder={getCoreFieldMeta("job", "notes").placeholder || "Job notes..."}
-                />
-              </div>
+              {!addressMeta.is_hidden && (
+                <div class={`form-group full-width${!addressMeta.can_edit ? " is-field-locked" : ""}`}>
+                  <label htmlFor="job-address" class="field-label-with-lock">
+                    <span>{addressMeta.label} override</span>
+                    {!addressMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+                  </label>
+                  <AddressAutocomplete
+                    id="job-address"
+                    value={address}
+                    disabled={!addressMeta.can_edit}
+                    coords={{ lat, lng }}
+                    placeholder={addressMeta.placeholder || "Uses the equipment site or customer address"}
+                    onChange={(val) => {
+                      setAddress(val);
+                      setLat(null);
+                      setLng(null);
+                      setPlaceId("");
+                    }}
+                    onSelect={(res) => {
+                      setAddress(res.address);
+                      setLat(res.lat);
+                      setLng(res.lng);
+                      setPlaceId(res.place_id);
+                    }}
+                  />
+                </div>
+              )}
+              {!notesMeta.is_hidden && (
+                <div class={`form-group full-width${!notesMeta.can_edit ? " is-field-locked" : ""}`}>
+                  <label htmlFor="job-notes" class="field-label-with-lock">
+                    <span>{notesMeta.label}{notesMeta.is_required ? " *" : ""}</span>
+                    {!notesMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+                  </label>
+                  <textarea
+                    id="job-notes"
+                    rows={3}
+                    disabled={!notesMeta.can_edit}
+                    required={notesMeta.is_required && notesMeta.can_edit}
+                    value={notes}
+                    onInput={(e) => setNotes((e.target as HTMLTextAreaElement).value)}
+                    placeholder={notesMeta.placeholder || "Job notes..."}
+                  />
+                </div>
+              )}
             </div>
           </details>
           <div class="form-group full-width">
@@ -200,3 +368,4 @@ export function CreateJob({
     </EquipmentDialog>
   );
 }
+

@@ -1,13 +1,25 @@
 import { OpenAPIHono, createRoute, z } from "@clawnify/app";
+import type { Context } from "hono";
 import { get, query, run } from "./db.js";
-import { checkPermission, getActorAttribution, requirePermission } from "./middleware/permissions.js";
 import {
+  checkPermission,
+  getActorAttribution,
+  getSessionFromContext,
+  isAgentBypassRequest,
+  requirePermission,
+} from "./middleware/permissions.js";
+import { recordJobAudit } from "./fsm-intake-audit.js";
+import {
+  CORE_FIELD_DB_ALIAS_MAP,
   CORE_FIELD_REGISTRY,
   ENTITY_TYPES,
+  canRoleEditField,
   isSystemLockedCoreField,
   isValidEntityType,
+  normalizeEditableRoleIds,
   normalizeVisibilityRules,
   parseCustomFieldsJson,
+  resolveCoreFieldKeyAlias,
   slugifyCustomFieldKey,
   validateCustomFields,
   type CoreFieldOverride,
@@ -16,6 +28,7 @@ import {
   type CustomizationBootstrap,
   type EntityTagBadge,
   type EntityType,
+  type RoleSummary,
   type TagDefinition,
 } from "../shared/field-rules.js";
 
@@ -34,6 +47,70 @@ const STARTER_TAGS: ReadonlyArray<{ name: string; color: string; sort_order: num
   { name: "Warranty", color: "#0d9488", sort_order: 2 },
   { name: "Commercial", color: "#2563eb", sort_order: 3 },
   { name: "Parts Hold", color: "#d97706", sort_order: 4 },
+];
+
+const STARTER_JOB_DROPDOWNS: ReadonlyArray<{
+  field_key: string;
+  display_label: string;
+  options: string[];
+  placeholder: string;
+  sort_order: number;
+}> = [
+  {
+    field_key: "cf_appliance_type",
+    display_label: "Appliance Type",
+    options: [
+      "Refrigerator",
+      "Washer",
+      "Dryer",
+      "Dishwasher",
+      "Oven / Range",
+      "Microwave",
+      "Freezer / Ice Maker",
+      "HVAC / Heat Pump",
+      "Water Heater",
+      "Commercial Cooler",
+      "Other",
+    ],
+    placeholder: "Select appliance type",
+    sort_order: 1,
+  },
+  {
+    field_key: "cf_brand",
+    display_label: "Brand / Manufacturer",
+    options: [
+      "LG",
+      "Samsung",
+      "Whirlpool",
+      "GE",
+      "Bosch",
+      "Frigidaire",
+      "KitchenAid",
+      "Maytag",
+      "Sub-Zero",
+      "Carrier",
+      "Trane",
+      "Other",
+    ],
+    placeholder: "Select brand",
+    sort_order: 2,
+  },
+  {
+    field_key: "cf_dispatch_source",
+    display_label: "Dispatch Source",
+    options: [
+      "Direct Phone",
+      "Customer Portal",
+      "Manufacturer Warranty",
+      "Home Warranty",
+      "Repeat Customer",
+      "Referral",
+      "Google / Web",
+      "Other",
+    ],
+    placeholder: "Select dispatch source",
+    sort_order: 3,
+  },
 ];
 
 const ErrorSchema = z.object({ error: z.string(), code: z.string().optional(), fieldErrors: z.record(z.string(), z.string()).optional() });
@@ -81,7 +158,7 @@ export async function ensureCustomizationSchema(): Promise<void> {
     await ensureColumn("assets", "custom_fields", "TEXT NOT NULL DEFAULT '{}'");
     await ensureColumn("materials", "custom_fields", "TEXT NOT NULL DEFAULT '{}'");
 
-    // 2. Core field label / visibility / required overrides
+    // 2. Core field label / visibility / required / role edit permissions overrides
     await run(`
       CREATE TABLE IF NOT EXISTS core_field_overrides (
         id TEXT PRIMARY KEY NOT NULL DEFAULT ${UUID_DEFAULT_EXPR},
@@ -91,13 +168,15 @@ export async function ensureCustomizationSchema(): Promise<void> {
         placeholder TEXT,
         is_required INTEGER NOT NULL DEFAULT 0,
         is_hidden INTEGER NOT NULL DEFAULT 0,
+        editable_role_ids_json TEXT NOT NULL DEFAULT '[]',
         updated_at TEXT NOT NULL DEFAULT (datetime('now')),
         UNIQUE(entity_type, field_key)
       )
     `);
+    await ensureColumn("core_field_overrides", "editable_role_ids_json", "TEXT NOT NULL DEFAULT '[]'");
     await run("CREATE INDEX IF NOT EXISTS idx_core_field_overrides_entity ON core_field_overrides(entity_type)");
 
-    // 3. Dynamic custom field definitions with conditional visibility rules
+    // 3. Dynamic custom field definitions with conditional visibility rules & role permissions
     await run(`
       CREATE TABLE IF NOT EXISTS custom_field_definitions (
         id TEXT PRIMARY KEY NOT NULL DEFAULT ${UUID_DEFAULT_EXPR},
@@ -111,11 +190,13 @@ export async function ensureCustomizationSchema(): Promise<void> {
         is_required INTEGER NOT NULL DEFAULT 0,
         sort_order INTEGER NOT NULL DEFAULT 0,
         visibility_rules_json TEXT NOT NULL DEFAULT 'null',
+        editable_role_ids_json TEXT NOT NULL DEFAULT '[]',
         is_active INTEGER NOT NULL DEFAULT 1,
         created_at TEXT NOT NULL DEFAULT (datetime('now')),
         UNIQUE(entity_type, field_key)
       )
     `);
+    await ensureColumn("custom_field_definitions", "editable_role_ids_json", "TEXT NOT NULL DEFAULT '[]'");
     await run(
       "CREATE INDEX IF NOT EXISTS idx_custom_fields_entity_sort ON custom_field_definitions(entity_type, is_active, sort_order)",
     );
@@ -165,6 +246,29 @@ export async function ensureCustomizationSchema(): Promise<void> {
       }
       await run("INSERT OR IGNORE INTO _meta (key, value) VALUES ('starter_tags_seeded', '1')");
     }
+
+    // 7. Seed permanent Admin-editable Job dropdown fields once (never overwrites Admin edits)
+    const seededDropdowns = await get<{ value: string }>(
+      "SELECT value FROM _meta WHERE key = 'starter_job_dropdowns_seeded'",
+    );
+    if (!seededDropdowns) {
+      for (const field of STARTER_JOB_DROPDOWNS) {
+        await run(
+          `INSERT OR IGNORE INTO custom_field_definitions (
+            entity_type, field_key, display_label, field_type, options_json,
+            default_value, placeholder, is_required, sort_order, visibility_rules_json, is_active
+          ) VALUES ('job', ?, ?, 'select', ?, NULL, ?, 0, ?, 'null', 1)`,
+          [
+            field.field_key,
+            field.display_label,
+            JSON.stringify(field.options),
+            field.placeholder,
+            field.sort_order,
+          ],
+        );
+      }
+      await run("INSERT OR IGNORE INTO _meta (key, value) VALUES ('starter_job_dropdowns_seeded', '1')");
+    }
   })().catch((err) => {
     customizationSchemaPromise = null;
     throw err;
@@ -184,6 +288,7 @@ function mapCoreOverrideRow(row: {
   placeholder: string | null;
   is_required: number;
   is_hidden: number;
+  editable_role_ids_json?: string;
   updated_at: string;
 }): CoreFieldOverride {
   const entityType = (isValidEntityType(row.entity_type) ? row.entity_type : "job") as EntityType;
@@ -196,6 +301,7 @@ function mapCoreOverrideRow(row: {
     placeholder: row.placeholder,
     is_required: locked ? true : Number(row.is_required) === 1,
     is_hidden: locked ? false : Number(row.is_hidden) === 1,
+    editable_role_ids: normalizeEditableRoleIds(row.editable_role_ids_json),
     updated_at: row.updated_at,
   };
 }
@@ -212,6 +318,7 @@ function mapCustomFieldRow(row: {
   is_required: number;
   sort_order: number;
   visibility_rules_json: string;
+  editable_role_ids_json?: string;
   is_active: number;
   created_at: string;
 }): CustomFieldDefinition {
@@ -236,6 +343,7 @@ function mapCustomFieldRow(row: {
     is_required: Number(row.is_required) === 1,
     sort_order: Number(row.sort_order || 0),
     visibility_rules: normalizeVisibilityRules(row.visibility_rules_json),
+    editable_role_ids: normalizeEditableRoleIds(row.editable_role_ids_json),
     is_active: Number(row.is_active) === 1,
     created_at: row.created_at,
   };
@@ -275,7 +383,7 @@ function mapTagRow(row: {
 
 export async function getCustomizationBootstrap(includeInactive = false): Promise<CustomizationBootstrap> {
   await ensureCustomizationSchema();
-  const [overrideRows, fieldRows, tagRows] = await Promise.all([
+  const [overrideRows, fieldRows, tagRows, roleRows] = await Promise.all([
     query<{
       id: string;
       entity_type: string;
@@ -284,6 +392,7 @@ export async function getCustomizationBootstrap(includeInactive = false): Promis
       placeholder: string | null;
       is_required: number;
       is_hidden: number;
+      editable_role_ids_json?: string;
       updated_at: string;
     }>("SELECT * FROM core_field_overrides ORDER BY entity_type ASC, field_key ASC"),
     query<{
@@ -298,6 +407,7 @@ export async function getCustomizationBootstrap(includeInactive = false): Promis
       is_required: number;
       sort_order: number;
       visibility_rules_json: string;
+      editable_role_ids_json?: string;
       is_active: number;
       created_at: string;
     }>(
@@ -319,12 +429,27 @@ export async function getCustomizationBootstrap(includeInactive = false): Promis
         ? "SELECT * FROM tags ORDER BY sort_order ASC, lower(name) ASC"
         : "SELECT * FROM tags WHERE is_active = 1 ORDER BY sort_order ASC, lower(name) ASC",
     ),
+    query<{
+      id: string;
+      name: string;
+      is_system: number;
+    }>("SELECT id, name, is_system FROM roles ORDER BY is_system DESC, lower(name) ASC").catch(
+      () => [] as Array<{ id: string; name: string; is_system: number }>,
+    ),
   ]);
+
+  const roles: RoleSummary[] = roleRows.map((r) => ({
+    id: r.id,
+    name: r.name,
+    is_system: Number(r.is_system) === 1,
+    is_system_admin: Number(r.is_system) === 1 && r.name.toLowerCase() === "admin",
+  }));
 
   return {
     coreOverrides: overrideRows.map(mapCoreOverrideRow),
     customFields: fieldRows.map(mapCustomFieldRow),
     tags: tagRows.map(mapTagRow),
+    roles,
     updatedAt: new Date().toISOString(),
   };
 }
@@ -343,6 +468,7 @@ export async function getActiveCustomFieldDefinitions(entityType: EntityType): P
     is_required: number;
     sort_order: number;
     visibility_rules_json: string;
+    editable_role_ids_json?: string;
     is_active: number;
     created_at: string;
   }>(
@@ -350,6 +476,161 @@ export async function getActiveCustomFieldDefinitions(entityType: EntityType): P
     [entityType],
   );
   return rows.map(mapCustomFieldRow);
+}
+
+function normFieldValueForCompare(v: unknown): string {
+  if (v === null || v === undefined) return "";
+  if (typeof v === "boolean") return v ? "true" : "false";
+  if (Array.isArray(v)) {
+    return JSON.stringify(v.map((x) => String(x || "").trim()).filter(Boolean));
+  }
+  if (typeof v === "number") return Number.isFinite(v) ? String(v) : "";
+  return String(v).trim();
+}
+
+function valuesDifferForPermission(beforeVal: unknown, afterVal: unknown, fieldType?: string): boolean {
+  if (fieldType === "checkbox") {
+    const toBool = (x: unknown) =>
+      x === true || x === 1 || String(x || "").trim().toLowerCase() === "true" || String(x || "").trim() === "1";
+    return toBool(beforeVal) !== toBool(afterVal);
+  }
+  const a = normFieldValueForCompare(beforeVal);
+  const b = normFieldValueForCompare(afterVal);
+  if (a === b) return false;
+  if (a !== "" && b !== "" && !Number.isNaN(Number(a)) && !Number.isNaN(Number(b))) {
+    return Number(a) !== Number(b);
+  }
+  return true;
+}
+
+const CORE_CREATE_DEFAULTS: Record<EntityType, Record<string, unknown>> = {
+  job: {
+    priority: "normal",
+    status: "scheduled",
+    duration: 60,
+    price: 0,
+    scheduled_time: "09:00",
+  },
+  customer: {},
+  equipment: {
+    status: "in_service",
+  },
+  inventory: {
+    unit: "ea",
+    unit_cost: 0,
+    reorder_point: 5,
+  },
+};
+
+export async function assertFieldEditPermissions(params: {
+  entityType: EntityType;
+  c: Context;
+  existingCore?: Record<string, unknown> | null;
+  incomingCore?: Record<string, unknown> | null;
+  existingCustomJson?: unknown;
+  incomingCustom?: Record<string, unknown> | null;
+  isCreate?: boolean;
+}): Promise<{ ok: true } | { ok: false; fieldKey: string; label: string; error: string }> {
+  const { entityType, c, existingCore, incomingCore, existingCustomJson, incomingCustom, isCreate } = params;
+  const session = await getSessionFromContext(c);
+  if (!session && isAgentBypassRequest(c)) return { ok: true };
+  if (!session) return { ok: true };
+  if (session.isSystemAdmin) return { ok: true };
+
+  await ensureCustomizationSchema();
+  const [overrideRows, customFields] = await Promise.all([
+    query<{
+      id: string;
+      entity_type: string;
+      field_key: string;
+      custom_label: string | null;
+      placeholder: string | null;
+      is_required: number;
+      is_hidden: number;
+      editable_role_ids_json?: string;
+      updated_at: string;
+    }>("SELECT * FROM core_field_overrides WHERE entity_type = ?", [entityType]),
+    getActiveCustomFieldDefinitions(entityType),
+  ]);
+
+  const overrideByKey = new Map(overrideRows.map((r) => [r.field_key, mapCoreOverrideRow(r)]));
+  const specByKey = new Map(CORE_FIELD_REGISTRY[entityType].map((s) => [s.field_key, s]));
+  const aliasMap = CORE_FIELD_DB_ALIAS_MAP[entityType] || {};
+
+  // 1. Check core fields present in incomingCore
+  if (incomingCore && typeof incomingCore === "object") {
+    for (const [rawKey, incomingVal] of Object.entries(incomingCore)) {
+      if (incomingVal === undefined) continue;
+      if (!(rawKey in aliasMap)) continue;
+      const canonicalKey = resolveCoreFieldKeyAlias(entityType, rawKey);
+      const spec = specByKey.get(canonicalKey);
+      const ov = overrideByKey.get(canonicalKey);
+      const editableRoleIds = normalizeEditableRoleIds(ov?.editable_role_ids);
+      if (canRoleEditField({ editableRoleIds, roleId: session.roleId, isSystemAdmin: session.isSystemAdmin })) {
+        continue;
+      }
+      const label = (ov?.custom_label && ov.custom_label.trim()) || spec?.default_label || canonicalKey;
+      if (isCreate) {
+        if (spec?.system_locked) continue;
+        const defaultVal = CORE_CREATE_DEFAULTS[entityType]?.[rawKey] ?? CORE_CREATE_DEFAULTS[entityType]?.[canonicalKey] ?? "";
+        if (valuesDifferForPermission(defaultVal, incomingVal)) {
+          return {
+            ok: false,
+            fieldKey: canonicalKey,
+            label,
+            error: `Role "${session.roleName}" is not permitted to set "${label}".`,
+          };
+        }
+      } else if (existingCore) {
+        const beforeVal = existingCore[rawKey];
+        if (valuesDifferForPermission(beforeVal, incomingVal)) {
+          return {
+            ok: false,
+            fieldKey: canonicalKey,
+            label,
+            error: `Role "${session.roleName}" is not permitted to edit "${label}".`,
+          };
+        }
+      }
+    }
+  }
+
+  // 2. Check custom fields present in incomingCustom
+  if (incomingCustom && typeof incomingCustom === "object") {
+    const existingCustom = parseCustomFieldsJson(existingCustomJson);
+    for (const def of customFields) {
+      if (!(def.field_key in incomingCustom)) continue;
+      const incomingVal = incomingCustom[def.field_key];
+      if (incomingVal === undefined) continue;
+      const editableRoleIds = normalizeEditableRoleIds(def.editable_role_ids);
+      if (canRoleEditField({ editableRoleIds, roleId: session.roleId, isSystemAdmin: session.isSystemAdmin })) {
+        continue;
+      }
+      if (isCreate) {
+        const baseDefault = def.field_type === "checkbox" ? false : def.default_value ?? "";
+        if (valuesDifferForPermission(baseDefault, incomingVal, def.field_type)) {
+          return {
+            ok: false,
+            fieldKey: def.field_key,
+            label: def.display_label,
+            error: `Role "${session.roleName}" is not permitted to set "${def.display_label}".`,
+          };
+        }
+      } else {
+        const beforeVal = existingCustom[def.field_key];
+        if (valuesDifferForPermission(beforeVal, incomingVal, def.field_type)) {
+          return {
+            ok: false,
+            fieldKey: def.field_key,
+            label: def.display_label,
+            error: `Role "${session.roleName}" is not permitted to edit "${def.display_label}".`,
+          };
+        }
+      }
+    }
+  }
+
+  return { ok: true };
 }
 
 export async function getActiveTagsForEntity(entityType: EntityType): Promise<TagDefinition[]> {
@@ -658,6 +939,7 @@ fsmCustomizationApp.openapi(
             placeholder: z.string().trim().max(160).nullable().optional(),
             is_required: z.boolean().optional(),
             is_hidden: z.boolean().optional(),
+            editable_role_ids: z.array(z.string().uuid()).max(50).optional(),
           }),
         ),
       },
@@ -693,17 +975,24 @@ fsmCustomizationApp.openapi(
     const placeholder = b.placeholder !== undefined ? (b.placeholder === null ? null : b.placeholder.trim()) : null;
     const isRequired = spec.system_locked ? 1 : b.is_required ? 1 : 0;
     const isHidden = spec.system_locked ? 0 : b.is_hidden ? 1 : 0;
+    const editableRoleIdsJson =
+      b.editable_role_ids !== undefined
+        ? JSON.stringify(normalizeEditableRoleIds(b.editable_role_ids))
+        : null;
 
     await run(
-      `INSERT INTO core_field_overrides (entity_type, field_key, custom_label, placeholder, is_required, is_hidden, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+      `INSERT INTO core_field_overrides (
+         entity_type, field_key, custom_label, placeholder, is_required, is_hidden, editable_role_ids_json, updated_at
+       )
+       VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, '[]'), datetime('now'))
        ON CONFLICT(entity_type, field_key) DO UPDATE SET
          custom_label = excluded.custom_label,
          placeholder = excluded.placeholder,
          is_required = excluded.is_required,
          is_hidden = excluded.is_hidden,
+         editable_role_ids_json = COALESCE(?, core_field_overrides.editable_role_ids_json),
          updated_at = datetime('now')`,
-      [b.entity_type, b.field_key, customLabel, placeholder, isRequired, isHidden],
+      [b.entity_type, b.field_key, customLabel, placeholder, isRequired, isHidden, editableRoleIdsJson, editableRoleIdsJson],
     );
 
     const row = await get<{
@@ -714,6 +1003,7 @@ fsmCustomizationApp.openapi(
       placeholder: string | null;
       is_required: number;
       is_hidden: number;
+      editable_role_ids_json?: string;
       updated_at: string;
     }>("SELECT * FROM core_field_overrides WHERE entity_type = ? AND field_key = ?", [b.entity_type, b.field_key]);
 
@@ -770,6 +1060,7 @@ fsmCustomizationApp.openapi(
             is_required: z.boolean().optional().default(false),
             sort_order: z.number().int().min(0).max(9999).optional(),
             visibility_rules: VisibilityRulesSchema,
+            editable_role_ids: z.array(z.string().uuid()).max(50).optional().default([]),
           }),
         ),
       },
@@ -812,6 +1103,7 @@ fsmCustomizationApp.openapi(
     );
     const sortOrder = b.sort_order !== undefined ? b.sort_order : Number(maxOrder?.m || 0) + 1;
     const normalizedRules = normalizeVisibilityRules(b.visibility_rules);
+    const editableRoleIds = normalizeEditableRoleIds(b.editable_role_ids);
 
     const row = await get<{
       id: string;
@@ -825,13 +1117,14 @@ fsmCustomizationApp.openapi(
       is_required: number;
       sort_order: number;
       visibility_rules_json: string;
+      editable_role_ids_json?: string;
       is_active: number;
       created_at: string;
     }>(
       `INSERT INTO custom_field_definitions (
         entity_type, field_key, display_label, field_type, options_json,
-        default_value, placeholder, is_required, sort_order, visibility_rules_json, is_active
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1) RETURNING *`,
+        default_value, placeholder, is_required, sort_order, visibility_rules_json, editable_role_ids_json, is_active
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1) RETURNING *`,
       [
         b.entity_type,
         fieldKey,
@@ -843,6 +1136,7 @@ fsmCustomizationApp.openapi(
         b.is_required ? 1 : 0,
         sortOrder,
         JSON.stringify(normalizedRules),
+        JSON.stringify(editableRoleIds),
       ],
     );
 
@@ -868,6 +1162,7 @@ fsmCustomizationApp.openapi(
             is_required: z.boolean().optional(),
             sort_order: z.number().int().min(0).max(9999).optional(),
             visibility_rules: VisibilityRulesSchema,
+            editable_role_ids: z.array(z.string().uuid()).max(50).optional(),
             is_active: z.boolean().optional(),
           }),
         ),
@@ -901,6 +1196,7 @@ fsmCustomizationApp.openapi(
       is_required: number;
       sort_order: number;
       visibility_rules_json: string;
+      editable_role_ids_json?: string;
       is_active: number;
       created_at: string;
     }>("SELECT * FROM custom_field_definitions WHERE id = ?", [id]);
@@ -927,6 +1223,11 @@ fsmCustomizationApp.openapi(
       return c.json({ error: "A custom field cannot reference itself in its own visibility rule." }, 400);
     }
 
+    const nextEditableRoleIdsJson =
+      b.editable_role_ids !== undefined
+        ? JSON.stringify(normalizeEditableRoleIds(b.editable_role_ids))
+        : existing.editable_role_ids_json || "[]";
+
     const updated = await get<{
       id: string;
       entity_type: string;
@@ -939,12 +1240,13 @@ fsmCustomizationApp.openapi(
       is_required: number;
       sort_order: number;
       visibility_rules_json: string;
+      editable_role_ids_json?: string;
       is_active: number;
       created_at: string;
     }>(
       `UPDATE custom_field_definitions
        SET display_label = ?, field_type = ?, options_json = ?, default_value = ?,
-           placeholder = ?, is_required = ?, sort_order = ?, visibility_rules_json = ?, is_active = ?
+           placeholder = ?, is_required = ?, sort_order = ?, visibility_rules_json = ?, editable_role_ids_json = ?, is_active = ?
        WHERE id = ? RETURNING *`,
       [
         b.display_label !== undefined ? b.display_label.trim() : existing.display_label,
@@ -955,6 +1257,7 @@ fsmCustomizationApp.openapi(
         b.is_required !== undefined ? (b.is_required ? 1 : 0) : existing.is_required,
         b.sort_order !== undefined ? b.sort_order : existing.sort_order,
         JSON.stringify(nextRules),
+        nextEditableRoleIdsJson,
         b.is_active !== undefined ? (b.is_active ? 1 : 0) : existing.is_active,
         id,
       ],
@@ -1252,10 +1555,32 @@ fsmCustomizationApp.openapi(
     const exists = await verifyEntityExists(entityType, entityId);
     if (!exists) return c.json({ error: `${entityType} record not found.` }, 404);
 
+    const beforeTags = entityType === "job" ? await getEntityTags("job", entityId) : [];
     const actor = await getActorAttribution(c);
     const result = await assignTagIdsToEntity(entityType, entityId, ids, actor.username);
     if (!result.ok) {
       return c.json({ error: result.error || "Unable to assign tag." }, 400);
+    }
+    if (entityType === "job") {
+      const beforeSet = new Set(beforeTags.map((t) => t.id));
+      const added = result.tags.filter((t) => !beforeSet.has(t.id));
+      if (added.length > 0) {
+        await recordJobAudit({
+          jobId: entityId,
+          actorName: actor.username,
+          actorRole: actor.actorRole,
+          action: "tag_added",
+          summary: `Added tag${added.length > 1 ? "s" : ""}: ${added.map((t) => t.name).join(", ")}`,
+          changes: [
+            {
+              field: "tags",
+              label: "Tags",
+              before: beforeTags.map((t) => t.name).join(", ") || "None",
+              after: result.tags.map((t) => t.name).join(", ") || "None",
+            },
+          ],
+        });
+      }
     }
     return c.json({ tags: result.tags }, 200);
   },
@@ -1280,11 +1605,33 @@ fsmCustomizationApp.openapi(
   async (c) => {
     const { entityType, entityId, tagId } = c.req.valid("param");
     await ensureCustomizationSchema();
+    const beforeTags = entityType === "job" ? await getEntityTags("job", entityId) : [];
     await run(
       "DELETE FROM entity_tags WHERE entity_type = ? AND entity_id = ? AND tag_id = ?",
       [entityType, entityId, tagId],
     );
     const tags = await getEntityTags(entityType, entityId);
+    if (entityType === "job") {
+      const removed = beforeTags.find((t) => t.id === tagId);
+      if (removed) {
+        const actor = await getActorAttribution(c);
+        await recordJobAudit({
+          jobId: entityId,
+          actorName: actor.username,
+          actorRole: actor.actorRole,
+          action: "tag_removed",
+          summary: `Removed tag "${removed.name}"`,
+          changes: [
+            {
+              field: "tags",
+              label: "Tags",
+              before: beforeTags.map((t) => t.name).join(", ") || "None",
+              after: tags.map((t) => t.name).join(", ") || "None",
+            },
+          ],
+        });
+      }
+    }
     return c.json({ ok: true, tags }, 200);
   },
 );

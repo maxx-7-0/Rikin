@@ -25,6 +25,7 @@ import { ensureAiSchema } from "./lib/ai-provider.js";
 import { canViewWholesaleCosts, checkPermission, redactWholesaleFields } from "./middleware/permissions.js";
 import { getEntityTagsMap } from "./fsm-customization.js";
 import { parseCustomFieldsJson } from "../shared/field-rules.js";
+import { computeEnhancedAnalytics, getKpiTargets, saveKpiTargets } from "./fsm-analytics.js";
 
 export const fsmSuiteApp = new OpenAPIHono({
   defaultHook: (result, c) => {
@@ -911,6 +912,20 @@ fsmSuiteApp.openapi(
       option_count: (quote.options as unknown[]).length,
       portal_path: portalPath,
     });
+
+    if (quote.job_id) {
+      const origin = new URL(c.req.url).origin;
+      void import("./fsm-comms.js").then(({ triggerCustomerNotification }) =>
+        triggerCustomerNotification({
+          jobId: String(quote.job_id),
+          templateKey: "quote_sent",
+          origin,
+          triggeredBy: "system",
+          onlyIfAutoEnabled: true,
+          postToPortalThread: true,
+        }),
+      );
+    }
 
     return c.json({ ok: true, portal_url: portalPath, portal_token: token }, 200);
   },
@@ -2716,6 +2731,15 @@ fsmSuiteApp.openapi(
       query: z.object({
         start: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
         end: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+        technician_id: z.string().max(80).optional(),
+        tag_id: z.string().max(80).optional(),
+        status: z.string().max(40).optional(),
+        brand: z.string().max(120).optional(),
+        appliance_type: z.string().max(120).optional(),
+        dispatch_source: z.string().max(120).optional(),
+        cf_key: z.string().max(80).optional(),
+        cf_value: z.string().max(160).optional(),
+        granularity: z.enum(["month", "week"]).optional(),
       }),
     },
     responses: {
@@ -2733,18 +2757,98 @@ fsmSuiteApp.openapi(
     const today = new Date();
     const defaultStart = new Date(today.getFullYear(), today.getMonth() - 5, 1).toISOString().split("T")[0];
     const defaultEnd = new Date(today.getFullYear(), today.getMonth() + 1, 0).toISOString().split("T")[0];
-    const data = await computeAnalytics(q.start || defaultStart, q.end || defaultEnd);
+    const data = await computeEnhancedAnalytics({
+      start: q.start || defaultStart,
+      end: q.end || defaultEnd,
+      technicianId: q.technician_id,
+      tagId: q.tag_id,
+      status: q.status,
+      brand: q.brand,
+      applianceType: q.appliance_type,
+      dispatchSource: q.dispatch_source,
+      cfKey: q.cf_key,
+      cfValue: q.cf_value,
+      granularity: q.granularity,
+    });
     return c.json(
       {
         start: data.start,
         end: data.end,
+        granularity: data.granularity,
+        filters: data.filters,
         kpis: data.kpis,
+        previous_kpis: data.previous_kpis,
+        deltas: data.deltas,
+        targets: data.targets,
         revenue_by_period: data.revenue_by_period,
+        donut_breakdowns: data.donut_breakdowns,
+        custom_field_analytics: data.custom_field_analytics,
+        technician_scorecard: data.technician_scorecard,
+        quote_funnel: data.quote_funnel,
+        tag_breakdown: data.tag_breakdown,
+        source_breakdown: data.source_breakdown,
+        parts_economics: data.parts_economics,
         aging_buckets: data.aging_buckets,
         unpaid_invoices: data.unpaid_invoices,
+        filter_options: data.filter_options,
       },
       200,
     );
+  },
+);
+
+fsmSuiteApp.openapi(
+  createRoute({
+    method: "get",
+    path: "/api/analytics/targets",
+    responses: {
+      200: { description: "Configured KPI target thresholds", content: json(z.any()) },
+      401: { description: "Unauthorized", content: json(ErrorSchema) },
+      403: { description: "Forbidden", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const { errorResponse } = await checkPermission(c, "tab.analytics");
+    if (errorResponse) return errorResponse as never;
+    const targets = await getKpiTargets();
+    return c.json({ targets }, 200);
+  },
+);
+
+fsmSuiteApp.openapi(
+  createRoute({
+    method: "put",
+    path: "/api/analytics/targets",
+    request: {
+      body: {
+        content: json(
+          z.object({
+            first_time_fix_rate: z.number().min(0).max(100).optional(),
+            gross_margin_percent: z.number().min(0).max(100).optional(),
+            wrench_ratio: z.number().min(0).max(100).optional(),
+            average_ticket_value: z.number().min(0).max(100000).optional(),
+            quote_approval_rate: z.number().min(0).max(100).optional(),
+            max_parts_turnaround_days: z.number().min(0.5).max(60).optional(),
+            max_repair_turnaround_days: z.number().min(0.25).max(60).optional(),
+          }),
+        ),
+      },
+    },
+    responses: {
+      200: { description: "Updated KPI target thresholds", content: json(z.any()) },
+      401: { description: "Unauthorized", content: json(ErrorSchema) },
+      403: { description: "Admin + PIN required", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
+    if (errorResponse) return errorResponse as never;
+    const body = c.req.valid("json");
+    const targets = await saveKpiTargets(body);
+    return c.json({ ok: true, targets }, 200);
   },
 );
 
@@ -2755,15 +2859,59 @@ fsmSuiteApp.get("/api/analytics/export.csv", async (c) => {
   if (expErr) return expErr;
   await sweepOverdueInvoices();
   const today = new Date();
-  const start = c.req.query("start") || new Date(today.getFullYear(), today.getMonth() - 5, 1).toISOString().split("T")[0];
-  const end = c.req.query("end") || new Date(today.getFullYear(), today.getMonth() + 1, 0).toISOString().split("T")[0];
-  const data = await computeAnalytics(start, end);
+  const isoRe = /^\d{4}-\d{2}-\d{2}$/;
+  const rawStart = c.req.query("start") || "";
+  const rawEnd = c.req.query("end") || "";
+  const start = isoRe.test(rawStart)
+    ? rawStart
+    : new Date(today.getFullYear(), today.getMonth() - 5, 1).toISOString().split("T")[0];
+  const end = isoRe.test(rawEnd)
+    ? rawEnd
+    : new Date(today.getFullYear(), today.getMonth() + 1, 0).toISOString().split("T")[0];
+  const technicianId = (c.req.query("technician_id") || "").slice(0, 80) || undefined;
+  const tagId = (c.req.query("tag_id") || "").slice(0, 80) || undefined;
+  const status = (c.req.query("status") || "").slice(0, 40) || undefined;
+  const brand = (c.req.query("brand") || "").slice(0, 120) || undefined;
+  const applianceType = (c.req.query("appliance_type") || "").slice(0, 120) || undefined;
+  const dispatchSource = (c.req.query("dispatch_source") || "").slice(0, 120) || undefined;
+  const cfKey = (c.req.query("cf_key") || "").slice(0, 80) || undefined;
+  const cfValue = (c.req.query("cf_value") || "").slice(0, 160) || undefined;
+
+  const data = await computeEnhancedAnalytics({
+    start,
+    end,
+    technicianId,
+    tagId,
+    status,
+    brand,
+    applianceType,
+    dispatchSource,
+    cfKey,
+    cfValue,
+  });
 
   const lines: string[] = [];
-  lines.push(["RecordType", "Identifier", "Date", "Customer", "Technician", "Status", "Amount", "PartsCOGS", "GrossMargin", "DriveMinutes", "WrenchMinutes", "DaysPastDue"].join(","));
+  lines.push(
+    [
+      "RecordType",
+      "Identifier",
+      "Date",
+      "Customer",
+      "Technician",
+      "Status",
+      "Brand",
+      "ApplianceType",
+      "DispatchSource",
+      "Amount",
+      "PartsCOGS",
+      "GrossMargin",
+      "DriveMinutes",
+      "WrenchMinutes",
+      "TurnaroundHours",
+      "DaysPastDue",
+    ].join(","),
+  );
   for (const j of data.jobs) {
-    const drive = diffMinutesIso(j.en_route_at, j.started_at) ?? j.drive_minutes ?? 0;
-    const wrench = diffMinutesIso(j.started_at, j.completed_at) ?? (j.status === "completed" ? j.duration : 0);
     lines.push(
       [
         "JOB",
@@ -2772,11 +2920,39 @@ fsmSuiteApp.get("/api/analytics/export.csv", async (c) => {
         j.customer_name || "",
         j.technician_name || "Unassigned",
         j.status,
+        j.brand,
+        j.appliance_type,
+        j.dispatch_source,
         Number(j.price || 0).toFixed(2),
         Number(j.parts_cogs || 0).toFixed(2),
         Number(j.gross_margin || 0).toFixed(2),
-        drive,
-        wrench,
+        j.computed_drive_minutes,
+        j.computed_wrench_minutes,
+        j.repair_turnaround_hours != null ? j.repair_turnaround_hours : "",
+        "",
+      ]
+        .map(csvSafeCell)
+        .join(","),
+    );
+  }
+  for (const tech of data.technician_scorecard) {
+    lines.push(
+      [
+        "TECH_SUMMARY",
+        tech.technician_name,
+        `${start}..${end}`,
+        "",
+        tech.technician_name,
+        `${tech.completed_jobs}/${tech.total_jobs} completed (${tech.first_time_fix_rate}% FTF)`,
+        "",
+        "",
+        "",
+        Number(tech.revenue || 0).toFixed(2),
+        Number(tech.parts_cogs || 0).toFixed(2),
+        Number(tech.gross_margin_dollars || 0).toFixed(2),
+        tech.drive_minutes,
+        tech.wrench_minutes,
+        tech.avg_turnaround_hours != null ? tech.avg_turnaround_hours : "",
         "",
       ]
         .map(csvSafeCell)
@@ -2785,7 +2961,26 @@ fsmSuiteApp.get("/api/analytics/export.csv", async (c) => {
   }
   for (const inv of data.unpaid_invoices) {
     lines.push(
-      ["UNPAID_INVOICE", inv.identifier, inv.due_date || inv.created_at.slice(0, 10), inv.customer_name || "", "", inv.status, Number(inv.total || 0).toFixed(2), "", "", "", "", inv.days_past_due].map(csvSafeCell).join(","),
+      [
+        "UNPAID_INVOICE",
+        inv.identifier,
+        inv.due_date || inv.created_at.slice(0, 10),
+        inv.customer_name || "",
+        "",
+        inv.status,
+        "",
+        "",
+        "",
+        Number(inv.balance_due ?? inv.total ?? 0).toFixed(2),
+        "",
+        "",
+        "",
+        "",
+        "",
+        inv.days_past_due,
+      ]
+        .map(csvSafeCell)
+        .join(","),
     );
   }
 

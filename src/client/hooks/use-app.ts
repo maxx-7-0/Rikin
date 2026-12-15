@@ -21,6 +21,7 @@ import {
 } from "../offline";
 import type { PermissionKey } from "../../shared/permissions";
 import {
+  canRoleEditField,
   resolveCoreFieldMeta,
   type CustomizationBootstrap,
   type EntityType,
@@ -37,6 +38,7 @@ const EMPTY_CUSTOMIZATION: CustomizationBootstrap = {
   coreOverrides: [],
   customFields: [],
   tags: [],
+  roles: [],
   updatedAt: "",
 };
 
@@ -84,6 +86,7 @@ export function useAppState(
   const [jobsPag, setJobsPag] = useState<PaginatedState>({ page: 1, limit: 50, total: 0 });
   const [jobsSearch, setJobsSearch] = useState("");
   const [jobsStatusFilter, setJobsStatusFilter] = useState("");
+  const [jobsSlaFilter, setJobsSlaFilter] = useState("");
   const [jobsTagFilter, setJobsTagFilter] = useState<string[]>([]);
   const [jobsTagMatch, setJobsTagMatch] = useState<TagMatchMode>("any");
   const [selectedJob, setSelectedJob] = useState<Job | null>(null);
@@ -191,10 +194,12 @@ export function useAppState(
       status: string,
       tagIds: string[] = [],
       tagMatch: TagMatchMode = "any",
+      sla: string = "",
     ) => {
       const params = new URLSearchParams({ page: String(pag.page), limit: String(pag.limit) });
       if (search) params.set("search", search);
       if (status) params.set("status", status);
+      if (sla) params.set("sla", sla);
       if (tagIds.length > 0) {
         params.set("tag_ids", tagIds.join(","));
         params.set("tag_match", tagMatch);
@@ -202,7 +207,7 @@ export function useAppState(
       const data = await api<{ jobs: Job[]; total: number }>("GET", `/api/jobs?${params}`);
       setJobs(data.jobs);
       setJobsPag((prev) => ({ ...prev, total: data.total }));
-      if (pag.page === 1 && !search && !status && tagIds.length === 0 && navigator.onLine) {
+      if (pag.page === 1 && !search && !status && !sla && tagIds.length === 0 && navigator.onLine) {
         const today = calendarDate(new Date());
         prefetchJobPackets(selectOfflinePrefetchIds([], data.jobs, today, 30));
       }
@@ -282,6 +287,7 @@ export function useAppState(
     pag: jobsPag,
     search: jobsSearch,
     status: jobsStatusFilter,
+    sla: jobsSlaFilter,
     tagIds: jobsTagFilter,
     tagMatch: jobsTagMatch,
   });
@@ -289,6 +295,7 @@ export function useAppState(
     pag: jobsPag,
     search: jobsSearch,
     status: jobsStatusFilter,
+    sla: jobsSlaFilter,
     tagIds: jobsTagFilter,
     tagMatch: jobsTagMatch,
   };
@@ -339,6 +346,7 @@ export function useAppState(
           jobsQueryRef.current.status,
           jobsQueryRef.current.tagIds,
           jobsQueryRef.current.tagMatch,
+          jobsQueryRef.current.sla,
         ),
         fetchCustomers(
           customersQueryRef.current.pag,
@@ -460,8 +468,8 @@ export function useAppState(
   useEffect(() => {
     if (!canAccessApi) return;
     if (!didMountJobs.current) { didMountJobs.current = true; return; }
-    fetchJobs(jobsPag, jobsSearch, jobsStatusFilter, jobsTagFilter, jobsTagMatch).catch((err) => setError((err as Error).message));
-  }, [canAccessApi, jobsPag.page, jobsSearch, jobsStatusFilter, jobsTagFilter, jobsTagMatch]); // eslint-disable-line react-hooks/exhaustive-deps
+    fetchJobs(jobsPag, jobsSearch, jobsStatusFilter, jobsTagFilter, jobsTagMatch, jobsSlaFilter).catch((err) => setError((err as Error).message));
+  }, [canAccessApi, jobsPag.page, jobsSearch, jobsStatusFilter, jobsSlaFilter, jobsTagFilter, jobsTagMatch]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!canAccessApi) return;
@@ -486,7 +494,8 @@ export function useAppState(
   const setJobsPage = useCallback((page: number) => setJobsPag((p) => ({ ...p, page })), []);
 
   const addJob = useCallback(async (data: {
-    customer_id: string; asset_id?: string | null; technician_id?: string | null; service_type_id?: string | null;
+    customer_id: string; asset_id?: string | null; technician_id?: string | null; helper_technician_ids?: string[];
+    service_type_id?: string | null; template_id?: string | null;
     scheduled_date: string; scheduled_time?: string; duration?: number; price?: number;
     address?: string; lat?: number | null; lng?: number | null; place_id?: string;
     notes?: string; priority?: Priority; is_recurring?: number; recurrence_interval?: string;
@@ -497,7 +506,7 @@ export function useAppState(
     const job = await api<Job>("POST", "/api/jobs", data);
     try {
       await Promise.all([
-        fetchJobs(jobsPag, jobsSearch, jobsStatusFilter, jobsTagFilter, jobsTagMatch),
+        fetchJobs(jobsPag, jobsSearch, jobsStatusFilter, jobsTagFilter, jobsTagMatch, jobsSlaFilter),
         fetchStats(),
         fetchSchedule(scheduleStart, scheduleEnd),
       ]);
@@ -505,7 +514,15 @@ export function useAppState(
       setError(`Job ${job.identifier} was created, but some lists could not refresh. Reload to update them.`);
     }
     return job;
-  }, [jobsPag, jobsSearch, jobsStatusFilter, jobsTagFilter, jobsTagMatch, scheduleStart, scheduleEnd, fetchJobs, fetchStats, fetchSchedule]);
+  }, [jobsPag, jobsSearch, jobsStatusFilter, jobsSlaFilter, jobsTagFilter, jobsTagMatch, scheduleStart, scheduleEnd, fetchJobs, fetchStats, fetchSchedule]);
+
+  const refreshJobs = useCallback(async () => {
+    await Promise.all([
+      fetchJobs(jobsPag, jobsSearch, jobsStatusFilter, jobsTagFilter, jobsTagMatch, jobsSlaFilter),
+      fetchStats(),
+      fetchSchedule(scheduleStart, scheduleEnd),
+    ]);
+  }, [jobsPag, jobsSearch, jobsStatusFilter, jobsSlaFilter, jobsTagFilter, jobsTagMatch, scheduleStart, scheduleEnd, fetchJobs, fetchStats, fetchSchedule]);
 
   const effectiveJobs = useMemo(
     () => applyOutboxToJobs(jobs, outboxMutations, technicianLookup, customization.tags),
@@ -572,7 +589,7 @@ export function useAppState(
     ]);
     const canQueue = Object.keys(data).every((k) => queueableKeys.has(k));
     const refresh = async () => {
-      await fetchJobs(jobsPag, jobsSearch, jobsStatusFilter, jobsTagFilter, jobsTagMatch);
+      await fetchJobs(jobsPag, jobsSearch, jobsStatusFilter, jobsTagFilter, jobsTagMatch, jobsSlaFilter);
       if (selectedJobIdRef.current === id) {
         const res = await api<{ job: Job }>("GET", `/api/jobs/${id}`);
         setSelectedJob(res.job);
@@ -598,14 +615,14 @@ export function useAppState(
       () => api("PUT", `/api/jobs/${id}`, data).then(() => undefined),
       refresh,
     );
-  }, [enqueueIfOffline, jobsPag, jobsSearch, jobsStatusFilter, jobsTagFilter, jobsTagMatch, selectedJob, scheduleStart, scheduleEnd, fetchJobs, fetchStats, fetchSchedule]);
+  }, [enqueueIfOffline, jobsPag, jobsSearch, jobsStatusFilter, jobsSlaFilter, jobsTagFilter, jobsTagMatch, selectedJob, scheduleStart, scheduleEnd, fetchJobs, fetchStats, fetchSchedule]);
 
   const deleteJob = useCallback(async (id: string) => {
     await api("DELETE", `/api/jobs/${id}`);
     if (selectedJob && selectedJob.id === id) { setSelectedJob(null); navigate("/jobs"); }
-    await fetchJobs(jobsPag, jobsSearch, jobsStatusFilter, jobsTagFilter, jobsTagMatch);
+    await fetchJobs(jobsPag, jobsSearch, jobsStatusFilter, jobsTagFilter, jobsTagMatch, jobsSlaFilter);
     await Promise.all([fetchStats(), fetchSchedule(scheduleStart, scheduleEnd)]);
-  }, [jobsPag, jobsSearch, jobsStatusFilter, jobsTagFilter, jobsTagMatch, selectedJob, scheduleStart, scheduleEnd, navigate, fetchJobs, fetchStats, fetchSchedule]);
+  }, [jobsPag, jobsSearch, jobsStatusFilter, jobsSlaFilter, jobsTagFilter, jobsTagMatch, selectedJob, scheduleStart, scheduleEnd, navigate, fetchJobs, fetchStats, fetchSchedule]);
 
   const selectJob = useCallback(async (id: string | null) => {
     if (id === null) { setSelectedJob(null); return; }
@@ -1092,10 +1109,38 @@ export function useAppState(
 
   const canAdminDelete = hasPermission("action.jobs.delete");
 
+  const fieldPermissionBypass = isAgent || !authStatus.rbacEnabled;
+
   const getCoreFieldMeta = useCallback(
     (entityType: EntityType, fieldKey: string) =>
-      resolveCoreFieldMeta(entityType, fieldKey, customization.coreOverrides),
-    [customization.coreOverrides],
+      resolveCoreFieldMeta(entityType, fieldKey, customization.coreOverrides, {
+        roleId: authStatus.user?.roleId,
+        isSystemAdmin: authStatus.user?.isSystemAdmin,
+        bypass: fieldPermissionBypass,
+        roles: customization.roles,
+      }),
+    [customization.coreOverrides, customization.roles, authStatus.user?.roleId, authStatus.user?.isSystemAdmin, fieldPermissionBypass],
+  );
+
+  const canEditCoreField = useCallback(
+    (entityType: EntityType, fieldKey: string) => getCoreFieldMeta(entityType, fieldKey).can_edit,
+    [getCoreFieldMeta],
+  );
+
+  const canEditCustomField = useCallback(
+    (entityType: EntityType, fieldKey: string) => {
+      const def = customization.customFields.find(
+        (f) => f.entity_type === entityType && f.field_key === fieldKey && f.is_active,
+      );
+      if (!def) return true;
+      return canRoleEditField({
+        editableRoleIds: def.editable_role_ids,
+        roleId: authStatus.user?.roleId,
+        isSystemAdmin: authStatus.user?.isSystemAdmin,
+        bypass: fieldPermissionBypass,
+      });
+    },
+    [customization.customFields, authStatus.user?.roleId, authStatus.user?.isSystemAdmin, fieldPermissionBypass],
   );
 
   const getCustomFields = useCallback(
@@ -1127,6 +1172,7 @@ export function useAppState(
           jobsQueryRef.current.status,
           jobsQueryRef.current.tagIds,
           jobsQueryRef.current.tagMatch,
+          jobsQueryRef.current.sla,
         ).catch(() => undefined);
       } else if (entityType === "customer") {
         if (selectedCustomer && selectedCustomer.id === entityId) {
@@ -1220,9 +1266,10 @@ export function useAppState(
     navigate, isAgent, stats, workspace, refreshWorkspace: fetchWorkspace,
     authStatus, hasPermission, canAdminDelete, openAuthModal, openAdminPinModal,
     customization, refreshCustomization: fetchCustomization,
-    getCoreFieldMeta, getCustomFields, getAllowedTags, assignEntityTag, removeEntityTag,
+    getCoreFieldMeta, canEditCoreField, canEditCustomField, getCustomFields, getAllowedTags, assignEntityTag, removeEntityTag,
     jobs: effectiveJobs, jobsPag, setJobsPage, jobsSearch, setJobsSearch, jobsStatusFilter, setJobsStatusFilter,
-    jobsTagFilter, setJobsTagFilter, jobsTagMatch, setJobsTagMatch,
+    jobsSlaFilter, setJobsSlaFilter,
+    jobsTagFilter, setJobsTagFilter, jobsTagMatch, setJobsTagMatch, refreshJobs,
     addJob, updateJob, deleteJob,
     selectedJob: effectiveSelectedJob, selectJob, addJobNote, deleteJobNote,
     addChecklistItem, toggleChecklistItem, deleteChecklistItem,

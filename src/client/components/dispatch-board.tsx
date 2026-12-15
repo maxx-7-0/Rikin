@@ -1,30 +1,38 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   ChevronLeft,
   ChevronRight,
   Clock,
   ExternalLink,
   FileUp,
+  ListOrdered,
   Loader2,
   MapPin,
+  MessageSquare,
   Navigation,
   Plus,
   Route,
   Smartphone,
   Sparkles,
+  Users,
   X,
 } from "lucide-preact";
 import { api } from "../api";
 import { calendarDate } from "../calendar";
 import { useApp } from "../context";
-import type { Job, JobStatus, TagMatchMode, Technician } from "../types";
+import { useStaffRealtime } from "../hooks/use-realtime";
+import type { CommsUnreadSummary, Job, JobStatus, TagMatchMode, Technician } from "../types";
 import { DispatchMap, type RouteOverlay } from "./dispatch-map";
 import { StatusBadge, getDispatchStatusColor } from "./status-badge";
 import { CreateJob } from "./create-job";
 import { RapidIntakeDrawer } from "./rapid-intake-drawer";
 import { TagFilterBar } from "./tag-filter-bar";
 import { EntityTagBadges, EntityTagsPicker } from "./entity-tags-picker";
+import { JobCommsPanel } from "./job-comms-panel";
+import { JobOperationalAlerts } from "./job-operational-alerts";
 import { buildNativeNavigationUrl, notifyGmpQuotaExceeded } from "../maps/google-loader";
 
 const START_HOUR = 7;
@@ -76,7 +84,7 @@ const STATUS_OPTIONS: Array<{ value: JobStatus; label: string }> = [
 ];
 
 export function DispatchBoard() {
-  const { navigate, updateJob, setError } = useApp();
+  const { navigate, updateJob, hasPermission, setError } = useApp();
   const [date, setDate] = useState(() => calendarDate(new Date()));
   const [jobs, setJobs] = useState<Job[]>([]);
   const [technicians, setTechnicians] = useState<Technician[]>([]);
@@ -95,6 +103,31 @@ export function DispatchBoard() {
   const [showCreateJob, setShowCreateJob] = useState(false);
   const [importDispatchFile, setImportDispatchFile] = useState<File | null>(null);
   const dispatchFileInputRef = useRef<HTMLInputElement>(null);
+  const [unreadByJob, setUnreadByJob] = useState<Record<string, { internal: number; customer: number; total: number }>>({});
+  const [commsDrawerJob, setCommsDrawerJob] = useState<Job | null>(null);
+  const [sequencingTech, setSequencingTech] = useState<Technician | null>(null);
+  const [seqJobIds, setSeqJobIds] = useState<string[]>([]);
+  const [seqStartTime, setSeqStartTime] = useState("08:00");
+  const [seqRecalcTimes, setSeqRecalcTimes] = useState(true);
+  const [savingSequence, setSavingSequence] = useState(false);
+  const canAssignDispatch = hasPermission("action.jobs.assign_dispatch");
+
+  const refreshCommsUnread = useCallback(() => {
+    if (!navigator.onLine) return;
+    void api<CommsUnreadSummary>("GET", "/api/comms/summary")
+      .then((res) => setUnreadByJob(res.by_job || {}))
+      .catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    refreshCommsUnread();
+  }, [refreshCommsUnread]);
+
+  useStaffRealtime(true, (ev) => {
+    if (ev.type === "message:created" || ev.type === "message:read") {
+      refreshCommsUnread();
+    }
+  });
 
   // Deduplicate lazy geocoding so existing addresses are geocoded at most once per session
   const lazyGeocodedIdsRef = useRef<Set<string>>(new Set());
@@ -168,6 +201,10 @@ export function DispatchBoard() {
   const filteredJobs = useMemo(() => {
     if (statusFilter === "all") return jobs;
     if (statusFilter === "unassigned") return jobs.filter((j) => !j.technician_id);
+    if (statusFilter === "sla_overdue") return jobs.filter((j) => j.sla_warning?.level === "overdue");
+    if (statusFilter === "sla_attention") {
+      return jobs.filter((j) => j.sla_warning?.level === "overdue" || j.sla_warning?.level === "due_soon");
+    }
     return jobs.filter((j) => j.status === statusFilter);
   }, [jobs, statusFilter]);
 
@@ -400,6 +437,62 @@ export function DispatchBoard() {
     }
   };
 
+  const openStopSequencer = (tech: Technician, techJobs: Job[]) => {
+    const activeStops = techJobs
+      .filter((j) => j.status !== "cancelled")
+      .slice()
+      .sort(
+        (a, b) =>
+          (a.route_order || 999) - (b.route_order || 999) ||
+          timeToMinutes(a.scheduled_time) - timeToMinutes(b.scheduled_time),
+      );
+    if (activeStops.length === 0) return;
+    const earliest = activeStops.reduce(
+      (min, s) => (timeToMinutes(s.scheduled_time) < timeToMinutes(min) ? s.scheduled_time : min),
+      activeStops[0].scheduled_time || "08:00",
+    );
+    setSeqJobIds(activeStops.map((s) => s.id));
+    setSeqStartTime(/^\d{2}:\d{2}$/.test(earliest) ? earliest : "08:00");
+    setSeqRecalcTimes(true);
+    setSequencingTech(tech);
+  };
+
+  const moveSeqStop = (index: number, delta: -1 | 1) => {
+    const nextIdx = index + delta;
+    if (nextIdx < 0 || nextIdx >= seqJobIds.length) return;
+    setSeqJobIds((prev) => {
+      const copy = [...prev];
+      const [item] = copy.splice(index, 1);
+      copy.splice(nextIdx, 0, item);
+      return copy;
+    });
+  };
+
+  const handleSaveStopSequence = async () => {
+    if (!sequencingTech || seqJobIds.length === 0 || savingSequence) return;
+    setSavingSequence(true);
+    try {
+      const res = await api<{ ok: boolean; ordered_job_ids: string[] }>("POST", "/api/dispatch/sequence", {
+        date,
+        technician_id: sequencingTech.id,
+        ordered_job_ids: seqJobIds,
+        start_time: seqStartTime,
+        recalculate_times: seqRecalcTimes,
+      });
+      setRouteNotice(
+        `${sequencingTech.name}: sequenced ${res.ordered_job_ids.length} stops${
+          seqRecalcTimes ? ` starting at ${seqStartTime}` : ""
+        }.`,
+      );
+      setSequencingTech(null);
+      await loadDispatch(date);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSavingSequence(false);
+    }
+  };
+
   const unpinnedCount = jobs.filter((j) => (j.lat == null || j.lng == null) && j.address?.trim()).length;
 
   return (
@@ -449,6 +542,12 @@ export function DispatchBoard() {
           >
             <option value="all">All Statuses ({jobs.length})</option>
             <option value="unassigned">Unassigned ({jobs.filter((j) => !j.technician_id).length})</option>
+            <option value="sla_overdue">
+              SLA Overdue ({jobs.filter((j) => j.sla_warning?.level === "overdue").length})
+            </option>
+            <option value="sla_attention">
+              SLA Attention ({jobs.filter((j) => j.sla_warning?.level === "overdue" || j.sla_warning?.level === "due_soon").length})
+            </option>
             {STATUS_OPTIONS.map((opt) => (
               <option key={opt.value} value={opt.value}>
                 {opt.label}
@@ -593,10 +692,25 @@ export function DispatchBoard() {
                   >
                     <div class="dispatch-card-top">
                       <strong>{job.identifier}</strong>
-                      <span class="tabular-nums">{job.scheduled_time}</span>
+                      <span class="tabular-nums">
+                        {job.scheduled_time}
+                        {(unreadByJob[job.id]?.total ?? 0) > 0 && (
+                          <span class="comms-unread-inline" style={{ marginLeft: 6 }}>
+                            · {unreadByJob[job.id].total} msg
+                          </span>
+                        )}
+                      </span>
                     </div>
                     <div class="dispatch-card-customer">{job.customer_name}</div>
-                    <div class="dispatch-card-meta">{job.service_type_name || "Service"} · {job.duration}m</div>
+                    <div class="dispatch-card-meta">
+                      {job.service_type_name || "Service"} · {job.duration}m
+                      {job.sla_warning?.level === "overdue" && (
+                        <span class="op-inline-cue is-overdue"> · Overdue SLA</span>
+                      )}
+                      {job.repeat_repair_job && (
+                        <span class="op-inline-cue is-repeat"> · 30d Repeat</span>
+                      )}
+                    </div>
                     {job.tags && job.tags.length > 0 && (
                       <div style={{ marginTop: "4px" }}>
                         <EntityTagBadges tags={job.tags} maxVisible={2} />
@@ -643,20 +757,32 @@ export function DispatchBoard() {
                           </div>
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        class="btn btn-sm dispatch-optimize-btn"
-                        disabled={techJobs.length < 2 || optimizingTechId === tech.id}
-                        onClick={() => void handleOptimizeRoute(tech)}
-                        title="Reorder stops to minimize drive time and add travel buffers"
-                      >
-                        {optimizingTechId === tech.id ? (
-                          <Loader2 size={13} class="spin" />
-                        ) : (
-                          <Route size={13} />
-                        )}
-                        <span>{optimizingTechId === tech.id ? "Optimizing..." : "Optimize Route"}</span>
-                      </button>
+                      <div class="dispatch-tech-actions">
+                        <button
+                          type="button"
+                          class="btn btn-sm dispatch-optimize-btn"
+                          disabled={techJobs.filter((j) => j.status !== "cancelled").length === 0 || !canAssignDispatch}
+                          onClick={() => openStopSequencer(tech, techJobs)}
+                          title="Manually sequence stop order (#1, #2, #3...) and arrival times"
+                        >
+                          <ListOrdered size={13} />
+                          <span>Sequence</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-sm dispatch-optimize-btn"
+                          disabled={techJobs.length < 2 || optimizingTechId === tech.id}
+                          onClick={() => void handleOptimizeRoute(tech)}
+                          title="Reorder stops to minimize drive time and add travel buffers"
+                        >
+                          {optimizingTechId === tech.id ? (
+                            <Loader2 size={13} class="spin" />
+                          ) : (
+                            <Route size={13} />
+                          )}
+                          <span>{optimizingTechId === tech.id ? "Optimizing..." : "Optimize"}</span>
+                        </button>
+                      </div>
                     </div>
 
                     <div
@@ -749,9 +875,11 @@ export function DispatchBoard() {
                                 background: statusColor,
                               }}
                               title={
-                                conflict
-                                  ? `${job.identifier} · ${conflict.message}`
-                                  : `${job.identifier} · ${job.customer_name} (${job.scheduled_time}, ${dur}m)`
+                                `${conflict ? `${job.identifier} · ${conflict.message}` : `${job.identifier} · ${job.customer_name} (${job.scheduled_time}, ${dur}m)`}${
+                                  (job.helper_technicians || []).length > 0
+                                    ? ` · Helpers: ${job.helper_technicians!.map((h) => h.name).join(", ")}`
+                                    : ""
+                                }`
                               }
                             >
                               <div class="dispatch-block-title">
@@ -763,6 +891,12 @@ export function DispatchBoard() {
                               </div>
                               <div class="dispatch-block-sub tabular-nums">
                                 {job.scheduled_time} · {job.service_type_name || job.identifier}
+                                {(job.helper_technicians || []).length > 0
+                                  ? ` · +${job.helper_technicians!.length} helper`
+                                  : ""}
+                                {job.sla_warning?.level === "overdue" ? " · SLA!" : ""}
+                                {job.repeat_repair_job ? " · Repeat" : ""}
+                                {(unreadByJob[job.id]?.total ?? 0) > 0 ? ` · ${unreadByJob[job.id].total} new` : ""}
                               </div>
                             </div>
                           </div>
@@ -825,6 +959,8 @@ export function DispatchBoard() {
                   compact
                 />
               </div>
+
+              <JobOperationalAlerts job={selectedJob} compact />
 
               <div class="dispatch-popover-controls">
                 <label class="dispatch-popover-field">
@@ -907,6 +1043,40 @@ export function DispatchBoard() {
                 </label>
               </div>
 
+              <div style={{ marginBottom: "10px" }}>
+                <div class="text-muted" style={{ fontSize: "11.5px", fontWeight: 600, marginBottom: "4px", display: "flex", alignItems: "center", gap: "4px" }}>
+                  <Users size={12} /> Assisting Helpers
+                </div>
+                <div class="helper-tech-chips">
+                  {technicians
+                    .filter((t) => t.id !== selectedJob.technician_id)
+                    .map((t) => {
+                      const currentHelpers = selectedJob.helper_technician_ids || [];
+                      const isHelper = currentHelpers.includes(t.id);
+                      return (
+                        <label
+                          key={t.id}
+                          class={`helper-tech-chip${isHelper ? " is-checked" : ""}${!canAssignDispatch ? " is-disabled" : ""}`}
+                        >
+                          <input
+                            type="checkbox"
+                            disabled={!canAssignDispatch}
+                            checked={isHelper}
+                            onChange={() => {
+                              const nextHelpers = isHelper
+                                ? currentHelpers.filter((id) => id !== t.id)
+                                : [...currentHelpers, t.id];
+                              void handleQuickPatch(selectedJob.id, { helper_technician_ids: nextHelpers });
+                            }}
+                          />
+                          <span class="tech-dot" style={{ background: t.color || "var(--accent)" }} />
+                          <span>{t.name}</span>
+                        </label>
+                      );
+                    })}
+                </div>
+              </div>
+
               <div class="dispatch-popover-footer">
                 {(() => {
                   const navUrl = buildNativeNavigationUrl(selectedJob.lat, selectedJob.lng, selectedJob.address);
@@ -921,6 +1091,14 @@ export function DispatchBoard() {
                     </a>
                   ) : null;
                 })()}
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  onClick={() => setCommsDrawerJob(selectedJob)}
+                >
+                  <MessageSquare size={13} /> Messages
+                  {(unreadByJob[selectedJob.id]?.total ?? 0) > 0 ? ` (${unreadByJob[selectedJob.id].total})` : ""}
+                </button>
                 <button
                   type="button"
                   class="btn btn-sm"
@@ -940,6 +1118,41 @@ export function DispatchBoard() {
           )}
         </div>
       </div>
+
+      {commsDrawerJob && (
+        <div class="modal-overlay" onClick={() => setCommsDrawerJob(null)}>
+          <div
+            class="modal comms-modal"
+            role="dialog"
+            aria-label={`Messages for ${commsDrawerJob.identifier}`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div class="modal-header">
+              <div>
+                <h2 style={{ margin: 0 }}>
+                  {commsDrawerJob.identifier} · {commsDrawerJob.customer_name}
+                </h2>
+                <div class="text-muted tabular-nums" style={{ fontSize: 12.5 }}>
+                  {commsDrawerJob.scheduled_date} {commsDrawerJob.scheduled_time}
+                  {commsDrawerJob.technician_name ? ` · ${commsDrawerJob.technician_name}` : ""}
+                </div>
+              </div>
+              <button type="button" class="btn-icon" aria-label="Close messages" onClick={() => setCommsDrawerJob(null)}>
+                <X size={18} />
+              </button>
+            </div>
+            <div class="modal-body">
+              <JobCommsPanel
+                jobId={commsDrawerJob.id}
+                jobIdentifier={commsDrawerJob.identifier}
+                customerName={commsDrawerJob.customer_name}
+                initialAudience="internal"
+                onUnreadChange={refreshCommsUnread}
+              />
+            </div>
+          </div>
+        </div>
+      )}
 
       {showCreateJob && (
         <CreateJob
@@ -961,6 +1174,112 @@ export function DispatchBoard() {
             }
           }}
         />
+      )}
+
+      {sequencingTech && (
+        <div class="modal-overlay" onClick={() => !savingSequence && setSequencingTech(null)}>
+          <div class="modal" style={{ maxWidth: "560px" }} onClick={(e) => e.stopPropagation()}>
+            <div class="modal-header">
+              <div>
+                <h2 style={{ margin: 0 }}>Sequence Stops · {sequencingTech.name}</h2>
+                <div class="text-muted tabular-nums" style={{ fontSize: "12.5px" }}>
+                  {date} · {seqJobIds.length} active stop{seqJobIds.length === 1 ? "" : "s"}
+                </div>
+              </div>
+              <button
+                type="button"
+                class="btn-icon"
+                disabled={savingSequence}
+                aria-label="Close sequencer"
+                onClick={() => setSequencingTech(null)}
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <div class="modal-body" style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+              <div class="dispatch-sequencer-settings">
+                <label class="dispatch-popover-field">
+                  <span>Day Start Time</span>
+                  <input
+                    type="time"
+                    value={seqStartTime}
+                    onChange={(e) => setSeqStartTime((e.target as HTMLInputElement).value)}
+                  />
+                </label>
+                <label class="checkbox-label" style={{ paddingTop: "18px" }}>
+                  <input
+                    type="checkbox"
+                    checked={seqRecalcTimes}
+                    onChange={(e) => setSeqRecalcTimes((e.target as HTMLInputElement).checked)}
+                  />
+                  <span>Recalculate arrival times with drive buffers</span>
+                </label>
+              </div>
+
+              <div class="dispatch-sequencer-list">
+                {seqJobIds.map((id, idx) => {
+                  const stop = jobs.find((j) => j.id === id);
+                  if (!stop) return null;
+                  return (
+                    <div key={id} class="dispatch-sequencer-row">
+                      <span class="dispatch-sequencer-num tabular-nums">#{idx + 1}</span>
+                      <div class="dispatch-sequencer-info">
+                        <div>
+                          <span class="identifier">{stop.identifier}</span>{" "}
+                          <strong>{stop.customer_name || "Customer"}</strong>
+                        </div>
+                        <div class="text-muted tabular-nums" style={{ fontSize: "12px" }}>
+                          {stop.scheduled_time} · {stop.duration}m
+                          {stop.address ? ` · ${stop.address}` : ""}
+                        </div>
+                      </div>
+                      <div class="action-btns">
+                        <button
+                          type="button"
+                          class="btn-icon"
+                          disabled={idx === 0 || savingSequence}
+                          title="Move Earlier"
+                          aria-label={`Move ${stop.identifier} earlier`}
+                          onClick={() => moveSeqStop(idx, -1)}
+                        >
+                          <ArrowUp size={14} />
+                        </button>
+                        <button
+                          type="button"
+                          class="btn-icon"
+                          disabled={idx === seqJobIds.length - 1 || savingSequence}
+                          title="Move Later"
+                          aria-label={`Move ${stop.identifier} later`}
+                          onClick={() => moveSeqStop(idx, 1)}
+                        >
+                          <ArrowDown size={14} />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+            <div class="modal-footer">
+              <button
+                type="button"
+                class="btn"
+                disabled={savingSequence}
+                onClick={() => setSequencingTech(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                class="btn btn-primary"
+                disabled={savingSequence}
+                onClick={() => void handleSaveStopSequence()}
+              >
+                <ListOrdered size={14} /> {savingSequence ? "Saving Sequence..." : "Save Sequence"}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

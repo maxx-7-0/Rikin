@@ -2,6 +2,7 @@ import { OpenAPIHono, createRoute, z } from "@clawnify/app";
 import { query, get, run } from "./db.js";
 import { getActorAttribution, getSessionFromContext } from "./middleware/permissions.js";
 import {
+  assertFieldEditPermissions,
   assignTagIdsToEntity,
   getEntityTags,
   getEntityTagsMap,
@@ -22,6 +23,7 @@ const error = z.object({ error: z.string() });
 const json = <T extends z.ZodTypeAny>(schema: T) => ({ "application/json": { schema } });
 const errors = {
   400: { description: "Invalid relationship or dates", content: json(error) },
+  403: { description: "Forbidden for role or locked field", content: json(error) },
   404: { description: "Not found", content: json(error) },
   409: { description: "Duplicate serial number", content: json(error) },
 };
@@ -139,6 +141,16 @@ equipmentApp.openapi(createRoute({
   if (!await get("SELECT id FROM sites WHERE id = ? AND customer_id = ?", [data.site_id, id])) return c.json({ error: "Site must belong to this customer" }, 400);
   const message = invalidDates(data);
   if (message) return c.json({ error: message }, 400);
+  const fieldPerm = await assertFieldEditPermissions({
+    entityType: "equipment",
+    c,
+    incomingCore: data as unknown as Record<string, unknown>,
+    incomingCustom: data.custom_fields || null,
+    isCreate: true,
+  });
+  if (!fieldPerm.ok) {
+    return c.json({ error: fieldPerm.error }, 403);
+  }
   const session = await getSessionFromContext(c);
   const canAssignTags = !session || session.effectivePermissions["action.tags.assign"] === true;
   const pendingTagIds = canAssignTags && Array.isArray(data.tag_ids) ? data.tag_ids : [];
@@ -188,6 +200,17 @@ equipmentApp.openapi(createRoute({
   if (data.site_id !== undefined && !await get("SELECT id FROM sites WHERE id = ? AND customer_id = ?", [data.site_id, existing.customer_id])) return c.json({ error: "Site must belong to this customer" }, 400);
   const message = invalidDates({ ...(existing as unknown as z.infer<typeof assetFields>), ...data });
   if (message) return c.json({ error: message }, 400);
+  const fieldPerm = await assertFieldEditPermissions({
+    entityType: "equipment",
+    c,
+    existingCore: existing,
+    incomingCore: data as unknown as Record<string, unknown>,
+    existingCustomJson: existing.custom_fields,
+    incomingCustom: data.custom_fields || null,
+  });
+  if (!fieldPerm.ok) {
+    return c.json({ error: fieldPerm.error }, 403);
+  }
   const { tag_ids: _ignoredTags, custom_fields: incomingCf, ...restData } = data;
   const updateData: Record<string, unknown> = { ...restData };
   if (incomingCf !== undefined) {

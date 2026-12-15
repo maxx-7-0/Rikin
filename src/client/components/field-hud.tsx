@@ -9,6 +9,7 @@ import {
   Edit3,
   FileSpreadsheet,
   FileText,
+  Lock,
   MapPin,
   MonitorPlay,
   Navigation,
@@ -23,6 +24,7 @@ import {
   ShieldAlert,
   Square,
   Truck,
+  Users,
   Wrench,
   AlertTriangle,
 } from "lucide-preact";
@@ -52,6 +54,8 @@ import { PartsBoxesPanel, PartsBoxActionModal } from "./parts-boxes-panel";
 import { QuoteBuilderModal, QuotePresentationModal } from "./quotes-view";
 import { EntityTagsPicker } from "./entity-tags-picker";
 import { DynamicCustomFields } from "./dynamic-custom-fields";
+import { JobCommsPanel } from "./job-comms-panel";
+import { JobOperationalAlerts } from "./job-operational-alerts";
 import { buildNativeNavigationUrl } from "../maps/google-loader";
 
 const STORAGE_TECH_KEY = "openfieldservice:field-tech-id";
@@ -103,10 +107,12 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
     refreshAll,
     workspace,
     hasPermission,
+    canEditCoreField,
     setError,
   } = useApp();
   const { readOnly, canEditOffline } = useConnectivity();
   const editDisabled = readOnly && !canEditOffline;
+  const canEditCompletionNotes = canEditCoreField("job", "completion_notes");
 
   const canViewCosts = hasPermission("action.financials.view_costs");
   const isTechRole = authStatus.rbacEnabled && authStatus.user?.role === "technician";
@@ -203,7 +209,12 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
       if (j.scheduled_date === date) map.set(j.id, j);
     }
     return Array.from(map.values())
-      .filter((j) => (!effectiveTechId ? true : j.technician_id === effectiveTechId))
+      .filter((j) =>
+        !effectiveTechId
+          ? true
+          : j.technician_id === effectiveTechId ||
+            (j.helper_technician_ids || []).includes(effectiveTechId),
+      )
       .sort((a, b) => {
         const orderDiff = (a.route_order || 999) - (b.route_order || 999);
         if (orderDiff !== 0) return orderDiff;
@@ -243,7 +254,9 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
       patch.started_at = nowIso;
     } else if (nextStatus === "completed") {
       if (!activeJob.completed_at) patch.completed_at = nowIso;
-      if (completionSummary.trim()) patch.completion_notes = completionSummary.trim();
+      if (canEditCompletionNotes && completionSummary.trim()) {
+        patch.completion_notes = completionSummary.trim();
+      }
     }
     try {
       if (nextStatus === "completed" && pendingSignatureDraft && !activeJob.signature) {
@@ -503,7 +516,21 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                         <MapPin size={14} /> {job.address || "No address on file"}
                       </div>
                       <div class="field-route-foot">
-                        <span>{job.service_type_name || "Standard Service"}</span>
+                        <span>
+                          {job.service_type_name || "Standard Service"}
+                          {effectiveTechId && job.technician_id !== effectiveTechId && (job.helper_technician_ids || []).includes(effectiveTechId) && (
+                            <span class="op-inline-cue"> · Assisting</span>
+                          )}
+                          {(job.helper_technicians || []).length > 0 && (
+                            <span class="text-muted"> · +{job.helper_technicians!.length} helper</span>
+                          )}
+                          {job.sla_warning?.level === "overdue" && (
+                            <span class="op-inline-cue is-overdue"> · Overdue SLA</span>
+                          )}
+                          {job.repeat_repair_job && (
+                            <span class="op-inline-cue is-repeat"> · 30d Repeat</span>
+                          )}
+                        </span>
                         {job.drive_minutes ? (
                           <span class="tabular-nums">{job.drive_minutes}m est. drive</span>
                         ) : null}
@@ -579,6 +606,12 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                       </a>
                     </div>
                   )}
+                  {(activeJob.helper_technicians || []).length > 0 && (
+                    <div>
+                      <Users size={15} /> Crew: {activeJob.technician_name || "Unassigned"} +{" "}
+                      {activeJob.helper_technicians!.map((h) => h.name).join(", ")}
+                    </div>
+                  )}
                 </div>
 
                 {(activeJob.site_access_instructions || activeJob.site_safety_notes) && (
@@ -596,6 +629,8 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                     )}
                   </div>
                 )}
+
+                <JobOperationalAlerts job={activeJob} compact />
 
                 {activeJob.asset_id && (
                   <button
@@ -873,8 +908,16 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
               {showCompleteSheet && (
                 <div class="field-sheet">
                   <h3>Complete {activeJob.identifier}</h3>
+                  <label class="field-label-with-lock" style={{ fontSize: "12.5px", fontWeight: 600 }}>
+                    <span>Completion Summary</span>
+                    {!canEditCompletionNotes && (
+                      <span class="field-lock-hint"><Lock size={11} /> Read-only</span>
+                    )}
+                  </label>
                   <textarea
                     rows={3}
+                    class={!canEditCompletionNotes ? "is-field-locked" : undefined}
+                    disabled={!canEditCompletionNotes}
                     value={completionSummary}
                     onInput={(e) => setCompletionSummary((e.target as HTMLTextAreaElement).value)}
                     placeholder="Completion summary for customer / office..."
@@ -1107,6 +1150,17 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                   photos={activeJob.photos || []}
                   onUpload={(payload) => addJobPhoto(activeJob.id, { ...payload, asset_id: activeJob.asset_id })}
                   onDelete={(photoId) => deleteJobPhoto(photoId)}
+                />
+              </section>
+
+              <section class="field-section-card">
+                <h3>Team Chat &amp; Customer Updates</h3>
+                <JobCommsPanel
+                  compact
+                  jobId={activeJob.id}
+                  jobIdentifier={activeJob.identifier}
+                  customerName={activeJob.customer_name}
+                  initialAudience="internal"
                 />
               </section>
 

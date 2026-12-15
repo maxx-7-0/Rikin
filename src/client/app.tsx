@@ -38,6 +38,7 @@ import { AnalyticsView } from "./components/analytics-view";
 import { LoginView } from "./components/login-view";
 import { AdminPinModal } from "./components/admin-pin-modal";
 import { GlobalSearchModal } from "./components/global-search-modal";
+import { MessagesInboxView } from "./components/messages-inbox-view";
 import { GMP_QUOTA_EVENT } from "./maps/google-loader";
 import { CalendarClock, Menu, Search, ShieldAlert, Zap } from "lucide-preact";
 import type { AuthStatusState, StaffSessionUser } from "./types";
@@ -498,6 +499,8 @@ export function App() {
         return <ScheduleView />;
       case "jobs":
         return <JobList />;
+      case "messages":
+        return <MessagesInboxView initialJobId={id} />;
       case "customers":
         return appState.hasPermission("tab.customers")
           ? <CustomerList />

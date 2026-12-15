@@ -1,4 +1,5 @@
 import { useMemo } from "preact/hooks";
+import { Lock } from "lucide-preact";
 import { useApp } from "../context";
 import {
   getVisibleCustomFields,
@@ -44,7 +45,7 @@ export function DynamicCustomFields({
   readOnly = false,
   title = "Additional Fields",
 }: DynamicCustomFieldsProps) {
-  const { getCustomFields } = useApp();
+  const { getCustomFields, canEditCustomField } = useApp();
   const definitions = useMemo(() => getCustomFields(entityType), [getCustomFields, entityType]);
 
   const tagTokens = useMemo(() => {
@@ -111,13 +112,21 @@ export function DynamicCustomFields({
               : field.default_value ?? (field.field_type === "checkbox" ? false : field.field_type === "multiselect" ? [] : "");
           const errMsg = errors[field.field_key];
           const isWide = field.field_type === "textarea" || field.field_type === "multiselect";
+          const fieldLocked = !canEditCustomField(entityType, field.field_key);
 
           return (
-            <div key={field.id} class={`form-group${isWide ? " dynamic-field-full" : ""}`}>
+            <div key={field.id} class={`form-group${isWide ? " dynamic-field-full" : ""}${fieldLocked ? " is-field-locked" : ""}`}>
               {field.field_type !== "checkbox" && (
-                <label htmlFor={inputId}>
-                  {field.display_label}
-                  {field.is_required ? " *" : ""}
+                <label htmlFor={inputId} class="field-label-with-lock">
+                  <span>
+                    {field.display_label}
+                    {field.is_required ? " *" : ""}
+                  </span>
+                  {fieldLocked && (
+                    <span class="field-lock-hint" title="Read-only for your role">
+                      <Lock size={11} /> Read-only
+                    </span>
+                  )}
                 </label>
               )}
 
@@ -125,10 +134,11 @@ export function DynamicCustomFields({
                 <input
                   id={inputId}
                   type="text"
-                  required={field.is_required}
+                  disabled={fieldLocked}
+                  required={field.is_required && !fieldLocked}
                   placeholder={field.placeholder || ""}
                   value={String(rawVal ?? "")}
-                  onInput={(e) => setFieldValue(field.field_key, (e.target as HTMLInputElement).value)}
+                  onInput={(e) => !fieldLocked && setFieldValue(field.field_key, (e.target as HTMLInputElement).value)}
                 />
               )}
 
@@ -136,10 +146,11 @@ export function DynamicCustomFields({
                 <textarea
                   id={inputId}
                   rows={2}
-                  required={field.is_required}
+                  disabled={fieldLocked}
+                  required={field.is_required && !fieldLocked}
                   placeholder={field.placeholder || ""}
                   value={String(rawVal ?? "")}
-                  onInput={(e) => setFieldValue(field.field_key, (e.target as HTMLTextAreaElement).value)}
+                  onInput={(e) => !fieldLocked && setFieldValue(field.field_key, (e.target as HTMLTextAreaElement).value)}
                 />
               )}
 
@@ -148,10 +159,12 @@ export function DynamicCustomFields({
                   id={inputId}
                   type="number"
                   step="any"
-                  required={field.is_required}
+                  disabled={fieldLocked}
+                  required={field.is_required && !fieldLocked}
                   placeholder={field.placeholder || "0"}
                   value={rawVal === "" || rawVal === null || rawVal === undefined ? "" : String(rawVal)}
                   onInput={(e) => {
+                    if (fieldLocked) return;
                     const s = (e.target as HTMLInputElement).value;
                     setFieldValue(field.field_key, s === "" ? "" : Number(s));
                   }}
@@ -162,18 +175,20 @@ export function DynamicCustomFields({
                 <input
                   id={inputId}
                   type="date"
-                  required={field.is_required}
+                  disabled={fieldLocked}
+                  required={field.is_required && !fieldLocked}
                   value={String(rawVal ?? "")}
-                  onInput={(e) => setFieldValue(field.field_key, (e.target as HTMLInputElement).value)}
+                  onInput={(e) => !fieldLocked && setFieldValue(field.field_key, (e.target as HTMLInputElement).value)}
                 />
               )}
 
               {field.field_type === "select" && (
                 <select
                   id={inputId}
-                  required={field.is_required}
+                  disabled={fieldLocked}
+                  required={field.is_required && !fieldLocked}
                   value={String(rawVal ?? "")}
-                  onChange={(e) => setFieldValue(field.field_key, (e.target as HTMLSelectElement).value)}
+                  onChange={(e) => !fieldLocked && setFieldValue(field.field_key, (e.target as HTMLSelectElement).value)}
                 >
                   <option value="">{field.placeholder || "Select..."}</option>
                   {field.options.map((opt) => (
@@ -188,11 +203,13 @@ export function DynamicCustomFields({
                     const arr = Array.isArray(rawVal) ? rawVal.map(String) : [];
                     const checked = arr.includes(opt);
                     return (
-                      <label key={opt} class={`dynamic-multiselect-chip${checked ? " is-checked" : ""}`}>
+                      <label key={opt} class={`dynamic-multiselect-chip${checked ? " is-checked" : ""}${fieldLocked ? " is-disabled" : ""}`}>
                         <input
                           type="checkbox"
+                          disabled={fieldLocked}
                           checked={checked}
                           onChange={(e) => {
+                            if (fieldLocked) return;
                             const isOn = (e.target as HTMLInputElement).checked;
                             const nextArr = isOn
                               ? Array.from(new Set([...arr, opt]))
@@ -212,14 +229,20 @@ export function DynamicCustomFields({
                   <input
                     id={inputId}
                     type="checkbox"
-                    required={field.is_required}
+                    disabled={fieldLocked}
+                    required={field.is_required && !fieldLocked}
                     checked={rawVal === true || rawVal === "true" || rawVal === 1}
-                    onChange={(e) => setFieldValue(field.field_key, (e.target as HTMLInputElement).checked)}
+                    onChange={(e) => !fieldLocked && setFieldValue(field.field_key, (e.target as HTMLInputElement).checked)}
                   />
                   <span>
                     {field.display_label}
                     {field.is_required ? " *" : ""}
                   </span>
+                  {fieldLocked && (
+                    <span class="field-lock-hint" title="Read-only for your role">
+                      <Lock size={11} /> Read-only
+                    </span>
+                  )}
                 </label>
               )}
 
@@ -231,3 +254,4 @@ export function DynamicCustomFields({
     </div>
   );
 }
+

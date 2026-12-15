@@ -467,8 +467,17 @@ export async function resolveUserSession(c: Context): Promise<AuthenticatedSessi
   await ensureAuthRbacSchema();
   const extracted = extractSessionTokenFromContext(c);
   if (!extracted) return null;
+  return resolveUserSessionByRawToken(extracted.rawToken, extracted.authSource);
+}
 
-  const tokenHash = sha256Hex(extracted.rawToken);
+export async function resolveUserSessionByRawToken(
+  rawToken: string,
+  authSource: "cookie" | "bearer",
+): Promise<AuthenticatedSession | null> {
+  await ensureAuthRbacSchema();
+  if (!rawToken || !/^[A-Za-z0-9_-]{20,160}$/.test(rawToken)) return null;
+
+  const tokenHash = sha256Hex(rawToken);
   const row = await get<{
     session_id: string;
     user_id: string;
@@ -537,7 +546,7 @@ export async function resolveUserSession(c: Context): Promise<AuthenticatedSessi
     adminUnlocked,
     adminUnlockedUntil: adminUnlocked ? row.admin_unlocked_until : null,
     sessionExpiresAt: row.expires_at,
-    authSource: extracted.authSource,
+    authSource,
   };
 }
 

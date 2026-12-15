@@ -26,6 +26,8 @@ export type PermissionKey =
   | "action.pricebook.edit"
   | "action.data.export"
   | "action.tags.assign"
+  | "action.comms.internal_chat"
+  | "action.comms.send_customer"
   | "action.users.manage";
 
 export interface PermissionDefinition {
@@ -181,6 +183,18 @@ export const PERMISSIONS_CATALOG: readonly PermissionDefinition[] = [
     description: "Assign or remove Admin-defined tags on jobs, customers, equipment, and inventory.",
   },
   {
+    key: "action.comms.internal_chat",
+    group: "action",
+    label: "Internal Staff Job Chat",
+    description: "Post internal staff-only messages, @mentions, and pinned handoff notes on work orders.",
+  },
+  {
+    key: "action.comms.send_customer",
+    group: "action",
+    label: "Send Customer Alerts & Portal Messages",
+    description: "Send template notifications (On My Way, reminders) and reply to customers in portal threads.",
+  },
+  {
     key: "action.users.manage",
     group: "action",
     label: "Manage Users, Roles & Permissions",
@@ -266,6 +280,8 @@ export const SYSTEM_ROLE_SEEDS: readonly SystemRoleSeed[] = [
       "action.quotes.create_send",
       "action.data.export",
       "action.tags.assign",
+      "action.comms.internal_chat",
+      "action.comms.send_customer",
     ]),
   },
   {
@@ -280,6 +296,7 @@ export const SYSTEM_ROLE_SEEDS: readonly SystemRoleSeed[] = [
       "action.jobs.create_edit",
       "action.inventory.scan_use",
       "action.quotes.create_send",
+      "action.comms.internal_chat",
     ]),
   },
   {
@@ -293,6 +310,7 @@ export const SYSTEM_ROLE_SEEDS: readonly SystemRoleSeed[] = [
       "action.inventory.receive_mint",
       "action.inventory.manage_boxes",
       "action.inventory.manage_rmas",
+      "action.comms.internal_chat",
     ]),
   },
 ] as const;

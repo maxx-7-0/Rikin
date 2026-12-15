@@ -130,6 +130,7 @@ export function isOfflineDataRequest(method: string, path: string): boolean {
     pathname === "/api/jobs" ||
     /^\/api\/jobs\/[^/]+$/.test(pathname) ||
     /^\/api\/jobs\/[^/]+\/photos$/.test(pathname) ||
+    /^\/api\/jobs\/[^/]+\/messages$/.test(pathname) ||
     pathname === "/api/materials" ||
     pathname === "/api/pricebook" ||
     pathname === "/api/quotes" ||

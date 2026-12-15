@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   FileText,
   FileUp,
+  Lock,
   MapPin,
   Phone,
   Search,
@@ -20,6 +21,7 @@ import { calendarDate } from "../calendar";
 import type {
   DocumentAttachmentRef,
   Job,
+  JobTemplate,
   ParsedDispatchResponse,
   Priority,
 } from "../types";
@@ -149,6 +151,8 @@ export function RapidIntakeDrawer({
   const [price, setPrice] = useState("0");
   const [priority, setPriority] = useState<Priority>("normal");
   const [notes, setNotes] = useState("");
+  const [templates, setTemplates] = useState<JobTemplate[]>([]);
+  const [templateId, setTemplateId] = useState("");
   const [jobCustomFields, setJobCustomFields] = useState<Record<string, unknown>>({});
   const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
   const [aiSuggestedCount, setAiSuggestedCount] = useState(0);
@@ -163,8 +167,48 @@ export function RapidIntakeDrawer({
       if (e.key === "Escape") onClose();
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    let active = true;
+    void api<{ templates: JobTemplate[] }>("GET", "/api/job-templates?active=1")
+      .then((res) => {
+        if (active) setTemplates(res.templates || []);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+      window.removeEventListener("keydown", onKey);
+    };
   }, [onClose]);
+
+  const cNameMeta = getCoreFieldMeta("customer", "name");
+  const cPhoneMeta = getCoreFieldMeta("customer", "phone");
+  const cEmailMeta = getCoreFieldMeta("customer", "email");
+  const cAddressMeta = getCoreFieldMeta("customer", "address");
+
+  const jServiceMeta = getCoreFieldMeta("job", "service_type");
+  const jPriorityMeta = getCoreFieldMeta("job", "priority");
+  const jDateMeta = getCoreFieldMeta("job", "scheduled_date");
+  const jTimeMeta = getCoreFieldMeta("job", "scheduled_time");
+  const jPriceMeta = getCoreFieldMeta("job", "price");
+  const jNotesMeta = getCoreFieldMeta("job", "notes");
+  const jAddressMeta = getCoreFieldMeta("job", "address");
+  const canAssignDispatch = hasPermission("action.jobs.assign_dispatch");
+
+  const applyTemplate = (id: string) => {
+    setTemplateId(id);
+    const tpl = templates.find((t) => t.id === id);
+    if (!tpl) return;
+    if (tpl.service_type_id && jServiceMeta.can_edit) setServiceTypeId(tpl.service_type_id);
+    if (tpl.default_priority && jPriorityMeta.can_edit) setPriority(tpl.default_priority);
+    if (tpl.default_duration) setDuration(String(tpl.default_duration));
+    if (typeof tpl.default_price === "number" && jPriceMeta.can_edit) setPrice(String(tpl.default_price));
+    if (tpl.default_notes && !notes.trim() && jNotesMeta.can_edit) setNotes(tpl.default_notes);
+    if (tpl.custom_fields && Object.keys(tpl.custom_fields).length > 0) {
+      setJobCustomFields((prev) => ({ ...prev, ...tpl.custom_fields }));
+    }
+    if (tpl.tag_ids && tpl.tag_ids.length > 0 && hasPermission("action.tags.assign")) {
+      setSelectedTagIds((prev) => Array.from(new Set([...prev, ...tpl.tag_ids])));
+    }
+  };
 
   useEffect(() => {
     if (initialFile && !didInitialFileRef.current) {
@@ -359,7 +403,7 @@ export function RapidIntakeDrawer({
   const handleSubmit = async (e: Event) => {
     e.preventDefault();
     if (submitting) return;
-    if (!selectedMatch && !customerName.trim()) {
+    if (!selectedMatch && cNameMeta.can_edit && !customerName.trim()) {
       setError("Enter a customer name or select an existing customer.");
       return;
     }
@@ -367,16 +411,18 @@ export function RapidIntakeDrawer({
     try {
       let customerId = selectedMatch?.id || "";
       if (!customerId) {
-        const created = await addCustomer({
-          name: customerName.trim(),
-          phone: phone.trim(),
-          email: email.trim(),
-          address: address.trim(),
-          city: city.trim(),
-          state: state.trim(),
-          zip: zip.trim(),
-          notes: "",
-        });
+        const customerPayload: Record<string, unknown> = {
+          name: cNameMeta.can_edit ? customerName.trim() : customerName.trim() || "Caller",
+        };
+        if (cPhoneMeta.can_edit) customerPayload.phone = phone.trim();
+        if (cEmailMeta.can_edit) customerPayload.email = email.trim();
+        if (cAddressMeta.can_edit) {
+          customerPayload.address = address.trim();
+          customerPayload.city = city.trim();
+          customerPayload.state = state.trim();
+          customerPayload.zip = zip.trim();
+        }
+        const created = await addCustomer(customerPayload);
         customerId = created.id;
       }
 
@@ -385,22 +431,25 @@ export function RapidIntakeDrawer({
         resolvedAssetId = await registerAutofilledUnit(customerId);
       }
 
-      const job = await addJob({
+      const jobPayload: Record<string, unknown> = {
         customer_id: customerId,
         asset_id: resolvedAssetId,
-        service_type_id: serviceTypeId || null,
-        technician_id: technicianId || null,
-        scheduled_date: scheduledDate,
-        scheduled_time: scheduledTime,
+        template_id: templateId || null,
         duration: parseInt(duration, 10) || 60,
-        price: parseFloat(price) || 0,
-        priority,
-        address: address.trim(),
-        notes: notes.trim(),
         attachment_id: attachment?.id || null,
         custom_fields: jobCustomFields,
         tag_ids: selectedTagIds,
-      });
+      };
+      if (jServiceMeta.can_edit) jobPayload.service_type_id = serviceTypeId || null;
+      if (canAssignDispatch) jobPayload.technician_id = technicianId || null;
+      if (jDateMeta.can_edit) jobPayload.scheduled_date = scheduledDate;
+      if (jTimeMeta.can_edit) jobPayload.scheduled_time = scheduledTime;
+      if (jPriceMeta.can_edit) jobPayload.price = parseFloat(price) || 0;
+      if (jPriorityMeta.can_edit) jobPayload.priority = priority;
+      if (jAddressMeta.can_edit) jobPayload.address = address.trim();
+      if (jNotesMeta.can_edit) jobPayload.notes = notes.trim();
+
+      const job = await addJob(jobPayload as Parameters<typeof addJob>[0]);
       onClose();
       if (onCreated && job) {
         onCreated(job);
@@ -583,40 +632,69 @@ export function RapidIntakeDrawer({
 
           <div class="form-grid">
             <div class="form-group">
-              <label>Customer Name *</label>
+              <label class="field-label-with-lock">
+                <span>{cNameMeta.label} *</span>
+                {!selectedMatch && !cNameMeta.can_edit && (
+                  <span class="field-lock-hint"><Lock size={11} /> Read-only</span>
+                )}
+              </label>
               <input
                 type="text"
-                required
-                disabled={Boolean(selectedMatch)}
+                class={!selectedMatch && !cNameMeta.can_edit ? "is-field-locked" : undefined}
+                required={!selectedMatch && cNameMeta.can_edit}
+                disabled={Boolean(selectedMatch) || !cNameMeta.can_edit}
                 value={customerName}
                 onInput={(e) => setCustomerName((e.target as HTMLInputElement).value)}
-                placeholder="Full name or company"
+                placeholder={cNameMeta.placeholder || "Full name or company"}
               />
             </div>
+            {!cPhoneMeta.is_hidden && (
+              <div class="form-group">
+                <label class="field-label-with-lock">
+                  <span>{cPhoneMeta.label}</span>
+                  {!selectedMatch && !cPhoneMeta.can_edit && (
+                    <span class="field-lock-hint"><Lock size={11} /> Read-only</span>
+                  )}
+                </label>
+                <input
+                  type="tel"
+                  class={!selectedMatch && !cPhoneMeta.can_edit ? "is-field-locked" : undefined}
+                  disabled={Boolean(selectedMatch) || !cPhoneMeta.can_edit}
+                  value={phone}
+                  onInput={(e) => setPhone((e.target as HTMLInputElement).value)}
+                  placeholder={cPhoneMeta.placeholder || "(555) 234-5678"}
+                />
+              </div>
+            )}
+            {!cEmailMeta.is_hidden && (
+              <div class="form-group">
+                <label class="field-label-with-lock">
+                  <span>{cEmailMeta.label}</span>
+                  {!selectedMatch && !cEmailMeta.can_edit && (
+                    <span class="field-lock-hint"><Lock size={11} /> Read-only</span>
+                  )}
+                </label>
+                <input
+                  type="email"
+                  class={!selectedMatch && !cEmailMeta.can_edit ? "is-field-locked" : undefined}
+                  disabled={Boolean(selectedMatch) || !cEmailMeta.can_edit}
+                  value={email}
+                  onInput={(e) => setEmail((e.target as HTMLInputElement).value)}
+                  placeholder={cEmailMeta.placeholder || "dispatch@customer.com"}
+                />
+              </div>
+            )}
             <div class="form-group">
-              <label>Phone</label>
-              <input
-                type="tel"
-                disabled={Boolean(selectedMatch)}
-                value={phone}
-                onInput={(e) => setPhone((e.target as HTMLInputElement).value)}
-                placeholder="(555) 234-5678"
-              />
-            </div>
-            <div class="form-group">
-              <label>Email</label>
-              <input
-                type="email"
-                disabled={Boolean(selectedMatch)}
-                value={email}
-                onInput={(e) => setEmail((e.target as HTMLInputElement).value)}
-                placeholder="dispatch@customer.com"
-              />
-            </div>
-            <div class="form-group">
-              <label>Service Address</label>
+              <label class="field-label-with-lock">
+                <span>Service Address</span>
+                {!(selectedMatch ? jAddressMeta.can_edit : (cAddressMeta.can_edit || jAddressMeta.can_edit)) && (
+                  <span class="field-lock-hint"><Lock size={11} /> Read-only</span>
+                )}
+              </label>
               <input
                 type="text"
+                class={!(selectedMatch ? jAddressMeta.can_edit : (cAddressMeta.can_edit || jAddressMeta.can_edit)) ? "is-field-locked" : undefined}
+                disabled={selectedMatch ? !jAddressMeta.can_edit : (!cAddressMeta.can_edit && !jAddressMeta.can_edit)}
                 value={address}
                 onInput={(e) => setAddress((e.target as HTMLInputElement).value)}
                 placeholder="Street, City, State"
@@ -725,10 +803,33 @@ export function RapidIntakeDrawer({
           </div>
 
           <div class="form-grid">
-            {!getCoreFieldMeta("job", "service_type").is_hidden && (
-              <div class="form-group">
-                <label>{getCoreFieldMeta("job", "service_type").label}</label>
+            {templates.length > 0 && (
+              <div class="form-group full-width template-picker-bar">
+                <label htmlFor="rapid-job-template">Start from Template (Optional)</label>
                 <select
+                  id="rapid-job-template"
+                  value={templateId}
+                  onChange={(e) => applyTemplate((e.target as HTMLSelectElement).value)}
+                >
+                  <option value="">None (Manual entry)</option>
+                  {templates.map((tpl) => (
+                    <option key={tpl.id} value={tpl.id}>
+                      {tpl.name} · {tpl.default_duration}m · ${tpl.default_price}
+                      {tpl.checklist_items.length > 0 ? ` (${tpl.checklist_items.length} steps)` : ""}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+            {!jServiceMeta.is_hidden && (
+              <div class="form-group">
+                <label class="field-label-with-lock">
+                  <span>{jServiceMeta.label}</span>
+                  {!jServiceMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+                </label>
+                <select
+                  class={!jServiceMeta.can_edit ? "is-field-locked" : undefined}
+                  disabled={!jServiceMeta.can_edit}
                   value={serviceTypeId}
                   onChange={(e) => {
                     const id = (e.target as HTMLSelectElement).value;
@@ -736,21 +837,29 @@ export function RapidIntakeDrawer({
                     setServiceTypeId(id);
                     if (st) {
                       setDuration(String(st.default_duration));
-                      setPrice(String(st.default_price));
+                      if (jPriceMeta.can_edit) setPrice(String(st.default_price));
                     }
                   }}
                 >
-                  <option value="">{getCoreFieldMeta("job", "service_type").placeholder || "Select service..."}</option>
+                  <option value="">{jServiceMeta.placeholder || "Select service..."}</option>
                   {serviceTypes.map((st) => (
                     <option key={st.id} value={st.id}>{st.name} (${st.default_price})</option>
                   ))}
                 </select>
               </div>
             )}
-            {!getCoreFieldMeta("job", "priority").is_hidden && (
+            {!jPriorityMeta.is_hidden && (
               <div class="form-group">
-                <label>{getCoreFieldMeta("job", "priority").label}</label>
-                <select value={priority} onChange={(e) => setPriority((e.target as HTMLSelectElement).value as Priority)}>
+                <label class="field-label-with-lock">
+                  <span>{jPriorityMeta.label}</span>
+                  {!jPriorityMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+                </label>
+                <select
+                  class={!jPriorityMeta.can_edit ? "is-field-locked" : undefined}
+                  disabled={!jPriorityMeta.can_edit}
+                  value={priority}
+                  onChange={(e) => setPriority((e.target as HTMLSelectElement).value as Priority)}
+                >
                   <option value="low">Low</option>
                   <option value="normal">Normal</option>
                   <option value="high">High</option>
@@ -759,52 +868,80 @@ export function RapidIntakeDrawer({
               </div>
             )}
             <div class="form-group">
-              <label>{getCoreFieldMeta("job", "scheduled_date").label}</label>
+              <label class="field-label-with-lock">
+                <span>{jDateMeta.label}</span>
+                {!jDateMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+              </label>
               <input
                 type="date"
-                required
+                class={!jDateMeta.can_edit ? "is-field-locked" : undefined}
+                required={jDateMeta.can_edit}
+                disabled={!jDateMeta.can_edit}
                 value={scheduledDate}
                 onChange={(e) => setScheduledDate((e.target as HTMLInputElement).value)}
               />
             </div>
-            {!getCoreFieldMeta("job", "scheduled_time").is_hidden && (
+            {!jTimeMeta.is_hidden && (
               <div class="form-group">
-                <label>{getCoreFieldMeta("job", "scheduled_time").label}</label>
+                <label class="field-label-with-lock">
+                  <span>{jTimeMeta.label}</span>
+                  {!jTimeMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+                </label>
                 <input
                   type="time"
-                  required={getCoreFieldMeta("job", "scheduled_time").is_required}
+                  class={!jTimeMeta.can_edit ? "is-field-locked" : undefined}
+                  required={jTimeMeta.is_required && jTimeMeta.can_edit}
+                  disabled={!jTimeMeta.can_edit}
                   value={scheduledTime}
                   onChange={(e) => setScheduledTime((e.target as HTMLInputElement).value)}
                 />
               </div>
             )}
             <div class="form-group">
-              <label>Assign Technician</label>
-              <select value={technicianId} onChange={(e) => setTechnicianId((e.target as HTMLSelectElement).value)}>
+              <label class="field-label-with-lock">
+                <span>Assign Technician</span>
+                {!canAssignDispatch && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+              </label>
+              <select
+                class={!canAssignDispatch ? "is-field-locked" : undefined}
+                disabled={!canAssignDispatch}
+                value={technicianId}
+                onChange={(e) => setTechnicianId((e.target as HTMLSelectElement).value)}
+              >
                 <option value="">Leave Unassigned (Dispatch Queue)</option>
                 {technicianLookup.map((t) => (
                   <option key={t.id} value={t.id}>{t.name}</option>
                 ))}
               </select>
             </div>
-            {!getCoreFieldMeta("job", "price").is_hidden && (
+            {!jPriceMeta.is_hidden && (
               <div class="form-group">
-                <label>{getCoreFieldMeta("job", "price").label}</label>
+                <label class="field-label-with-lock">
+                  <span>{jPriceMeta.label}</span>
+                  {!jPriceMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+                </label>
                 <input
                   type="number"
                   min="0"
                   step="0.01"
+                  class={!jPriceMeta.can_edit ? "is-field-locked" : undefined}
+                  disabled={!jPriceMeta.can_edit}
                   value={price}
                   onInput={(e) => setPrice((e.target as HTMLInputElement).value)}
                 />
               </div>
             )}
-            {!getCoreFieldMeta("job", "notes").is_hidden && (
+            {!jNotesMeta.is_hidden && (
               <div class="form-group full-width">
-                <label>{getCoreFieldMeta("job", "notes").label}</label>
+                <label class="field-label-with-lock">
+                  <span>{jNotesMeta.label}</span>
+                  {!jNotesMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+                </label>
                 <textarea
                   rows={2}
-                  placeholder={getCoreFieldMeta("job", "notes").placeholder || "No cooling, breaker tripped, gate code..."}
+                  class={!jNotesMeta.can_edit ? "is-field-locked" : undefined}
+                  disabled={!jNotesMeta.can_edit}
+                  placeholder={jNotesMeta.placeholder || "No cooling, breaker tripped, gate code..."}
                   value={notes}
                   onInput={(e) => setNotes((e.target as HTMLTextAreaElement).value)}
                 />

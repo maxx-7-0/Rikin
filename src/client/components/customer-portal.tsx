@@ -6,14 +6,28 @@ import {
   CreditCard,
   FileText,
   MapPin,
+  MessageSquare,
   Printer,
+  Send,
   Star,
   Truck,
   User,
 } from "lucide-preact";
 import { StatusBadge } from "./status-badge";
 import { ServiceReportModal } from "./service-report-modal";
+import { usePortalRealtime } from "../hooks/use-realtime";
 import type { ChecklistItem, InvoiceStatus, JobPhoto, JobStatus, QuoteRecord } from "../types";
+
+interface PortalMessage {
+  id: string;
+  job_id: string;
+  audience: "customer";
+  sender_type: "staff" | "customer" | "system";
+  sender_name: string;
+  sender_role: string;
+  body: string;
+  created_at: string;
+}
 
 interface PortalJob {
   id: string;
@@ -98,6 +112,26 @@ export function CustomerPortalView({ token }: { token: string }) {
   const [paymentNotice, setPaymentNotice] = useState<string | null>(null);
   const [printInvoice, setPrintInvoice] = useState<PortalInvoice | null>(null);
   const [reportJob, setReportJob] = useState<PortalJob | null>(null);
+  const [portalMsgJobId, setPortalMsgJobId] = useState<string | null>(null);
+  const [portalMessages, setPortalMessages] = useState<PortalMessage[]>([]);
+  const [portalDraft, setPortalDraft] = useState("");
+  const [sendingPortalMsg, setSendingPortalMsg] = useState(false);
+
+  const loadPortalMessages = useCallback(
+    async (jobId?: string | null) => {
+      try {
+        const qs = jobId ? `?job_id=${encodeURIComponent(jobId)}` : "";
+        const res = await fetch(`/api/portal/${encodeURIComponent(token)}/messages${qs}`);
+        if (!res.ok) return;
+        const json = (await res.json()) as { job_id: string | null; messages: PortalMessage[] };
+        setPortalMsgJobId(json.job_id);
+        setPortalMessages(json.messages || []);
+      } catch {
+        // non-fatal
+      }
+    },
+    [token],
+  );
 
   const loadPortal = useCallback(async (silent = false) => {
     if (!silent) {
@@ -109,12 +143,67 @@ export function CustomerPortalView({ token }: { token: string }) {
       const json = (await res.json()) as PortalPayload & { error?: string };
       if (!res.ok) throw new Error(json.error || "Unable to load customer portal");
       setData(json);
+      const focusId = json.focus_job_id || json.jobs[0]?.id || null;
+      if (focusId) {
+        void loadPortalMessages(focusId);
+      }
     } catch (err) {
       if (!silent) setError((err as Error).message);
     } finally {
       if (!silent) setLoading(false);
     }
-  }, [token]);
+  }, [token, loadPortalMessages]);
+
+  usePortalRealtime(token, portalMsgJobId, (ev) => {
+    if (ev.type === "message:created" && ev.message.audience === "customer") {
+      if (!portalMsgJobId || ev.message.job_id === portalMsgJobId) {
+        setPortalMessages((prev) =>
+          prev.some((m) => m.id === ev.message.id)
+            ? prev
+            : [
+                ...prev,
+                {
+                  id: ev.message.id,
+                  job_id: ev.message.job_id,
+                  audience: "customer",
+                  sender_type: ev.message.sender_type,
+                  sender_name: ev.message.sender_name,
+                  sender_role: ev.message.sender_role,
+                  body: ev.message.body,
+                  created_at: ev.message.created_at,
+                },
+              ],
+        );
+      }
+    }
+  });
+
+  const handleSendPortalReply = async (e: Event) => {
+    e.preventDefault();
+    const text = portalDraft.trim();
+    if (!text) return;
+    setSendingPortalMsg(true);
+    try {
+      const res = await fetch(`/api/portal/${encodeURIComponent(token)}/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          job_id: portalMsgJobId || data?.focus_job_id || data?.jobs[0]?.id || undefined,
+          body: text,
+        }),
+      });
+      const json = (await res.json()) as { message?: PortalMessage; error?: string };
+      if (!res.ok) throw new Error(json.error || "Unable to send message");
+      if (json.message) {
+        setPortalMessages((prev) => (prev.some((m) => m.id === json.message!.id) ? prev : [...prev, json.message!]));
+      }
+      setPortalDraft("");
+    } catch (err) {
+      setPaymentNotice((err as Error).message);
+    } finally {
+      setSendingPortalMsg(false);
+    }
+  };
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -342,6 +431,93 @@ export function CustomerPortalView({ token }: { token: string }) {
             </div>
           )}
         </section>
+
+        {/* Two-Way Service Messages & Alerts */}
+        {data.jobs.length > 0 && (
+          <section class="portal-section no-print">
+            <div class="portal-card-top" style={{ marginBottom: 10 }}>
+              <h2 style={{ margin: 0 }}>
+                <MessageSquare size={16} style={{ verticalAlign: "-2px", marginRight: 6 }} />
+                Messages &amp; Service Updates
+              </h2>
+              {data.jobs.length > 1 && (
+                <select
+                  aria-label="Select appointment thread"
+                  value={portalMsgJobId || data.jobs[0].id}
+                  onChange={(e) => {
+                    const nextId = (e.target as HTMLSelectElement).value;
+                    setPortalMsgJobId(nextId);
+                    void loadPortalMessages(nextId);
+                  }}
+                >
+                  {data.jobs.map((j) => (
+                    <option key={j.id} value={j.id}>
+                      {j.identifier} · {j.scheduled_date}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+            <div class="portal-card">
+              <div class="comms-feed" style={{ maxHeight: 280 }}>
+                {portalMessages.length === 0 ? (
+                  <div class="comms-empty text-muted">
+                    No messages yet. Have a gate code, parking tip, or question for our team? Send us a note below.
+                  </div>
+                ) : (
+                  portalMessages.map((msg) => (
+                    <div
+                      key={msg.id}
+                      class={`comms-msg${msg.sender_type === "customer" ? " is-self" : ""}${
+                        msg.sender_type === "system" ? " is-system" : ""
+                      }`}
+                    >
+                      <div class="comms-msg-head">
+                        <div class="comms-msg-meta">
+                          <strong>{msg.sender_name}</strong>
+                          {msg.sender_role && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>{msg.sender_role}</span>
+                            </>
+                          )}
+                          <span aria-hidden="true">·</span>
+                          <span class="tabular-nums">
+                            {new Date(
+                              msg.created_at.includes("T") ? msg.created_at : `${msg.created_at.replace(" ", "T")}Z`,
+                            ).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}
+                          </span>
+                        </div>
+                      </div>
+                      <div class="comms-msg-body">{msg.body}</div>
+                    </div>
+                  ))
+                )}
+              </div>
+              <form class="comms-composer" style={{ marginTop: 10 }} onSubmit={handleSendPortalReply}>
+                <textarea
+                  rows={2}
+                  placeholder={`Message ${brandName} about your appointment (gate code, pet notes, timing questions)...`}
+                  value={portalDraft}
+                  disabled={sendingPortalMsg}
+                  onInput={(e) => setPortalDraft((e.target as HTMLTextAreaElement).value)}
+                />
+                <div class="comms-composer-bar">
+                  <span class="text-muted" style={{ fontSize: 12 }}>
+                    Replies go directly to our dispatch &amp; service team.
+                  </span>
+                  <button
+                    type="submit"
+                    class="btn btn-primary btn-sm"
+                    disabled={sendingPortalMsg || !portalDraft.trim()}
+                  >
+                    <Send size={13} /> {sendingPortalMsg ? "Sending..." : "Send Message"}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </section>
+        )}
 
         {/* Good-Better-Best Estimates */}
         {data.quotes.length > 0 && (

@@ -22,6 +22,7 @@ import {
   Lock,
   LogOut,
   Map as MapIcon,
+  MessageSquare,
   Moon,
   Package,
   PanelLeft,
@@ -38,8 +39,10 @@ import {
   X,
   Zap,
 } from "lucide-preact";
+import { api } from "../api";
+import { useStaffRealtime } from "../hooks/use-realtime";
 import type { PermissionKey } from "../../shared/permissions";
-import type { AuthStatusState, View } from "../types";
+import type { AuthStatusState, CommsUnreadSummary, View } from "../types";
 import { PWAInstallButton } from "./pwa-install-button";
 
 interface NavItem {
@@ -70,6 +73,7 @@ const navGroups: NavGroup[] = [
     title: "Work",
     items: [
       { view: "jobs", path: "/jobs", label: "Jobs", icon: Briefcase, appNavIcon: "briefcase", permissions: ["tab.jobs"] },
+      { view: "messages", path: "/messages", label: "Messages", icon: MessageSquare, appNavIcon: "message-square", permissions: ["action.comms.internal_chat", "action.comms.send_customer", "tab.jobs", "tab.dispatch"] },
       { view: "quotes", path: "/quotes", label: "Quotes & Estimates", icon: FileSpreadsheet, appNavIcon: "file-text", permissions: ["tab.jobs", "action.quotes.create_send"] },
       { view: "recurring", path: "/recurring", label: "Recurring PM", icon: CalendarSync, appNavIcon: "calendar-days", permissions: ["tab.recurring"] },
       { view: "customers", path: "/customers", label: "Customers", icon: Users, appNavIcon: "users", permissions: ["tab.customers"] },
@@ -143,7 +147,27 @@ export function Sidebar({
   const usersActive = currentView === "users";
   const adminUnlocked = Boolean(authStatus.adminUnlocked || authStatus.user?.adminUnlocked);
 
+  const [unreadMessages, setUnreadMessages] = useState(0);
+
+  const refreshUnread = () => {
+    if (!authStatus.authenticated || !navigator.onLine) return;
+    void api<CommsUnreadSummary>("GET", "/api/comms/summary")
+      .then((res) => setUnreadMessages(Number(res.total_unread || 0)))
+      .catch(() => undefined);
+  };
+
+  useEffect(() => {
+    refreshUnread();
+  }, [authStatus.authenticated, authStatus.user?.userId]);
+
+  useStaffRealtime(authStatus.authenticated, (ev) => {
+    if (ev.type === "message:created" || ev.type === "message:read") {
+      refreshUnread();
+    }
+  });
+
   const getItemCount = (view: View) => {
+    if (view === "messages" && unreadMessages > 0) return unreadMessages;
     if (view === "jobs" && stats.jobs > 0) return stats.jobs;
     if (view === "customers" && stats.customers > 0) return stats.customers;
     if (view === "invoices" && stats.invoices_outstanding > 0) return stats.invoices_outstanding;

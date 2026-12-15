@@ -54,12 +54,14 @@ import type {
   WorkspaceSettings,
 } from "../types";
 import { ServiceTypeList } from "./service-type-list";
+import { JobTemplatesManager } from "./job-templates-manager";
 import { ConfirmDeleteModal } from "./confirm-delete-modal";
 import { AttachmentPreviewModal } from "./attachment-preview-modal";
 import { UsersRolesView } from "./users-roles-view";
 import { FieldsTagsManager } from "./fields-tags-manager";
+import { CommsSettingsTab } from "./comms-settings-tab";
 
-export type SettingsTab = "appearance" | "account" | "branding" | "services" | "field" | "customization" | "access";
+export type SettingsTab = "appearance" | "account" | "branding" | "services" | "field" | "comms" | "customization" | "access";
 
 interface MapSettingsResponse {
   preferredProvider: "osm" | "google";
@@ -100,6 +102,7 @@ const SETTINGS_TABS: Array<{ id: SettingsTab; label: string; icon: typeof Palett
   { id: "branding", label: "Branding & Defaults", icon: Building2 },
   { id: "services", label: "Service Types", icon: Wrench },
   { id: "field", label: "Field Tools & AI", icon: SlidersHorizontal },
+  { id: "comms", label: "Communications", icon: Bell },
   { id: "customization", label: "Fields & Tags", icon: Tag },
   { id: "access", label: "Users & Roles", icon: ShieldCheck },
 ];
@@ -150,7 +153,7 @@ export function SettingsView({
   const visibleTabs = SETTINGS_TABS.filter((t) => {
     if (t.id === "appearance" || t.id === "account") return true;
     if (t.id === "access") return canManageUsers;
-    if (t.id === "customization") return isSystemAdmin;
+    if (t.id === "customization" || t.id === "comms") return isSystemAdmin;
     return canManageSettings;
   });
 
@@ -1234,7 +1237,12 @@ export function SettingsView({
       )}
 
       {canManageSettings && activeTab === "services" && (
-        requiresPinUnlock ? renderSudoGate("Service Types & Pricing") : <ServiceTypeList embedded />
+        requiresPinUnlock ? renderSudoGate("Service Types & Pricing") : (
+          <div style={{ display: "flex", flexDirection: "column", gap: "18px" }}>
+            <ServiceTypeList embedded />
+            <JobTemplatesManager />
+          </div>
+        )
       )}
 
       {canManageSettings && activeTab === "field" && (
@@ -2131,6 +2139,13 @@ export function SettingsView({
             </section>
           </div>
         )
+      )}
+
+      {isSystemAdmin && activeTab === "comms" && (
+        <CommsSettingsTab
+          adminUnlocked={isAdminUnlocked}
+          onRequestAdminPin={onRequestAdminPin}
+        />
       )}
 
       {isSystemAdmin && activeTab === "customization" && (

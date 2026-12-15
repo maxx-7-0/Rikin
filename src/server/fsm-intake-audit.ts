@@ -173,9 +173,43 @@ async function resolveAssetLabel(id: unknown): Promise<string> {
   return row.serial_number ? `${row.name} (${row.serial_number})` : row.name;
 }
 
+function parseCustomFieldsObj(raw: unknown): Record<string, unknown> {
+  if (!raw) return {};
+  if (typeof raw === "object" && !Array.isArray(raw)) return raw as Record<string, unknown>;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === "{}") return {};
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
+function fmtCustomFieldAuditValue(val: unknown): string {
+  if (val === null || val === undefined) return "Empty";
+  if (typeof val === "boolean") return val ? "Yes" : "No";
+  if (Array.isArray(val)) {
+    const clean = val.map((v) => String(v || "").trim()).filter(Boolean);
+    return clean.length > 0 ? clean.join(", ") : "Empty";
+  }
+  const s = String(val).trim();
+  if (!s) return "Empty";
+  return s.length > 140 ? `${s.slice(0, 139)}…` : s;
+}
+
 export async function buildJobFieldDiffs(
   existing: Record<string, unknown>,
   next: Record<string, unknown>,
+  opts?: {
+    helperNamesBefore?: string[];
+    helperNamesAfter?: string[];
+  },
 ): Promise<{ changes: JobAuditChange[]; summary: string; action: string }> {
   const changes: JobAuditChange[] = [];
 
@@ -193,10 +227,25 @@ export async function buildJobFieldDiffs(
   if (next.technician_id !== undefined && normId(next.technician_id) !== normId(existing.technician_id)) {
     changes.push({
       field: "technician_id",
-      label: "Technician",
+      label: "Lead Technician",
       before: await resolveTechnicianName(existing.technician_id),
       after: await resolveTechnicianName(next.technician_id),
     });
+  }
+
+  if (opts?.helperNamesBefore !== undefined && opts?.helperNamesAfter !== undefined) {
+    const normList = (arr: string[]) =>
+      Array.from(new Set(arr.map((s) => s.trim()).filter(Boolean))).sort((a, b) => a.localeCompare(b));
+    const beforeList = normList(opts.helperNamesBefore);
+    const afterList = normList(opts.helperNamesAfter);
+    if (JSON.stringify(beforeList) !== JSON.stringify(afterList)) {
+      changes.push({
+        field: "helper_technician_ids",
+        label: "Assisting Technicians",
+        before: beforeList.length > 0 ? beforeList.join(", ") : "None",
+        after: afterList.length > 0 ? afterList.join(", ") : "None",
+      });
+    }
   }
 
   if (next.service_type_id !== undefined && normId(next.service_type_id) !== normId(existing.service_type_id)) {
@@ -322,6 +371,30 @@ export async function buildJobFieldDiffs(
     });
   }
 
+  if (next.custom_fields !== undefined) {
+    const beforeCf = parseCustomFieldsObj(existing.custom_fields);
+    const afterCf = parseCustomFieldsObj(next.custom_fields);
+    const allKeys = Array.from(new Set([...Object.keys(beforeCf), ...Object.keys(afterCf)])).sort();
+    if (allKeys.length > 0) {
+      const cfDefs = await query<{ field_key: string; display_label: string }>(
+        "SELECT field_key, display_label FROM custom_field_definitions WHERE entity_type = 'job'",
+      ).catch(() => [] as Array<{ field_key: string; display_label: string }>);
+      const cfLabelMap = new Map(cfDefs.map((d) => [d.field_key, d.display_label]));
+      for (const cfKey of allKeys) {
+        const beforeStr = fmtCustomFieldAuditValue(beforeCf[cfKey]);
+        const afterStr = fmtCustomFieldAuditValue(afterCf[cfKey]);
+        if (beforeStr !== afterStr) {
+          changes.push({
+            field: `custom:${cfKey}`,
+            label: cfLabelMap.get(cfKey) || cfKey,
+            before: beforeStr,
+            after: afterStr,
+          });
+        }
+      }
+    }
+  }
+
   let action = "updated";
   let summary = "Ticket details updated";
   if (changes.length === 1) {
@@ -329,9 +402,9 @@ export async function buildJobFieldDiffs(
     if (only.field === "status") {
       action = "status_changed";
       summary = `Status changed to ${only.after}`;
-    } else if (only.field === "technician_id") {
+    } else if (only.field === "technician_id" || only.field === "helper_technician_ids") {
       action = "reassigned";
-      summary = `Technician set to ${only.after}`;
+      summary = `${only.label} set to ${only.after}`;
     } else if (only.field === "scheduled_date" || only.field === "scheduled_time" || only.field === "duration") {
       action = "rescheduled";
       summary = `${only.label} updated to ${only.after}`;

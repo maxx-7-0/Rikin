@@ -5,6 +5,7 @@ import { useApp } from "../context";
 import { AddressAutocomplete } from "./address-autocomplete";
 import { EntityTagsPicker } from "./entity-tags-picker";
 import { DynamicCustomFields } from "./dynamic-custom-fields";
+import { Lock } from "lucide-preact";
 import type { Asset, EntityTagBadge, Site } from "../types";
 
 export function EquipmentDialog({ title, onClose, children, busy = false }: { title: string; onClose: () => void; children: ComponentChildren; busy?: boolean }) {
@@ -119,19 +120,19 @@ export function AssetForm({ customerId, sites, asset, onSaved, onClose }: { cust
     setBusy(true); setError("");
     try {
       const payload: Record<string, unknown> = {
-        name,
-        serial_number: serialNumber,
         site_id: siteId,
-        manufacturer,
-        model,
-        status,
-        installation_date: installationDate,
-        commissioning_date: commissioningDate,
-        warranty_start: warrantyStart,
-        warranty_end: warrantyEnd,
-        notes,
         custom_fields: customFields,
       };
+      if (!asset || nameMeta.can_edit) payload.name = name;
+      if (!asset || serialMeta.can_edit) payload.serial_number = serialNumber;
+      if (!asset || manufacturerMeta.can_edit) payload.manufacturer = manufacturer;
+      if (!asset || modelMeta.can_edit) payload.model = model;
+      if (!asset || statusMeta.can_edit) payload.status = status;
+      if (!asset || installMeta.can_edit) payload.installation_date = installationDate;
+      if (!asset || commissionMeta.can_edit) payload.commissioning_date = commissioningDate;
+      if (!asset || warrantyStartMeta.can_edit) payload.warranty_start = warrantyStart;
+      if (!asset || warrantyEndMeta.can_edit) payload.warranty_end = warrantyEnd;
+      if (!asset || notesMeta.can_edit) payload.notes = notes;
       if (!asset && selectedTagIds.length > 0) {
         payload.tag_ids = selectedTagIds;
       }
@@ -144,24 +145,34 @@ export function AssetForm({ customerId, sites, asset, onSaved, onClose }: { cust
     <form onSubmit={submit}>
       <div class="form-grid">
         <label class="form-group full-width">
-          {nameMeta.label} *
+          <span class="field-label-with-lock">
+            <span>{nameMeta.label} *</span>
+            {!nameMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+          </span>
           <input
             name="name"
+            class={!nameMeta.can_edit ? "is-field-locked" : undefined}
             value={name}
             onInput={(e) => setName((e.target as HTMLInputElement).value)}
-            required
+            required={nameMeta.can_edit}
+            disabled={!nameMeta.can_edit}
             maxLength={500}
-            autoFocus
+            autoFocus={nameMeta.can_edit}
             placeholder={nameMeta.placeholder || "Rooftop air conditioner"}
           />
         </label>
         <label class="form-group">
-          {serialMeta.label} *
+          <span class="field-label-with-lock">
+            <span>{serialMeta.label} *</span>
+            {!serialMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+          </span>
           <input
             name="serial_number"
+            class={!serialMeta.can_edit ? "is-field-locked" : undefined}
             value={serialNumber}
             onInput={(e) => setSerialNumber((e.target as HTMLInputElement).value)}
-            required
+            required={serialMeta.can_edit}
+            disabled={!serialMeta.can_edit}
             maxLength={500}
             placeholder={serialMeta.placeholder}
           />
@@ -174,11 +185,16 @@ export function AssetForm({ customerId, sites, asset, onSaved, onClose }: { cust
         </label>
         {!manufacturerMeta.is_hidden && (
           <label class="form-group">
-            {manufacturerMeta.label}{manufacturerMeta.is_required ? " *" : ""}
+            <span class="field-label-with-lock">
+              <span>{manufacturerMeta.label}{manufacturerMeta.is_required ? " *" : ""}</span>
+              {!manufacturerMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+            </span>
             <input
               name="manufacturer"
+              class={!manufacturerMeta.can_edit ? "is-field-locked" : undefined}
               value={manufacturer}
-              required={manufacturerMeta.is_required}
+              required={manufacturerMeta.is_required && manufacturerMeta.can_edit}
+              disabled={!manufacturerMeta.can_edit}
               placeholder={manufacturerMeta.placeholder}
               onInput={(e) => setManufacturer((e.target as HTMLInputElement).value)}
               maxLength={500}
@@ -187,11 +203,16 @@ export function AssetForm({ customerId, sites, asset, onSaved, onClose }: { cust
         )}
         {!modelMeta.is_hidden && (
           <label class="form-group">
-            {modelMeta.label}{modelMeta.is_required ? " *" : ""}
+            <span class="field-label-with-lock">
+              <span>{modelMeta.label}{modelMeta.is_required ? " *" : ""}</span>
+              {!modelMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+            </span>
             <input
               name="model"
+              class={!modelMeta.can_edit ? "is-field-locked" : undefined}
               value={model}
-              required={modelMeta.is_required}
+              required={modelMeta.is_required && modelMeta.can_edit}
+              disabled={!modelMeta.can_edit}
               placeholder={modelMeta.placeholder}
               onInput={(e) => setModel((e.target as HTMLInputElement).value)}
               maxLength={500}
@@ -200,8 +221,17 @@ export function AssetForm({ customerId, sites, asset, onSaved, onClose }: { cust
         )}
         {!statusMeta.is_hidden && (
           <label class="form-group full-width">
-            {statusMeta.label}
-            <select name="status" value={status} onChange={(e) => setStatus((e.target as HTMLSelectElement).value as Asset["status"])}>
+            <span class="field-label-with-lock">
+              <span>{statusMeta.label}</span>
+              {!statusMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+            </span>
+            <select
+              name="status"
+              class={!statusMeta.can_edit ? "is-field-locked" : undefined}
+              disabled={!statusMeta.can_edit}
+              value={status}
+              onChange={(e) => setStatus((e.target as HTMLSelectElement).value as Asset["status"])}
+            >
               <option value="in_service">In service</option>
               <option value="out_of_service">Out of service</option>
               <option value="retired">Retired</option>
@@ -210,35 +240,84 @@ export function AssetForm({ customerId, sites, asset, onSaved, onClose }: { cust
         )}
         {!installMeta.is_hidden && (
           <label class="form-group">
-            {installMeta.label}{installMeta.is_required ? " *" : ""}
-            <input name="installation_date" type="date" required={installMeta.is_required} value={installationDate} onInput={(e) => setInstallationDate((e.target as HTMLInputElement).value)} />
+            <span class="field-label-with-lock">
+              <span>{installMeta.label}{installMeta.is_required ? " *" : ""}</span>
+              {!installMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+            </span>
+            <input
+              name="installation_date"
+              type="date"
+              class={!installMeta.can_edit ? "is-field-locked" : undefined}
+              required={installMeta.is_required && installMeta.can_edit}
+              disabled={!installMeta.can_edit}
+              value={installationDate}
+              onInput={(e) => setInstallationDate((e.target as HTMLInputElement).value)}
+            />
           </label>
         )}
         {!commissionMeta.is_hidden && (
           <label class="form-group">
-            {commissionMeta.label}{commissionMeta.is_required ? " *" : ""}
-            <input name="commissioning_date" type="date" required={commissionMeta.is_required} value={commissioningDate} onInput={(e) => setCommissioningDate((e.target as HTMLInputElement).value)} />
+            <span class="field-label-with-lock">
+              <span>{commissionMeta.label}{commissionMeta.is_required ? " *" : ""}</span>
+              {!commissionMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+            </span>
+            <input
+              name="commissioning_date"
+              type="date"
+              class={!commissionMeta.can_edit ? "is-field-locked" : undefined}
+              required={commissionMeta.is_required && commissionMeta.can_edit}
+              disabled={!commissionMeta.can_edit}
+              value={commissioningDate}
+              onInput={(e) => setCommissioningDate((e.target as HTMLInputElement).value)}
+            />
           </label>
         )}
         {!warrantyStartMeta.is_hidden && (
           <label class="form-group">
-            {warrantyStartMeta.label}{warrantyStartMeta.is_required ? " *" : ""}
-            <input name="warranty_start" type="date" required={warrantyStartMeta.is_required} value={warrantyStart} onInput={(e) => setWarrantyStart((e.target as HTMLInputElement).value)} />
+            <span class="field-label-with-lock">
+              <span>{warrantyStartMeta.label}{warrantyStartMeta.is_required ? " *" : ""}</span>
+              {!warrantyStartMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+            </span>
+            <input
+              name="warranty_start"
+              type="date"
+              class={!warrantyStartMeta.can_edit ? "is-field-locked" : undefined}
+              required={warrantyStartMeta.is_required && warrantyStartMeta.can_edit}
+              disabled={!warrantyStartMeta.can_edit}
+              value={warrantyStart}
+              onInput={(e) => setWarrantyStart((e.target as HTMLInputElement).value)}
+            />
           </label>
         )}
         {!warrantyEndMeta.is_hidden && (
           <label class="form-group">
-            {warrantyEndMeta.label}{warrantyEndMeta.is_required ? " *" : ""}
-            <input name="warranty_end" type="date" required={warrantyEndMeta.is_required} value={warrantyEnd} onInput={(e) => setWarrantyEnd((e.target as HTMLInputElement).value)} />
+            <span class="field-label-with-lock">
+              <span>{warrantyEndMeta.label}{warrantyEndMeta.is_required ? " *" : ""}</span>
+              {!warrantyEndMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+            </span>
+            <input
+              name="warranty_end"
+              type="date"
+              class={!warrantyEndMeta.can_edit ? "is-field-locked" : undefined}
+              required={warrantyEndMeta.is_required && warrantyEndMeta.can_edit}
+              disabled={!warrantyEndMeta.can_edit}
+              value={warrantyEnd}
+              onInput={(e) => setWarrantyEnd((e.target as HTMLInputElement).value)}
+            />
           </label>
         )}
         {!notesMeta.is_hidden && (
           <label class="form-group full-width">
-            {notesMeta.label}{notesMeta.is_required ? " *" : ""}
+            <span class="field-label-with-lock">
+              <span>{notesMeta.label}{notesMeta.is_required ? " *" : ""}</span>
+              {!notesMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+            </span>
             <textarea
               name="notes"
+              class={!notesMeta.can_edit ? "is-field-locked" : undefined}
               value={notes}
-              required={notesMeta.is_required}
+              required={notesMeta.is_required && notesMeta.can_edit}
+              disabled={!notesMeta.can_edit}
               placeholder={notesMeta.placeholder}
               onInput={(e) => setNotes((e.target as HTMLTextAreaElement).value)}
               rows={3}

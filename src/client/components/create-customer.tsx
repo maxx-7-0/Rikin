@@ -1,6 +1,6 @@
 import { useMemo, useState } from "preact/hooks";
 import { useApp } from "../context";
-import { X } from "lucide-preact";
+import { Lock, X } from "lucide-preact";
 import { AddressAutocomplete } from "./address-autocomplete";
 import { EntityTagsPicker } from "./entity-tags-picker";
 import { DynamicCustomFields } from "./dynamic-custom-fields";
@@ -40,24 +40,27 @@ export function CreateCustomer({ onClose }: { onClose: () => void }) {
 
   const handleSubmit = async (e: Event) => {
     e.preventDefault();
-    if (!name.trim()) { setError(`${nameMeta.label} is required`); return; }
+    if (nameMeta.can_edit && !name.trim()) { setError(`${nameMeta.label} is required`); return; }
     setSubmitting(true);
     try {
-      await addCustomer({
-        name: name.trim(),
-        email,
-        phone,
-        address,
-        city,
-        state,
-        zip,
-        notes,
-        lat,
-        lng,
-        place_id: placeId,
+      const payload: Record<string, unknown> = {
         custom_fields: customFields,
         tag_ids: selectedTagIds,
-      } as Record<string, unknown>);
+      };
+      if (nameMeta.can_edit) payload.name = name.trim();
+      if (emailMeta.can_edit) payload.email = email;
+      if (phoneMeta.can_edit) payload.phone = phone;
+      if (addressMeta.can_edit) {
+        payload.address = address;
+        payload.lat = lat;
+        payload.lng = lng;
+        payload.place_id = placeId;
+      }
+      if (cityMeta.can_edit) payload.city = city;
+      if (stateMeta.can_edit) payload.state = state;
+      if (zipMeta.can_edit) payload.zip = zip;
+      if (notesMeta.can_edit) payload.notes = notes;
+      await addCustomer(payload);
       onClose();
     } catch (err) {
       setError((err as Error).message);
@@ -76,21 +79,31 @@ export function CreateCustomer({ onClose }: { onClose: () => void }) {
         <form onSubmit={handleSubmit}>
           <div class="form-grid">
             <div class="form-group full-width">
-              <label>{nameMeta.label} *</label>
+              <label class="field-label-with-lock">
+                <span>{nameMeta.label} *</span>
+                {!nameMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+              </label>
               <input
                 type="text"
+                class={!nameMeta.can_edit ? "is-field-locked" : undefined}
                 value={name}
                 onInput={(e) => setName((e.target as HTMLInputElement).value)}
-                required
+                required={nameMeta.can_edit}
+                disabled={!nameMeta.can_edit}
                 placeholder={nameMeta.placeholder || "John Smith"}
               />
             </div>
             {!emailMeta.is_hidden && (
               <div class="form-group">
-                <label>{emailMeta.label}{emailMeta.is_required ? " *" : ""}</label>
+                <label class="field-label-with-lock">
+                  <span>{emailMeta.label}{emailMeta.is_required ? " *" : ""}</span>
+                  {!emailMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+                </label>
                 <input
                   type="email"
-                  required={emailMeta.is_required}
+                  class={!emailMeta.can_edit ? "is-field-locked" : undefined}
+                  required={emailMeta.is_required && emailMeta.can_edit}
+                  disabled={!emailMeta.can_edit}
                   value={email}
                   onInput={(e) => setEmail((e.target as HTMLInputElement).value)}
                   placeholder={emailMeta.placeholder || "john@example.com"}
@@ -99,10 +112,15 @@ export function CreateCustomer({ onClose }: { onClose: () => void }) {
             )}
             {!phoneMeta.is_hidden && (
               <div class="form-group">
-                <label>{phoneMeta.label}{phoneMeta.is_required ? " *" : ""}</label>
+                <label class="field-label-with-lock">
+                  <span>{phoneMeta.label}{phoneMeta.is_required ? " *" : ""}</span>
+                  {!phoneMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+                </label>
                 <input
                   type="tel"
-                  required={phoneMeta.is_required}
+                  class={!phoneMeta.can_edit ? "is-field-locked" : undefined}
+                  required={phoneMeta.is_required && phoneMeta.can_edit}
+                  disabled={!phoneMeta.can_edit}
                   value={phone}
                   onInput={(e) => setPhone((e.target as HTMLInputElement).value)}
                   placeholder={phoneMeta.placeholder || "(555) 123-4567"}
@@ -111,10 +129,14 @@ export function CreateCustomer({ onClose }: { onClose: () => void }) {
             )}
             {!addressMeta.is_hidden && (
               <div class="form-group full-width">
-                <label>{addressMeta.label}{addressMeta.is_required ? " *" : ""}</label>
+                <label class="field-label-with-lock">
+                  <span>{addressMeta.label}{addressMeta.is_required ? " *" : ""}</span>
+                  {!addressMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+                </label>
                 <AddressAutocomplete
                   value={address}
                   coords={{ lat, lng }}
+                  disabled={!addressMeta.can_edit}
                   placeholder={addressMeta.placeholder || "123 Main St"}
                   onChange={(val) => {
                     setAddress(val);
@@ -124,9 +146,9 @@ export function CreateCustomer({ onClose }: { onClose: () => void }) {
                   }}
                   onSelect={(res) => {
                     setAddress(res.street || res.address);
-                    if (res.city) setCity(res.city);
-                    if (res.state) setState(res.state);
-                    if (res.zip) setZip(res.zip);
+                    if (res.city && cityMeta.can_edit) setCity(res.city);
+                    if (res.state && stateMeta.can_edit) setState(res.state);
+                    if (res.zip && zipMeta.can_edit) setZip(res.zip);
                     setLat(res.lat);
                     setLng(res.lng);
                     setPlaceId(res.place_id);
@@ -136,26 +158,70 @@ export function CreateCustomer({ onClose }: { onClose: () => void }) {
             )}
             {!cityMeta.is_hidden && (
               <div class="form-group">
-                <label>{cityMeta.label}{cityMeta.is_required ? " *" : ""}</label>
-                <input type="text" required={cityMeta.is_required} placeholder={cityMeta.placeholder} value={city} onInput={(e) => setCity((e.target as HTMLInputElement).value)} />
+                <label class="field-label-with-lock">
+                  <span>{cityMeta.label}{cityMeta.is_required ? " *" : ""}</span>
+                  {!cityMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+                </label>
+                <input
+                  type="text"
+                  class={!cityMeta.can_edit ? "is-field-locked" : undefined}
+                  required={cityMeta.is_required && cityMeta.can_edit}
+                  disabled={!cityMeta.can_edit}
+                  placeholder={cityMeta.placeholder}
+                  value={city}
+                  onInput={(e) => setCity((e.target as HTMLInputElement).value)}
+                />
               </div>
             )}
             {!stateMeta.is_hidden && (
               <div class="form-group">
-                <label>{stateMeta.label}{stateMeta.is_required ? " *" : ""}</label>
-                <input type="text" required={stateMeta.is_required} placeholder={stateMeta.placeholder} value={state} onInput={(e) => setState((e.target as HTMLInputElement).value)} />
+                <label class="field-label-with-lock">
+                  <span>{stateMeta.label}{stateMeta.is_required ? " *" : ""}</span>
+                  {!stateMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+                </label>
+                <input
+                  type="text"
+                  class={!stateMeta.can_edit ? "is-field-locked" : undefined}
+                  required={stateMeta.is_required && stateMeta.can_edit}
+                  disabled={!stateMeta.can_edit}
+                  placeholder={stateMeta.placeholder}
+                  value={state}
+                  onInput={(e) => setState((e.target as HTMLInputElement).value)}
+                />
               </div>
             )}
             {!zipMeta.is_hidden && (
               <div class="form-group">
-                <label>{zipMeta.label}{zipMeta.is_required ? " *" : ""}</label>
-                <input type="text" required={zipMeta.is_required} placeholder={zipMeta.placeholder} value={zip} onInput={(e) => setZip((e.target as HTMLInputElement).value)} />
+                <label class="field-label-with-lock">
+                  <span>{zipMeta.label}{zipMeta.is_required ? " *" : ""}</span>
+                  {!zipMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+                </label>
+                <input
+                  type="text"
+                  class={!zipMeta.can_edit ? "is-field-locked" : undefined}
+                  required={zipMeta.is_required && zipMeta.can_edit}
+                  disabled={!zipMeta.can_edit}
+                  placeholder={zipMeta.placeholder}
+                  value={zip}
+                  onInput={(e) => setZip((e.target as HTMLInputElement).value)}
+                />
               </div>
             )}
             {!notesMeta.is_hidden && (
               <div class="form-group full-width">
-                <label>{notesMeta.label}{notesMeta.is_required ? " *" : ""}</label>
-                <textarea rows={3} required={notesMeta.is_required} placeholder={notesMeta.placeholder} value={notes} onInput={(e) => setNotes((e.target as HTMLTextAreaElement).value)} />
+                <label class="field-label-with-lock">
+                  <span>{notesMeta.label}{notesMeta.is_required ? " *" : ""}</span>
+                  {!notesMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+                </label>
+                <textarea
+                  rows={3}
+                  class={!notesMeta.can_edit ? "is-field-locked" : undefined}
+                  required={notesMeta.is_required && notesMeta.can_edit}
+                  disabled={!notesMeta.can_edit}
+                  placeholder={notesMeta.placeholder}
+                  value={notes}
+                  onInput={(e) => setNotes((e.target as HTMLTextAreaElement).value)}
+                />
               </div>
             )}
             <div class="form-group full-width">

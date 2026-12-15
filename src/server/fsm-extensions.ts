@@ -14,6 +14,8 @@ import {
 import { canViewWholesaleCosts, checkPermission, redactWholesaleFields } from "./middleware/permissions.js";
 import { buildEntityTagFilterSql, getEntityTagsMap } from "./fsm-customization.js";
 import { parseCustomFieldsJson } from "../shared/field-rules.js";
+import { enrichJobsWithOperationalSignals } from "./fsm-templates-sla.js";
+import { attachHelpersToJobs } from "./fsm-ops-upgrade.js";
 
 const rootDir = fileURLToPath(new URL("../..", import.meta.url));
 const uploadsDir = resolve(rootDir, ".data", "uploads");
@@ -801,8 +803,9 @@ fsmExtensionsApp.openapi(
     const params: unknown[] = [date];
     let extraWhere = "";
     if (techFilterId) {
-      extraWhere += " AND j.technician_id = ?";
-      params.push(techFilterId);
+      extraWhere +=
+        " AND (j.technician_id = ? OR EXISTS (SELECT 1 FROM job_technicians jt WHERE jt.job_id = j.id AND jt.technician_id = ?))";
+      params.push(techFilterId, techFilterId);
     }
     if (tagFilter.clause) {
       extraWhere += tagFilter.clause;
@@ -828,8 +831,14 @@ fsmExtensionsApp.openapi(
        ORDER BY j.technician_id IS NULL DESC, j.route_order ASC, j.scheduled_time ASC`,
       params,
     );
-    const tagMap = await getEntityTagsMap("job", rawJobs.map((j) => String(j.id)));
-    const jobs = rawJobs.map((j) => ({
+    const [tagMap, enrichedRaw] = await Promise.all([
+      getEntityTagsMap("job", rawJobs.map((j) => String(j.id))),
+      enrichJobsWithOperationalSignals(
+        rawJobs as Array<Record<string, unknown> & { id: string; customer_id: string }>,
+      ),
+    ]);
+    const withHelpers = await attachHelpersToJobs(enrichedRaw);
+    const jobs = withHelpers.map((j) => ({
       ...j,
       custom_fields: parseCustomFieldsJson(j.custom_fields),
       tags: tagMap.get(String(j.id)) || [],

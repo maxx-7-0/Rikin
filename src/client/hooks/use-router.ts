@@ -26,6 +26,7 @@ const VIEW_ROUTES: Record<string, View> = {
   "parts-queue": "parts-queue",
   "recurring": "recurring",
   "analytics": "analytics",
+  "messages": "messages",
   "portal": "portal",
   "settings": "settings",
   "users": "users",

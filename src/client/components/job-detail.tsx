@@ -320,7 +320,7 @@ export function JobDetail() {
             <PriorityBadge priority={job.priority} />
           </div>
 
-          <div style={{ marginBottom: "12px" }}>
+          <div data-tour="job-equipment-tags" style={{ marginBottom: "12px" }}>
             <EntityTagsPicker
               entityType="job"
               entityId={job.id}
@@ -595,7 +595,7 @@ export function JobDetail() {
                 <button class="btn btn-sm" disabled={editDisabled} onClick={() => setShowAddMaterial(true)}>
                   <Plus size={14} /> Add Material
                 </button>
-                <button class="btn btn-sm" disabled={editDisabled} onClick={() => setShowScanner(true)}>
+                <button class="btn btn-sm" data-tour="job-scan-part" disabled={editDisabled} onClick={() => setShowScanner(true)}>
                   <QrCode size={14} /> Scan Part SKU
                 </button>
                 <button class="btn btn-sm" disabled={readOnly} onClick={() => setShowRequestPart((v) => !v)}>
@@ -897,7 +897,7 @@ export function JobDetail() {
         <div class="detail-sidebar">
           <div class="detail-sidebar-section">
             <h4>Status</h4>
-            <div class="status-buttons">
+            <div class="status-buttons" data-tour="job-status-select">
               {ALL_STATUSES.map((s) => (
                 <button
                   key={s}

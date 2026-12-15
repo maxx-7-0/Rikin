@@ -18,6 +18,7 @@ import {
 import { api } from "../api";
 import { useApp } from "../context";
 import { calendarDate } from "../calendar";
+import { getShortcutLabels, loadDisplayPreferences } from "../preferences";
 import type {
   DocumentAttachmentRef,
   Job,
@@ -89,10 +90,12 @@ function readFileAsBase64(file: File): Promise<string> {
 
 export function RapidIntakeDrawer({
   initialFile,
+  demoMode = false,
   onCreated,
   onClose,
 }: {
   initialFile?: File | null;
+  demoMode?: boolean;
   onCreated?: (job: Job) => void;
   onClose: () => void;
 }) {
@@ -417,6 +420,7 @@ export function RapidIntakeDrawer({
           name: cNameMeta.can_edit ? customerName.trim() : customerName.trim() || "Caller",
           email_opt_in: emailOptIn ? 1 : 0,
           sms_opt_in: smsOptIn ? 1 : 0,
+          ...(demoMode ? { is_demo: true } : {}),
         };
         if (cPhoneMeta.can_edit) customerPayload.phone = phone.trim();
         if (cEmailMeta.can_edit) customerPayload.email = email.trim();
@@ -443,6 +447,7 @@ export function RapidIntakeDrawer({
         attachment_id: attachment?.id || null,
         custom_fields: jobCustomFields,
         tag_ids: selectedTagIds,
+        ...(demoMode ? { is_demo: true } : {}),
       };
       if (jServiceMeta.can_edit) jobPayload.service_type_id = serviceTypeId || null;
       if (canAssignDispatch) jobPayload.technician_id = technicianId || null;
@@ -475,7 +480,14 @@ export function RapidIntakeDrawer({
             <Zap size={18} />
             <div>
               <h2>Rapid Call Intake</h2>
-              <span class="text-muted">Shortcut <kbd>N</kbd> · Caller lookup or PDF/screenshot autofill</span>
+              <span class="text-muted">
+                {loadDisplayPreferences().keyboardShortcutsEnabled ? (
+                  <>
+                    Shortcut <kbd>{getShortcutLabels().intakeKbd}</kbd> ·{" "}
+                  </>
+                ) : null}
+                Caller lookup or PDF/screenshot autofill
+              </span>
             </div>
           </div>
           <button type="button" class="btn-icon" onClick={onClose} aria-label="Close rapid intake">
@@ -984,7 +996,7 @@ export function RapidIntakeDrawer({
             </div>
           )}
 
-          <div style={{ marginTop: "10px" }}>
+          <div data-tour="rapid-intake-tags" style={{ marginTop: "10px" }}>
             <EntityTagsPicker
               entityType="job"
               selectedTagIds={selectedTagIds}

@@ -287,6 +287,33 @@ export function attachRealtimeWebSocket(server: http.Server): void {
   heartbeatTimer.unref?.();
 }
 
+export function closeRealtimeWebSocket(): void {
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
+  for (const client of clients) {
+    try {
+      client.ws.close(1001, "Server shutting down");
+    } catch {
+      try {
+        client.ws.terminate();
+      } catch {
+        // ignore
+      }
+    }
+  }
+  clients.clear();
+  if (wssInstance) {
+    try {
+      wssInstance.close();
+    } catch {
+      // ignore
+    }
+    wssInstance = null;
+  }
+}
+
 export function broadcastJobMessage(message: JobMessagePayload, customerId?: string | null): void {
   const room = `job:${message.job_id}:${message.audience}`;
   const payload = { type: "message:created", message };

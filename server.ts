@@ -3,8 +3,8 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getRequestListener } from "@hono/node-server";
-import { initDB, openLocalDatabase } from "./src/server/db.js";
-import { attachRealtimeWebSocket } from "./src/server/lib/realtime-hub.js";
+import { closeLocalDatabase, initDB, openLocalDatabase } from "./src/server/db.js";
+import { attachRealtimeWebSocket, closeRealtimeWebSocket } from "./src/server/lib/realtime-hub.js";
 import app from "./src/server/index.js";
 
 const rootDir = fileURLToPath(new URL(".", import.meta.url));
@@ -57,6 +57,8 @@ function sendFile(res: http.ServerResponse, filePath: string, cacheControl?: str
   res.writeHead(200, {
     "Content-Type": contentType,
     "Content-Length": body.byteLength,
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
     ...(cacheControl ? { "Cache-Control": cacheControl } : {}),
   });
   res.end(body);
@@ -131,7 +133,53 @@ async function start() {
 
   server.listen(port, host, () => {
     console.log(`OpenFieldService listening on http://${host}:${port}`);
+    if (isProd) {
+      if (!(process.env.SETTINGS_ENCRYPTION_KEY || "").trim()) {
+        console.warn(
+          "[security] SETTINGS_ENCRYPTION_KEY is not set; using auto-generated vault key stored in SQLite _meta.",
+        );
+      }
+      if (process.env.ALLOW_AGENT_BYPASS === "true") {
+        console.warn(
+          "[security] ALLOW_AGENT_BYPASS=true is enabled in production. Disable this on public deployments.",
+        );
+      }
+      try {
+        const defaultAdmin = sqlite
+          .prepare("SELECT must_change_password FROM users WHERE lower(username) = 'admin' AND is_active = 1 LIMIT 1")
+          .get() as { must_change_password?: number } | undefined;
+        if (defaultAdmin && Number(defaultAdmin.must_change_password) === 1) {
+          console.warn(
+            "[security] Seeded admin account is still using default credentials. Sign in and change password/PIN or set ADMIN_PASSWORD and ADMIN_PIN.",
+          );
+        }
+      } catch {
+        // ignore if users table is not initialized yet
+      }
+    }
   });
+
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`Received ${signal}, shutting down OpenFieldService...`);
+    const forceTimer = setTimeout(() => {
+      closeLocalDatabase();
+      process.exit(1);
+    }, 8000);
+    forceTimer.unref?.();
+
+    closeRealtimeWebSocket();
+    server.close(() => {
+      closeLocalDatabase();
+      clearTimeout(forceTimer);
+      process.exit(0);
+    });
+  };
+
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("SIGINT", () => shutdown("SIGINT"));
 }
 
 start().catch((err) => {

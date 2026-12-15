@@ -1,6 +1,7 @@
 import { useEffect, useState } from "preact/hooks";
 import { useApp } from "../context";
 import {
+  getShortcutLabels,
   resolveEffectiveTheme,
   subscribeDisplayPreferences,
   toggleLightDarkTheme,
@@ -125,10 +126,15 @@ export function Sidebar({
   const [resolvedTheme, setResolvedTheme] = useState<"light" | "dark">(() =>
     resolveEffectiveTheme(loadDisplayPreferences().theme),
   );
+  const [shortcutsEnabled, setShortcutsEnabled] = useState<boolean>(
+    () => loadDisplayPreferences().keyboardShortcutsEnabled,
+  );
+  const shortcutLabels = getShortcutLabels();
 
   useEffect(() => {
     return subscribeDisplayPreferences((prefs) => {
       setResolvedTheme(resolveEffectiveTheme(prefs.theme));
+      setShortcutsEnabled(prefs.keyboardShortcutsEnabled);
     });
   }, []);
 
@@ -203,7 +209,11 @@ export function Sidebar({
           <nav class="sidebar-nav" aria-label="Primary navigation">
             <button
               type="button"
-              title="Search Jobs, Customers, Assets & Invoices (Cmd/Ctrl + K)"
+              title={
+                shortcutsEnabled
+                  ? `Search Jobs, Customers, Assets & Invoices (${shortcutLabels.searchLabel})`
+                  : "Search Jobs, Customers, Assets & Invoices"
+              }
               class="sidebar-search-btn"
               onClick={() => {
                 onCloseMobile();
@@ -212,13 +222,18 @@ export function Sidebar({
             >
               <Search size={15} />
               <span>Search Workspace...</span>
-              <kbd class="sidebar-kbd">⌘K</kbd>
+              {shortcutsEnabled && <kbd class="sidebar-kbd">{shortcutLabels.searchKbd}</kbd>}
             </button>
 
             {canRapidIntake && (
               <button
                 type="button"
-                title="Rapid Call Intake (Shortcut: N)"
+                title={
+                  shortcutsEnabled
+                    ? `Rapid Call Intake (${shortcutLabels.intakeLabel})`
+                    : "Rapid Call Intake"
+                }
+                data-tour="rapid-intake-btn"
                 class="sidebar-intake-btn"
                 onClick={() => {
                   onCloseMobile();
@@ -227,7 +242,7 @@ export function Sidebar({
               >
                 <Zap size={15} />
                 <span>Quick Intake</span>
-                <kbd class="sidebar-kbd">N</kbd>
+                {shortcutsEnabled && <kbd class="sidebar-kbd">{shortcutLabels.intakeKbd}</kbd>}
               </button>
             )}
 
@@ -243,6 +258,7 @@ export function Sidebar({
                       key={item.view}
                       type="button"
                       title={item.label}
+                      data-tour={`nav-${item.view}`}
                       aria-current={isActive ? "page" : undefined}
                       class={`sidebar-item ${isActive ? "active" : ""}`}
                       onClick={() => {
@@ -283,6 +299,7 @@ export function Sidebar({
               <button
                 type="button"
                 title="Scan Equipment / Part Unit / Box QR"
+                data-tour="nav-scanner"
                 class="sidebar-item"
                 onClick={() => {
                   onCloseMobile();
@@ -304,6 +321,7 @@ export function Sidebar({
                 <button
                   type="button"
                   title="Settings & Customization"
+                  data-tour="nav-settings"
                   aria-current={settingsActive ? "page" : undefined}
                   class={`sidebar-item sidebar-settings-link ${settingsActive ? "active" : ""}`}
                   onClick={() => {
@@ -318,6 +336,7 @@ export function Sidebar({
                 <button
                   type="button"
                   title="Account & Display Preferences"
+                  data-tour="nav-settings"
                   aria-current={settingsActive ? "page" : undefined}
                   class={`sidebar-item sidebar-settings-link ${settingsActive ? "active" : ""}`}
                   onClick={() => {
@@ -367,6 +386,7 @@ export function Sidebar({
                 {authStatus.user.isSystemAdmin && (
                   <button
                     type="button"
+                    data-tour="admin-pin-unlock"
                     class={`sidebar-sudo-btn ${adminUnlocked ? "unlocked" : ""}`}
                     onClick={() => {
                       onCloseMobile();

@@ -6,6 +6,7 @@ export interface DisplayPreferences {
   theme: ThemeMode;
   density: DensityMode;
   accent: AccentPreset;
+  keyboardShortcutsEnabled: boolean;
 }
 
 const STORAGE_KEY = "openfieldservice:display-prefs";
@@ -15,11 +16,39 @@ export const DEFAULT_DISPLAY_PREFERENCES: DisplayPreferences = {
   theme: "system",
   density: "comfortable",
   accent: "cobalt",
+  keyboardShortcutsEnabled: true,
 };
 
 const VALID_THEMES = new Set<ThemeMode>(["system", "light", "dark"]);
 const VALID_DENSITIES = new Set<DensityMode>(["comfortable", "compact"]);
 const VALID_ACCENTS = new Set<AccentPreset>(["cobalt", "emerald", "slate", "amber", "crimson"]);
+
+export function isMacPlatform(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const platform =
+    (navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData?.platform ||
+    navigator.platform ||
+    navigator.userAgent ||
+    "";
+  return /mac|iphone|ipad|ipod/i.test(platform);
+}
+
+export function getShortcutLabels(): {
+  searchKbd: string;
+  searchLabel: string;
+  intakeKbd: string;
+  intakeLabel: string;
+  sendLabel: string;
+} {
+  const mac = isMacPlatform();
+  return {
+    searchKbd: mac ? "⌘K" : "Ctrl+K",
+    searchLabel: mac ? "Cmd + K" : "Ctrl + K",
+    intakeKbd: mac ? "⌥⇧N" : "Alt+Shift+N",
+    intakeLabel: "Alt + Shift + N",
+    sendLabel: mac ? "Cmd + Enter" : "Ctrl + Enter",
+  };
+}
 
 export const ACCENT_OPTIONS: Array<{
   id: AccentPreset;
@@ -44,6 +73,8 @@ export function loadDisplayPreferences(): DisplayPreferences {
       theme: parsed.theme && VALID_THEMES.has(parsed.theme) ? parsed.theme : "system",
       density: parsed.density && VALID_DENSITIES.has(parsed.density) ? parsed.density : "comfortable",
       accent: parsed.accent && VALID_ACCENTS.has(parsed.accent) ? parsed.accent : "cobalt",
+      keyboardShortcutsEnabled:
+        typeof parsed.keyboardShortcutsEnabled === "boolean" ? parsed.keyboardShortcutsEnabled : true,
     };
   } catch {
     return { ...DEFAULT_DISPLAY_PREFERENCES };
@@ -81,6 +112,10 @@ export function saveDisplayPreferences(next: Partial<DisplayPreferences>): Displ
     theme: next.theme && VALID_THEMES.has(next.theme) ? next.theme : current.theme,
     density: next.density && VALID_DENSITIES.has(next.density) ? next.density : current.density,
     accent: next.accent && VALID_ACCENTS.has(next.accent) ? next.accent : current.accent,
+    keyboardShortcutsEnabled:
+      typeof next.keyboardShortcutsEnabled === "boolean"
+        ? next.keyboardShortcutsEnabled
+        : current.keyboardShortcutsEnabled,
   };
   if (typeof window !== "undefined") {
     try {

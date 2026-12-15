@@ -1260,5 +1260,46 @@ export interface JobTemplate {
   updated_at: string;
 }
 
+export type TutorialTrackKey = "technician" | "dispatcher" | "admin";
+
+export interface TutorialDemoRecords {
+  customer_id: string | null;
+  asset_id: string | null;
+  job_id: string | null;
+  job_identifier: string | null;
+  material_id: string | null;
+  part_unit_id: string | null;
+  part_unit_code: string | null;
+}
+
+export interface TutorialProgressState {
+  is_enabled: boolean;
+  completed_tracks: TutorialTrackKey[];
+  active_track: TutorialTrackKey | "";
+  banner_dismissed: boolean;
+  updated_at: string;
+}
+
+export interface TutorialStateResponse {
+  workspace_enabled: boolean;
+  default_track: TutorialTrackKey;
+  allowed_tracks: TutorialTrackKey[];
+  progress: TutorialProgressState;
+  has_demo_data: boolean;
+  demo_records: TutorialDemoRecords;
+}
+
+export interface TutorialAdminSettingsResponse {
+  tutorial_mode_enabled: boolean;
+  demo_counts: {
+    customers: number;
+    jobs: number;
+    assets: number;
+    materials: number;
+    part_units: number;
+    active_learners: number;
+  };
+}
+
 
 

@@ -705,14 +705,16 @@ export function DispatchBoard() {
         </div>
       </div>
 
-      <TagFilterBar
-        entityType="job"
-        selectedTagIds={tagFilterIds}
-        onChangeSelectedTagIds={setTagFilterIds}
-        matchMode={tagMatchMode}
-        onChangeMatchMode={setTagMatchMode}
-        compact
-      />
+      <div data-tour="dispatch-tag-filter">
+        <TagFilterBar
+          entityType="job"
+          selectedTagIds={tagFilterIds}
+          onChangeSelectedTagIds={setTagFilterIds}
+          matchMode={tagMatchMode}
+          onChangeMatchMode={setTagMatchMode}
+          compact
+        />
+      </div>
 
       {/* Compact color-key legend */}
       <div class="dispatch-legend">
@@ -784,7 +786,7 @@ export function DispatchBoard() {
       {/* Split-screen workspace: Gantt Timeline + Live Interactive Map */}
       <div class="dispatch-split">
         {/* LEFT: Drag-and-Drop Technician Timeline */}
-        <div class="dispatch-timeline-pane">
+        <div class="dispatch-timeline-pane" data-tour="dispatch-board-lanes">
           {/* Unassigned Queue Lane */}
           <div
             class={`dispatch-unassigned-lane${dropTargetTechId === "__unassigned__" ? " is-drop-target" : ""}`}
@@ -1168,7 +1170,7 @@ export function DispatchBoard() {
               <JobOperationalAlerts job={selectedJob} compact />
 
               <div class="dispatch-popover-controls">
-                <label class="dispatch-popover-field">
+                <label class="dispatch-popover-field" data-tour="dispatch-assign-tech">
                   <span>Technician</span>
                   <select
                     value={selectedJob.technician_id || ""}

@@ -93,6 +93,22 @@ export function getRawDatabase(): DatabaseSync {
   return openLocalDatabase();
 }
 
+export function closeLocalDatabase(): void {
+  if (!activeDb) return;
+  try {
+    activeDb.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+  } catch {
+    // ignore checkpoint errors if DB is already closing or read-only
+  }
+  try {
+    activeDb.close();
+  } catch {
+    // ignore close errors during shutdown
+  }
+  activeDb = null;
+  activeDbPath = null;
+}
+
 export function assertBindable(params: unknown[]): void {
   for (let i = 0; i < params.length; i++) {
     const v = params[i];

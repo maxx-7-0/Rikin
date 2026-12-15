@@ -23,9 +23,12 @@ import { parseCustomFieldsJson } from "../shared/field-rules.js";
 import { enrichJobsWithOperationalSignals } from "./fsm-templates-sla.js";
 import { attachHelpersToJobs } from "./fsm-ops-upgrade.js";
 import { ensureLiveGpsSchema, pruneExpiredTechnicianLocations } from "./fsm-live-gps.js";
+import { getActiveDemoOwnerForRequest } from "./routes/tutorial.js";
 
 const rootDir = fileURLToPath(new URL("../..", import.meta.url));
-const uploadsDir = resolve(rootDir, ".data", "uploads");
+const uploadsDir = (process.env.UPLOADS_DIR || "").trim()
+  ? resolve(rootDir, (process.env.UPLOADS_DIR || "").trim())
+  : resolve(rootDir, ".data", "uploads");
 
 const GMP_ATTRIBUTION_ID = "gmp_mcp_codeassist_v1_aistudio";
 const GEOCODE_TTL_DAYS = 30;
@@ -807,8 +810,15 @@ fsmExtensionsApp.openapi(
     const techFilterId = session?.role === "technician" && session.technicianId ? session.technicianId : null;
     const settings = await getMapSettings();
     const tagFilter = buildEntityTagFilterSql("job", "j.id", q.tag_ids, q.tag_match);
+    const demoOwner = await getActiveDemoOwnerForRequest(c);
     const params: unknown[] = [date];
     let extraWhere = "";
+    if (demoOwner) {
+      extraWhere += " AND (COALESCE(j.is_demo, 0) = 0 OR j.demo_owner_user_id = ?)";
+      params.push(demoOwner);
+    } else {
+      extraWhere += " AND COALESCE(j.is_demo, 0) = 0";
+    }
     if (techFilterId) {
       extraWhere +=
         " AND (j.technician_id = ? OR EXISTS (SELECT 1 FROM job_technicians jt WHERE jt.job_id = j.id AND jt.technician_id = ?))";

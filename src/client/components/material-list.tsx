@@ -541,6 +541,7 @@ export function MaterialList() {
           {canAiImport && (
             <button
               type="button"
+              data-tour="ai-invoice-importer-btn"
               class="btn"
               disabled={readOnly}
               onClick={() => setShowAiInvoiceModal(true)}

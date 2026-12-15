@@ -21,6 +21,9 @@ const PUBLIC_EXACT_PATHS = new Set<string>([
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function isAgentBypassRequest(c: Context): boolean {
+  if (process.env.NODE_ENV === "production" && process.env.ALLOW_AGENT_BYPASS !== "true") {
+    return false;
+  }
   if (c.req.query("agent") !== undefined) return true;
   if (c.req.query("mode") === "agent") return true;
   return false;

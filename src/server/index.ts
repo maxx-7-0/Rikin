@@ -75,7 +75,6 @@ import {
 import { fsmBrandingApp } from "./fsm-branding.js";
 import { ensureLiveGpsSchema, fsmLiveGpsApp } from "./fsm-live-gps.js";
 import { bridgeApp, ensureBridgeSchema } from "./routes/bridge.js";
-import { ensureTutorialSchema, getActiveDemoOwnerForRequest, tutorialApp } from "./routes/tutorial.js";
 import {
   ensureReviewSchema,
   resolveRequestPublicOrigin,
@@ -133,7 +132,6 @@ app.use("*", async (c, next) => {
   await ensureOpsUpgradeSchema();
   await ensureLiveGpsSchema();
   await ensureBridgeSchema();
-  await ensureTutorialSchema();
   await ensureReviewSchema();
   await next();
   c.header("X-Content-Type-Options", "nosniff");
@@ -181,7 +179,6 @@ app.route("/", fsmAiIngestionApp);
 app.route("/", fsmBrandingApp);
 app.route("/", fsmLiveGpsApp);
 app.route("/", bridgeApp);
-app.route("/", tutorialApp);
 app.route("/", reviewsApp);
 
 // ── First-run data ─────────────────────────────────────────────────
@@ -278,7 +275,6 @@ const CustomerSchema = z.object({
   job_count: z.number().int().optional(),
   custom_fields: z.record(z.string(), z.any()).optional(),
   tags: z.array(z.any()).optional(),
-  is_demo: z.number().int().optional(),
   created_at: z.string(),
   updated_at: z.string(),
 }).openapi("Customer");
@@ -376,7 +372,6 @@ const JobSchema = z.object({
   warranty_provider: z.string().nullable().optional(),
   repeat_repair_job: z.any().nullable().optional(),
   sla_warning: z.object({ level: z.enum(["on_track", "due_soon", "overdue"]), reason: z.string() }).optional(),
-  is_demo: z.number().int().optional(),
   created_at: z.string(),
   updated_at: z.string(),
 }).openapi("Job");
@@ -428,27 +423,17 @@ const getStats = createRoute({
 app.openapi(getStats, async (c) => {
   await sweepOverdueInvoices();
   await generateDueRecurringJobs();
-  const jobs = await get<{ count: number }>("SELECT COUNT(*) as count FROM jobs WHERE COALESCE(is_demo, 0) = 0");
-  const customers = await get<{ count: number }>("SELECT COUNT(*) as count FROM customers WHERE COALESCE(is_demo, 0) = 0");
+  const jobs = await get<{ count: number }>("SELECT COUNT(*) as count FROM jobs");
+  const customers = await get<{ count: number }>("SELECT COUNT(*) as count FROM customers");
   const technicians = await get<{ count: number }>("SELECT COUNT(*) as count FROM technicians WHERE active = 1");
   const serviceTypes = await get<{ count: number }>("SELECT COUNT(*) as count FROM service_types");
   const today = new Date().toISOString().split("T")[0];
-  const todayJobs = await get<{ count: number }>("SELECT COUNT(*) as count FROM jobs WHERE COALESCE(is_demo, 0) = 0 AND scheduled_date = ?", [today]);
-  const upcomingJobs = await get<{ count: number }>("SELECT COUNT(*) as count FROM jobs WHERE COALESCE(is_demo, 0) = 0 AND status IN ('scheduled', 'confirmed') AND scheduled_date >= ?", [today]);
-  const completedJobs = await get<{ count: number }>("SELECT COUNT(*) as count FROM jobs WHERE COALESCE(is_demo, 0) = 0 AND status = 'completed'");
-  const revenue = await get<{ total: number }>("SELECT COALESCE(SUM(price), 0) as total FROM jobs WHERE COALESCE(is_demo, 0) = 0 AND status = 'completed'");
-  const invOutstanding = await get<{ count: number }>(
-    `SELECT COUNT(*) as count FROM invoices i
-     LEFT JOIN customers c ON c.id = i.customer_id
-     LEFT JOIN jobs j ON j.id = i.job_id
-     WHERE i.status IN ('sent') AND COALESCE(c.is_demo, 0) = 0 AND COALESCE(j.is_demo, 0) = 0`,
-  );
-  const invOverdue = await get<{ count: number }>(
-    `SELECT COUNT(*) as count FROM invoices i
-     LEFT JOIN customers c ON c.id = i.customer_id
-     LEFT JOIN jobs j ON j.id = i.job_id
-     WHERE i.status = 'overdue' AND COALESCE(c.is_demo, 0) = 0 AND COALESCE(j.is_demo, 0) = 0`,
-  );
+  const todayJobs = await get<{ count: number }>("SELECT COUNT(*) as count FROM jobs WHERE scheduled_date = ?", [today]);
+  const upcomingJobs = await get<{ count: number }>("SELECT COUNT(*) as count FROM jobs WHERE status IN ('scheduled', 'confirmed') AND scheduled_date >= ?", [today]);
+  const completedJobs = await get<{ count: number }>("SELECT COUNT(*) as count FROM jobs WHERE status = 'completed'");
+  const revenue = await get<{ total: number }>("SELECT COALESCE(SUM(price), 0) as total FROM jobs WHERE status = 'completed'");
+  const invOutstanding = await get<{ count: number }>("SELECT COUNT(*) as count FROM invoices WHERE status IN ('sent')");
+  const invOverdue = await get<{ count: number }>("SELECT COUNT(*) as count FROM invoices WHERE status = 'overdue'");
   return c.json({
     jobs: jobs?.count || 0,
     customers: customers?.count || 0,
@@ -493,20 +478,12 @@ app.openapi(listJobs, async (c) => {
   await generateDueRecurringJobs();
   const q = c.req.valid("query");
   const session = await resolveAuthSession(c);
-  const demoOwner = await getActiveDemoOwnerForRequest(c);
   const page = parseInt(q.page || "1", 10);
   const limit = parseInt(q.limit || "50", 10);
   const offset = (page - 1) * limit;
 
   let where = "WHERE 1=1";
   const params: unknown[] = [];
-
-  if (demoOwner) {
-    where += " AND (COALESCE(j.is_demo, 0) = 0 OR j.demo_owner_user_id = ?)";
-    params.push(demoOwner);
-  } else {
-    where += " AND COALESCE(j.is_demo, 0) = 0";
-  }
 
   if (q.search) {
     where += " AND (j.identifier LIKE ? OR c.name LIKE ? OR j.address LIKE ?)";
@@ -645,12 +622,6 @@ app.openapi(getJob, async (c) => {
     [id]
   );
   if (!job) return c.json({ error: "Job not found" }, 404);
-  if (Number((job as Record<string, unknown>).is_demo || 0) === 1) {
-    const demoOwner = await getActiveDemoOwnerForRequest(c);
-    if (!demoOwner || String((job as Record<string, unknown>).demo_owner_user_id || "") !== demoOwner) {
-      return c.json({ error: "Job not found" }, 404);
-    }
-  }
   const notes = await query<z.infer<typeof JobNoteSchema>>(
     "SELECT * FROM job_notes WHERE job_id = ? ORDER BY created_at DESC", [id]
   );
@@ -733,7 +704,6 @@ const createJob = createRoute({
         template_id: z.string().uuid().nullable().optional(),
         custom_fields: z.record(z.string(), z.any()).optional(),
         tag_ids: z.array(z.string().uuid()).max(50).optional(),
-        is_demo: z.boolean().optional(),
       }) } },
     },
   },
@@ -770,12 +740,7 @@ app.openapi(createJob, async (c) => {
   if (!cfCheck.valid) {
     return c.json({ error: Object.values(cfCheck.errors)[0] || "Invalid custom field values" }, 400);
   }
-  const demoOwner = await getActiveDemoOwnerForRequest(c);
-  const custDemoRow = await get<{ is_demo: number }>("SELECT COALESCE(is_demo, 0) AS is_demo FROM customers WHERE id = ?", [data.customer_id]);
-  const isDemoJob = Boolean(demoOwner && (data.is_demo === true || Number(custDemoRow?.is_demo || 0) === 1));
-  const identifier = isDemoJob
-    ? `DEMO-JOB-${Math.floor(100 + Math.random() * 900)}`
-    : await nextIdentifier();
+  const identifier = await nextIdentifier();
 
   // Snapshot the equipment site's address and coordinates; future site moves do not rewrite old jobs.
   let address = data.address || "";
@@ -820,8 +785,8 @@ app.openapi(createJob, async (c) => {
 
   await run(
     `INSERT INTO jobs (identifier, customer_id, asset_id, technician_id, service_type_id, status, priority,
-       scheduled_date, scheduled_time, duration, price, address, lat, lng, place_id, geocoded_at, notes, is_recurring, recurrence_interval, attachment_id, custom_fields, is_demo, demo_owner_user_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       scheduled_date, scheduled_time, duration, price, address, lat, lng, place_id, geocoded_at, notes, is_recurring, recurrence_interval, attachment_id, custom_fields)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       identifier,
       data.customer_id,
@@ -844,8 +809,6 @@ app.openapi(createJob, async (c) => {
       data.recurrence_interval || "",
       data.attachment_id ?? null,
       cfCheck.sanitizedJson,
-      isDemoJob ? 1 : 0,
-      isDemoJob && demoOwner ? demoOwner : "",
     ]
   );
 
@@ -1260,19 +1223,12 @@ const listCustomers = createRoute({
 
 app.openapi(listCustomers, async (c) => {
   const q = c.req.valid("query");
-  const demoOwner = await getActiveDemoOwnerForRequest(c);
   const page = parseInt(q.page || "1", 10);
   const limit = parseInt(q.limit || "50", 10);
   const offset = (page - 1) * limit;
 
   let where = "WHERE 1=1";
   const params: unknown[] = [];
-  if (demoOwner) {
-    where += " AND (COALESCE(c.is_demo, 0) = 0 OR c.demo_owner_user_id = ?)";
-    params.push(demoOwner);
-  } else {
-    where += " AND COALESCE(c.is_demo, 0) = 0";
-  }
   if (q.search) {
     where += " AND (c.name LIKE ? OR c.email LIKE ? OR c.phone LIKE ? OR c.address LIKE ?)";
     const s = `%${q.search}%`;
@@ -1285,18 +1241,14 @@ app.openapi(listCustomers, async (c) => {
   }
 
   const countRow = await get<{ count: number }>(`SELECT COUNT(*) as count FROM customers c ${where}`, params);
-  const jcFilter = demoOwner
-    ? "WHERE COALESCE(is_demo, 0) = 0 OR demo_owner_user_id = ?"
-    : "WHERE COALESCE(is_demo, 0) = 0";
-  const jcParams = demoOwner ? [demoOwner] : [];
   const rawCustomers = await query<Record<string, unknown>>(
     `SELECT c.*, COALESCE(jc.cnt, 0) as job_count
      FROM customers c
-     LEFT JOIN (SELECT customer_id, COUNT(*) as cnt FROM jobs ${jcFilter} GROUP BY customer_id) jc ON jc.customer_id = c.id
+     LEFT JOIN (SELECT customer_id, COUNT(*) as cnt FROM jobs GROUP BY customer_id) jc ON jc.customer_id = c.id
      ${where}
      ORDER BY c.name ASC
      LIMIT ? OFFSET ?`,
-    [...jcParams, ...params, limit, offset]
+    [...params, limit, offset]
   );
   const tagMap = await getEntityTagsMap("customer", rawCustomers.map((row) => String(row.id)));
   const customers = rawCustomers.map((row) => ({
@@ -1319,15 +1271,9 @@ const listAllCustomers = createRoute({
 });
 
 app.openapi(listAllCustomers, async (c) => {
-  const demoOwner = await getActiveDemoOwnerForRequest(c);
-  const customers = demoOwner
-    ? await query<Pick<z.infer<typeof CustomerSchema>, "id" | "name" | "address">>(
-        "SELECT id, name, address FROM customers WHERE COALESCE(is_demo, 0) = 0 OR demo_owner_user_id = ? ORDER BY name ASC",
-        [demoOwner],
-      )
-    : await query<Pick<z.infer<typeof CustomerSchema>, "id" | "name" | "address">>(
-        "SELECT id, name, address FROM customers WHERE COALESCE(is_demo, 0) = 0 ORDER BY name ASC",
-      );
+  const customers = await query<Pick<z.infer<typeof CustomerSchema>, "id" | "name" | "address">>(
+    "SELECT id, name, address FROM customers ORDER BY name ASC",
+  );
   return c.json({ customers }, 200);
 });
 
@@ -1345,12 +1291,6 @@ app.openapi(getCustomer, async (c) => {
   const { id } = c.req.valid("param");
   const rawCustomer = await get<Record<string, unknown>>("SELECT * FROM customers WHERE id = ?", [id]);
   if (!rawCustomer) return c.json({ error: "Customer not found" }, 404);
-  if (Number(rawCustomer.is_demo || 0) === 1) {
-    const demoOwner = await getActiveDemoOwnerForRequest(c);
-    if (!demoOwner || String(rawCustomer.demo_owner_user_id || "") !== demoOwner) {
-      return c.json({ error: "Customer not found" }, 404);
-    }
-  }
   const rawJobs = await query<Record<string, unknown>>(
     `SELECT j.*, t.name as technician_name, t.color as technician_color,
        st.name as service_type_name, st.color as service_type_color
@@ -1400,7 +1340,6 @@ const createCustomer = createRoute({
         sms_opt_in: z.union([z.boolean(), z.number().int().min(0).max(1)]).optional(),
         custom_fields: z.record(z.string(), z.any()).optional(),
         tag_ids: z.array(z.string().uuid()).max(50).optional(),
-        is_demo: z.boolean().optional(),
       }) } },
     },
   },
@@ -1434,16 +1373,14 @@ app.openapi(createCustomer, async (c) => {
   if (!cfCheck.valid) {
     return c.json({ error: Object.values(cfCheck.errors)[0] || "Invalid custom field values" }, 400);
   }
-  const demoOwner = await getActiveDemoOwnerForRequest(c);
-  const isDemoCustomer = Boolean(demoOwner && data.is_demo === true);
   const hasGeo = data.lat != null && data.lng != null;
   const emailOptIn = data.email_opt_in === undefined ? 1 : (data.email_opt_in === true || data.email_opt_in === 1 ? 1 : 0);
   const smsOptIn = data.sms_opt_in === undefined ? 1 : (data.sms_opt_in === true || data.sms_opt_in === 1 ? 1 : 0);
   const rawCustomer = await get<Record<string, unknown>>(
-    "INSERT INTO customers (name, email, phone, address, city, state, zip, notes, lat, lng, place_id, geocoded_at, email_opt_in, sms_opt_in, custom_fields, is_demo, demo_owner_user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
+    "INSERT INTO customers (name, email, phone, address, city, state, zip, notes, lat, lng, place_id, geocoded_at, email_opt_in, sms_opt_in, custom_fields) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
     [data.name, data.email || "", data.phone || "", data.address || "",
     data.city || "", data.state || "", data.zip || "", data.notes || "",
-    data.lat ?? null, data.lng ?? null, data.place_id || "", hasGeo ? new Date().toISOString() : "", emailOptIn, smsOptIn, cfCheck.sanitizedJson, isDemoCustomer ? 1 : 0, isDemoCustomer && demoOwner ? demoOwner : ""]
+    data.lat ?? null, data.lng ?? null, data.place_id || "", hasGeo ? new Date().toISOString() : "", emailOptIn, smsOptIn, cfCheck.sanitizedJson]
   );
   let assignedTags: unknown[] = [];
   if (rawCustomer?.id && pendingTagIds.length > 0) {
@@ -1585,8 +1522,13 @@ app.openapi(listTechnicians, async (c) => {
   const technicians = await query<z.infer<typeof TechnicianSchema>>(
     `SELECT t.*, COALESCE(jc.cnt, 0) as job_count
      FROM technicians t
-     LEFT JOIN (SELECT technician_id, COUNT(*) as cnt FROM jobs WHERE status IN ('scheduled','confirmed','in_progress') GROUP BY technician_id) jc ON jc.technician_id = t.id
-     ORDER BY t.name ASC`
+     LEFT JOIN (
+       SELECT technician_id, COUNT(*) as cnt
+       FROM jobs
+       WHERE status IN ('scheduled','confirmed','en_route','in_progress')
+       GROUP BY technician_id
+     ) jc ON jc.technician_id = t.id
+     ORDER BY t.name ASC`,
   );
   return c.json({ technicians }, 200);
 });
@@ -1604,7 +1546,7 @@ const listAllTechnicians = createRoute({
 
 app.openapi(listAllTechnicians, async (c) => {
   const technicians = await query<Pick<z.infer<typeof TechnicianSchema>, "id" | "name" | "color">>(
-    "SELECT id, name, color FROM technicians WHERE active = 1 ORDER BY name ASC"
+    "SELECT id, name, color FROM technicians WHERE active = 1 ORDER BY name ASC",
   );
   return c.json({ technicians }, 200);
 });
@@ -1854,15 +1796,8 @@ app.openapi(getSchedule, async (c) => {
   await generateDueRecurringJobs();
   const q = c.req.valid("query");
   const session = await resolveAuthSession(c);
-  const demoOwner = await getActiveDemoOwnerForRequest(c);
   let where = "WHERE j.scheduled_date >= ? AND j.scheduled_date <= ?";
   const params: unknown[] = [q.start, q.end];
-  if (demoOwner) {
-    where += " AND (COALESCE(j.is_demo, 0) = 0 OR j.demo_owner_user_id = ?)";
-    params.push(demoOwner);
-  } else {
-    where += " AND COALESCE(j.is_demo, 0) = 0";
-  }
   const effectiveTechId =
     session?.role === "technician" && session.technicianId ? session.technicianId : q.technician_id;
   if (effectiveTechId) {
@@ -1977,15 +1912,9 @@ const listMaterials = createRoute({
 });
 
 app.openapi(listMaterials, async (c) => {
-  const demoOwner = await getActiveDemoOwnerForRequest(c);
-  const rows = demoOwner
-    ? await query<Record<string, unknown>>(
-        "SELECT * FROM materials WHERE COALESCE(is_demo, 0) = 0 OR demo_owner_user_id = ? ORDER BY CASE WHEN COALESCE(part_number, '') != '' THEN 0 ELSE 1 END, name ASC",
-        [demoOwner],
-      )
-    : await query<Record<string, unknown>>(
-        "SELECT * FROM materials WHERE COALESCE(is_demo, 0) = 0 ORDER BY CASE WHEN COALESCE(part_number, '') != '' THEN 0 ELSE 1 END, name ASC",
-      );
+  const rows = await query<Record<string, unknown>>(
+    "SELECT * FROM materials ORDER BY CASE WHEN COALESCE(part_number, '') != '' THEN 0 ELSE 1 END, name ASC",
+  );
   const [boxQtyMap, unitSummaryMap, tagMap] = await Promise.all([
     getUnconfirmedBoxQuantitiesMap(),
     getPartUnitSummaryMap(),

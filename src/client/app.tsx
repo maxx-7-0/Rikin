@@ -41,17 +41,10 @@ import { GlobalSearchModal } from "./components/global-search-modal";
 import { MessagesInboxView } from "./components/messages-inbox-view";
 import { GMP_QUOTA_EVENT } from "./maps/google-loader";
 import { BrandLogo } from "./components/brand-logo";
-import { TutorialSpotlight } from "./components/TutorialSpotlight";
 import { syncDocumentBranding } from "./branding";
 import { loadDisplayPreferences, subscribeDisplayPreferences } from "./preferences";
-import { Compass, Menu, Play, Search, ShieldAlert, Trash2, X, Zap } from "lucide-preact";
-import type {
-  AuthStatusState,
-  StaffSessionUser,
-  TutorialDemoRecords,
-  TutorialStateResponse,
-  TutorialTrackKey,
-} from "./types";
+import { Menu, Search, ShieldAlert, Zap } from "lucide-preact";
+import type { AuthStatusState, StaffSessionUser } from "./types";
 
 const INITIAL_AUTH: AuthStatusState = {
   rbacEnabled: true,
@@ -93,9 +86,6 @@ export function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatusState>(INITIAL_AUTH);
   const [loginNotice, setLoginNotice] = useState<string | null>(null);
   const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
-  const [tutorialState, setTutorialState] = useState<TutorialStateResponse | null>(null);
-  const [activeTutorialTrack, setActiveTutorialTrack] = useState<TutorialTrackKey | null>(null);
-  const [tutorialBusy, setTutorialBusy] = useState(false);
 
   const openAdminPinModal = useCallback(() => setShowAdminPinModal(true), []);
   const openAuthModal = useCallback(() => {
@@ -107,115 +97,6 @@ export function App() {
   }, [authStatus.user?.isSystemAdmin, navigate]);
 
   const appState = useAppState(isAgent, navigate, authStatus, openAuthModal, openAdminPinModal);
-
-  const refreshTutorialState = useCallback(async () => {
-    if (!authStatus.authenticated && !isAgent) {
-      setTutorialState(null);
-      setActiveTutorialTrack(null);
-      return;
-    }
-    try {
-      const res = await api<TutorialStateResponse>("GET", "/api/tutorial/state");
-      setTutorialState(res);
-      if (!res.workspace_enabled) {
-        setActiveTutorialTrack(null);
-      }
-    } catch {
-      // Offline or unauthenticated
-    }
-  }, [authStatus.authenticated, isAgent]);
-
-  useEffect(() => {
-    if (!authStatus.authenticated && !isAgent) {
-      setTutorialState(null);
-      setActiveTutorialTrack(null);
-      return;
-    }
-    void refreshTutorialState();
-  }, [authStatus.authenticated, authStatus.user?.userId, isAgent, refreshTutorialState]);
-
-  const handleStartTutorial = useCallback(
-    async (requestedTrack?: TutorialTrackKey) => {
-      if (tutorialBusy) return;
-      setTutorialBusy(true);
-      try {
-        const res = await api<{
-          ok: boolean;
-          track: TutorialTrackKey;
-          demo_records: TutorialDemoRecords;
-          progress: TutorialStateResponse["progress"];
-        }>("POST", "/api/tutorial/start", requestedTrack ? { track: requestedTrack } : {});
-        setTutorialState((prev) =>
-          prev
-            ? {
-                ...prev,
-                progress: res.progress,
-                has_demo_data: true,
-                demo_records: res.demo_records,
-              }
-            : prev,
-        );
-        setActiveTutorialTrack(res.track);
-        appState.refreshAll();
-      } catch (err) {
-        appState.setError((err as Error).message);
-      } finally {
-        setTutorialBusy(false);
-      }
-    },
-    [tutorialBusy, appState],
-  );
-
-  const handleExitTutorial = useCallback(
-    async (cleanupDemo: boolean) => {
-      setTutorialBusy(true);
-      try {
-        await api("POST", "/api/tutorial/exit", { cleanup_demo: cleanupDemo });
-        setActiveTutorialTrack(null);
-        await refreshTutorialState();
-        appState.refreshAll();
-        if (cleanupDemo && view === "jobs" && id && tutorialState?.demo_records.job_id === id) {
-          navigate(authStatus.user ? getDefaultLandingRoute(authStatus.user.effectivePermissions, authStatus.user.roleName) : "/");
-        }
-      } catch (err) {
-        appState.setError((err as Error).message);
-      } finally {
-        setTutorialBusy(false);
-      }
-    },
-    [refreshTutorialState, appState, view, id, tutorialState?.demo_records.job_id, navigate, authStatus.user],
-  );
-
-  const handleCompleteTutorial = useCallback(
-    async (track: TutorialTrackKey, cleanupDemo: boolean) => {
-      setTutorialBusy(true);
-      try {
-        await api("POST", "/api/tutorial/complete", { track, cleanup_demo: cleanupDemo });
-        setActiveTutorialTrack(null);
-        await refreshTutorialState();
-        appState.refreshAll();
-        if (cleanupDemo && view === "jobs" && id && tutorialState?.demo_records.job_id === id) {
-          navigate(authStatus.user ? getDefaultLandingRoute(authStatus.user.effectivePermissions, authStatus.user.roleName) : "/");
-        }
-      } catch (err) {
-        appState.setError((err as Error).message);
-      } finally {
-        setTutorialBusy(false);
-      }
-    },
-    [refreshTutorialState, appState, view, id, tutorialState?.demo_records.job_id, navigate, authStatus.user],
-  );
-
-  const handleDismissWelcomeBanner = useCallback(async () => {
-    setTutorialState((prev) =>
-      prev ? { ...prev, progress: { ...prev.progress, banner_dismissed: true } } : prev,
-    );
-    try {
-      await api("PUT", "/api/tutorial/preferences", { banner_dismissed: true });
-    } catch {
-      // Keep dismissed locally
-    }
-  }, []);
 
   // Sync dynamic browser title, favicon, Apple Touch icon, PWA manifest, and brand accent color
   useEffect(() => {
@@ -583,10 +464,6 @@ export function App() {
         <SettingsView
           initialTab={view === "services" && canManageSettings ? "services" : "appearance"}
           authStatus={authStatus}
-          tutorialState={tutorialState}
-          onStartTutorial={handleStartTutorial}
-          onExitTutorial={handleExitTutorial}
-          onRefreshTutorial={refreshTutorialState}
           onRequestAdminPin={openAdminPinModal}
           onLockAdminPin={handleLockAdminPin}
           onLogout={handleLogout}
@@ -752,72 +629,6 @@ export function App() {
             </div>
           )}
           <OfflineBanner />
-          {!isAgent &&
-            tutorialState?.workspace_enabled &&
-            tutorialState.progress.is_enabled &&
-            !tutorialState.progress.banner_dismissed &&
-            !tutorialState.progress.completed_tracks.includes(tutorialState.default_track) &&
-            !activeTutorialTrack && (
-              <div class="tutorial-welcome-banner" role="region" aria-label="Guided walkthrough welcome">
-                <div class="tutorial-welcome-copy">
-                  <Compass size={18} />
-                  <div>
-                    <strong>
-                      Welcome to {appState.workspace.company_name || "Rikin"} — Take a 2-minute{" "}
-                      {tutorialState.default_track.charAt(0).toUpperCase() + tutorialState.default_track.slice(1)} Walkthrough
-                    </strong>
-                    <span>
-                      Practice with an isolated demo work order and DEMO-P-0001 part unit visible only to you. Live KPIs, inventory counts, and real records stay untouched.
-                    </span>
-                  </div>
-                </div>
-                <div class="tutorial-welcome-actions">
-                  <button
-                    type="button"
-                    class="btn btn-primary btn-sm"
-                    disabled={tutorialBusy}
-                    onClick={() => void handleStartTutorial(tutorialState.default_track)}
-                  >
-                    <Play size={13} /> {tutorialBusy ? "Preparing Sandbox..." : "Start Walkthrough"}
-                  </button>
-                  <button
-                    type="button"
-                    class="btn btn-sm"
-                    onClick={() => void handleDismissWelcomeBanner()}
-                  >
-                    <X size={13} /> Dismiss
-                  </button>
-                </div>
-              </div>
-            )}
-          {tutorialState?.workspace_enabled && tutorialState.has_demo_data && !activeTutorialTrack && (
-            <div class="tutorial-active-bar" role="status">
-              <div class="tutorial-active-bar-left">
-                <Compass size={15} />
-                <span>
-                  <strong>Demo Sandbox Active</strong> (visible only to you · excluded from KPIs &amp; Analytics)
-                </span>
-              </div>
-              <div class="tutorial-active-bar-actions">
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  disabled={tutorialBusy}
-                  onClick={() => void handleStartTutorial(tutorialState.default_track)}
-                >
-                  <Play size={12} /> Resume Walkthrough
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-sm btn-danger"
-                  disabled={tutorialBusy}
-                  onClick={() => void handleExitTutorial(true)}
-                >
-                  <Trash2 size={12} /> Exit &amp; Clean Up Demo Data
-                </button>
-              </div>
-            </div>
-          )}
           {appState.loading ? (
             <div class="loading-text">Loading...</div>
           ) : (
@@ -837,7 +648,6 @@ export function App() {
       )}
       {showRapidIntake && canRapidIntake && (
         <RapidIntakeDrawer
-          demoMode={Boolean(activeTutorialTrack || tutorialState?.has_demo_data)}
           onClose={() => setShowRapidIntake(false)}
         />
       )}
@@ -848,19 +658,6 @@ export function App() {
             setShowAdminPinModal(false);
             void refreshAuthStatus();
           }}
-        />
-      )}
-      {activeTutorialTrack && tutorialState?.workspace_enabled && (
-        <TutorialSpotlight
-          track={activeTutorialTrack}
-          demoRecords={tutorialState.demo_records}
-          onOpenRapidIntake={() => {
-            if (canRapidIntake) setShowRapidIntake(true);
-          }}
-          onCloseRapidIntake={() => setShowRapidIntake(false)}
-          onOpenAdminPin={openAdminPinModal}
-          onComplete={handleCompleteTutorial}
-          onExit={handleExitTutorial}
         />
       )}
       <ErrorBanner />

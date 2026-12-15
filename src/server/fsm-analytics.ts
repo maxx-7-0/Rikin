@@ -334,7 +334,7 @@ async function fetchFilteredJobs(filters: {
   cfKey?: string;
   cfValue?: string;
 }): Promise<{ jobs: RawJobRow[]; tagNamesByJob: Map<string, string[]> }> {
-  const where: string[] = ["COALESCE(j.is_demo, 0) = 0", "j.scheduled_date >= ?", "j.scheduled_date <= ?"];
+  const where: string[] = ["j.scheduled_date >= ?", "j.scheduled_date <= ?"];
   const params: unknown[] = [filters.start, filters.end];
 
   if (filters.technicianId) {
@@ -811,8 +811,6 @@ export async function computeEnhancedAnalytics(opts: AnalyticsFilterParams) {
        LEFT JOIN customers c ON c.id = i.customer_id
        LEFT JOIN jobs j ON j.id = i.job_id
        WHERE i.status != 'cancelled'
-         AND COALESCE(c.is_demo, 0) = 0
-         AND COALESCE(j.is_demo, 0) = 0
        ORDER BY i.created_at DESC`,
     ),
     getKpiTargets(),
@@ -1317,8 +1315,6 @@ export async function computeEnhancedAnalytics(opts: AnalyticsFilterParams) {
      LEFT JOIN customers c ON c.id = q.customer_id
      LEFT JOIN jobs j ON j.id = COALESCE(q.converted_job_id, q.job_id)
      WHERE substr(q.created_at, 1, 10) >= ? AND substr(q.created_at, 1, 10) <= ?
-       AND COALESCE(c.is_demo, 0) = 0
-       AND COALESCE(j.is_demo, 0) = 0
      ORDER BY q.created_at DESC`,
     [start, end],
   );

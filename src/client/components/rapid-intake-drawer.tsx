@@ -90,12 +90,10 @@ function readFileAsBase64(file: File): Promise<string> {
 
 export function RapidIntakeDrawer({
   initialFile,
-  demoMode = false,
   onCreated,
   onClose,
 }: {
   initialFile?: File | null;
-  demoMode?: boolean;
   onCreated?: (job: Job) => void;
   onClose: () => void;
 }) {
@@ -420,7 +418,6 @@ export function RapidIntakeDrawer({
           name: cNameMeta.can_edit ? customerName.trim() : customerName.trim() || "Caller",
           email_opt_in: emailOptIn ? 1 : 0,
           sms_opt_in: smsOptIn ? 1 : 0,
-          ...(demoMode ? { is_demo: true } : {}),
         };
         if (cPhoneMeta.can_edit) customerPayload.phone = phone.trim();
         if (cEmailMeta.can_edit) customerPayload.email = email.trim();
@@ -447,7 +444,6 @@ export function RapidIntakeDrawer({
         attachment_id: attachment?.id || null,
         custom_fields: jobCustomFields,
         tag_ids: selectedTagIds,
-        ...(demoMode ? { is_demo: true } : {}),
       };
       if (jServiceMeta.can_edit) jobPayload.service_type_id = serviceTypeId || null;
       if (canAssignDispatch) jobPayload.technician_id = technicianId || null;

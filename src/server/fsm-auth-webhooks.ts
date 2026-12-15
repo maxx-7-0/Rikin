@@ -68,36 +68,6 @@ export async function ensureSuiteMigrations(): Promise<void> {
     await run("CREATE INDEX IF NOT EXISTS idx_notification_logs_customer ON notification_logs(customer_id, created_at DESC)");
     await run("CREATE INDEX IF NOT EXISTS idx_notification_logs_created ON notification_logs(created_at DESC)");
 
-    // ── Guided Tutorial Progress & Isolated Demo Sandbox (is_demo = 1) ──
-    await ensureColumn("customers", "is_demo", "INTEGER NOT NULL DEFAULT 0");
-    await ensureColumn("customers", "demo_owner_user_id", "TEXT NOT NULL DEFAULT ''");
-    await ensureColumn("jobs", "is_demo", "INTEGER NOT NULL DEFAULT 0");
-    await ensureColumn("jobs", "demo_owner_user_id", "TEXT NOT NULL DEFAULT ''");
-    await ensureColumn("materials", "is_demo", "INTEGER NOT NULL DEFAULT 0");
-    await ensureColumn("materials", "demo_owner_user_id", "TEXT NOT NULL DEFAULT ''");
-    await ensureColumn("assets", "is_demo", "INTEGER NOT NULL DEFAULT 0");
-    await ensureColumn("assets", "demo_owner_user_id", "TEXT NOT NULL DEFAULT ''");
-    const puExists = await get<{ name: string }>(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'part_units'",
-    );
-    if (puExists) {
-      await ensureColumn("part_units", "is_demo", "INTEGER NOT NULL DEFAULT 0");
-      await ensureColumn("part_units", "demo_owner_user_id", "TEXT NOT NULL DEFAULT ''");
-    }
-    await run(`
-      CREATE TABLE IF NOT EXISTS tutorial_progress (
-        user_id TEXT PRIMARY KEY NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        is_enabled INTEGER NOT NULL DEFAULT 1,
-        completed_tracks_json TEXT NOT NULL DEFAULT '[]',
-        active_track TEXT NOT NULL DEFAULT '',
-        banner_dismissed INTEGER NOT NULL DEFAULT 0,
-        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-      )
-    `);
-    await run("CREATE INDEX IF NOT EXISTS idx_customers_is_demo ON customers(is_demo, demo_owner_user_id)");
-    await run("CREATE INDEX IF NOT EXISTS idx_jobs_is_demo ON jobs(is_demo, demo_owner_user_id)");
-    await run("CREATE INDEX IF NOT EXISTS idx_materials_is_demo ON materials(is_demo, demo_owner_user_id)");
-
     // ── Module 3: Flat-Rate Pricebook & Good-Better-Best Quoting ─────
     await run(`
       CREATE TABLE IF NOT EXISTS pricebook_items (

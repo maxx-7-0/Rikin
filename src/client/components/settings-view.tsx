@@ -6,7 +6,6 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
-  Compass,
   CreditCard,
   Eye,
   EyeOff,
@@ -20,7 +19,6 @@ import {
   Monitor,
   Moon,
   Palette,
-  Play,
   Plug,
   RefreshCw,
   Save,
@@ -56,9 +54,6 @@ import type {
   AiSettingsPublic,
   AuthStatusState,
   QuickNotePreset,
-  TutorialAdminSettingsResponse,
-  TutorialStateResponse,
-  TutorialTrackKey,
   WorkspaceSettings,
 } from "../types";
 import { ServiceTypeList } from "./service-type-list";
@@ -131,10 +126,6 @@ const SETTINGS_TABS: Array<{ id: SettingsTab; label: string; icon: typeof Palett
 export function SettingsView({
   initialTab = "appearance",
   authStatus,
-  tutorialState,
-  onStartTutorial,
-  onExitTutorial,
-  onRefreshTutorial,
   onRequestAdminPin,
   onLockAdminPin,
   onLogout,
@@ -142,24 +133,14 @@ export function SettingsView({
 }: {
   initialTab?: SettingsTab;
   authStatus: AuthStatusState;
-  tutorialState?: TutorialStateResponse | null;
-  onStartTutorial?: (track?: TutorialTrackKey) => Promise<void>;
-  onExitTutorial?: (cleanupDemo: boolean) => Promise<void>;
-  onRefreshTutorial?: () => Promise<void>;
   onRequestAdminPin: () => void;
   onLockAdminPin: () => Promise<void>;
   onLogout: () => Promise<void>;
   onRefreshAuth: () => Promise<void>;
 }) {
-  const { setError, hasPermission, workspace, refreshWorkspace, refreshAll } = useApp();
+  const { setError, hasPermission, workspace, refreshWorkspace } = useApp();
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [prefs, setPrefs] = useState<DisplayPreferences>(() => loadDisplayPreferences());
-  const [selectedTourTrack, setSelectedTourTrack] = useState<TutorialTrackKey>(
-    tutorialState?.default_track || "technician",
-  );
-  const [tutorialAdmin, setTutorialAdmin] = useState<TutorialAdminSettingsResponse | null>(null);
-  const [savingTutorialAdmin, setSavingTutorialAdmin] = useState(false);
-  const [cleaningTutorialDemo, setCleaningTutorialDemo] = useState(false);
 
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -191,72 +172,6 @@ export function SettingsView({
     if (t.id === "customization" || t.id === "comms" || t.id === "bridge") return isSystemAdmin;
     return canManageSettings;
   });
-
-  useEffect(() => {
-    if (tutorialState?.default_track) {
-      setSelectedTourTrack((prev) =>
-        tutorialState.allowed_tracks.includes(prev) ? prev : tutorialState.default_track,
-      );
-    }
-  }, [tutorialState?.default_track, tutorialState?.allowed_tracks]);
-
-  useEffect(() => {
-    if (!isSystemAdmin || !canLoadSensitiveSettings || activeTab !== "branding") return;
-    let active = true;
-    void api<TutorialAdminSettingsResponse>("GET", "/api/settings/tutorial")
-      .then((res) => {
-        if (active) setTutorialAdmin(res);
-      })
-      .catch(() => undefined);
-    return () => {
-      active = false;
-    };
-  }, [isSystemAdmin, canLoadSensitiveSettings, activeTab]);
-
-  const handleToggleTutorialMode = async (nextEnabled: boolean) => {
-    setSavingTutorialAdmin(true);
-    try {
-      const res = await api<TutorialAdminSettingsResponse & { ok: boolean }>(
-        "PUT",
-        "/api/settings/tutorial",
-        { tutorial_mode_enabled: nextEnabled },
-      );
-      setTutorialAdmin({
-        tutorial_mode_enabled: res.tutorial_mode_enabled,
-        demo_counts: res.demo_counts,
-      });
-      await onRefreshTutorial?.();
-      refreshAll();
-      setSavedBanner(
-        nextEnabled
-          ? "Guided Tutorial Mode enabled across the workspace."
-          : "Guided Tutorial Mode disabled and all demo sandbox records deleted.",
-      );
-    } catch (err) {
-      setError((err as Error).message);
-    } finally {
-      setSavingTutorialAdmin(false);
-    }
-  };
-
-  const handleAdminCleanupAllDemo = async () => {
-    setCleaningTutorialDemo(true);
-    try {
-      const res = await api<{ ok: boolean; demo_counts: TutorialAdminSettingsResponse["demo_counts"] }>(
-        "POST",
-        "/api/settings/tutorial/cleanup",
-        {},
-      );
-      setTutorialAdmin((prev) => (prev ? { ...prev, demo_counts: res.demo_counts } : prev));
-      await onRefreshTutorial?.();
-      refreshAll();
-      setSavedBanner("All isolated demo sandbox records cleaned up.");
-    } catch (err) {
-      setError((err as Error).message);
-    } finally {
-      setCleaningTutorialDemo(false);
-    }
-  };
 
   // Map settings (write-only server vault)
   const [provider, setProvider] = useState<"osm" | "google">("osm");
@@ -836,105 +751,6 @@ export function SettingsView({
     </div>
   );
 
-  const renderPersonalWalkthroughCard = () => {
-    if (!tutorialState) return null;
-    const allowed = tutorialState.allowed_tracks || [tutorialState.default_track];
-    const completed = tutorialState.progress.completed_tracks || [];
-    const activeTrackChoice = allowed.includes(selectedTourTrack)
-      ? selectedTourTrack
-      : tutorialState.default_track;
-    const hasCompletedChoice = completed.includes(activeTrackChoice);
-    const TRACK_META: Record<TutorialTrackKey, { title: string; desc: string }> = {
-      technician: {
-        title: "Technician Track",
-        desc: "View demo job, inspect equipment & tags, scan DEMO-P-0001, and mark complete.",
-      },
-      dispatcher: {
-        title: "Dispatcher Track",
-        desc: "Open Rapid Intake (Alt + Shift + N), create a tagged demo ticket, filter Dispatch Board, and assign a tech.",
-      },
-      admin: {
-        title: "Admin Track",
-        desc: "Review Step-Up PIN protection, Fields & Tags, Users & Permissions, and AI Invoice Importer.",
-      },
-    };
-    return (
-      <section class="settings-card settings-card-full">
-        <div class="settings-card-head">
-          <Compass size={18} />
-          <div>
-            <h2>Guided Walkthrough &amp; Demo Sandbox</h2>
-            <p class="text-muted">
-              Launch an interactive role walkthrough using isolated demo data visible only to you — never counted in live KPIs, inventory stock, or analytics.
-            </p>
-          </div>
-        </div>
-
-        {!tutorialState.workspace_enabled ? (
-          <p class="text-muted" style={{ margin: 0, fontSize: "13px" }}>
-            Guided Tutorial Mode is currently disabled by your workspace administrator.
-          </p>
-        ) : (
-          <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
-            {allowed.length > 1 ? (
-              <div class="tutorial-track-list" role="radiogroup" aria-label="Select walkthrough track">
-                {allowed.map((trackKey) => {
-                  const meta = TRACK_META[trackKey];
-                  const selected = activeTrackChoice === trackKey;
-                  const done = completed.includes(trackKey);
-                  return (
-                    <button
-                      key={trackKey}
-                      type="button"
-                      class={`tutorial-track-option${selected ? " is-selected" : ""}`}
-                      onClick={() => setSelectedTourTrack(trackKey)}
-                    >
-                      <strong>
-                        {meta.title} {done ? "· Completed" : ""}
-                      </strong>
-                      <span>{meta.desc}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            ) : (
-              <div class="tutorial-settings-row">
-                <div>
-                  <strong style={{ fontSize: "13.5px" }}>{TRACK_META[activeTrackChoice].title}</strong>
-                  <div class="text-muted" style={{ fontSize: "12.5px", marginTop: "2px" }}>
-                    {TRACK_META[activeTrackChoice].desc}
-                  </div>
-                </div>
-                {hasCompletedChoice && (
-                  <span class="bridge-state-on">Completed</span>
-                )}
-              </div>
-            )}
-
-            <div class="settings-actions">
-              <button
-                type="button"
-                class="btn btn-primary btn-sm"
-                onClick={() => void onStartTutorial?.(activeTrackChoice)}
-              >
-                <Play size={14} /> {hasCompletedChoice ? "Replay Walkthrough" : "Start Walkthrough"}
-              </button>
-              {tutorialState.has_demo_data && (
-                <button
-                  type="button"
-                  class="btn btn-sm btn-danger"
-                  onClick={() => void onExitTutorial?.(true)}
-                >
-                  <Trash2 size={14} /> Exit &amp; Clean Up Demo Data
-                </button>
-              )}
-            </div>
-          </div>
-        )}
-      </section>
-    );
-  };
-
   return (
     <div class="page settings-page">
       <div class="page-header">
@@ -1179,8 +995,6 @@ export function SettingsView({
               </div>
             </div>
           </section>
-
-          {renderPersonalWalkthroughCard()}
         </div>
       )}
 
@@ -1282,8 +1096,6 @@ export function SettingsView({
               </div>
             </form>
           </section>
-
-          {renderPersonalWalkthroughCard()}
 
           {isSystemAdmin && (
             <section class="settings-card settings-card-full">
@@ -1507,60 +1319,6 @@ export function SettingsView({
               </div>
             </form>
           </section>
-
-          {isSystemAdmin && (
-            <section class="settings-card settings-card-full">
-              <div class="settings-card-head">
-                <Compass size={18} />
-                <div>
-                  <h2>Guided Tutorial Mode (Workspace Sandbox)</h2>
-                  <p class="text-muted">
-                    Enable or disable role-based onboarding walkthroughs across your workspace. Turning this OFF immediately removes all isolated demo records without affecting real data.
-                  </p>
-                </div>
-              </div>
-
-              <div class="tutorial-settings-row">
-                <div>
-                  <strong style={{ fontSize: "13.5px" }}>
-                    Workspace Guided Tutorial Mode:{" "}
-                    <span class={tutorialAdmin?.tutorial_mode_enabled !== false ? "bridge-state-on" : "bridge-state-off"}>
-                      {tutorialAdmin?.tutorial_mode_enabled !== false ? "Enabled" : "Disabled"}
-                    </span>
-                  </strong>
-                  <div class="text-muted" style={{ fontSize: "12.5px", marginTop: "3px" }}>
-                    {tutorialAdmin
-                      ? `Isolated sandbox rows: ${tutorialAdmin.demo_counts.jobs} demo jobs · ${tutorialAdmin.demo_counts.customers} demo customers · ${tutorialAdmin.demo_counts.part_units} demo part units · ${tutorialAdmin.demo_counts.active_learners} active learner${tutorialAdmin.demo_counts.active_learners === 1 ? "" : "s"}`
-                      : "Loading sandbox status..."}
-                  </div>
-                </div>
-                <div class="settings-actions">
-                  <button
-                    type="button"
-                    class={`btn btn-sm ${tutorialAdmin?.tutorial_mode_enabled !== false ? "" : "btn-primary"}`}
-                    disabled={savingTutorialAdmin}
-                    onClick={() =>
-                      void handleToggleTutorialMode(tutorialAdmin?.tutorial_mode_enabled === false)
-                    }
-                  >
-                    {savingTutorialAdmin
-                      ? "Updating..."
-                      : tutorialAdmin?.tutorial_mode_enabled !== false
-                        ? "Disable Tutorial Mode & Clean Up"
-                        : "Enable Tutorial Mode"}
-                  </button>
-                  <button
-                    type="button"
-                    class="btn btn-sm"
-                    disabled={cleaningTutorialDemo}
-                    onClick={() => void handleAdminCleanupAllDemo()}
-                  >
-                    <Trash2 size={14} /> {cleaningTutorialDemo ? "Cleaning..." : "Clean Up All Demo Data"}
-                  </button>
-                </div>
-              </div>
-            </section>
-          )}
         </div>
         )
       )}

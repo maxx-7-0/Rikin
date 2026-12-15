@@ -892,10 +892,10 @@ reviewsApp.get("/api/reviews/feedback", async (c) => {
 
   const counts = await get<{ open_count: number; resolved_count: number }>(
     `SELECT
-       SUM(CASE WHEN resolved_at IS NULL THEN 1 ELSE 0 END) AS open_count,
-       SUM(CASE WHEN resolved_at IS NOT NULL THEN 1 ELSE 0 END) AS resolved_count
-     FROM review_requests
-     WHERE status = 'rated' AND rating IS NOT NULL AND rating <= 3`,
+       SUM(CASE WHEN r.resolved_at IS NULL THEN 1 ELSE 0 END) AS open_count,
+       SUM(CASE WHEN r.resolved_at IS NOT NULL THEN 1 ELSE 0 END) AS resolved_count
+     FROM review_requests r
+     WHERE r.status = 'rated' AND r.rating IS NOT NULL AND r.rating <= 3`,
   );
 
   return c.json({
@@ -914,7 +914,10 @@ reviewsApp.post("/api/reviews/feedback/:id/resolve", async (c) => {
   if (!Number.isInteger(idNum) || idNum <= 0) {
     return c.json({ error: "Invalid feedback ID." }, 400);
   }
-  const existing = await get<ReviewRequestRow>("SELECT * FROM review_requests WHERE id = ?", [idNum]);
+  const existing = await get<ReviewRequestRow>(
+    "SELECT * FROM review_requests WHERE id = ?",
+    [idNum],
+  );
   if (!existing) {
     return c.json({ error: "Feedback item not found." }, 404);
   }

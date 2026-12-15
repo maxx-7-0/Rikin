@@ -3,7 +3,6 @@ import { get, query, run } from "./db.js";
 import { recordJobAudit, resolveActorFromContext } from "./fsm-intake-audit.js";
 import { ensureAiSchema } from "./lib/ai-provider.js";
 import { canViewWholesaleCosts, checkPermission, redactWholesaleFields } from "./middleware/permissions.js";
-import { getActiveDemoOwnerForRequest } from "./routes/tutorial.js";
 
 const UUID_DEFAULT_EXPR =
   "(lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-' || substr('89ab', abs(random() % 4) + 1, 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6))))";
@@ -149,8 +148,6 @@ export async function ensurePartUnitsSchema(): Promise<void> {
     await run("CREATE INDEX IF NOT EXISTS idx_part_units_material ON part_units(material_id, status)");
     await run("CREATE INDEX IF NOT EXISTS idx_part_units_code ON part_units(unit_code)");
     await run("CREATE INDEX IF NOT EXISTS idx_part_units_mpn ON part_units(part_number)");
-    await ensureColumn("part_units", "is_demo", "INTEGER NOT NULL DEFAULT 0");
-    await ensureColumn("part_units", "demo_owner_user_id", "TEXT NOT NULL DEFAULT ''");
     await run("CREATE INDEX IF NOT EXISTS idx_part_units_invoice ON part_units(distributor_invoice_number)");
     await run("CREATE INDEX IF NOT EXISTS idx_part_units_box ON part_units(current_box_id)");
     await run("CREATE INDEX IF NOT EXISTS idx_part_units_job ON part_units(job_id)");
@@ -493,7 +490,6 @@ export async function getPartUnitSummaryMap(): Promise<Map<string, PartUnitMater
   }>(
     `SELECT material_id, status, COUNT(*) AS cnt, COALESCE(SUM(quantity), 0) AS qty_sum
      FROM part_units
-     WHERE COALESCE(is_demo, 0) = 0
      GROUP BY material_id, status`,
   );
   const map = new Map<string, PartUnitMaterialSummary>();
@@ -548,16 +544,8 @@ fsmPartUnitsApp.openapi(
     await ensurePartUnitsSchema();
     await ensureAiSchema();
     const q = c.req.valid("query");
-    const demoOwner = await getActiveDemoOwnerForRequest(c);
     const clauses: string[] = [];
     const params: unknown[] = [];
-
-    if (demoOwner) {
-      clauses.push("(COALESCE(pu.is_demo, 0) = 0 OR pu.demo_owner_user_id = ?)");
-      params.push(demoOwner);
-    } else {
-      clauses.push("COALESCE(pu.is_demo, 0) = 0");
-    }
 
     if (q.material_id) {
       clauses.push("pu.material_id = ?");
@@ -662,12 +650,6 @@ fsmPartUnitsApp.openapi(
     const { id } = c.req.valid("param");
     const unit = await loadPartUnitById(id);
     if (!unit) return c.json({ error: "Part unit not found" }, 404);
-    if (Number((unit as Record<string, unknown>).is_demo || 0) === 1) {
-      const demoOwner = await getActiveDemoOwnerForRequest(c);
-      if (!demoOwner || String((unit as Record<string, unknown>).demo_owner_user_id || "") !== demoOwner) {
-        return c.json({ error: "Part unit not found" }, 404);
-      }
-    }
     return c.json({ unit: redactWholesaleFields(unit, allowCosts) }, 200);
   },
 );
@@ -817,7 +799,6 @@ fsmPartUnitsApp.openapi(
       location_id: string | null;
       status: string;
       current_box_id: string | null;
-      is_demo?: number;
     }>("SELECT * FROM part_units WHERE id = ?", [id]);
     if (!unit) return c.json({ error: "Part unit not found" }, 404);
     if (!["in_stock", "with_tech", "awaiting_return"].includes(unit.status)) {
@@ -859,11 +840,7 @@ fsmPartUnitsApp.openapi(
       [job.id, unit.material_id, unit.quantity || 1, cost, unit.id, unit.unit_code],
     );
 
-    if (Number(unit.is_demo || 0) === 1) {
-      await run("UPDATE materials SET in_stock = MAX(0, in_stock - ?) WHERE id = ?", [unit.quantity || 1, unit.material_id]);
-    } else {
-      await syncLocationAndMaterialStock(unit.material_id, unit.location_id, -(unit.quantity || 1));
-    }
+    await syncLocationAndMaterialStock(unit.material_id, unit.location_id, -(unit.quantity || 1));
 
     await recordPartUnitEvent({
       partUnitId: unit.id,

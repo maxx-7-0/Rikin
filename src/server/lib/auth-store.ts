@@ -20,7 +20,7 @@ import {
 const UUID_DEFAULT_EXPR =
   "(lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-' || substr('89ab', abs(random() % 4) + 1, 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6))))";
 
-export const SESSION_COOKIE_NAME = "ofs_session";
+export const SESSION_COOKIE_NAME = "rikin_session";
 export const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days (2592000)
 export const ADMIN_STEP_UP_MINUTES = 15;
 export const BRUTE_FORCE_MAX_FAILURES = 5;

@@ -446,7 +446,7 @@ export function SettingsView({
     setSavedBanner(null);
     try {
       await api<WorkspaceSettings>("PUT", "/api/settings/workspace", {
-        company_name: wsForm.company_name.trim() || "OpenFieldService",
+        company_name: wsForm.company_name.trim() || "Rikin",
         company_tagline: wsForm.company_tagline.trim(),
         support_phone: wsForm.support_phone.trim(),
         support_email: wsForm.support_email.trim(),

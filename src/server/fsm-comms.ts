@@ -511,7 +511,7 @@ export async function buildJobTemplateVariables(
   }
 
   const vars: Record<string, string> = {
-    company_name: ws.company_name || "OpenFieldService",
+    company_name: ws.company_name || "Rikin",
     support_phone: ws.support_phone || "",
     support_email: ws.support_email || "",
     customer_name: row.customer_name || "Customer",
@@ -587,8 +587,8 @@ async function deliverSingleChannel(params: {
     try {
       const headers: Record<string, string> = {
         "Content-Type": "application/json",
-        "User-Agent": "OpenFieldService-Comms/1.0",
-        "X-OFS-Channel": "sms",
+        "User-Agent": "Rikin-Comms/1.0",
+        "X-Rikin-Channel": "sms",
       };
       if (cfg.token) headers["Authorization"] = `Bearer ${cfg.token}`;
       const res = await fetch(check.normalized, {
@@ -664,8 +664,8 @@ async function deliverSingleChannel(params: {
   try {
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
-      "User-Agent": "OpenFieldService-Comms/1.0",
-      "X-OFS-Channel": "email",
+      "User-Agent": "Rikin-Comms/1.0",
+      "X-Rikin-Channel": "email",
     };
     if (cfg.token) headers["Authorization"] = `Bearer ${cfg.token}`;
     const res = await fetch(check.normalized, {
@@ -1962,8 +1962,8 @@ fsmCommsApp.post("/api/settings/comms/test", async (c) => {
   const res = await deliverSingleChannel({
     channel,
     recipient,
-    subject: "OpenFieldService Test Delivery",
-    body: "This is a test notification from OpenFieldService Settings confirming your delivery hook is reachable.",
+    subject: "Rikin Test Delivery",
+    body: "This is a test notification from Rikin Settings confirming your delivery hook is reachable.",
     jobId: "",
     jobIdentifier: "TEST",
     customerId: "",
@@ -2179,7 +2179,7 @@ fsmCommsApp.post("/api/invoices/:id/remind", async (c) => {
   const overdueClause = daysOverdue > 0 ? ` (${daysOverdue} day${daysOverdue === 1 ? "" : "s"} past due)` : "";
 
   const settings = await getWorkspaceSettings();
-  const companyName = settings.company_name || "OpenFieldService";
+  const companyName = settings.company_name || "Rikin";
   const token = await getOrCreatePortalToken(inv.customer_id, inv.job_id);
   const originHeader = c.req.header("origin") || "";
   const portalUrl = originHeader ? `${originHeader.replace(/\/+$/, "")}/portal/${token}` : `/portal/${token}`;

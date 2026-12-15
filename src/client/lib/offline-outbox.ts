@@ -1,7 +1,7 @@
 export const OFFLINE_IDEMPOTENCY_HEADER = "X-Idempotency-Key";
-export const OFFLINE_IDEMPOTENCY_IN_PROGRESS_HEADER = "X-OpenFieldService-Idempotent-In-Progress";
-export const OFFLINE_OUTBOX_EVENT = "openfieldservice:offline-outbox-change";
-export const DEFAULT_OUTBOX_CACHE_PREFIX = "ofs-offline";
+export const OFFLINE_IDEMPOTENCY_IN_PROGRESS_HEADER = "X-Rikin-Idempotent-In-Progress";
+export const OFFLINE_OUTBOX_EVENT = "rikin:offline-outbox-change";
+export const DEFAULT_OUTBOX_CACHE_PREFIX = "rikin-offline";
 
 export type OfflineMutationMethod = "POST" | "PUT" | "PATCH" | "DELETE";
 export type OfflineMutationStatus = "pending" | "failed";

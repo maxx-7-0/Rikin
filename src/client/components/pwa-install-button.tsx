@@ -36,7 +36,7 @@ export function PWAInstallButton({ compact = false }: { compact?: boolean }) {
               </button>
             </div>
             <div class="pwa-ios-steps">
-              <p>Install OpenFieldService to your Home Screen for full-screen offline field mode:</p>
+              <p>Install Rikin to your Home Screen for full-screen offline field mode:</p>
               <ol>
                 <li>
                   Tap the <Share size={14} style={{ verticalAlign: "-2px" }} /> <strong>Share</strong> button in Safari.

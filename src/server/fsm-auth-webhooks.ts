@@ -657,7 +657,7 @@ export async function getWorkspaceSettings(): Promise<WorkspaceSettings> {
   };
 
   return {
-    company_name: sMap.get("company_name") || "OpenFieldService",
+    company_name: sMap.get("company_name") || "Rikin",
     company_tagline: sMap.get("company_tagline") || "Field Service Operations",
     support_phone: sMap.get("support_phone") || "",
     support_email: sMap.get("support_email") || "",
@@ -1002,8 +1002,8 @@ export async function emitWebhookEvent(
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "User-Agent": "OpenFieldService-Webhooks/1.0",
-        "X-OFS-Event": eventType,
+        "User-Agent": "Rikin-Webhooks/1.0",
+        "X-Rikin-Event": eventType,
       },
       body: payloadJson,
       signal: AbortSignal.timeout(5000),

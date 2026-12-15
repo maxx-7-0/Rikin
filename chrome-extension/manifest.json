@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "OpenFieldService Browser Bridge",
+  "name": "Rikin Browser Bridge",
   "version": "1.0.0",
-  "description": "Two-way warranty portal dispatch intake and claim closeout autofill for OpenFieldService.",
+  "description": "Two-way warranty portal dispatch intake and claim closeout autofill for Rikin.",
   "permissions": [
     "activeTab",
     "scripting",
@@ -17,6 +17,6 @@
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "OpenFieldService Browser Bridge"
+    "default_title": "Rikin Browser Bridge"
   }
 }

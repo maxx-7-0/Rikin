@@ -67,7 +67,7 @@ export function ServiceReportModal({
   customerAddress?: string;
   onClose: () => void;
 }) {
-  const companyName = branding?.company_name || "OpenFieldService";
+  const companyName = branding?.company_name || "Rikin";
   const tagline = branding?.company_tagline || "Field Service Report";
   const supportLine = [branding?.support_phone, branding?.support_email].filter(Boolean).join(" · ");
 

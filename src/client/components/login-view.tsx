@@ -69,7 +69,7 @@ export function LoginView({
       <div class="login-card">
         <div class="login-header">
           <BrandLogo branding={branding} variant="login" />
-          <h1>{companyName || branding?.company_name || "OpenFieldService"}</h1>
+          <h1>{companyName || branding?.company_name || "Rikin"}</h1>
           <p class="login-subtitle">
             {branding?.company_tagline || "Sign in to access your dispatch and field workspace."}
           </p>

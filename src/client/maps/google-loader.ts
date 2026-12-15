@@ -3,7 +3,7 @@ import { api } from "../api";
 
 export const GMP_ATTRIBUTION_ID = "gmp_mcp_codeassist_v1_aistudio";
 export const GMP_QUOTA_EVENT = "gmp-quota-exceeded";
-export const MAP_CONFIG_EVENT = "ofs-map-config-changed";
+export const MAP_CONFIG_EVENT = "rikin-map-config-changed";
 
 export interface RuntimeMapConfig {
   provider: "osm" | "google";

@@ -217,7 +217,7 @@ export function BrowserBridgeSettings({
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = "openfieldservice-chrome-bridge.zip";
+      a.download = "rikin-chrome-bridge.zip";
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -546,7 +546,7 @@ export function BrowserBridgeSettings({
 
             <div class="bridge-json-grid">
               <label class="form-field">
-                <span>Dispatch Intake Selectors JSON (Portal → OpenFieldService)</span>
+                <span>Dispatch Intake Selectors JSON (Portal → Rikin)</span>
                 <textarea
                   rows={10}
                   class="mono-num bridge-json-textarea"
@@ -557,7 +557,7 @@ export function BrowserBridgeSettings({
               </label>
 
               <label class="form-field">
-                <span>Warranty Claim Closeout Selectors JSON (OpenFieldService → Portal)</span>
+                <span>Warranty Claim Closeout Selectors JSON (Rikin → Portal)</span>
                 <textarea
                   rows={10}
                   class="mono-num bridge-json-textarea"

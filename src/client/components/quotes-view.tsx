@@ -788,7 +788,7 @@ export function QuotesView({
             <div class="doc-brand-row">
               <BrandLogo branding={workspace} variant="document" forceLightSurface />
               <div>
-                <div class="doc-print-company">{workspace.company_name || "OpenFieldService"}</div>
+                <div class="doc-print-company">{workspace.company_name || "Rikin"}</div>
                 {workspace.company_tagline && <div class="doc-print-sub">{workspace.company_tagline}</div>}
                 {supportLine && <div class="doc-print-sub">{supportLine}</div>}
               </div>

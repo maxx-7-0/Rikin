@@ -7,9 +7,9 @@ import { join } from "node:path";
 import { getRequestListener } from "@hono/node-server";
 
 test("Browser Bridge schema, PIN-gated admin settings, constant-time Bearer auth, intake dedupe, OEM closeout, and ZIP export", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "ofs-browser-bridge-"));
+  const dir = mkdtempSync(join(tmpdir(), "rikin-browser-bridge-"));
   const prevDbPath = process.env.DATABASE_PATH;
-  process.env.DATABASE_PATH = join(dir, "test-bridge.db");
+  process.env.DATABASE_PATH = join(dir, "rikin.db");
 
   const { initDB, openLocalDatabase, get, run, query } = await import("../src/server/db.ts");
   const { default: app } = await import("../src/server/index.ts");
@@ -102,11 +102,11 @@ test("Browser Bridge schema, PIN-gated admin settings, constant-time Bearer auth
     });
     assert.equal(tokenGen.status, 200);
     const bridgeToken = tokenGen.json.token;
-    assert.ok(bridgeToken.startsWith("ofs_br_"));
+    assert.ok(bridgeToken.startsWith("rikin_br_"));
 
     // 5. Missing or wrong Bearer token rejected (401)
     assert.equal((await req("/api/bridge/config")).status, 401);
-    assert.equal((await req("/api/bridge/config", { token: "ofs_br_wrong_token" })).status, 401);
+    assert.equal((await req("/api/bridge/config", { token: "rikin_br_wrong_token" })).status, 401);
 
     // 6. Valid Bearer token returns only enabled profiles (0 before enabling ServicePower)
     const emptyCfg = await req("/api/bridge/config", { token: bridgeToken });
@@ -253,17 +253,17 @@ test("Browser Bridge schema, PIN-gated admin settings, constant-time Bearer auth
     // 9. Download Extension ZIP — valid PK zip header, contains all 4 files, pre-filled server URL, NO Bridge Token
     const zipRes = await req("/api/settings/bridge/extension.zip", {
       token: adminSess.rawToken,
-      headers: { Origin: "https://ofs.company.example" },
+      headers: { Origin: "https://rikin.company.example" },
     });
     assert.equal(zipRes.status, 200);
     assert.ok(zipRes.buffer && zipRes.buffer.length > 500);
     assert.equal(zipRes.buffer.subarray(0, 4).toString("hex"), "504b0304");
     const zipText = zipRes.buffer.toString("utf8");
-    assert.ok(zipText.includes("openfieldservice-bridge/manifest.json"));
-    assert.ok(zipText.includes("openfieldservice-bridge/background.js"));
-    assert.ok(zipText.includes("openfieldservice-bridge/popup.html"));
-    assert.ok(zipText.includes("openfieldservice-bridge/popup.js"));
-    assert.ok(zipText.includes("https://ofs.company.example"));
+    assert.ok(zipText.includes("rikin-bridge/manifest.json"));
+    assert.ok(zipText.includes("rikin-bridge/background.js"));
+    assert.ok(zipText.includes("rikin-bridge/popup.html"));
+    assert.ok(zipText.includes("rikin-bridge/popup.js"));
+    assert.ok(zipText.includes("https://rikin.company.example"));
     assert.equal(zipText.includes(bridgeToken), false, "ZIP package must never include secret Bridge Token");
 
     // 10. Revoke Bridge Token -> immediately invalidates extension Bearer requests (401)

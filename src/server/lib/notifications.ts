@@ -505,8 +505,8 @@ export async function deliverEmailWithFallback(params: {
     try {
       const headers: Record<string, string> = {
         "Content-Type": "application/json",
-        "User-Agent": "OpenFieldService-Comms/1.0",
-        "X-OFS-Channel": "email",
+        "User-Agent": "Rikin-Comms/1.0",
+        "X-Rikin-Channel": "email",
       };
       if (hook.token) headers["Authorization"] = `Bearer ${hook.token}`;
       const res = await fetch(check.normalized, {
@@ -609,8 +609,8 @@ async function deliverSmsViaExistingHook(params: {
   try {
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
-      "User-Agent": "OpenFieldService-Comms/1.0",
-      "X-OFS-Channel": "sms",
+      "User-Agent": "Rikin-Comms/1.0",
+      "X-Rikin-Channel": "sms",
     };
     if (cfg.token) headers["Authorization"] = `Bearer ${cfg.token}`;
     const res = await fetch(check.normalized, {

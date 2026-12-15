@@ -866,9 +866,9 @@ bridgeApp.openapi(
     if (errorResponse) return errorResponse as never;
 
     await ensureBridgeSchema();
-    const rawToken = `ofs_br_${randomBytes(32).toString("base64url")}`;
+    const rawToken = `rikin_br_${randomBytes(32).toString("base64url")}`;
     const tokenHash = sha256Hex(rawToken);
-    const tokenHint = `ofs_br_••••${rawToken.slice(-4)}`;
+    const tokenHint = `rikin_br_••••${rawToken.slice(-4)}`;
     const updatedAt = new Date().toISOString();
 
     await setEncryptedAppSetting(BRIDGE_TOKEN_HASH_KEY, tokenHash);
@@ -1115,9 +1115,9 @@ bridgeApp.openapi(
       let raw = readFileSync(fullPath, "utf8");
       // Pre-fill server origin into packaged JS files (never embeds any secret Bridge Token)
       if (fileName === "background.js" || fileName === "popup.js") {
-        raw = raw.replace(/__OFS_DEFAULT_SERVER_URL__/g, serverOrigin);
+        raw = raw.replace(/__RIKIN_DEFAULT_SERVER_URL__/g, serverOrigin);
       }
-      entries.push({ name: `openfieldservice-bridge/${fileName}`, content: Buffer.from(raw, "utf8") });
+      entries.push({ name: `rikin-bridge/${fileName}`, content: Buffer.from(raw, "utf8") });
     }
 
     const zipBuffer = buildZipArchive(entries);
@@ -1125,7 +1125,7 @@ bridgeApp.openapi(
       status: 200,
       headers: {
         "Content-Type": "application/zip",
-        "Content-Disposition": 'attachment; filename="openfieldservice-chrome-bridge.zip"',
+        "Content-Disposition": 'attachment; filename="rikin-chrome-bridge.zip"',
         "Content-Length": String(zipBuffer.byteLength),
         "Cache-Control": "no-store",
       },

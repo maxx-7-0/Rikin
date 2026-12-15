@@ -80,7 +80,7 @@ import { ensureTutorialSchema, getActiveDemoOwnerForRequest, tutorialApp } from 
 type Env = { Bindings: DBEnv };
 
 const app = createApp<Env>({
-  title: "OpenFieldService",
+  title: "Rikin",
   version: "1.0.0",
   description:
     "Field service scheduling and business management with customers, technicians, service types, and job tracking.",

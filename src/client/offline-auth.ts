@@ -1,7 +1,7 @@
 import type { EffectivePermissionsMap } from "../shared/permissions";
 import type { StaffRole, StaffSessionUser } from "./types";
 
-const DB_NAME = "openfieldservice-auth-session-v1";
+const DB_NAME = "rikin-auth-session-v1";
 const STORE_NAME = "sessions";
 const RECORD_KEY = "current";
 

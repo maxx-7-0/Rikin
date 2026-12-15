@@ -432,7 +432,7 @@ export function AnalyticsView() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `openfieldservice-kpi-${start}-to-${end}.csv`;
+      a.download = `rikin-kpi-${start}-to-${end}.csv`;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -551,7 +551,7 @@ export function AnalyticsView() {
         <div class="doc-brand-row">
           <BrandLogo branding={workspace} variant="document" forceLightSurface />
           <div>
-            <h1>{workspace?.company_name || "OpenFieldService"} — Executive KPI Report</h1>
+            <h1>{workspace?.company_name || "Rikin"} — Executive KPI Report</h1>
             <p>
               Period: {start} to {end}
               {selectedTechName ? ` · Technician: ${selectedTechName}` : ""}

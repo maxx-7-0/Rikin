@@ -7,10 +7,10 @@ import { join } from "node:path";
 import { getRequestListener } from "@hono/node-server";
 
 test("Guided Tutorial & Isolated Demo Sandbox: PIN gating, role tracks, active-learner isolation, KPI/Analytics/CSV/stock exclusion, and clean teardown", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "ofs-guided-tutorial-"));
+  const dir = mkdtempSync(join(tmpdir(), "rikin-guided-tutorial-"));
   const prevDbPath = process.env.DATABASE_PATH;
   const prevEncKey = process.env.SETTINGS_ENCRYPTION_KEY;
-  process.env.DATABASE_PATH = join(dir, "test-tutorial.db");
+  process.env.DATABASE_PATH = join(dir, "rikin.db");
   process.env.SETTINGS_ENCRYPTION_KEY = "test-settings-encryption-key-256-bit-secret";
 
   const { initDB, openLocalDatabase, get, run } = await import("../src/server/db.ts");

@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
@@ -26,34 +26,13 @@ export function resolveDatabasePath(): string {
   if (configured) {
     return resolve(root, configured);
   }
-  return resolve(root, "data", "ofs.db");
-}
-
-function migrateLegacyDatabaseIfNeeded(targetDbPath: string): void {
-  if (existsSync(targetDbPath)) return;
-  const root = resolveWorkspaceRoot();
-  const legacyPath = resolve(root, ".data", "open-fieldservice.sqlite");
-  if (!existsSync(legacyPath) || resolve(legacyPath) === resolve(targetDbPath)) {
-    return;
-  }
-  mkdirSync(dirname(targetDbPath), { recursive: true });
-  copyFileSync(legacyPath, targetDbPath);
-  for (const suffix of ["-wal", "-shm"]) {
-    const legacySidecar = `${legacyPath}${suffix}`;
-    if (existsSync(legacySidecar)) {
-      copyFileSync(legacySidecar, `${targetDbPath}${suffix}`);
-    }
-  }
-  console.log(`Migrated legacy SQLite database to ${targetDbPath}`);
+  return resolve(root, "data", "rikin.db");
 }
 
 export function openLocalDatabase(customPath?: string): DatabaseSync {
   const dbPath = customPath ? resolve(customPath) : resolveDatabasePath();
   if (activeDb && activeDbPath === dbPath) {
     return activeDb;
-  }
-  if (!customPath) {
-    migrateLegacyDatabaseIfNeeded(dbPath);
   }
   mkdirSync(dirname(dbPath), { recursive: true });
 

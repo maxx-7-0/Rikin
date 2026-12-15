@@ -336,7 +336,7 @@ export function CustomerPortalView({ token }: { token: string }) {
     );
   }
 
-  const brandName = data.branding?.company_name || "OpenFieldService";
+  const brandName = data.branding?.company_name || "Rikin";
   const brandTagline = data.branding?.company_tagline || "Customer Portal";
   const supportLine = [data.branding?.support_phone, data.branding?.support_email].filter(Boolean).join(" · ");
   const cur = data.branding?.currency_symbol || "$";

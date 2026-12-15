@@ -132,7 +132,7 @@ export function BrandStudioSection({
     ? wsForm.brand_accent_color!
     : "#2563eb";
   const accentPalette = computeAccentPalette(activeAccent, previewMode === "dark" ? "dark" : "light");
-  const companyLabel = (wsForm.company_name || workspace.company_name || "OpenFieldService").trim();
+  const companyLabel = (wsForm.company_name || workspace.company_name || "Rikin").trim();
   const titleSuffix = (wsForm.browser_title_suffix || "").trim();
   const tabPreviewTitle = ["Dispatch Board", companyLabel, titleSuffix].filter(Boolean).join(" · ");
 

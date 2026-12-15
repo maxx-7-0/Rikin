@@ -3,7 +3,7 @@
 ## Prerequisites
 
 - **Node.js `22.5+`** (built-in `node:sqlite` support) for bare-metal/VPS hosting, or **Docker / Docker Compose**.
-- A **TLS-terminating reverse proxy** (Caddy, Nginx, or Traefik) when exposing OpenFieldService on a public domain.
+- A **TLS-terminating reverse proxy** (Caddy, Nginx, or Traefik) when exposing Rikin on a public domain.
 
 ---
 
@@ -18,7 +18,7 @@ cp .env.example .env
 Recommended production values:
 
 - `NODE_ENV=production` (disables `?agent=1` auth bypass and enables static production serving from `dist/`)
-- `DATABASE_PATH=/data/ofs.db` (or another persistent disk path)
+- `DATABASE_PATH=/data/rikin.db` (or another persistent disk path)
 - `UPLOADS_DIR=/data/uploads` (keeps job photos and PDF/image attachments on persistent storage)
 - `ADMIN_PASSWORD` and `ADMIN_PIN` (overrides the initial `admin1234` / `1234` defaults)
 - `SETTINGS_ENCRYPTION_KEY` (256-bit random passphrase; generate with `openssl rand -base64 32`)
@@ -40,7 +40,7 @@ curl http://localhost:3000/api/health
 # -> {"ok":true,"status":"healthy","db":"connected",...}
 ```
 
-Database and uploaded attachments persist in the named `ofs_data` Docker volume (`/data`).
+Database and uploaded attachments persist in the named `rikin_data` Docker volume (`/data`).
 
 ---
 
@@ -59,18 +59,18 @@ npm run build
 npm start
 ```
 
-3. Example `/etc/systemd/system/openfieldservice.service`:
+3. Example `/etc/systemd/system/rikin.service`:
 
 ```ini
 [Unit]
-Description=OpenFieldService
+Description=Rikin
 After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=/opt/openfieldservice
-EnvironmentFile=/opt/openfieldservice/.env
-ExecStart=/opt/openfieldservice/node_modules/.bin/tsx server.ts
+WorkingDirectory=/opt/rikin
+EnvironmentFile=/opt/rikin/.env
+ExecStart=/opt/rikin/node_modules/.bin/tsx server.ts
 Restart=on-failure
 RestartSec=5
 
@@ -82,7 +82,7 @@ WantedBy=multi-user.target
 
 ## 4. Reverse Proxy & WebSocket Setup (HTTPS)
 
-OpenFieldService uses `X-Forwarded-Proto` to set `Secure; HttpOnly; SameSite=None; Partitioned` session cookies behind TLS proxies, and serves real-time dispatch/GPS updates over `/api/ws`.
+Rikin uses `X-Forwarded-Proto` to set `Secure; HttpOnly; SameSite=None; Partitioned` session cookies behind TLS proxies, and serves real-time dispatch/GPS updates over `/api/ws`.
 
 ### Caddy Example
 
@@ -118,5 +118,5 @@ server {
 Because SQLite runs in WAL mode, back up the database safely using SQLite's online backup command rather than copying raw files mid-write:
 
 ```bash
-sqlite3 /data/ofs.db ".backup '/backups/ofs-$(date +%F).db'"
+sqlite3 /data/rikin.db ".backup '/backups/rikin-$(date +%F).db'"
 ```

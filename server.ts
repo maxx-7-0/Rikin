@@ -132,7 +132,7 @@ async function start() {
   attachRealtimeWebSocket(server);
 
   server.listen(port, host, () => {
-    console.log(`OpenFieldService listening on http://${host}:${port}`);
+    console.log(`Rikin listening on http://${host}:${port}`);
     if (isProd) {
       if (!(process.env.SETTINGS_ENCRYPTION_KEY || "").trim()) {
         console.warn(
@@ -163,7 +163,7 @@ async function start() {
   const shutdown = (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    console.log(`Received ${signal}, shutting down OpenFieldService...`);
+    console.log(`Received ${signal}, shutting down Rikin...`);
     const forceTimer = setTimeout(() => {
       closeLocalDatabase();
       process.exit(1);

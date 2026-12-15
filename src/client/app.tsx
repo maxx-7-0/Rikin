@@ -494,7 +494,7 @@ export function App() {
     if (!authStatus.authenticated || view === "login") {
       return (
         <LoginView
-          companyName={appState.workspace.company_name || "OpenFieldService"}
+          companyName={appState.workspace.company_name || "Rikin"}
           branding={appState.workspace}
           notice={loginNotice}
           onSuccess={(payload) => void handleLoginSuccess(payload)}
@@ -678,7 +678,7 @@ export function App() {
           >
             <BrandLogo branding={appState.workspace} variant="collapsed" iconSize={14} />
             <span class="mobile-topbar-title">
-              {appState.workspace.company_name || "OpenFieldService"}
+              {appState.workspace.company_name || "Rikin"}
             </span>
           </button>
           <div class="mobile-topbar-actions">
@@ -758,7 +758,7 @@ export function App() {
                   <Compass size={18} />
                   <div>
                     <strong>
-                      Welcome to {appState.workspace.company_name || "OpenFieldService"} — Take a 2-minute{" "}
+                      Welcome to {appState.workspace.company_name || "Rikin"} — Take a 2-minute{" "}
                       {tutorialState.default_track.charAt(0).toUpperCase() + tutorialState.default_track.slice(1)} Walkthrough
                     </strong>
                     <span>

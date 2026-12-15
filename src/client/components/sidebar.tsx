@@ -185,7 +185,7 @@ export function Sidebar({
             <BrandLogo branding={workspace} variant={collapsed ? "collapsed" : "sidebar"} />
             <div class="sidebar-brand-copy">
               <span class="sidebar-brand-name" title={workspace.company_name}>
-                {workspace.company_name || "OpenFieldService"}
+                {workspace.company_name || "Rikin"}
               </span>
             </div>
             <button

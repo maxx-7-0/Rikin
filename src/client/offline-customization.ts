@@ -1,6 +1,6 @@
 import type { CustomizationBootstrap } from "../shared/field-rules";
 
-const DB_NAME = "openfieldservice-customization-v1";
+const DB_NAME = "rikin-customization-v1";
 const STORE_NAME = "bootstrap";
 const RECORD_KEY = "current";
 

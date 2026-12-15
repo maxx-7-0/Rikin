@@ -306,8 +306,8 @@ fsmBrandingApp.get("/api/branding/assets/:slot", async (c) => {
 fsmBrandingApp.get("/api/branding/manifest.webmanifest", async (c) => {
   await ensureSuiteMigrations();
   const ws = await getWorkspaceSettings();
-  const cleanName = (ws.company_name || "OpenFieldService").trim();
-  const shortName = cleanName.slice(0, 12).trim() || "FieldSvc";
+  const cleanName = (ws.company_name || "Rikin").trim();
+  const shortName = cleanName.slice(0, 12).trim() || "Rikin";
   const icons =
     ws.app_icon_192_url && ws.app_icon_512_url
       ? [

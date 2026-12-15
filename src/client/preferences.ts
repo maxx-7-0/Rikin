@@ -9,8 +9,8 @@ export interface DisplayPreferences {
   keyboardShortcutsEnabled: boolean;
 }
 
-const STORAGE_KEY = "openfieldservice:display-prefs";
-const PREFS_EVENT = "ofs:display-prefs-changed";
+const STORAGE_KEY = "rikin:display-prefs";
+const PREFS_EVENT = "rikin:display-prefs-changed";
 
 export const DEFAULT_DISPLAY_PREFERENCES: DisplayPreferences = {
   theme: "system",

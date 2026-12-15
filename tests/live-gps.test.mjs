@@ -40,9 +40,9 @@ function connectWs(url) {
 }
 
 test("live technician GPS reporting, RBAC toggles, 24h pruning, WebSocket gating, and Customer Portal isolation", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "ofs-live-gps-"));
+  const dir = mkdtempSync(join(tmpdir(), "rikin-live-gps-"));
   const prevDbPath = process.env.DATABASE_PATH;
-  process.env.DATABASE_PATH = join(dir, "test-ofs.db");
+  process.env.DATABASE_PATH = join(dir, "rikin.db");
 
   const { initDB, openLocalDatabase, run, get, query } = await import("../src/server/db.ts");
   const { default: app } = await import("../src/server/index.ts");

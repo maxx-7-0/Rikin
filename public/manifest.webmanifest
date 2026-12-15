@@ -1,7 +1,7 @@
 {
   "id": "/",
-  "name": "OpenFieldService",
-  "short_name": "FieldSvc",
+  "name": "Rikin",
+  "short_name": "Rikin",
   "description": "Offline-first field service dispatch, route optimization, and mobile technician execution.",
   "start_url": "/field",
   "scope": "/",

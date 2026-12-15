@@ -159,7 +159,7 @@ export function syncDocumentBranding(params: {
 }): void {
   if (typeof document === "undefined") return;
   const ws = params.workspace;
-  const companyName = (ws?.company_name || "OpenFieldService").trim() || "OpenFieldService";
+  const companyName = (ws?.company_name || "Rikin").trim() || "Rikin";
   const titleSuffix = (ws?.browser_title_suffix || "").trim();
   const pageTitle = params.view ? VIEW_PAGE_TITLES[params.view] || "" : "";
 

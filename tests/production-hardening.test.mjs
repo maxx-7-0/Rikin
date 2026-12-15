@@ -7,12 +7,12 @@ import { join } from "node:path";
 import { getRequestListener } from "@hono/node-server";
 
 test("Production hardening: /api/health probe, security headers, and ?agent bypass lockdown in production", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "ofs-prod-hardening-"));
+  const dir = mkdtempSync(join(tmpdir(), "rikin-prod-hardening-"));
   const prevDbPath = process.env.DATABASE_PATH;
   const prevNodeEnv = process.env.NODE_ENV;
   const prevAllowBypass = process.env.ALLOW_AGENT_BYPASS;
 
-  process.env.DATABASE_PATH = join(dir, "test-prod.db");
+  process.env.DATABASE_PATH = join(dir, "rikin.db");
 
   const { closeLocalDatabase, initDB, openLocalDatabase } = await import("../src/server/db.ts");
   const { default: app } = await import("../src/server/index.ts");

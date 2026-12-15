@@ -7,7 +7,7 @@ import {
   type AuthenticatedSession,
 } from "../lib/auth-store.js";
 
-const SESSION_CTX_KEY = "__ofs_auth_session";
+const SESSION_CTX_KEY = "__rikin_auth_session";
 
 const PUBLIC_EXACT_PATHS = new Set<string>([
   "/api/auth/login",

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 test('saved preview pipeline rejects stale compositions and invalid captures', () => {
-  const directory = mkdtempSync(join(tmpdir(), 'ofs-preview-check-'));
+  const directory = mkdtempSync(join(tmpdir(), 'rikin-preview-check-'));
   try {
     mkdirSync(join(directory, 'scripts'));
     for (const path of ['scripts/build-previews.mjs', 'scripts/feature-concepts.mjs', 'screenshots', 'previews', 'icon.svg', 'readme-banner.png', 'readme-banner-dark.png']) {

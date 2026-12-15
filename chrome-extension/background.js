@@ -1,4 +1,4 @@
-const RAW_DEFAULT_SERVER_URL = "__OFS_DEFAULT_SERVER_URL__";
+const RAW_DEFAULT_SERVER_URL = "__RIKIN_DEFAULT_SERVER_URL__";
 const DEFAULT_SERVER_URL = RAW_DEFAULT_SERVER_URL.startsWith("http")
   ? RAW_DEFAULT_SERVER_URL.replace(/\/+$/, "")
   : "";
@@ -66,7 +66,7 @@ async function bridgeFetch(serverUrl, bridgeToken, path, options = {}) {
     throw new Error("Server URL is not configured. Open Connection Settings in the popup.");
   }
   if (!bridgeToken) {
-    throw new Error("Bridge Token is missing. Generate one in OpenFieldService Settings → Browser Bridge.");
+    throw new Error("Bridge Token is missing. Generate one in Rikin Settings → Browser Bridge.");
   }
 
   const res = await fetch(`${serverUrl}${path}`, {
@@ -304,7 +304,7 @@ async function handleImportDispatch() {
 async function handleFillCloseout(rawLookup) {
   const lookup = String(rawLookup || "").trim();
   if (!lookup) {
-    throw new Error("Enter a dispatch number or OpenFieldService job ID first.");
+    throw new Error("Enter a dispatch number or Rikin job ID first.");
   }
 
   const { serverUrl, bridgeToken } = await getStoredConnection();

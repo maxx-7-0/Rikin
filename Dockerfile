@@ -15,7 +15,7 @@ WORKDIR /app
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=3000 \
-    DATABASE_PATH=/data/ofs.db \
+    DATABASE_PATH=/data/rikin.db \
     UPLOADS_DIR=/data/uploads
 
 COPY --from=builder /app/package.json ./

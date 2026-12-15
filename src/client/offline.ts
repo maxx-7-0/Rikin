@@ -38,10 +38,10 @@ export {
   type QueuedMutation,
 };
 
-export const OFFLINE_DATA_EVENT = "openfieldservice:offline-data";
-export const LIVE_DATA_EVENT = "openfieldservice:live-data";
-export const OFFLINE_STORAGE_CHANGE_EVENT = "openfieldservice:offline-storage-change";
-export const OFFLINE_SYNC_COMPLETE_EVENT = "openfieldservice:offline-sync-complete";
+export const OFFLINE_DATA_EVENT = "rikin:offline-data";
+export const LIVE_DATA_EVENT = "rikin:live-data";
+export const OFFLINE_STORAGE_CHANGE_EVENT = "rikin:offline-storage-change";
+export const OFFLINE_SYNC_COMPLETE_EVENT = "rikin:offline-sync-complete";
 
 const BACKOFF_DELAYS_MS = [500, 1500, 3500];
 
@@ -72,7 +72,7 @@ export async function flushOutboxWithBackoff(options?: {
 }): Promise<FlushOutboxResult> {
   const idempotentFetch: typeof fetch = async (input, init) => {
     const baseHeaders = new Headers(init?.headers || {});
-    baseHeaders.set("X-Requested-With", "OpenFieldService");
+    baseHeaders.set("X-Requested-With", "Rikin");
     const mutationId = baseHeaders.get("X-Idempotency-Key") || baseHeaders.get("X-Mutation-Id") || randomMutationUuid();
     baseHeaders.set("X-Idempotency-Key", mutationId);
     baseHeaders.set("X-Mutation-Id", mutationId);
@@ -117,13 +117,13 @@ export function announceOfflineSyncResult(result: FlushOutboxResult): void {
   }
 }
 
-const DATA_CACHE = "openfieldservice-data-v1";
-const DISABLED_CACHE = "openfieldservice-data-disabled-v1";
+const DATA_CACHE = "rikin-data-v1";
+const DISABLED_CACHE = "rikin-data-disabled-v1";
 let savedDataActive = false;
 
 export function isOfflineDataRequest(method: string, path: string): boolean {
   if (method.toUpperCase() !== "GET") return false;
-  const pathname = new URL(path, "https://openfieldservice.local").pathname;
+  const pathname = new URL(path, "https://rikin.local").pathname;
   return (
     pathname === "/api/schedule" ||
     pathname === "/api/dispatch" ||
@@ -674,7 +674,7 @@ export async function getOfflineResponse(path: string): Promise<Response | undef
   const direct = await cache.match(requestFor(path), { ignoreVary: true });
   if (direct) return direct;
   // Also check the Service Worker data cache so cold-start offline reads find SW-cached entries.
-  const names = (await caches.keys()).filter((n) => n.startsWith("ofs-offline-data-"));
+  const names = (await caches.keys()).filter((n) => n.startsWith("rikin-offline-data-"));
   for (const name of names) {
     const swCache = await caches.open(name);
     const hit = await swCache.match(requestFor(path), { ignoreVary: true });
@@ -700,7 +700,7 @@ export function isUsingSavedData(): boolean {
 export async function hasSavedFieldData(): Promise<boolean> {
   if (!("caches" in window)) return false;
   const names = await caches.keys();
-  const candidates = names.filter((n) => n === DATA_CACHE || n.startsWith("ofs-offline-data-"));
+  const candidates = names.filter((n) => n === DATA_CACHE || n.startsWith("rikin-offline-data-"));
   for (const name of candidates) {
     const cache = await caches.open(name);
     if ((await cache.keys()).length > 0) return true;
@@ -718,7 +718,7 @@ export async function clearSavedFieldData(): Promise<void> {
     await caches.open(DISABLED_CACHE);
     await caches.delete(DATA_CACHE);
     const swCaches = (await caches.keys()).filter(
-      (n) => n.startsWith("ofs-offline-data-") || n === "ofs-offline-owner-v1",
+      (n) => n.startsWith("rikin-offline-data-") || n === "rikin-offline-owner-v1",
     );
     await Promise.allSettled(swCaches.map((n) => caches.delete(n)));
   }

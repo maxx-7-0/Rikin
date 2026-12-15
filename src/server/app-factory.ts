@@ -25,7 +25,7 @@ export interface CreateAppOptions {
   offline?: OfflineOptions;
 }
 
-const DEFAULT_CACHE_PREFIX = "ofs-offline";
+const DEFAULT_CACHE_PREFIX = "rikin-offline";
 const DEFAULT_VERSION = "v1";
 const DEFAULT_MAX_ENTRIES = 150;
 const DEFAULT_UNAVAILABLE_MSG =
@@ -75,12 +75,12 @@ export function renderOfflineServiceWorker(opts: OfflineOptions): string {
 
   const patterns = opts.routes.map(compileOfflineRoutePattern);
 
-  return `// OpenFieldService standalone offline Service Worker
+  return `// Rikin standalone offline Service Worker
 const CACHE_PREFIX = ${JSON.stringify(`${cachePrefix}-`)};
 const SHELL_CACHE = ${JSON.stringify(`${cachePrefix}-shell-${version}`)};
 const DATA_CACHE = ${JSON.stringify(`${cachePrefix}-data-${version}`)};
-const DISABLED_CACHE = "openfieldservice-offline-disabled";
-const OFFLINE_HEADER = "X-OpenFieldService-Offline";
+const DISABLED_CACHE = "rikin-offline-disabled";
+const OFFLINE_HEADER = "X-Rikin-Offline";
 const UNAVAILABLE_MESSAGE = ${JSON.stringify(unavailableMessage)};
 const DATA_PATTERNS = ${JSON.stringify(patterns)}.map((src) => new RegExp(src));
 const MAX_DATA_ENTRIES = ${maxEntries};
@@ -257,7 +257,7 @@ function buildOpenApiDocument<E extends Env>(app: OpenAPIHono<E>, opts: CreateAp
   const config = {
     openapi: "3.1.0" as const,
     info: {
-      title: opts.title ?? "OpenFieldService API",
+      title: opts.title ?? "Rikin API",
       version: opts.version ?? "1.0.0",
       ...(opts.description ? { description: opts.description } : {}),
     },
@@ -278,7 +278,7 @@ function buildOpenApiDocument<E extends Env>(app: OpenAPIHono<E>, opts: CreateAp
 
 function buildLlmsTxt<E extends Env>(app: OpenAPIHono<E>, opts: CreateAppOptions): string {
   const doc = buildOpenApiDocument(app, opts);
-  const title = doc.info?.title || opts.title || "OpenFieldService API";
+  const title = doc.info?.title || opts.title || "Rikin API";
   const lines = [`# ${title}`];
   const summary = doc.info?.description || opts.description;
   if (summary) lines.push("", `> ${summary}`);

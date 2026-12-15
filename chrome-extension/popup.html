@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>OpenFieldService Browser Bridge</title>
+  <title>Rikin Browser Bridge</title>
   <style>
     :root {
       color-scheme: light;
@@ -172,7 +172,7 @@
 </head>
 <body>
   <header>
-    <span class="brand">OpenFieldService Bridge</span>
+    <span class="brand">Rikin Bridge</span>
     <button type="button" id="toggleSettingsBtn" class="header-link">Connection</button>
   </header>
 
@@ -180,12 +180,12 @@
     <section id="settingsPanel" class="panel hidden">
       <div class="panel-title">Connection Settings</div>
       <label>
-        OpenFieldService Server URL
-        <input id="serverUrlInput" type="url" placeholder="https://your-ofs-server.example.com" />
+        Rikin Server URL
+        <input id="serverUrlInput" type="url" placeholder="https://your-rikin-server.example.com" />
       </label>
       <label>
         Bridge Bearer Token
-        <input id="bridgeTokenInput" type="password" placeholder="ofs_br_..." />
+        <input id="bridgeTokenInput" type="password" placeholder="rikin_br_..." />
       </label>
       <div class="row">
         <button type="button" id="saveSettingsBtn" class="btn btn-primary">Save &amp; Sync</button>
@@ -197,7 +197,7 @@
         <span class="panel-title" id="profileTitle">Checking active tab...</span>
         <button type="button" id="refreshBtn" class="header-link">Refresh</button>
       </div>
-      <div class="meta" id="profileMeta">Connecting to OpenFieldService server...</div>
+      <div class="meta" id="profileMeta">Connecting to Rikin server...</div>
     </section>
 
     <div id="statusNotice" class="notice hidden"></div>

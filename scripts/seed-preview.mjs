@@ -1,13 +1,13 @@
 // Fictional, local-only screenshot data. Run against a NEW isolated SQLite DB:
-// DATABASE_PATH=/tmp/ofs-previews.db node scripts/setup-db.mjs
-// DATABASE_PATH=/tmp/ofs-previews.db PORT=8787 npm run dev
+// DATABASE_PATH=/tmp/rikin-previews.db node scripts/setup-db.mjs
+// DATABASE_PATH=/tmp/rikin-previews.db PORT=8787 npm run dev
 // node scripts/seed-preview.mjs
 import { writeFileSync } from 'node:fs';
 
 const base = process.env.PREVIEW_BASE_URL || 'http://127.0.0.1:8787';
 let authToken = '';
 async function api(method, path, body) {
-  const headers = { 'Content-Type': 'application/json', 'X-Requested-With': 'OpenFieldService' };
+  const headers = { 'Content-Type': 'application/json', 'X-Requested-With': 'Rikin' };
   if (authToken) headers.Authorization = `Bearer ${authToken}`;
   const res = await fetch(base + '/api' + path, {
     method, headers,
@@ -89,5 +89,5 @@ for (let i = 0; i < 8; i++) {
   invoices.push(invoice);
 }
 const routes = { dashboard: '/', schedule: '/schedule', jobs: '/jobs', job: `/jobs/${job.id}`, customers: '/customers', customer: `/customers/${customers[0].id}`, equipment: `/assets/${asset.id}`, technicians: '/technicians', services: '/services', materials: '/materials', invoices: '/invoices', invoice: `/invoices/${invoices[5].id}` };
-writeFileSync('/tmp/openfieldservice-preview-routes.json', JSON.stringify({ date: day(), routes }, null, 2) + '\n');
+writeFileSync('/tmp/rikin-preview-routes.json', JSON.stringify({ date: day(), routes }, null, 2) + '\n');
 console.log(JSON.stringify({ date: day(), routes }, null, 2));

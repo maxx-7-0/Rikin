@@ -1709,7 +1709,7 @@ fsmSuiteApp.openapi(
     await emitWebhookEvent("job.scheduled", {
       test: true,
       identifier: "JOB-TEST",
-      message: "Test lifecycle webhook from OpenFieldService",
+      message: "Test lifecycle webhook from Rikin",
     });
     return c.json({ ok: true }, 200);
   },
@@ -3002,7 +3002,7 @@ fsmSuiteApp.get("/api/analytics/export.csv", async (c) => {
     status: 200,
     headers: {
       "Content-Type": "text/csv; charset=utf-8",
-      "Content-Disposition": `attachment; filename="openfieldservice-accounting-${start}-to-${end}.csv"`,
+      "Content-Disposition": `attachment; filename="rikin-accounting-${start}-to-${end}.csv"`,
       "Cache-Control": "no-store",
     },
   });

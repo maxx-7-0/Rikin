@@ -90,10 +90,10 @@ async function waitFor(predicate, timeoutMs = 4000) {
 }
 
 test("SMTP settings encryption, Titan defaults, PIN protection, unified Email+SMS lifecycle notifications, opt-in respect, and resend receipt", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "ofs-smtp-notify-"));
+  const dir = mkdtempSync(join(tmpdir(), "rikin-smtp-notify-"));
   const prevDbPath = process.env.DATABASE_PATH;
   const prevEncKey = process.env.SETTINGS_ENCRYPTION_KEY;
-  process.env.DATABASE_PATH = join(dir, "test-smtp.db");
+  process.env.DATABASE_PATH = join(dir, "rikin.db");
   process.env.SETTINGS_ENCRYPTION_KEY = "test-settings-encryption-key-256-bit-secret";
 
   const mockSmtp = await startMockSmtpServer();

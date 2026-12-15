@@ -59,7 +59,7 @@ import { JobCommsPanel } from "./job-comms-panel";
 import { JobOperationalAlerts } from "./job-operational-alerts";
 import { buildNativeNavigationUrl } from "../maps/google-loader";
 
-const STORAGE_TECH_KEY = "openfieldservice:field-tech-id";
+const STORAGE_TECH_KEY = "rikin:field-tech-id";
 
 function parseIsoMs(value?: string | null): number | null {
   if (!value) return null;

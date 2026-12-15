@@ -223,7 +223,7 @@ async function searchNominatimAddresses(q: string): Promise<NominatimSuggestion[
     const res = await fetch(url, {
       headers: {
         Accept: "application/json",
-        "User-Agent": "OpenFieldService/1.0 (dispatch-address-lookup)",
+        "User-Agent": "Rikin/1.0 (dispatch-address-lookup)",
       },
       signal: AbortSignal.timeout(6000),
     });
@@ -374,7 +374,7 @@ async function geocodeAddressServer(address: string, googleKeyOverride?: string)
     const res = await fetch(osmUrl, {
       headers: {
         Accept: "application/json",
-        "User-Agent": "OpenFieldService/1.0 (dispatch-geocoder)",
+        "User-Agent": "Rikin/1.0 (dispatch-geocoder)",
       },
       signal: AbortSignal.timeout(7000),
     });
@@ -1123,7 +1123,7 @@ fsmExtensionsApp.openapi(
           const coordStr = waypoints.map((p) => `${p.lng.toFixed(6)},${p.lat.toFixed(6)}`).join(";");
           const osrmUrl = `https://router.project-osrm.org/route/v1/driving/${coordStr}?overview=full&geometries=polyline`;
           const res = await fetch(osrmUrl, {
-            headers: { Accept: "application/json", "User-Agent": "OpenFieldService/1.0 (dispatch-router)" },
+            headers: { Accept: "application/json", "User-Agent": "Rikin/1.0 (dispatch-router)" },
             signal: AbortSignal.timeout(4500),
           });
           if (res.ok) {

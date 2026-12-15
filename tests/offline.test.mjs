@@ -45,11 +45,11 @@ test('saved field data can be detected and cleared while online', async () => {
     keys: async () => [...cacheNames],
     open: async (name) => {
       cacheNames.add(name);
-      return name === 'openfieldservice-data-v1' ? cache : markerCache;
+      return name === 'rikin-data-v1' ? cache : markerCache;
     },
     delete: async (name) => {
       const existed = cacheNames.delete(name);
-      if (name === 'openfieldservice-data-v1') entries.clear();
+      if (name === 'rikin-data-v1') entries.clear();
       return existed;
     },
   };

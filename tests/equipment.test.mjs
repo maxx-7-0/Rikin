@@ -8,8 +8,8 @@ import { createServer } from "node:net";
 import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 
-const directory = mkdtempSync(join(tmpdir(), "openfieldservice-test-"));
-const dbPath = join(directory, "test.db");
+const directory = mkdtempSync(join(tmpdir(), "rikin-test-"));
+const dbPath = join(directory, "rikin.db");
 const env = {
   ...process.env,
   CI: "true",
@@ -35,7 +35,7 @@ function sql(command) {
 async function api(method, path, body, status = 200) {
   const headers = {
     "Content-Type": "application/json",
-    "X-Requested-With": "OpenFieldService",
+    "X-Requested-With": "Rikin",
   };
   if (authToken) headers.Authorization = `Bearer ${authToken}`;
   const response = await fetch(base + path, {

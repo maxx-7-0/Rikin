@@ -76,7 +76,7 @@ export function BrandLogo({
     setImgFailed(false);
   }, [src]);
 
-  const companyName = branding?.company_name || "OpenFieldService";
+  const companyName = branding?.company_name || "Rikin";
 
   if (!src || imgFailed) {
     if (variant === "login") {

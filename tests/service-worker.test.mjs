@@ -7,7 +7,7 @@ import {
   renderOfflineServiceWorker,
 } from "../src/server/app-factory.ts";
 
-test("OpenFieldService serves standalone /service-worker.js and allowlisted offline routes via createApp({ offline })", () => {
+test("Rikin serves standalone /service-worker.js and allowlisted offline routes via createApp({ offline })", () => {
   const swPath = path.resolve(import.meta.dirname, "../public/service-worker.js");
   assert.equal(fs.existsSync(swPath), false, "Hand-rolled public/service-worker.js should be removed");
 
@@ -29,7 +29,7 @@ test("OpenFieldService serves standalone /service-worker.js and allowlisted offl
 
   assert.equal(compileOfflineRoutePattern("/api/jobs/:id"), "^/api/jobs/[^/]+$");
   const swScript = renderOfflineServiceWorker({ routes: expectedRoutes });
-  assert.ok(swScript.includes("X-OpenFieldService-Offline"));
-  assert.ok(swScript.includes("ofs-offline-data-v1"));
+  assert.ok(swScript.includes("X-Rikin-Offline"));
+  assert.ok(swScript.includes("rikin-offline-data-v1"));
   assert.equal(swScript.toLowerCase().includes("claw" + "nify"), false);
 });

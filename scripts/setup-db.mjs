@@ -26,10 +26,10 @@ function resolveTargetDbPath() {
       break;
     }
   }
-  const target = raw || (process.env.DATABASE_PATH || "").trim() || "./data/ofs.db";
+  const target = raw || (process.env.DATABASE_PATH || "").trim() || "./data/rikin.db";
   const resolved = resolve(root, target);
   if (existsSync(resolved) && statSync(resolved).isDirectory()) {
-    return join(resolved, "ofs.db");
+    return join(resolved, "rikin.db");
   }
   return resolved;
 }

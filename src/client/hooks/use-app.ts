@@ -51,7 +51,7 @@ const DEFAULT_AUTH: AuthStatusState = {
 };
 
 const DEFAULT_WORKSPACE: WorkspaceSettings = {
-  company_name: "OpenFieldService",
+  company_name: "Rikin",
   company_tagline: "Field Service Operations",
   support_phone: "",
   support_email: "",

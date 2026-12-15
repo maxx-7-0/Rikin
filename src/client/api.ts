@@ -6,7 +6,7 @@ import {
   isOfflineDataRequest,
 } from "./offline";
 
-export const AUTH_EXPIRED_EVENT = "openfieldservice:auth-expired";
+export const AUTH_EXPIRED_EVENT = "rikin:auth-expired";
 
 export class OfflineError extends Error {
   readonly kind: "read" | "write";
@@ -58,7 +58,7 @@ export async function api<T>(method: string, path: string, body?: unknown): Prom
   }
 
   const headers: Record<string, string> = {
-    "X-Requested-With": "OpenFieldService",
+    "X-Requested-With": "Rikin",
   };
   if (inMemoryAuthToken) {
     headers["Authorization"] = `Bearer ${inMemoryAuthToken}`;
@@ -91,7 +91,7 @@ export async function api<T>(method: string, path: string, body?: unknown): Prom
     usedSavedData = true;
   }
 
-  if (r.headers.get("X-OpenFieldService-Offline") === "true") {
+  if (r.headers.get("X-Rikin-Offline") === "true") {
     usedSavedData = true;
   }
   if (usedSavedData) announceOfflineData();
@@ -131,7 +131,7 @@ export async function api<T>(method: string, path: string, body?: unknown): Prom
 
 export async function fetchAttachmentBlobUrl(attachmentId: string): Promise<{ blobUrl: string; mimeType: string }> {
   const headers: Record<string, string> = {
-    "X-Requested-With": "OpenFieldService",
+    "X-Requested-With": "Rikin",
   };
   if (inMemoryAuthToken) {
     headers["Authorization"] = `Bearer ${inMemoryAuthToken}`;

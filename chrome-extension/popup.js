@@ -1,4 +1,4 @@
-const RAW_DEFAULT_SERVER_URL = "__OFS_DEFAULT_SERVER_URL__";
+const RAW_DEFAULT_SERVER_URL = "__RIKIN_DEFAULT_SERVER_URL__";
 const DEFAULT_SERVER_URL = RAW_DEFAULT_SERVER_URL.startsWith("http")
   ? RAW_DEFAULT_SERVER_URL.replace(/\/+$/, "")
   : "";
@@ -29,7 +29,7 @@ function showNotice(kind, text, ticketUrl) {
     link.target = "_blank";
     link.rel = "noopener noreferrer";
     link.className = "open-ticket-link";
-    link.textContent = "Open ticket in OpenFieldService →";
+    link.textContent = "Open ticket in Rikin →";
     statusNotice.appendChild(br);
     statusNotice.appendChild(link);
   }
@@ -61,13 +61,13 @@ async function inspectTab() {
   clearNotice();
   setActionsEnabled(false);
   profileTitle.textContent = "Checking active tab...";
-  profileMeta.textContent = "Fetching live portal profiles from OpenFieldService...";
+  profileMeta.textContent = "Fetching live portal profiles from Rikin...";
 
   const res = await chrome.runtime.sendMessage({ type: "BRIDGE_INSPECT_TAB" });
   if (!res || !res.ok) {
     activeProfile = null;
     profileTitle.textContent = "Connection error";
-    profileMeta.textContent = res?.error || "Unable to reach OpenFieldService Browser Bridge.";
+    profileMeta.textContent = res?.error || "Unable to reach Rikin Browser Bridge.";
     showNotice("err", res?.error || "Check your Server URL, Bridge Token, and ensure Browser Bridge is enabled.");
     return;
   }
@@ -75,7 +75,7 @@ async function inspectTab() {
   if (!res.configured) {
     activeProfile = null;
     profileTitle.textContent = "Setup required";
-    profileMeta.textContent = "Enter your OpenFieldService Server URL and Bridge Token above.";
+    profileMeta.textContent = "Enter your Rikin Server URL and Bridge Token above.";
     settingsPanel.classList.remove("hidden");
     return;
   }
@@ -97,7 +97,7 @@ async function inspectTab() {
     profileTitle.textContent = "No matching portal profile";
     profileMeta.textContent =
       res.enabledCount === 0
-        ? "No portal profiles are enabled in OpenFieldService Settings → Browser Bridge."
+        ? "No portal profiles are enabled in Rikin Settings → Browser Bridge."
         : `Active tab does not match any of ${res.enabledCount} enabled profile(s).`;
     setActionsEnabled(false);
   }

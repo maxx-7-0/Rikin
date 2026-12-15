@@ -1,13 +1,9 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="readme-banner-dark.png" />
-  <img src="readme-banner.png" alt="OpenFieldService — weekly dispatch with a floating conceptual technician assignment panel" width="100%" />
+  <img src="readme-banner.png" alt="Rikin — weekly dispatch with a floating conceptual technician assignment panel" width="100%" />
 </picture>
 
-# OpenFieldService: The Open-Source PestPac & ServiceTitan Alternative
-
-[![Deploy with Clawnify](https://app.clawnify.com/deploy-button.svg)](https://app.clawnify.com/deploy?repo=clawnify/OpenFieldService)
-
-Part of the [Clawnify v1 library](https://www.clawnify.com/v1/field-service?utm_source=github&utm_medium=readme&utm_campaign=OpenFieldService): working internal apps you add to your workspace and adapt to your business.
+# Rikin: Self-Hosted Field Service Management Platform
 
 A field service scheduling and business management app for service companies — pest control, HVAC, plumbing, cleaning, landscaping, and more. Zero cloud dependencies — runs locally with SQLite.
 
@@ -27,13 +23,13 @@ Conceptual UI illustrations of the app’s main capabilities, with fictional exa
 
 ## What Is It?
 
-OpenFieldService is a production-ready field service management platform. Think of it as an open-source alternative to **PestPac**, **ServiceTitan**, **FieldWork**, **Jobber**, or **Housecall Pro** — a complete scheduling and dispatch system you can self-host, customize, and embed in any SaaS product.
+Rikin is a production-ready field service management platform. Think of it as an open-source alternative to **PestPac**, **ServiceTitan**, **FieldWork**, **Jobber**, or **Housecall Pro** — a complete scheduling and dispatch system you can self-host, customize, and embed in any SaaS product.
 
 Unlike PestPac or ServiceTitan, this runs entirely on your own infrastructure. No per-user fees, no contracts, no vendor lock-in. Manage your entire field service operation from scheduling to invoicing.
 
 ## Built for Every Field Service Vertical
 
-OpenFieldService is **vertical-agnostic** — configure service types, pricing, and workflows for any industry:
+Rikin is **vertical-agnostic** — configure service types, pricing, and workflows for any industry:
 
 | Industry | Example Services |
 |----------|-----------------|
@@ -72,10 +68,8 @@ OpenFieldService is **vertical-agnostic** — configure service types, pricing, 
 ## Quickstart
 
 ```bash
-git clone https://github.com/clawnify/OpenFieldService.git
-cd OpenFieldService
-pnpm install
-pnpm run dev
+npm install
+npm run dev
 ```
 
 Open the local URL printed by Vite (usually `http://localhost:5173`). The API runs on port 8787. Local D1 data persists in `.wrangler/state/`. `pnpm run dev` creates the schema for a fresh database. Existing integer-ID databases require the explicit UUID migration below.

@@ -11,7 +11,7 @@ import {
   type EnqueueMutationInput,
   type FlushOutboxResult,
   type QueuedMutation,
-} from "@clawnify/app/offline";
+} from "./lib/offline-outbox";
 import type {
   CustomerLookup,
   EntityTagBadge,
@@ -673,8 +673,8 @@ export async function getOfflineResponse(path: string): Promise<Response | undef
   const cache = await caches.open(DATA_CACHE);
   const direct = await cache.match(requestFor(path), { ignoreVary: true });
   if (direct) return direct;
-  // Also check @clawnify/app's SW data cache so cold-start offline reads find SW-cached entries.
-  const names = (await caches.keys()).filter((n) => n.startsWith("clawnify-offline-data-"));
+  // Also check the Service Worker data cache so cold-start offline reads find SW-cached entries.
+  const names = (await caches.keys()).filter((n) => n.startsWith("ofs-offline-data-"));
   for (const name of names) {
     const swCache = await caches.open(name);
     const hit = await swCache.match(requestFor(path), { ignoreVary: true });
@@ -700,7 +700,7 @@ export function isUsingSavedData(): boolean {
 export async function hasSavedFieldData(): Promise<boolean> {
   if (!("caches" in window)) return false;
   const names = await caches.keys();
-  const candidates = names.filter((n) => n === DATA_CACHE || n.startsWith("clawnify-offline-data-"));
+  const candidates = names.filter((n) => n === DATA_CACHE || n.startsWith("ofs-offline-data-"));
   for (const name of candidates) {
     const cache = await caches.open(name);
     if ((await cache.keys()).length > 0) return true;
@@ -718,7 +718,7 @@ export async function clearSavedFieldData(): Promise<void> {
     await caches.open(DISABLED_CACHE);
     await caches.delete(DATA_CACHE);
     const swCaches = (await caches.keys()).filter(
-      (n) => n.startsWith("clawnify-offline-data-") || n === "clawnify-offline-owner-v1",
+      (n) => n.startsWith("ofs-offline-data-") || n === "ofs-offline-owner-v1",
     );
     await Promise.allSettled(swCaches.map((n) => caches.delete(n)));
   }

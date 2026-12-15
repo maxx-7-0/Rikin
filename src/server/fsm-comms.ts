@@ -1,5 +1,5 @@
 import { OpenAPIHono, z } from "@hono/zod-openapi";
-import type { DBEnv } from "@clawnify/db";
+import type { DBEnv } from "./db.js";
 import { get, query, run } from "./db.js";
 import {
   deleteAppSetting,

@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, unlinkSync, writeFileSync, existsSync } from "
 import { basename, join, resolve, sep } from "node:path";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { OpenAPIHono, createRoute, z } from "@clawnify/app";
+import { OpenAPIHono, createRoute, z } from "./app-factory.js";
 import { query, get, run } from "./db.js";
 import {
   deleteAppSetting,

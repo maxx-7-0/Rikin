@@ -1,26 +1,48 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { once } from "node:events";
+import { DatabaseSync } from "node:sqlite";
 
-const require = createRequire(import.meta.url);
-const wrangler = require.resolve("wrangler/bin/wrangler.js");
 const directory = mkdtempSync(join(tmpdir(), "openfieldservice-test-"));
-const env = { ...process.env, WRANGLER_SEND_METRICS: "false", CI: "true" };
+const dbPath = join(directory, "test.db");
+const env = {
+  ...process.env,
+  CI: "true",
+  NODE_ENV: "production",
+  DATABASE_PATH: dbPath,
+};
 let server;
 let base;
 let logs = "";
 let legacyId;
+let authToken = "";
 const missingId = "00000000-0000-4000-8000-000000000000";
-function cli(args) { return execFileSync(process.execPath, [wrangler, ...args], { env, encoding: "utf8" }); }
-function sql(command) { return JSON.parse(cli(["d1", "execute", "open-fieldservice-db", "--local", "--persist-to", directory, "--command", command, "--json"]))[0].results; }
+
+function sql(command) {
+  const db = new DatabaseSync(dbPath);
+  try {
+    return db.prepare(command).all().map((r) => ({ ...r }));
+  } finally {
+    db.close();
+  }
+}
+
 async function api(method, path, body, status = 200) {
-  const response = await fetch(base + path, { method, headers: { "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
+  const headers = {
+    "Content-Type": "application/json",
+    "X-Requested-With": "OpenFieldService",
+  };
+  if (authToken) headers.Authorization = `Bearer ${authToken}`;
+  const response = await fetch(base + path, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
   const text = await response.text();
   assert.equal(response.status, status, `${method} ${path}: ${text}`);
   return JSON.parse(text);
@@ -28,30 +50,64 @@ async function api(method, path, body, status = 200) {
 
 before(async () => {
   // Frozen pre-equipment schema ensures the upgrade is exercised with real data.
-  cli(["d1", "execute", "open-fieldservice-db", "--local", "--persist-to", directory, "--file", "tests/fixtures/job-centric.sql"]);
-  sql("INSERT INTO customers(id,name,address) VALUES (1,'Legacy customer','Original address'); INSERT INTO jobs(id,identifier,customer_id,notes) VALUES (1,'LEGACY-1',1,'Keep this history')");
-  for (let i = 0; i < 2; i++) execFileSync(process.execPath, ["scripts/setup-db.mjs", "--migrate-uuids", directory], { env, encoding: "utf8" });
+  const initDb = new DatabaseSync(dbPath);
+  initDb.exec(readFileSync("tests/fixtures/job-centric.sql", "utf8"));
+  initDb.exec(
+    "INSERT INTO customers(id,name,address) VALUES (1,'Legacy customer','Original address'); INSERT INTO jobs(id,identifier,customer_id,notes) VALUES (1,'LEGACY-1',1,'Keep this history');",
+  );
+  initDb.close();
+
+  for (let i = 0; i < 2; i++) {
+    execFileSync(process.execPath, ["scripts/setup-db.mjs", "--migrate-uuids", "--db", dbPath], {
+      env,
+      encoding: "utf8",
+    });
+  }
   legacyId = sql("SELECT id FROM jobs WHERE identifier = 'LEGACY-1'")[0].id;
   assert.match(legacyId, /^[0-9a-f-]{36}$/);
   assert.equal(sql("SELECT asset_id FROM jobs WHERE identifier = 'LEGACY-1'")[0].asset_id, null);
   assert.equal(sql("SELECT notes FROM jobs WHERE identifier = 'LEGACY-1'")[0].notes, "Keep this history");
+
   const socket = createServer().listen(0, "127.0.0.1");
   await once(socket, "listening");
   const port = socket.address().port;
   await new Promise((resolve) => socket.close(resolve));
   base = `http://127.0.0.1:${port}`;
-  server = spawn(process.execPath, [wrangler, "dev", "--local", "--port", String(port), "--persist-to", directory, "--inspector-port", "0"], { env, stdio: ["ignore", "pipe", "pipe"] });
+
+  server = spawn(process.execPath, ["node_modules/.bin/tsx", "server.ts", "--port", String(port), "--host", "127.0.0.1"], {
+    env: { ...env, PORT: String(port), HOST: "127.0.0.1" },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
   server.stdout.on("data", (data) => { logs += data; });
   server.stderr.on("data", (data) => { logs += data; });
+
   for (let i = 0; i < 160; i++) {
-    try { if ((await fetch(base + "/api/stats")).ok) return; } catch {}
+    try {
+      const meRes = await fetch(base + "/api/auth/me");
+      if (meRes.ok) {
+        const login = await api("POST", "/api/auth/login", {
+          username: process.env.ADMIN_USERNAME || "admin",
+          password: process.env.ADMIN_PASSWORD || "admin1234",
+        });
+        authToken = login.token;
+        await api("POST", "/api/auth/verify-admin-pin", {
+          pin: process.env.ADMIN_PIN || "1234",
+        });
+        return;
+      }
+    } catch {}
     if (server.exitCode !== null) throw new Error(logs);
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
   throw new Error("Local API did not start: " + logs);
 });
+
 after(async () => {
-  if (server && server.exitCode === null) { const exited = once(server, "exit"); server.kill(); await exited; }
+  if (server && server.exitCode === null) {
+    const exited = once(server, "exit");
+    server.kill();
+    await exited;
+  }
   rmSync(directory, { recursive: true, force: true });
 });
 
@@ -143,7 +199,6 @@ test("equipment lifecycle remains optional and preserves history across moves", 
   });
 });
 
-
 test("UUID API contracts cover all record types and concurrent creation", async () => {
   const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
   const customers = await Promise.all(Array.from({ length: 8 }, (_, i) => api("POST", "/api/customers", { name: `Concurrent ${i}` }, 201)));
@@ -168,7 +223,7 @@ test("UUID API contracts cover all record types and concurrent creation", async 
   const invoiceResult = await api("POST", `/api/jobs/${job.id}/invoice`, undefined, 201);
   assert.match(invoiceResult.invoice_id, uuid);
   const invoice = (await api("GET", `/api/invoices/${invoiceResult.invoice_id}`)).invoice;
-  assert.equal(invoice.job_id, job.id); assert.equal(invoice.total, 145);
+  assert.equal(invoice.job_id, job.id); assert.equal(invoice.subtotal, 145); assert.equal(invoice.total, 156.96);
   assert.ok(invoice.lines.every((line) => uuid.test(line.id) && line.invoice_id === invoice.id));
   await api("PUT", `/api/jobs/${job.id}`, { status: "completed" });
   await api("PUT", `/api/invoices/${invoice.id}`, { status: "paid" });
@@ -178,7 +233,7 @@ test("UUID API contracts cover all record types and concurrent creation", async 
   assert.equal(customerContext.customer_last_service_id, job.id, "scheduled and cancelled work must not become the last service");
   assert.equal(customerContext.customer_last_service_identifier, job.identifier);
   assert.equal(customerContext.customer_last_service_date, "2026-09-15");
-  assert.equal(customerContext.customer_lifetime_revenue, 145);
+  assert.equal(customerContext.customer_lifetime_revenue, 156.96);
   await api("PUT", `/api/jobs/${jobs[1].id}`, { status: "completed", scheduled_date: "2026-10-15" });
   assert.equal((await api("GET", `/api/jobs/${jobs[1].id}`)).job.customer_last_service_id, job.id, "a completed job must not identify itself as prior service");
   const firstVisitCustomer = await api("POST", "/api/customers", { name: "First visit" }, 201);

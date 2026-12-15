@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import Stripe from "stripe";
-import { OpenAPIHono, createRoute, z } from "@clawnify/app";
+import { OpenAPIHono, createRoute, z } from "./app-factory.js";
 import { query, get, run } from "./db.js";
 import {
   deleteAppSetting,

@@ -1,4 +1,3 @@
-import { AppNav } from "@clawnify/app/client";
 import { useEffect, useState } from "preact/hooks";
 import { useApp } from "../context";
 import {
@@ -51,7 +50,6 @@ interface NavItem {
   path: string;
   label: string;
   icon: typeof LayoutDashboard;
-  appNavIcon: string;
   permissions: PermissionKey[];
 }
 
@@ -64,37 +62,37 @@ const navGroups: NavGroup[] = [
   {
     title: "Dispatch",
     items: [
-      { view: "dashboard", path: "/", label: "Dashboard", icon: LayoutDashboard, appNavIcon: "home", permissions: ["tab.dispatch", "tab.jobs"] },
-      { view: "dispatch", path: "/dispatch", label: "Dispatch Board", icon: MapIcon, appNavIcon: "map", permissions: ["tab.dispatch"] },
-      { view: "schedule", path: "/schedule", label: "Schedule", icon: CalendarDays, appNavIcon: "calendar-days", permissions: ["tab.dispatch", "tab.jobs"] },
-      { view: "field", path: "/field", label: "Field HUD", icon: Smartphone, appNavIcon: "smartphone", permissions: ["tab.jobs"] },
+      { view: "dashboard", path: "/", label: "Dashboard", icon: LayoutDashboard, permissions: ["tab.dispatch", "tab.jobs"] },
+      { view: "dispatch", path: "/dispatch", label: "Dispatch Board", icon: MapIcon, permissions: ["tab.dispatch"] },
+      { view: "schedule", path: "/schedule", label: "Schedule", icon: CalendarDays, permissions: ["tab.dispatch", "tab.jobs"] },
+      { view: "field", path: "/field", label: "Field HUD", icon: Smartphone, permissions: ["tab.jobs"] },
     ],
   },
   {
     title: "Work",
     items: [
-      { view: "jobs", path: "/jobs", label: "Jobs", icon: Briefcase, appNavIcon: "briefcase", permissions: ["tab.jobs"] },
-      { view: "messages", path: "/messages", label: "Messages", icon: MessageSquare, appNavIcon: "message-square", permissions: ["action.comms.internal_chat", "action.comms.send_customer", "tab.jobs", "tab.dispatch"] },
-      { view: "quotes", path: "/quotes", label: "Quotes & Estimates", icon: FileSpreadsheet, appNavIcon: "file-text", permissions: ["tab.jobs", "action.quotes.create_send"] },
-      { view: "recurring", path: "/recurring", label: "Recurring PM", icon: CalendarSync, appNavIcon: "calendar-days", permissions: ["tab.recurring"] },
-      { view: "customers", path: "/customers", label: "Customers", icon: Users, appNavIcon: "users", permissions: ["tab.customers"] },
-      { view: "timesheets", path: "/timesheets", label: "Timesheets", icon: Clock, appNavIcon: "clock", permissions: ["tab.jobs", "tab.dispatch"] },
+      { view: "jobs", path: "/jobs", label: "Jobs", icon: Briefcase, permissions: ["tab.jobs"] },
+      { view: "messages", path: "/messages", label: "Messages", icon: MessageSquare, permissions: ["action.comms.internal_chat", "action.comms.send_customer", "tab.jobs", "tab.dispatch"] },
+      { view: "quotes", path: "/quotes", label: "Quotes & Estimates", icon: FileSpreadsheet, permissions: ["tab.jobs", "action.quotes.create_send"] },
+      { view: "recurring", path: "/recurring", label: "Recurring PM", icon: CalendarSync, permissions: ["tab.recurring"] },
+      { view: "customers", path: "/customers", label: "Customers", icon: Users, permissions: ["tab.customers"] },
+      { view: "timesheets", path: "/timesheets", label: "Timesheets", icon: Clock, permissions: ["tab.jobs", "tab.dispatch"] },
     ],
   },
   {
     title: "Catalog",
     items: [
-      { view: "pricebook", path: "/pricebook", label: "Pricebook", icon: BookOpen, appNavIcon: "package", permissions: ["tab.pricebook"] },
-      { view: "materials", path: "/materials", label: "Materials & Vans", icon: Package, appNavIcon: "package", permissions: ["tab.inventory", "tab.boxes", "tab.rmas"] },
-      { view: "parts-queue", path: "/parts-queue", label: "Parts Queue", icon: ClipboardList, appNavIcon: "package", permissions: ["tab.inventory", "tab.boxes", "tab.rmas"] },
-      { view: "technicians", path: "/technicians", label: "Technicians", icon: Wrench, appNavIcon: "settings", permissions: ["tab.dispatch"] },
+      { view: "pricebook", path: "/pricebook", label: "Pricebook", icon: BookOpen, permissions: ["tab.pricebook"] },
+      { view: "materials", path: "/materials", label: "Materials & Vans", icon: Package, permissions: ["tab.inventory", "tab.boxes", "tab.rmas"] },
+      { view: "parts-queue", path: "/parts-queue", label: "Parts Queue", icon: ClipboardList, permissions: ["tab.inventory", "tab.boxes", "tab.rmas"] },
+      { view: "technicians", path: "/technicians", label: "Technicians", icon: Wrench, permissions: ["tab.dispatch"] },
     ],
   },
   {
     title: "Finance",
     items: [
-      { view: "invoices", path: "/invoices", label: "Invoices", icon: FileText, appNavIcon: "file-text", permissions: ["tab.jobs", "action.quotes.create_send"] },
-      { view: "analytics", path: "/analytics", label: "Executive KPIs", icon: BarChart3, appNavIcon: "home", permissions: ["tab.analytics"] },
+      { view: "invoices", path: "/invoices", label: "Invoices", icon: FileText, permissions: ["tab.jobs", "action.quotes.create_send"] },
+      { view: "analytics", path: "/analytics", label: "Executive KPIs", icon: BarChart3, permissions: ["tab.analytics"] },
     ],
   },
 ];
@@ -176,49 +174,7 @@ export function Sidebar({
   };
 
   return (
-    <AppNav
-      title={workspace.company_name || "OpenFieldService"}
-      icon="settings"
-      active={
-        currentView === "assets"
-          ? "customers"
-          : currentView === "services"
-            ? "settings"
-            : currentView
-      }
-      groups={[
-        ...visibleGroups.map((group) => ({
-          label: group.title,
-          items: group.items.map((item) => ({
-            id: item.view,
-            label: item.label,
-            href: item.path,
-            icon: item.appNavIcon,
-            home: item.view === "dashboard",
-            count: getItemCount(item.view),
-          })),
-        })),
-        ...(canManageUsers || canSeeSettings
-          ? [
-              {
-                items: [
-                  ...(canManageUsers
-                    ? [{ id: "users", label: "Users & Roles", href: "/users", icon: "users" }]
-                    : []),
-                  ...(canSeeSettings
-                    ? [{ id: "settings", label: "Settings", href: "/settings", icon: "settings" }]
-                    : []),
-                ],
-              },
-            ]
-          : []),
-      ]}
-      onNavigate={(item) => {
-        navigate(item.href ?? "/");
-        onCloseMobile();
-      }}
-      standalone={(nav) => (
-        <aside class={`sidebar ${collapsed ? "collapsed" : ""} ${mobileOpen ? "mobile-open" : ""}`}>
+    <aside class={`sidebar ${collapsed ? "collapsed" : ""} ${mobileOpen ? "mobile-open" : ""}`}>
           <div class="sidebar-brand">
             <BrandLogo branding={workspace} variant={collapsed ? "collapsed" : "sidebar"} />
             <div class="sidebar-brand-copy">
@@ -342,8 +298,6 @@ export function Sidebar({
             </div>
           </nav>
 
-          {nav.card && !collapsed && <div style={{ padding: "0 8px 8px" }}>{nav.card}</div>}
-
           <div class="sidebar-utility-dock">
             <div class="sidebar-utility-row">
               {canSeeSettings ? (
@@ -443,8 +397,6 @@ export function Sidebar({
               </div>
             </div>
           </div>
-        </aside>
-      )}
-    />
+    </aside>
   );
 }

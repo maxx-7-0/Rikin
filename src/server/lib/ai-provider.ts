@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { isIP } from "node:net";
 import path from "node:path";
-import { z } from "@clawnify/app";
+import { z } from "../app-factory.js";
 import { get, query, run } from "../db.js";
 import {
   deleteAppSetting,

@@ -1,4 +1,4 @@
-import { OpenAPIHono, createRoute, z } from "@clawnify/app";
+import { OpenAPIHono, createRoute, z } from "./app-factory.js";
 import { get, query, run } from "./db.js";
 import { checkPermission } from "./middleware/permissions.js";
 import { parseCustomFieldsJson } from "../shared/field-rules.js";

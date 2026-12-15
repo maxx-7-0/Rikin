@@ -1,20 +1,28 @@
-// Fictional, local-only screenshot data. Run against a NEW isolated Wrangler DB.
-// node scripts/setup-db.mjs /tmp/ofs-previews
-// wrangler dev --local --port 8787 --persist-to /tmp/ofs-previews
+// Fictional, local-only screenshot data. Run against a NEW isolated SQLite DB:
+// DATABASE_PATH=/tmp/ofs-previews.db node scripts/setup-db.mjs
+// DATABASE_PATH=/tmp/ofs-previews.db PORT=8787 npm run dev
 // node scripts/seed-preview.mjs
 import { writeFileSync } from 'node:fs';
 
-const base = 'http://127.0.0.1:8787';
+const base = process.env.PREVIEW_BASE_URL || 'http://127.0.0.1:8787';
+let authToken = '';
 async function api(method, path, body) {
+  const headers = { 'Content-Type': 'application/json', 'X-Requested-With': 'OpenFieldService' };
+  if (authToken) headers.Authorization = `Bearer ${authToken}`;
   const res = await fetch(base + '/api' + path, {
-    method, headers: { 'Content-Type': 'application/json' },
+    method, headers,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   if (!res.ok) throw new Error(`${method} ${path}: ${res.status} ${await res.text()}`);
   return res.json();
 }
+const loginRes = await api('POST', '/auth/login', {
+  username: process.env.ADMIN_USERNAME || 'admin',
+  password: process.env.ADMIN_PASSWORD || 'admin1234',
+});
+authToken = loginRes.token || '';
 const stats = await api('GET', '/stats');
-if (stats.customers || stats.jobs || stats.technicians) throw new Error('Preview seed requires an empty database. Use a new --persist-to directory.');
+if (stats.customers || stats.jobs || stats.technicians) throw new Error('Preview seed requires an empty database. Point DATABASE_PATH to a fresh file.');
 const day = (offset = 0) => {
   const d = new Date(); d.setDate(d.getDate() + offset);
   return d.toISOString().slice(0, 10);

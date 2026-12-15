@@ -1,15 +1,15 @@
 import http from "node:http";
-import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
-import { extname, join, resolve } from "node:path";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DatabaseSync } from "node:sqlite";
 import { getRequestListener } from "@hono/node-server";
-import { initDB } from "./src/server/db.js";
+import { initDB, openLocalDatabase } from "./src/server/db.js";
 import { attachRealtimeWebSocket } from "./src/server/lib/realtime-hub.js";
 import app from "./src/server/index.js";
 
 const rootDir = fileURLToPath(new URL(".", import.meta.url));
 const distDir = resolve(rootDir, "dist");
+const distPrefix = distDir.endsWith(sep) ? distDir : `${distDir}${sep}`;
 
 function parseServerArgs() {
   let port = Number(process.env.PORT) || 3000;
@@ -30,70 +30,6 @@ function parseServerArgs() {
     }
   }
   return { port, host };
-}
-
-type SqliteParam = string | number | bigint | Uint8Array | null;
-
-function normalizeParam(value: unknown): SqliteParam {
-  if (value === undefined || value === null) return null;
-  if (typeof value === "boolean") return value ? 1 : 0;
-  if (value instanceof ArrayBuffer) return new Uint8Array(value);
-  return value as SqliteParam;
-}
-
-function createD1Adapter(sqlite: DatabaseSync) {
-  const makeStatement = (sql: string, params: unknown[] = []) => {
-    const bound = params.map(normalizeParam);
-    return {
-      bind(...nextParams: unknown[]) {
-        return makeStatement(sql, nextParams);
-      },
-      async all<T = Record<string, unknown>>() {
-        const stmt = sqlite.prepare(sql);
-        const rows = stmt.all(...bound).map((row) => ({
-          ...(row as Record<string, unknown>),
-        })) as T[];
-        return { results: rows, success: true, meta: {} };
-      },
-      async first<T = Record<string, unknown>>(colName?: string) {
-        const stmt = sqlite.prepare(sql);
-        const row = stmt.get(...bound) as Record<string, unknown> | undefined;
-        if (!row) return null;
-        const plain = { ...row };
-        if (colName !== undefined) return (plain[colName] ?? null) as T | null;
-        return plain as T;
-      },
-      async run() {
-        const stmt = sqlite.prepare(sql);
-        const res = stmt.run(...bound);
-        return {
-          success: true,
-          meta: {
-            changes: Number(res.changes ?? 0),
-            last_row_id: Number(res.lastInsertRowid ?? 0),
-          },
-        };
-      },
-    };
-  };
-
-  return {
-    prepare(sql: string) {
-      return makeStatement(sql);
-    },
-  };
-}
-
-function initLocalDatabase() {
-  const dataDir = resolve(rootDir, ".data");
-  mkdirSync(dataDir, { recursive: true });
-  const dbPath = join(dataDir, "open-fieldservice.sqlite");
-  const sqlite = new DatabaseSync(dbPath);
-  sqlite.exec("PRAGMA journal_mode = WAL;");
-  sqlite.exec("PRAGMA foreign_keys = ON;");
-  const schemaSql = readFileSync(resolve(rootDir, "src/server/schema.sql"), "utf8");
-  sqlite.exec(schemaSql);
-  return createD1Adapter(sqlite);
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -130,7 +66,7 @@ function serveStatic(res: http.ServerResponse, pathname: string) {
   const safePath = pathname.replace(/^\/+/, "");
   if (safePath && !safePath.includes("..")) {
     const distCandidate = resolve(distDir, safePath);
-    if (distCandidate.startsWith(distDir) && existsSync(distCandidate) && statSync(distCandidate).isFile()) {
+    if (distCandidate.startsWith(distPrefix) && existsSync(distCandidate) && statSync(distCandidate).isFile()) {
       const isHashed = pathname.startsWith("/assets/");
       sendFile(res, distCandidate, isHashed ? "public, max-age=31536000, immutable" : "no-cache");
       return;
@@ -154,10 +90,16 @@ function serveStatic(res: http.ServerResponse, pathname: string) {
 
 async function start() {
   const { port, host } = parseServerArgs();
-  const db = initLocalDatabase();
-  initDB(db as never);
-  const env = { DB: db, CLAWNIFY_LOCAL_OFFLINE_SCOPE: "open-fieldservice" };
-  const honoListener = getRequestListener((request) => app.fetch(request, env as never));
+  const sqlite = openLocalDatabase();
+  initDB(sqlite);
+  // Warm up Pass 1-5 migrations and default admin/customization seed on startup
+  try {
+    await app.fetch(new Request("http://localhost/api/auth/me"));
+  } catch {
+    // Non-fatal: e.g. legacy integer DB needing UUID migration
+  }
+
+  const honoListener = getRequestListener((request) => app.fetch(request));
 
   const isProd = process.env.NODE_ENV === "production";
   const vite = isProd

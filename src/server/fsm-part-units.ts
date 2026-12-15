@@ -1,4 +1,4 @@
-import { OpenAPIHono, createRoute, z } from "@clawnify/app";
+import { OpenAPIHono, createRoute, z } from "./app-factory.js";
 import { get, query, run } from "./db.js";
 import { recordJobAudit, resolveActorFromContext } from "./fsm-intake-audit.js";
 import { ensureAiSchema } from "./lib/ai-provider.js";

@@ -1,5 +1,5 @@
 import { extractImages, extractText, getDocumentProxy } from "unpdf";
-import { z } from "@clawnify/app";
+import { z } from "../app-factory.js";
 import type { ImagePayload } from "./ai-provider.js";
 
 export const MAX_DOCUMENT_BYTES = 15 * 1024 * 1024; // 15 MB

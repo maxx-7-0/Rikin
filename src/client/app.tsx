@@ -1,4 +1,3 @@
-import { reportLocation } from "@clawnify/app/client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { AppContext } from "./context";
 import { useAppState } from "./hooks/use-app";
@@ -231,10 +230,6 @@ export function App() {
     window.addEventListener(AUTH_EXPIRED_EVENT, onExpired);
     return () => window.removeEventListener(AUTH_EXPIRED_EVENT, onExpired);
   }, [isAgent, view, forceSignOutToLogin]);
-
-  useEffect(() => {
-    reportLocation(window.location.pathname + window.location.search);
-  }, [view, id]);
 
   const canRapidIntake = isAgent || appState.hasPermission("action.jobs.create_edit");
 

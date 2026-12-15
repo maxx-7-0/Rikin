@@ -5,7 +5,6 @@ data.db-shm
 data.db-wal
 docs/
 
-.wrangler/
-
+data/
 .preview-build/
 .data/

@@ -109,7 +109,7 @@ export const idempotentMutationMiddleware: MiddlewareHandler = async (c, next) =
   }
 
   const rawKey = (c.req.header("X-Mutation-Id") || c.req.header("X-Idempotency-Key") || "").trim();
-  if (!rawKey || !UUID_RE.test(rawKey)) {
+  if (!rawKey || !/^[a-zA-Z0-9._:-]{8,128}$/.test(rawKey)) {
     await next();
     return;
   }

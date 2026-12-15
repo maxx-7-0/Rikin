@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
-import { OpenAPIHono, createRoute, z } from "@clawnify/app";
+import { OpenAPIHono, createRoute, z } from "./app-factory.js";
 import { get, run } from "./db.js";
 import { ensureSuiteMigrations, getWorkspaceSettings } from "./fsm-auth-webhooks.js";
 import { checkPermission } from "./middleware/permissions.js";

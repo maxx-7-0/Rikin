@@ -13,6 +13,7 @@ services:
       PORT: 3000
       DATABASE_PATH: /data/rikin.db
       UPLOADS_DIR: /data/uploads
+      APP_URL: ${APP_URL:-}
       ALLOW_AGENT_BYPASS: "false"
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       ADMIN_PIN: ${ADMIN_PIN:-}

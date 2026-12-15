@@ -20,6 +20,7 @@ Recommended production values:
 - `NODE_ENV=production` (disables `?agent=1` auth bypass and enables static production serving from `dist/`)
 - `DATABASE_PATH=/data/rikin.db` (or another persistent disk path)
 - `UPLOADS_DIR=/data/uploads` (keeps job photos and PDF/image attachments on persistent storage)
+- `APP_URL=https://dispatch.example.com` (public HTTPS origin used in outbound review and customer email links behind a reverse proxy)
 - `ADMIN_PASSWORD` and `ADMIN_PIN` (overrides the initial `admin1234` / `1234` defaults)
 - `SETTINGS_ENCRYPTION_KEY` (256-bit random passphrase; generate with `openssl rand -base64 32`)
 

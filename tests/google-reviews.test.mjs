@@ -86,6 +86,8 @@ test("Automated Google Review Funnel: kill-switch, selectable triggers, idempote
   const dir = mkdtempSync(join(tmpdir(), "rikin-google-reviews-"));
   const prevDbPath = process.env.DATABASE_PATH;
   const prevEncKey = process.env.SETTINGS_ENCRYPTION_KEY;
+  const prevAppUrl = process.env.APP_URL;
+  delete process.env.APP_URL;
   process.env.DATABASE_PATH = join(dir, "rikin.db");
   process.env.SETTINGS_ENCRYPTION_KEY = "test-reviews-encryption-key-256-bit-secret";
 
@@ -359,11 +361,42 @@ test("Automated Google Review Funnel: kill-switch, selectable triggers, idempote
     const manual1 = await req(`/api/jobs/${job4}/review-request`, {
       method: "POST",
       token: adminSess.rawToken,
+      headers: {
+        "x-forwarded-proto": "https",
+        "x-forwarded-host": "dispatch.rikin-demo.com",
+      },
       body: {},
     });
     assert.equal(manual1.status, 201);
     assert.equal(manual1.json.already_exists, false);
     assert.equal(manual1.json.request.status, "sent");
+    const unfold = (raw) => String(raw || "").replace(/=\r?\n/g, "");
+    const proxyMail = mockSmtp.received.find((m) => unfold(m.data).includes(`/rate/${manual1.json.request.token}`));
+    assert.ok(proxyMail, "Manual send should deliver review email via SMTP");
+    assert.ok(
+      unfold(proxyMail.data).includes(`https://dispatch.rikin-demo.com/rate/${manual1.json.request.token}`),
+      "Review email link should honor X-Forwarded-Proto and X-Forwarded-Host behind reverse proxy",
+    );
+
+    // Explicit APP_URL overrides forwarded host headers
+    process.env.APP_URL = "https://app.rikin-prod.com";
+    const job4b = await createJob("APP_URL precedence test");
+    const manualAppUrl = await req(`/api/jobs/${job4b}/review-request`, {
+      method: "POST",
+      token: adminSess.rawToken,
+      headers: {
+        "x-forwarded-proto": "http",
+        "x-forwarded-host": "spoofed.example.net",
+      },
+      body: {},
+    });
+    assert.equal(manualAppUrl.status, 201);
+    const appUrlMail = mockSmtp.received.find((m) => unfold(m.data).includes(`/rate/${manualAppUrl.json.request.token}`));
+    assert.ok(
+      appUrlMail && unfold(appUrlMail.data).includes(`https://app.rikin-prod.com/rate/${manualAppUrl.json.request.token}`),
+      "Explicit APP_URL must take precedence over forwarded headers",
+    );
+    delete process.env.APP_URL;
 
     // Second manual click is idempotent
     const manual2 = await req(`/api/jobs/${job4}/review-request`, {
@@ -506,6 +539,8 @@ test("Automated Google Review Funnel: kill-switch, selectable triggers, idempote
     else process.env.DATABASE_PATH = prevDbPath;
     if (prevEncKey === undefined) delete process.env.SETTINGS_ENCRYPTION_KEY;
     else process.env.SETTINGS_ENCRYPTION_KEY = prevEncKey;
+    if (prevAppUrl === undefined) delete process.env.APP_URL;
+    else process.env.APP_URL = prevAppUrl;
     rmSync(dir, { recursive: true, force: true });
   }
 });

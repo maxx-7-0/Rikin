@@ -26,7 +26,7 @@ import { canViewWholesaleCosts, checkPermission, redactWholesaleFields } from ".
 import { getEntityTagsMap } from "./fsm-customization.js";
 import { parseCustomFieldsJson } from "../shared/field-rules.js";
 import { computeEnhancedAnalytics, getKpiTargets, saveKpiTargets } from "./fsm-analytics.js";
-import { scheduleReviewRequestForInvoice } from "./routes/reviews.js";
+import { resolveRequestPublicOrigin, scheduleReviewRequestForInvoice } from "./routes/reviews.js";
 
 export const fsmSuiteApp = new OpenAPIHono({
   defaultHook: (result, c) => {
@@ -3282,7 +3282,7 @@ fsmSuiteApp.openapi(
       await scheduleReviewRequestForInvoice({
         invoiceId: id,
         triggerEvent: "invoice_paid",
-        origin: new URL(c.req.url).origin,
+        origin: resolveRequestPublicOrigin(c),
       });
     }
     return c.json({ payment, ...summary }, 201);

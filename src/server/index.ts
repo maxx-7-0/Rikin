@@ -78,6 +78,7 @@ import { bridgeApp, ensureBridgeSchema } from "./routes/bridge.js";
 import { ensureTutorialSchema, getActiveDemoOwnerForRequest, tutorialApp } from "./routes/tutorial.js";
 import {
   ensureReviewSchema,
+  resolveRequestPublicOrigin,
   reviewsApp,
   scheduleReviewRequestForInvoice,
   scheduleReviewRequestForWorkOrder,
@@ -1175,7 +1176,7 @@ app.openapi(updateJob, async (c) => {
       await scheduleReviewRequestForWorkOrder({
         workOrderId: id,
         triggerEvent: "work_order_completed",
-        origin: reqOrigin,
+        origin: resolveRequestPublicOrigin(c),
       });
     }
   }
@@ -2489,14 +2490,14 @@ app.openapi(updateInvoice, async (c) => {
     await scheduleReviewRequestForInvoice({
       invoiceId: id,
       triggerEvent: "invoice_sent",
-      origin: reqOrigin,
+      origin: resolveRequestPublicOrigin(c),
     });
   }
   if (existing && data.status === "paid" && existing.status !== "paid" && existing.job_id) {
     await scheduleReviewRequestForInvoice({
       invoiceId: id,
       triggerEvent: "invoice_paid",
-      origin: reqOrigin,
+      origin: resolveRequestPublicOrigin(c),
     });
   }
   if (existing && data.status === "overdue" && existing.status !== "overdue") {

@@ -207,9 +207,50 @@ async function isEmailDeliveryConfigured(): Promise<boolean> {
   return hasSavedHook || hasEnvHook;
 }
 
+function normalizeOrigin(raw?: string | null): string {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    return parsed.origin;
+  } catch {
+    return "";
+  }
+}
+
+export function resolveRequestPublicOrigin(c: {
+  req: { url: string; header: (name: string) => string | undefined };
+}): string {
+  const fromEnv = normalizeOrigin(process.env.APP_URL || process.env.PUBLIC_BASE_URL);
+  if (fromEnv) return fromEnv;
+
+  const forwardedProto = (c.req.header("x-forwarded-proto") || "")
+    .split(",")[0]
+    ?.trim()
+    .toLowerCase();
+  const forwardedHost = (c.req.header("x-forwarded-host") || c.req.header("host") || "")
+    .split(",")[0]
+    ?.trim();
+
+  if (forwardedHost && !/[\s/@\\]/.test(forwardedHost)) {
+    let fallbackProto = "http";
+    try {
+      fallbackProto = new URL(c.req.url).protocol.replace(/:$/, "");
+    } catch {
+      fallbackProto = "http";
+    }
+    const proto = forwardedProto === "https" || forwardedProto === "http" ? forwardedProto : fallbackProto;
+    const candidate = normalizeOrigin(`${proto}://${forwardedHost}`);
+    if (candidate) return candidate;
+  }
+
+  return normalizeOrigin(c.req.url) || `http://localhost:${Number(process.env.PORT) || 3000}`;
+}
+
 async function rememberPublicOrigin(origin?: string): Promise<void> {
-  const clean = String(origin || "").trim().replace(/\/+$/, "");
-  if (!clean || !/^https?:\/\//i.test(clean)) return;
+  const clean = normalizeOrigin(origin);
+  if (!clean) return;
   try {
     await run(
       "INSERT INTO _meta (key, value) VALUES ('review_public_origin', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -221,14 +262,14 @@ async function rememberPublicOrigin(origin?: string): Promise<void> {
 }
 
 async function resolvePublicOrigin(explicitOrigin?: string): Promise<string> {
-  const fromExplicit = String(explicitOrigin || "").trim().replace(/\/+$/, "");
-  if (fromExplicit && /^https?:\/\//i.test(fromExplicit)) return fromExplicit;
-  const fromEnv = String(process.env.APP_URL || process.env.PUBLIC_BASE_URL || "").trim().replace(/\/+$/, "");
-  if (fromEnv && /^https?:\/\//i.test(fromEnv)) return fromEnv;
+  const fromEnv = normalizeOrigin(process.env.APP_URL || process.env.PUBLIC_BASE_URL);
+  if (fromEnv) return fromEnv;
+  const fromExplicit = normalizeOrigin(explicitOrigin);
+  if (fromExplicit) return fromExplicit;
   try {
     const meta = await get<{ value: string }>("SELECT value FROM _meta WHERE key = 'review_public_origin'");
-    const fromMeta = String(meta?.value || "").trim().replace(/\/+$/, "");
-    if (fromMeta && /^https?:\/\//i.test(fromMeta)) return fromMeta;
+    const fromMeta = normalizeOrigin(meta?.value);
+    if (fromMeta) return fromMeta;
   } catch {
     // ignore
   }
@@ -538,7 +579,7 @@ reviewsApp.get("/api/settings/reviews", async (c) => {
   const { errorResponse } = await checkPermission(c, "tab.settings", { requireAdminStepUp: true });
   if (errorResponse) return errorResponse;
 
-  await rememberPublicOrigin(new URL(c.req.url).origin);
+  await rememberPublicOrigin(resolveRequestPublicOrigin(c));
   const settings = await getReviewSettings();
   const [smsConfigured, emailConfigured, auditLogs] = await Promise.all([
     isSmsProviderConfigured(),
@@ -577,7 +618,7 @@ reviewsApp.put("/api/settings/reviews", async (c) => {
   });
   if (errorResponse) return errorResponse;
 
-  await rememberPublicOrigin(new URL(c.req.url).origin);
+  await rememberPublicOrigin(resolveRequestPublicOrigin(c));
   const current = await getReviewSettings();
   const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
 
@@ -760,7 +801,7 @@ reviewsApp.post("/api/jobs/:id/review-request", async (c) => {
     return c.json({ error: "Automated Google Reviews are currently disabled in Settings." }, 403);
   }
 
-  const origin = new URL(c.req.url).origin;
+  const origin = resolveRequestPublicOrigin(c);
   const scheduled = await scheduleReviewRequestForWorkOrder({
     workOrderId: jobId,
     triggerEvent: "manual",

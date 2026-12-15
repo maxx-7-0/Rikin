@@ -1,8 +1,9 @@
 import { useState } from "preact/hooks";
 import { api, ApiError, setAuthToken } from "../api";
 import { saveCachedSession } from "../offline-auth";
-import type { StaffSessionUser } from "../types";
-import { AlertCircle, CalendarClock, Eye, EyeOff, Lock, WifiOff } from "lucide-preact";
+import type { StaffSessionUser, WorkspaceSettings } from "../types";
+import { BrandLogo } from "./brand-logo";
+import { AlertCircle, Eye, EyeOff, Lock, WifiOff } from "lucide-preact";
 
 export interface LoginSuccessPayload {
   token?: string;
@@ -13,10 +14,12 @@ export interface LoginSuccessPayload {
 
 export function LoginView({
   companyName,
+  branding,
   notice,
   onSuccess,
 }: {
   companyName?: string;
+  branding?: Partial<WorkspaceSettings> | null;
   notice?: string | null;
   onSuccess: (payload: LoginSuccessPayload) => void | Promise<void>;
 }) {
@@ -65,11 +68,11 @@ export function LoginView({
     <div class="login-screen">
       <div class="login-card">
         <div class="login-header">
-          <div class="login-logo">
-            <CalendarClock size={22} />
-          </div>
-          <h1>{companyName || "OpenFieldService"}</h1>
-          <p class="login-subtitle">Sign in to access your dispatch and field workspace.</p>
+          <BrandLogo branding={branding} variant="login" />
+          <h1>{companyName || branding?.company_name || "OpenFieldService"}</h1>
+          <p class="login-subtitle">
+            {branding?.company_tagline || "Sign in to access your dispatch and field workspace."}
+          </p>
         </div>
 
         {notice && (

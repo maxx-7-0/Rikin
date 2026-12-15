@@ -1535,6 +1535,11 @@ fsmSuiteApp.get("/api/portal/:token", async (c) => {
         support_phone: branding.support_phone,
         support_email: branding.support_email,
         currency_symbol: branding.currency_symbol,
+        brand_accent_color: branding.brand_accent_color,
+        browser_title_suffix: branding.browser_title_suffix,
+        logo_light_url: branding.logo_light_url,
+        logo_dark_url: branding.logo_dark_url,
+        favicon_url: branding.favicon_url,
       },
       customer,
       focus_job_id: link.job_id,
@@ -1740,6 +1745,13 @@ fsmSuiteApp.openapi(
             job_prefix: z.string().trim().regex(/^[A-Z0-9]{2,8}$/, "Prefix must be 2-8 uppercase alphanumeric chars").optional(),
             invoice_prefix: z.string().trim().regex(/^[A-Z0-9]{2,8}$/, "Prefix must be 2-8 uppercase alphanumeric chars").optional(),
             quote_prefix: z.string().trim().regex(/^[A-Z0-9]{2,8}$/, "Prefix must be 2-8 uppercase alphanumeric chars").optional(),
+            brand_accent_color: z
+              .union([
+                z.literal(""),
+                z.string().trim().regex(/^#[0-9a-fA-F]{6}$/, "Accent color must be a valid 6-digit hex color (e.g. #2563EB)"),
+              ])
+              .optional(),
+            browser_title_suffix: z.string().trim().max(80).optional(),
           }),
         ),
       },
@@ -1780,6 +1792,8 @@ fsmSuiteApp.openapi(
       await upsertSetting("default_payment_terms_days", String(b.default_payment_terms_days));
     }
     if (b.currency_symbol !== undefined) await upsertSetting("currency_symbol", b.currency_symbol);
+    if (b.brand_accent_color !== undefined) await upsertSetting("brand_accent_color", b.brand_accent_color.toLowerCase());
+    if (b.browser_title_suffix !== undefined) await upsertSetting("browser_title_suffix", b.browser_title_suffix);
     if (b.job_prefix !== undefined) await upsertMeta("identifier_prefix", b.job_prefix);
     if (b.invoice_prefix !== undefined) await upsertMeta("invoice_prefix", b.invoice_prefix);
     if (b.quote_prefix !== undefined) await upsertMeta("quote_prefix", b.quote_prefix);

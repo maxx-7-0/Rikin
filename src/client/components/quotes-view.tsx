@@ -9,6 +9,7 @@ import {
   Layers,
   MonitorPlay,
   Plus,
+  Printer,
   Send,
   Star,
   Trash2,
@@ -17,7 +18,8 @@ import {
 import { api } from "../api";
 import { useApp } from "../context";
 import { applyOutboxToQuotes } from "../offline";
-import type { PricebookItem, QuoteOption, QuoteRecord } from "../types";
+import { BrandLogo } from "./brand-logo";
+import type { PricebookItem, QuoteOption, QuoteRecord, WorkspaceSettings } from "../types";
 
 export interface DraftQuoteItem {
   pricebook_item_id: string | null;
@@ -546,12 +548,16 @@ export function QuoteBuilderModal({
 
 export function QuotePresentationModal({
   quote,
+  branding,
   portalLink,
+  onPrint,
   onApprove,
   onClose,
 }: {
   quote: QuoteRecord;
+  branding?: Partial<WorkspaceSettings>;
   portalLink?: string;
+  onPrint?: () => void;
   onApprove: (quoteId: string, optionId: string) => Promise<void> | void;
   onClose: () => void;
 }) {
@@ -559,13 +565,24 @@ export function QuotePresentationModal({
     <div class="modal-overlay" onClick={onClose}>
       <div class="modal modal-wide" onClick={(e) => e.stopPropagation()}>
         <div class="modal-header">
-          <div>
-            <h2>{quote.title}</h2>
-            <div class="text-muted" style={{ fontSize: 13 }}>
-              Prepared for {quote.customer_name} · {quote.identifier}
+          <div class="doc-brand-row">
+            <BrandLogo branding={branding} variant="portal" />
+            <div>
+              <h2>{quote.title}</h2>
+              <div class="text-muted" style={{ fontSize: 13 }}>
+                {branding?.company_name ? `${branding.company_name} · ` : ""}
+                Prepared for {quote.customer_name} · {quote.identifier}
+              </div>
             </div>
           </div>
-          <button type="button" class="btn-icon" onClick={onClose}><X size={16} /></button>
+          <div class="action-btns">
+            {onPrint && (
+              <button type="button" class="btn btn-sm" onClick={onPrint}>
+                <Printer size={14} /> Print / PDF
+              </button>
+            )}
+            <button type="button" class="btn-icon" onClick={onClose}><X size={16} /></button>
+          </div>
         </div>
         <div style={{ padding: "16px 20px 24px" }}>
           <div class="gbb-options-grid">
@@ -637,6 +654,7 @@ export function QuotesView({
   const [showBuilder, setShowBuilder] = useState(false);
   const [editingQuote, setEditingQuote] = useState<QuoteRecord | null>(null);
   const [presentingQuote, setPresentingQuote] = useState<QuoteRecord | null>(null);
+  const [printingQuote, setPrintingQuote] = useState<QuoteRecord | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [portalLinks, setPortalLinks] = useState<Record<string, string>>({});
 
@@ -755,9 +773,82 @@ export function QuotesView({
     }
   };
 
+  const handlePrintQuote = (q: QuoteRecord) => {
+    setPrintingQuote(q);
+    window.setTimeout(() => window.print(), 120);
+  };
+
+  const supportLine = [workspace.support_phone, workspace.support_email].filter(Boolean).join(" · ");
+
   return (
-    <div class="page">
-      <div class="page-header">
+    <div class={`page${printingQuote ? " quote-print-active" : ""}`}>
+      {printingQuote && (
+        <div class="doc-print-only quote-print-sheet">
+          <div class="doc-print-header">
+            <div class="doc-brand-row">
+              <BrandLogo branding={workspace} variant="document" forceLightSurface />
+              <div>
+                <div class="doc-print-company">{workspace.company_name || "OpenFieldService"}</div>
+                {workspace.company_tagline && <div class="doc-print-sub">{workspace.company_tagline}</div>}
+                {supportLine && <div class="doc-print-sub">{supportLine}</div>}
+              </div>
+            </div>
+            <div class="doc-print-meta">
+              <div class="doc-print-type">ESTIMATE</div>
+              <div class="doc-print-id">{printingQuote.identifier}</div>
+              <div class="doc-print-sub">Customer: {printingQuote.customer_name || "—"}</div>
+            </div>
+          </div>
+          <h2 style={{ margin: "12px 0 8px", fontSize: 16 }}>{printingQuote.title}</h2>
+          <div class="quote-print-options">
+            {printingQuote.options.map((opt) => (
+              <div key={opt.id} class="quote-print-option">
+                <div class="quote-print-option-head">
+                  <strong>
+                    {opt.tier.toUpperCase()} — {opt.name}
+                    {opt.id === printingQuote.approved_option_id ? " (APPROVED)" : opt.recommended === 1 ? " (RECOMMENDED)" : ""}
+                  </strong>
+                  <strong class="tabular-nums">{cur}{opt.total.toFixed(2)}</strong>
+                </div>
+                {opt.summary && <p style={{ margin: "4px 0 8px", fontSize: 12, color: "#475569" }}>{opt.summary}</p>}
+                <table class="table">
+                  <thead>
+                    <tr><th>Description</th><th>Qty</th><th class="text-right">Unit Price</th><th class="text-right">Total</th></tr>
+                  </thead>
+                  <tbody>
+                    {opt.items.map((it) => (
+                      <tr key={it.id}>
+                        <td>{it.description}</td>
+                        <td class="tabular-nums">{it.quantity}</td>
+                        <td class="text-right tabular-nums">{cur}{it.unit_price.toFixed(2)}</td>
+                        <td class="text-right tabular-nums">{cur}{it.total.toFixed(2)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot>
+                    <tr>
+                      <td colSpan={3} class="text-right">Subtotal</td>
+                      <td class="text-right tabular-nums">{cur}{opt.subtotal.toFixed(2)}</td>
+                    </tr>
+                    {opt.tax_amount > 0 && (
+                      <tr>
+                        <td colSpan={3} class="text-right">Tax</td>
+                        <td class="text-right tabular-nums">{cur}{opt.tax_amount.toFixed(2)}</td>
+                      </tr>
+                    )}
+                    <tr>
+                      <td colSpan={3} class="text-right text-bold">Option Total</td>
+                      <td class="text-right text-bold tabular-nums">{cur}{opt.total.toFixed(2)}</td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div class="page-header no-print">
         <div>
           <h1>Good-Better-Best Estimates</h1>
           <p class="text-muted">Build 1-to-3 option proposals from the pricebook and convert approved options in one click.</p>
@@ -814,6 +905,9 @@ export function QuotesView({
                     )}
                     <button type="button" class="btn btn-sm" onClick={() => setPresentingQuote(q)}>
                       <MonitorPlay size={14} /> Present
+                    </button>
+                    <button type="button" class="btn btn-sm" onClick={() => handlePrintQuote(q)}>
+                      <Printer size={14} /> Print
                     </button>
                     {!isPendingOffline && (
                       <>
@@ -924,7 +1018,9 @@ export function QuotesView({
       {presentingQuote && (
         <QuotePresentationModal
           quote={presentingQuote}
+          branding={workspace}
           portalLink={portalLinks[presentingQuote.id]}
+          onPrint={() => handlePrintQuote(presentingQuote)}
           onApprove={handleApproveOption}
           onClose={() => setPresentingQuote(null)}
         />

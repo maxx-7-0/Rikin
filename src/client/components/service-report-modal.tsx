@@ -1,5 +1,6 @@
 import { CheckSquare, Printer, Square, X } from "lucide-preact";
 import type { ChecklistItem, JobPhoto, JobSignature, PhotoCategory, WorkspaceSettings } from "../types";
+import { BrandLogo } from "./brand-logo";
 
 export interface ServiceReportJobData {
   id: string;
@@ -95,10 +96,13 @@ export function ServiceReportModal({
         <div class="modal-body service-report-scroll">
           <article class="service-report-sheet">
             <header class="sr-header">
-              <div>
-                <div class="sr-brand">{companyName}</div>
-                <div class="sr-tagline">{tagline}</div>
-                {supportLine && <div class="sr-support">{supportLine}</div>}
+              <div class="doc-brand-row">
+                <BrandLogo branding={branding} variant="document" forceLightSurface />
+                <div>
+                  <div class="sr-brand">{companyName}</div>
+                  <div class="sr-tagline">{tagline}</div>
+                  {supportLine && <div class="sr-support">{supportLine}</div>}
+                </div>
               </div>
               <div class="sr-header-right">
                 <div class="sr-doc-type">SERVICE REPORT</div>

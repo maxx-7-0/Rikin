@@ -40,7 +40,10 @@ import { AdminPinModal } from "./components/admin-pin-modal";
 import { GlobalSearchModal } from "./components/global-search-modal";
 import { MessagesInboxView } from "./components/messages-inbox-view";
 import { GMP_QUOTA_EVENT } from "./maps/google-loader";
-import { CalendarClock, Menu, Search, ShieldAlert, Zap } from "lucide-preact";
+import { BrandLogo } from "./components/brand-logo";
+import { syncDocumentBranding } from "./branding";
+import { subscribeDisplayPreferences } from "./preferences";
+import { Menu, Search, ShieldAlert, Zap } from "lucide-preact";
 import type { AuthStatusState, StaffSessionUser } from "./types";
 
 const INITIAL_AUTH: AuthStatusState = {
@@ -94,6 +97,13 @@ export function App() {
   }, [authStatus.user?.isSystemAdmin, navigate]);
 
   const appState = useAppState(isAgent, navigate, authStatus, openAuthModal, openAdminPinModal);
+
+  // Sync dynamic browser title, favicon, Apple Touch icon, PWA manifest, and brand accent color
+  useEffect(() => {
+    const sync = () => syncDocumentBranding({ workspace: appState.workspace, view });
+    sync();
+    return subscribeDisplayPreferences(() => sync());
+  }, [appState.workspace, view]);
 
   const forceSignOutToLogin = useCallback(
     async (notice?: string) => {
@@ -362,6 +372,7 @@ export function App() {
       return (
         <LoginView
           companyName={appState.workspace.company_name || "OpenFieldService"}
+          branding={appState.workspace}
           notice={loginNotice}
           onSuccess={(payload) => void handleLoginSuccess(payload)}
         />
@@ -538,9 +549,7 @@ export function App() {
             class="mobile-topbar-brand"
             onClick={() => navigate(landingFallback)}
           >
-            <span class="sidebar-brand-icon">
-              <CalendarClock size={14} />
-            </span>
+            <BrandLogo branding={appState.workspace} variant="collapsed" iconSize={14} />
             <span class="mobile-topbar-title">
               {appState.workspace.company_name || "OpenFieldService"}
             </span>

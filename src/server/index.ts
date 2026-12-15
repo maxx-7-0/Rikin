@@ -71,6 +71,7 @@ import {
   getJobHelpersMap,
   setJobHelperTechnicians,
 } from "./fsm-ops-upgrade.js";
+import { fsmBrandingApp } from "./fsm-branding.js";
 
 type Env = { Bindings: DBEnv };
 
@@ -137,6 +138,7 @@ app.route("/", fsmIntakeAuditApp);
 app.route("/", fsmPartsBoxesApp);
 app.route("/", fsmPartUnitsApp);
 app.route("/", fsmAiIngestionApp);
+app.route("/", fsmBrandingApp);
 
 // ── First-run data ─────────────────────────────────────────────────
 // A deploy applies `schema.sql` as DDL only — a seed INSERT there fails the

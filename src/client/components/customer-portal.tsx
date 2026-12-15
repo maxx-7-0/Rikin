@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
 import {
-  CalendarClock,
   CheckCircle2,
   Clock,
   CreditCard,
@@ -15,8 +14,10 @@ import {
 } from "lucide-preact";
 import { StatusBadge } from "./status-badge";
 import { ServiceReportModal } from "./service-report-modal";
+import { BrandLogo } from "./brand-logo";
+import { syncDocumentBranding } from "../branding";
 import { usePortalRealtime } from "../hooks/use-realtime";
-import type { ChecklistItem, InvoiceStatus, JobPhoto, JobStatus, QuoteRecord } from "../types";
+import type { ChecklistItem, InvoiceStatus, JobPhoto, JobStatus, QuoteRecord, WorkspaceSettings } from "../types";
 
 interface PortalMessage {
   id: string;
@@ -90,6 +91,14 @@ interface PortalBranding {
   support_phone: string;
   support_email: string;
   currency_symbol: string;
+  brand_accent_color?: string;
+  browser_title_suffix?: string;
+  logo_light_url?: string | null;
+  logo_dark_url?: string | null;
+  favicon_url?: string | null;
+  app_icon_180_url?: string | null;
+  app_icon_192_url?: string | null;
+  app_icon_512_url?: string | null;
 }
 
 interface PortalPayload {
@@ -111,6 +120,7 @@ export function CustomerPortalView({ token }: { token: string }) {
   const [approvedBanner, setApprovedBanner] = useState<string | null>(null);
   const [paymentNotice, setPaymentNotice] = useState<string | null>(null);
   const [printInvoice, setPrintInvoice] = useState<PortalInvoice | null>(null);
+  const [printQuote, setPrintQuote] = useState<QuoteRecord | null>(null);
   const [reportJob, setReportJob] = useState<PortalJob | null>(null);
   const [portalMsgJobId, setPortalMsgJobId] = useState<string | null>(null);
   const [portalMessages, setPortalMessages] = useState<PortalMessage[]>([]);
@@ -236,6 +246,14 @@ export function CustomerPortalView({ token }: { token: string }) {
     void verifyThenLoad();
   }, [token, loadPortal]);
 
+  useEffect(() => {
+    if (!data?.branding) return;
+    syncDocumentBranding({
+      workspace: data.branding as Partial<WorkspaceSettings>,
+      view: "portal",
+    });
+  }, [data?.branding]);
+
   // Live auto-refresh every 20s when a technician is actively En Route or On Site
   useEffect(() => {
     const hasLiveVisit = data?.jobs.some((j) => j.status === "en_route" || j.status === "in_progress");
@@ -286,7 +304,14 @@ export function CustomerPortalView({ token }: { token: string }) {
   };
 
   const handlePrintInvoice = (inv: PortalInvoice) => {
+    setPrintQuote(null);
     setPrintInvoice(inv);
+    window.setTimeout(() => window.print(), 120);
+  };
+
+  const handlePrintQuote = (q: QuoteRecord) => {
+    setPrintInvoice(null);
+    setPrintQuote(q);
     window.setTimeout(() => window.print(), 120);
   };
 
@@ -322,7 +347,7 @@ export function CustomerPortalView({ token }: { token: string }) {
       <div class="portal-container">
         <header class="portal-header no-print">
           <div class="portal-brand">
-            <div class="sidebar-brand-icon"><CalendarClock size={18} /></div>
+            <BrandLogo branding={data.branding} variant="portal" />
             <div>
               <h1>{brandName} · {brandTagline}</h1>
               <p class="text-muted">
@@ -530,9 +555,14 @@ export function CustomerPortalView({ token }: { token: string }) {
                     <div>
                       <strong>{q.title}</strong> <span class="text-muted">({q.identifier})</span>
                     </div>
-                    <span class={`badge ${q.status === "approved" || q.status === "converted" ? "badge-success" : "badge-info"}`}>
-                      {q.status === "approved" || q.status === "converted" ? "Approved" : "Awaiting Selection"}
-                    </span>
+                    <div class="action-btns">
+                      <span class={`badge ${q.status === "approved" || q.status === "converted" ? "badge-success" : "badge-info"}`}>
+                        {q.status === "approved" || q.status === "converted" ? "Approved" : "Awaiting Selection"}
+                      </span>
+                      <button type="button" class="btn btn-sm" onClick={() => handlePrintQuote(q)}>
+                        <Printer size={13} /> PDF / Print
+                      </button>
+                    </div>
                   </div>
                   <div class="gbb-options-grid" style={{ marginTop: 12 }}>
                     {q.options.map((opt) => {
@@ -663,9 +693,12 @@ export function CustomerPortalView({ token }: { token: string }) {
         {printInvoice && (
           <div class="portal-print-sheet">
             <div class="portal-print-head">
-              <div>
-                <h1>INVOICE {printInvoice.identifier}</h1>
-                <p>{brandName}{supportLine ? ` · ${supportLine}` : ""}</p>
+              <div class="doc-brand-row">
+                <BrandLogo branding={data.branding} variant="document" forceLightSurface />
+                <div>
+                  <h1>INVOICE {printInvoice.identifier}</h1>
+                  <p>{brandName}{supportLine ? ` · ${supportLine}` : ""}</p>
+                </div>
               </div>
               <div style={{ textAlign: "right" }}>
                 <div><strong>Bill To:</strong> {data.customer.name}</div>
@@ -706,6 +739,54 @@ export function CustomerPortalView({ token }: { token: string }) {
                 </tr>
               </tfoot>
             </table>
+          </div>
+        )}
+
+        {/* Dedicated Print/PDF Quote Sheet */}
+        {printQuote && (
+          <div class="portal-print-sheet">
+            <div class="portal-print-head">
+              <div class="doc-brand-row">
+                <BrandLogo branding={data.branding} variant="document" forceLightSurface />
+                <div>
+                  <h1>ESTIMATE {printQuote.identifier}</h1>
+                  <p>{brandName}{supportLine ? ` · ${supportLine}` : ""}</p>
+                </div>
+              </div>
+              <div style={{ textAlign: "right" }}>
+                <div><strong>Prepared For:</strong> {data.customer.name}</div>
+                <div>{[data.customer.address, data.customer.city, data.customer.state, data.customer.zip].filter(Boolean).join(", ")}</div>
+                <div>{printQuote.title}</div>
+              </div>
+            </div>
+            <div class="quote-print-options">
+              {printQuote.options.map((opt) => (
+                <div key={opt.id} class="quote-print-option">
+                  <div class="quote-print-option-head">
+                    <strong>
+                      {opt.tier.toUpperCase()} — {opt.name}
+                      {opt.id === printQuote.approved_option_id ? " (APPROVED)" : opt.recommended === 1 ? " (RECOMMENDED)" : ""}
+                    </strong>
+                    <strong class="tabular-nums">{cur}{opt.total.toFixed(2)}</strong>
+                  </div>
+                  {opt.summary && <p style={{ margin: "4px 0 8px", fontSize: 12, color: "#475569" }}>{opt.summary}</p>}
+                  <table class="table">
+                    <thead>
+                      <tr><th>Item</th><th>Qty</th><th class="text-right">Total</th></tr>
+                    </thead>
+                    <tbody>
+                      {opt.items.map((it) => (
+                        <tr key={it.id}>
+                          <td>{it.description}</td>
+                          <td class="tabular-nums">{it.quantity}</td>
+                          <td class="text-right tabular-nums">{cur}{it.total.toFixed(2)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ))}
+            </div>
           </div>
         )}
 

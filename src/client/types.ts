@@ -140,6 +140,14 @@ export interface WorkspaceSettings {
   job_prefix: string;
   invoice_prefix: string;
   quote_prefix: string;
+  brand_accent_color?: string;
+  browser_title_suffix?: string;
+  logo_light_url?: string | null;
+  logo_dark_url?: string | null;
+  favicon_url?: string | null;
+  app_icon_180_url?: string | null;
+  app_icon_192_url?: string | null;
+  app_icon_512_url?: string | null;
 }
 
 export interface PricebookLinkedPart {

@@ -44,6 +44,7 @@ import { useStaffRealtime } from "../hooks/use-realtime";
 import type { PermissionKey } from "../../shared/permissions";
 import type { AuthStatusState, CommsUnreadSummary, View } from "../types";
 import { PWAInstallButton } from "./pwa-install-button";
+import { BrandLogo } from "./brand-logo";
 
 interface NavItem {
   view: View;
@@ -219,9 +220,7 @@ export function Sidebar({
       standalone={(nav) => (
         <aside class={`sidebar ${collapsed ? "collapsed" : ""} ${mobileOpen ? "mobile-open" : ""}`}>
           <div class="sidebar-brand">
-            <div class="sidebar-brand-icon">
-              <CalendarClock size={16} />
-            </div>
+            <BrandLogo branding={workspace} variant={collapsed ? "collapsed" : "sidebar"} />
             <div class="sidebar-brand-copy">
               <span class="sidebar-brand-name" title={workspace.company_name}>
                 {workspace.company_name || "OpenFieldService"}

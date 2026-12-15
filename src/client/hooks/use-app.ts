@@ -61,6 +61,14 @@ const DEFAULT_WORKSPACE: WorkspaceSettings = {
   job_prefix: "JOB",
   invoice_prefix: "INV",
   quote_prefix: "QUO",
+  brand_accent_color: "",
+  browser_title_suffix: "",
+  logo_light_url: null,
+  logo_dark_url: null,
+  favicon_url: null,
+  app_icon_180_url: null,
+  app_icon_192_url: null,
+  app_icon_512_url: null,
 };
 
 export function useAppState(
@@ -172,6 +180,20 @@ export function useAppState(
   const fetchWorkspace = useCallback(async () => {
     const data = await api<WorkspaceSettings>("GET", "/api/settings/workspace");
     if (data && data.company_name) setWorkspace(data);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void api<Partial<WorkspaceSettings>>("GET", "/api/branding/public")
+      .then((pub) => {
+        if (!cancelled && pub && pub.company_name) {
+          setWorkspace((prev) => ({ ...prev, ...pub }));
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const fetchCustomization = useCallback(async () => {

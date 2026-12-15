@@ -1,6 +1,7 @@
 import { useEffect, useState } from "preact/hooks";
-import { ArrowLeft, CreditCard, Plus, Trash2 } from "lucide-preact";
+import { ArrowLeft, CreditCard, Plus, Printer, Trash2 } from "lucide-preact";
 import { StatusBadge } from "./status-badge";
+import { BrandLogo } from "./brand-logo";
 import { useApp } from "../context";
 import type { InvoiceStatus, PaymentMethod } from "../types";
 
@@ -84,13 +85,34 @@ export function InvoiceDetail() {
     }
   };
 
+  const supportLine = [workspace.support_phone, workspace.support_email].filter(Boolean).join(" · ");
+
   return (
-    <div class="page">
-      <div class="page-header">
+    <div class="page invoice-print-page">
+      <div class="doc-print-only doc-print-header">
+        <div class="doc-brand-row">
+          <BrandLogo branding={workspace} variant="document" forceLightSurface />
+          <div>
+            <div class="doc-print-company">{workspace.company_name || "OpenFieldService"}</div>
+            {workspace.company_tagline && <div class="doc-print-sub">{workspace.company_tagline}</div>}
+            {supportLine && <div class="doc-print-sub">{supportLine}</div>}
+          </div>
+        </div>
+        <div class="doc-print-meta">
+          <div class="doc-print-type">INVOICE</div>
+          <div class="doc-print-id">{invoice.identifier}</div>
+          <div class="doc-print-sub">Status: {invoice.status.toUpperCase()}</div>
+        </div>
+      </div>
+
+      <div class="page-header no-print">
         <button class="btn btn-back" onClick={() => navigate("/invoices")}>
           <ArrowLeft size={16} /> Back
         </button>
         <div class="page-header-right">
+          <button type="button" class="btn" onClick={() => window.print()}>
+            <Printer size={14} /> Print / Save PDF
+          </button>
           {confirmDeleteInv ? (
             <span class="inline-confirm-group">
               <button class="btn btn-danger btn-sm" onClick={() => void deleteInvoice(invoice.id)}>

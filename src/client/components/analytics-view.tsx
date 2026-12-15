@@ -11,6 +11,7 @@ import {
 } from "lucide-preact";
 import { api, getAuthToken } from "../api";
 import { useApp } from "../context";
+import { BrandLogo } from "./brand-logo";
 import {
   CustomFieldAnalyzerCard,
   DonutBreakdownCard,
@@ -547,17 +548,20 @@ export function AnalyticsView() {
     <div class="page kpi-page">
       {/* Print-only executive header */}
       <div class="kpi-print-header">
-        <div>
-          <h1>{workspace?.company_name || "OpenFieldService"} — Executive KPI Report</h1>
-          <p>
-            Period: {start} to {end}
-            {selectedTechName ? ` · Technician: ${selectedTechName}` : ""}
-            {selectedTagName ? ` · Tag: ${selectedTagName}` : ""}
-            {brandFilter ? ` · Brand: ${brandFilter}` : ""}
-            {applianceTypeFilter ? ` · Appliance: ${applianceTypeFilter}` : ""}
-            {dispatchSourceFilter ? ` · Source: ${dispatchSourceFilter}` : ""}
-            {statusFilter ? ` · Status: ${statusFilter}` : ""}
-          </p>
+        <div class="doc-brand-row">
+          <BrandLogo branding={workspace} variant="document" forceLightSurface />
+          <div>
+            <h1>{workspace?.company_name || "OpenFieldService"} — Executive KPI Report</h1>
+            <p>
+              Period: {start} to {end}
+              {selectedTechName ? ` · Technician: ${selectedTechName}` : ""}
+              {selectedTagName ? ` · Tag: ${selectedTagName}` : ""}
+              {brandFilter ? ` · Brand: ${brandFilter}` : ""}
+              {applianceTypeFilter ? ` · Appliance: ${applianceTypeFilter}` : ""}
+              {dispatchSourceFilter ? ` · Source: ${dispatchSourceFilter}` : ""}
+              {statusFilter ? ` · Status: ${statusFilter}` : ""}
+            </p>
+          </div>
         </div>
         <div class="tabular-nums">Generated {new Date().toLocaleDateString()}</div>
       </div>

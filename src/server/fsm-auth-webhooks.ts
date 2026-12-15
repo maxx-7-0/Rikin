@@ -399,6 +399,20 @@ export async function ensureSuiteMigrations(): Promise<void> {
     await run("INSERT OR IGNORE INTO _meta (key, value) VALUES ('po_counter', '0')");
     await run("INSERT OR IGNORE INTO _meta (key, value) VALUES ('po_prefix', 'PO')");
 
+    await run(`
+      CREATE TABLE IF NOT EXISTS workspace_brand_assets (
+        slot TEXT PRIMARY KEY NOT NULL,
+        mime_type TEXT NOT NULL,
+        filename TEXT NOT NULL DEFAULT '',
+        data_base64 TEXT NOT NULL,
+        byte_size INTEGER NOT NULL DEFAULT 0,
+        width INTEGER,
+        height INTEGER,
+        version_hash TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )
+    `);
+
     // Seed default flat-rate pricebook if empty
     const pbCount = await get<{ n: number }>("SELECT COUNT(*) AS n FROM pricebook_items");
     if ((pbCount?.n ?? 0) === 0) {
@@ -554,22 +568,42 @@ export interface WorkspaceSettings {
   job_prefix: string;
   invoice_prefix: string;
   quote_prefix: string;
+  brand_accent_color: string;
+  browser_title_suffix: string;
+  logo_light_url: string | null;
+  logo_dark_url: string | null;
+  favicon_url: string | null;
+  app_icon_180_url: string | null;
+  app_icon_192_url: string | null;
+  app_icon_512_url: string | null;
 }
 
 export async function getWorkspaceSettings(): Promise<WorkspaceSettings> {
-  const settingsRows = await query<{ key: string; value: string }>(
-    `SELECT key, value FROM app_settings
-     WHERE key IN ('company_name','company_tagline','support_phone','support_email','default_tax_rate','default_payment_terms_days','currency_symbol')`,
-  );
-  const metaRows = await query<{ key: string; value: string }>(
-    "SELECT key, value FROM _meta WHERE key IN ('identifier_prefix','invoice_prefix','quote_prefix')",
-  );
+  const [settingsRows, metaRows, assetRows] = await Promise.all([
+    query<{ key: string; value: string }>(
+      `SELECT key, value FROM app_settings
+       WHERE key IN ('company_name','company_tagline','support_phone','support_email','default_tax_rate','default_payment_terms_days','currency_symbol','brand_accent_color','browser_title_suffix')`,
+    ),
+    query<{ key: string; value: string }>(
+      "SELECT key, value FROM _meta WHERE key IN ('identifier_prefix','invoice_prefix','quote_prefix')",
+    ),
+    query<{ slot: string; version_hash: string }>(
+      "SELECT slot, version_hash FROM workspace_brand_assets",
+    ).catch(() => [] as Array<{ slot: string; version_hash: string }>),
+  ]);
 
   const sMap = new Map(settingsRows.map((r) => [r.key, r.value]));
   const mMap = new Map(metaRows.map((r) => [r.key, r.value]));
+  const aMap = new Map(assetRows.map((r) => [r.slot, r.version_hash]));
 
   const taxParsed = parseFloat(sMap.get("default_tax_rate") ?? "8.25");
   const termsParsed = parseInt(sMap.get("default_payment_terms_days") ?? "14", 10);
+  const rawAccent = (sMap.get("brand_accent_color") || "").trim();
+  const brandAccent = /^#[0-9a-fA-F]{6}$/.test(rawAccent) ? rawAccent.toLowerCase() : "";
+  const assetUrl = (slot: string): string | null => {
+    const hash = aMap.get(slot);
+    return hash ? `/api/branding/assets/${slot}?v=${encodeURIComponent(hash)}` : null;
+  };
 
   return {
     company_name: sMap.get("company_name") || "OpenFieldService",
@@ -582,6 +616,14 @@ export async function getWorkspaceSettings(): Promise<WorkspaceSettings> {
     job_prefix: mMap.get("identifier_prefix") || "JOB",
     invoice_prefix: mMap.get("invoice_prefix") || "INV",
     quote_prefix: mMap.get("quote_prefix") || "QUO",
+    brand_accent_color: brandAccent,
+    browser_title_suffix: sMap.get("browser_title_suffix") || "",
+    logo_light_url: assetUrl("logo_light"),
+    logo_dark_url: assetUrl("logo_dark"),
+    favicon_url: assetUrl("favicon"),
+    app_icon_180_url: assetUrl("app_icon_180"),
+    app_icon_192_url: assetUrl("app_icon_192"),
+    app_icon_512_url: assetUrl("app_icon_512"),
   };
 }
 

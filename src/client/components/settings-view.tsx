@@ -58,6 +58,8 @@ import { JobTemplatesManager } from "./job-templates-manager";
 import { ConfirmDeleteModal } from "./confirm-delete-modal";
 import { AttachmentPreviewModal } from "./attachment-preview-modal";
 import { UsersRolesView } from "./users-roles-view";
+import { BrandStudioSection } from "./brand-studio-section";
+import { isValidHexColor } from "../branding";
 import { FieldsTagsManager } from "./fields-tags-manager";
 import { CommsSettingsTab } from "./comms-settings-tab";
 
@@ -336,6 +338,11 @@ export function SettingsView({
 
   const handleSaveWorkspace = async (e: Event) => {
     e.preventDefault();
+    const rawAccent = (wsForm.brand_accent_color || "").trim();
+    if (rawAccent && !isValidHexColor(rawAccent)) {
+      setError("Brand accent color must be a valid #RRGGBB hex value or left empty for user presets.");
+      return;
+    }
     setSavingWorkspace(true);
     setSavedBanner(null);
     try {
@@ -350,9 +357,11 @@ export function SettingsView({
         job_prefix: wsForm.job_prefix.trim().toUpperCase(),
         invoice_prefix: wsForm.invoice_prefix.trim().toUpperCase(),
         quote_prefix: wsForm.quote_prefix.trim().toUpperCase(),
+        brand_accent_color: rawAccent ? rawAccent.toLowerCase() : "",
+        browser_title_suffix: (wsForm.browser_title_suffix || "").trim(),
       });
       await refreshWorkspace();
-      setSavedBanner("Workspace branding, numbering prefixes, and pricing defaults saved.");
+      setSavedBanner("Workspace branding, theme accent, numbering prefixes, and pricing defaults saved.");
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -1079,6 +1088,15 @@ export function SettingsView({
           renderSudoGate("Company Branding & Financial Defaults")
         ) : (
         <div class="settings-grid">
+          <BrandStudioSection
+            workspace={workspace}
+            wsForm={wsForm}
+            setWsForm={setWsForm}
+            onWorkspaceUpdated={refreshWorkspace}
+            onError={(msg) => setError(msg)}
+            onSavedMessage={(msg) => setSavedBanner(msg)}
+          />
+
           <section class="settings-card settings-card-full">
             <div class="settings-card-head">
               <Building2 size={18} />

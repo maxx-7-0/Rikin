@@ -14,12 +14,15 @@ interface SpeechRecognitionEventLike {
   resultIndex: number;
   results: ArrayLike<SpeechRecognitionResultLike>;
 }
+interface SpeechRecognitionErrorEventLike {
+  error?: string;
+}
 interface SpeechRecognitionLike {
   continuous: boolean;
   interimResults: boolean;
   lang: string;
   onresult: ((ev: SpeechRecognitionEventLike) => void) | null;
-  onerror: (() => void) | null;
+  onerror: ((ev: SpeechRecognitionErrorEventLike) => void) | null;
   onend: (() => void) | null;
   start: () => void;
   stop: () => void;
@@ -48,6 +51,7 @@ export function VoiceNoteInput({
   const [text, setText] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [listening, setListening] = useState(false);
+  const [micError, setMicError] = useState<string | null>(null);
   const [presets, setPresets] = useState<QuickNotePreset[]>([]);
   const [addingPreset, setAddingPreset] = useState(false);
   const [newLabel, setNewLabel] = useState("");
@@ -81,6 +85,7 @@ export function VoiceNoteInput({
       setListening(false);
       return;
     }
+    setMicError(null);
     const rec = createSpeechRecognition();
     if (!rec) return;
     rec.continuous = true;
@@ -97,7 +102,17 @@ export function VoiceNoteInput({
         setText((prev) => (prev ? `${prev.trim()} ${chunk.trim()}` : chunk.trim()));
       }
     };
-    rec.onerror = () => setListening(false);
+    rec.onerror = (ev) => {
+      setListening(false);
+      const code = ev?.error || "";
+      if (code === "not-allowed" || code === "service-not-allowed") {
+        setMicError("Microphone permission blocked. Allow microphone access in browser settings to dictate.");
+      } else if (code === "audio-capture") {
+        setMicError("No microphone input device detected.");
+      } else if (code && code !== "aborted" && code !== "no-speech") {
+        setMicError(`Voice dictation unavailable (${code}).`);
+      }
+    };
     rec.onend = () => setListening(false);
     recognitionRef.current = rec;
     try {
@@ -105,6 +120,7 @@ export function VoiceNoteInput({
       setListening(true);
     } catch {
       setListening(false);
+      setMicError("Could not start microphone dictation.");
     }
   };
 
@@ -180,6 +196,11 @@ export function VoiceNoteInput({
           </button>
         </div>
       </form>
+      {micError && (
+        <p class="voice-mic-error" role="alert">
+          {micError}
+        </p>
+      )}
 
       {/* 1-tap diagnostic quick-note chips */}
       <div class="quick-notes-strip">

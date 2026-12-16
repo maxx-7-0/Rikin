@@ -1,7 +1,8 @@
 import { useRef, useState } from "preact/hooks";
-import { Camera, CloudOff, Loader2, Trash2, X } from "lucide-preact";
+import { Camera, CloudOff, FolderOpen, Loader2, Smartphone, Trash2, Video, X } from "lucide-preact";
 import type { JobPhoto, PhotoCategory } from "../types";
 import { compressImageFile } from "../utils/image-compress";
+import { CameraCaptureModal } from "./camera-capture-modal";
 
 const CATEGORY_OPTIONS: Array<{ value: PhotoCategory; label: string }> = [
   { value: "before", label: "Before" },
@@ -41,12 +42,11 @@ export function PhotoCapturePanel({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [previewPhoto, setPreviewPhoto] = useState<JobPhoto | null>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [liveCameraOpen, setLiveCameraOpen] = useState(false);
+  const nativeCameraInputRef = useRef<HTMLInputElement>(null);
+  const filePickerInputRef = useRef<HTMLInputElement>(null);
 
-  const handleFileChange = async (e: Event) => {
-    const input = e.target as HTMLInputElement;
-    const file = input.files?.[0];
-    if (!file) return;
+  const processAndUploadFile = async (file: File) => {
     setBusy(true);
     setError(null);
     try {
@@ -60,10 +60,23 @@ export function PhotoCapturePanel({
       });
       setCaption("");
     } catch (err) {
-      setError((err as Error).message || "Could not process photo");
+      const message = (err as Error).message || "Could not process photo";
+      setError(message);
+      throw err;
     } finally {
-      input.value = "";
       setBusy(false);
+    }
+  };
+
+  const handleInputChange = async (e: Event) => {
+    const input = e.target as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = "";
+    if (!file) return;
+    try {
+      await processAndUploadFile(file);
+    } catch {
+      // Error state already surfaced via setError
     }
   };
 
@@ -92,28 +105,60 @@ export function PhotoCapturePanel({
             maxLength={250}
           />
           <input
-            ref={fileInputRef}
+            ref={nativeCameraInputRef}
             type="file"
             accept="image/*"
             capture="environment"
             class="sr-only"
-            onChange={handleFileChange}
+            onChange={handleInputChange}
           />
-          <button
-            type="button"
-            class="btn btn-primary photo-snap-btn"
-            disabled={busy}
-            onClick={() => fileInputRef.current?.click()}
-          >
-            {busy ? <Loader2 size={16} class="spin" /> : <Camera size={16} />}
-            <span>{busy ? "Compressing..." : "Capture Photo"}</span>
-          </button>
+          <input
+            ref={filePickerInputRef}
+            type="file"
+            accept="image/*"
+            class="sr-only"
+            onChange={handleInputChange}
+          />
+          <div class="photo-capture-btns">
+            <button
+              type="button"
+              class="btn btn-primary photo-snap-btn"
+              disabled={busy}
+              onClick={() => setLiveCameraOpen(true)}
+              title="Open live camera viewfinder"
+            >
+              {busy ? <Loader2 size={16} class="spin" /> : <Video size={16} />}
+              <span>{busy ? "Uploading..." : "Live Camera"}</span>
+            </button>
+            <button
+              type="button"
+              class="btn photo-snap-btn"
+              disabled={busy}
+              onClick={() => nativeCameraInputRef.current?.click()}
+              title="Open native device camera app"
+            >
+              <Smartphone size={15} />
+              <span>Device Camera</span>
+            </button>
+            <button
+              type="button"
+              class="btn photo-snap-btn"
+              disabled={busy}
+              onClick={() => filePickerInputRef.current?.click()}
+              title="Upload an existing image from device storage or gallery"
+            >
+              <FolderOpen size={15} />
+              <span>Upload File</span>
+            </button>
+          </div>
         </div>
         {error && <p class="equipment-error" role="alert">{error}</p>}
       </div>
 
       {photos.length === 0 ? (
-        <div class="text-muted photo-empty">No photos attached yet. Captures auto-compress to max 1600px.</div>
+        <div class="text-muted photo-empty">
+          No photos attached yet. Capture live via webcam/phone camera or upload an image file (auto-compressed to 1600px).
+        </div>
       ) : (
         <div class="photo-grid">
           {photos.map((photo) => (
@@ -152,11 +197,22 @@ export function PhotoCapturePanel({
         </div>
       )}
 
+      {liveCameraOpen && (
+        <CameraCaptureModal
+          title={`Capture ${CATEGORY_LABEL[category]} Photo`}
+          onCapture={processAndUploadFile}
+          onClose={() => setLiveCameraOpen(false)}
+        />
+      )}
+
       {previewPhoto && (
         <div class="modal-overlay" onClick={() => setPreviewPhoto(null)}>
           <div class="modal photo-lightbox" onClick={(e) => e.stopPropagation()}>
             <div class="modal-header">
-              <h2>{CATEGORY_LABEL[previewPhoto.category]} Photo</h2>
+              <h2>
+                <Camera size={16} style={{ verticalAlign: "-2px", marginRight: "6px" }} />
+                {CATEGORY_LABEL[previewPhoto.category]} Photo
+              </h2>
               <button type="button" class="btn-icon" aria-label="Close preview" onClick={() => setPreviewPhoto(null)}>
                 <X size={18} />
               </button>

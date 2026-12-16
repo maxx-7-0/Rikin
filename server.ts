@@ -113,6 +113,7 @@ async function start() {
       });
 
   const server = http.createServer((req, res) => {
+    res.setHeader("Permissions-Policy", "camera=(self), microphone=(self), geolocation=(self), fullscreen=(self)");
     const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
     if (
       url.pathname === "/api" ||

@@ -11794,6 +11794,113 @@ tr.is-selected-row,
   }
 }
 
+/* ── Live Camera Viewfinder, Photo Capture Modes & Scanner Controls ─── */
+.photo-capture-btns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.camera-capture-modal {
+  max-width: 620px;
+  width: 94vw;
+}
+
+.camera-capture-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.camera-viewfinder-box {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  max-height: 60dvh;
+  background: #0b1120;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.camera-video-feed {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.camera-overlay-state {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background: rgba(11, 17, 32, 0.72);
+  color: #f8fafc;
+  font-size: 13px;
+}
+
+.camera-error-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--danger);
+  background: var(--danger-tint);
+  color: var(--danger);
+  font-size: 13px;
+}
+
+.camera-error-box p {
+  margin: 0;
+  flex: 1;
+}
+
+.camera-controls-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.camera-controls-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.camera-device-select,
+.scanner-camera-select {
+  max-width: 220px;
+  font-size: 12.5px;
+}
+
+.scanner-camera-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.voice-mic-error {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  color: var(--danger);
+}
+
 
 
 

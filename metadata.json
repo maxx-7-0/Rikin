@@ -1,7 +1,11 @@
 {
   "name": "OpenFieldService",
   "description": "Field service dispatch, route optimization, and offline-first mobile technician platform",
-  "requestFramePermissions": [],
+  "requestFramePermissions": [
+    "camera",
+    "microphone",
+    "geolocation"
+  ],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
   ]

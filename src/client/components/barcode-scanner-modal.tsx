@@ -1,9 +1,15 @@
 import { useEffect, useId, useRef, useState } from "preact/hooks";
-import { Box, Camera, Clock, Package, QrCode, Search, Tag, Wrench, X } from "lucide-preact";
+import { Box, Camera, Clock, ImagePlus, Package, QrCode, Search, Tag, Wrench, X } from "lucide-preact";
 import { api, OfflineError } from "../api";
 import { applyOutboxToBoxes, getOfflineResponse } from "../offline";
 import { useApp } from "../context";
 import type { Asset, Material, PartsBox, PartUnit, StockLocation } from "../types";
+import {
+  formatCameraErrorMessage,
+  isCameraApiAvailable,
+  pickPreferredCamera,
+  type CameraDeviceOption,
+} from "../utils/camera";
 import { PartsBoxActionModal } from "./parts-boxes-panel";
 import { formatUnitStatusLabel, PartUnitDetailModal, RmaWorkflowModal, unitStatusClass } from "./part-unit-modals";
 import { QrLabelModal } from "./qr-label-modal";
@@ -37,6 +43,9 @@ export function BarcodeScannerModal({
   const readerDomId = `qr-reader-${useId().replace(/[^a-zA-Z0-9]/g, "")}`;
   const [manualCode, setManualCode] = useState("");
   const [cameraActive, setCameraActive] = useState(false);
+  const [cameraBusy, setCameraBusy] = useState(false);
+  const [cameras, setCameras] = useState<CameraDeviceOption[]>([]);
+  const [selectedCameraId, setSelectedCameraId] = useState<string>("");
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [searching, setSearching] = useState(false);
   const [result, setResult] = useState<ScanResult | null>(null);
@@ -46,6 +55,7 @@ export function BarcodeScannerModal({
   const [labelUnit, setLabelUnit] = useState<PartUnit | null>(null);
   const [locations, setLocations] = useState<StockLocation[]>([]);
   const scannerRef = useRef<{ stop: () => Promise<void>; clear: () => void } | null>(null);
+  const scanFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const stopCamera = async () => {
     const inst = scannerRef.current;
@@ -143,31 +153,133 @@ export function BarcodeScannerModal({
     setActiveBoxModal(box);
   };
 
-  const startCamera = async () => {
+  const startCamera = async (overrideDeviceId?: string) => {
+    const check = isCameraApiAvailable();
+    if (!check.ok) {
+      setCameraActive(false);
+      setCameraError(
+        `${check.reason} You can still scan an image file or enter a P-xxxx, BO-xxxx, MPN, or serial # below.`,
+      );
+      return;
+    }
+
     setCameraError(null);
+    setCameraBusy(true);
+    await stopCamera();
     setCameraActive(true);
+
+    try {
+      const { Html5Qrcode } = await import("html5-qrcode");
+      let discovered: CameraDeviceOption[] = [];
+      try {
+        const listed = await Html5Qrcode.getCameras();
+        discovered = (listed || []).map((cam, idx) => ({
+          id: cam.id,
+          label: cam.label?.trim() || `Camera ${idx + 1}`,
+        }));
+        if (discovered.length > 0) {
+          setCameras(discovered);
+        }
+      } catch {
+        // getCameras may require an active permission grant first; proceed with constraint fallback
+      }
+
+      const preferred =
+        overrideDeviceId ||
+        selectedCameraId ||
+        pickPreferredCamera(discovered, "environment")?.id ||
+        "";
+      if (preferred) {
+        setSelectedCameraId(preferred);
+      }
+
+      const candidateConfigs: Array<string | MediaTrackConstraints> = [];
+      if (preferred) candidateConfigs.push(preferred);
+      candidateConfigs.push({ facingMode: "environment" });
+      candidateConfigs.push({ facingMode: "user" });
+
+      const scanner = new Html5Qrcode(readerDomId);
+      scannerRef.current = scanner;
+      const scanConfig = { fps: 10, qrbox: { width: 240, height: 150 } };
+      const onScanSuccess = (decodedText: string) => {
+        void stopCamera();
+        void lookupCode(decodedText);
+      };
+
+      let started = false;
+      let lastErr: unknown = null;
+      for (const camConfig of candidateConfigs) {
+        try {
+          await scanner.start(camConfig, scanConfig, onScanSuccess, () => {
+            // Ignore per-frame non-match scans
+          });
+          started = true;
+          break;
+        } catch (err) {
+          lastErr = err;
+          const errName =
+            err && typeof err === "object" && "name" in err ? String((err as { name?: unknown }).name || "") : "";
+          if (errName === "NotAllowedError" || errName === "PermissionDeniedError" || errName === "SecurityError") {
+            throw err;
+          }
+        }
+      }
+
+      if (!started) {
+        throw lastErr || new Error("No working camera configuration found");
+      }
+
+      if (discovered.length === 0) {
+        try {
+          const postList = await Html5Qrcode.getCameras();
+          const mapped = (postList || []).map((cam, idx) => ({
+            id: cam.id,
+            label: cam.label?.trim() || `Camera ${idx + 1}`,
+          }));
+          if (mapped.length > 0) {
+            setCameras(mapped);
+            if (!preferred) setSelectedCameraId(mapped[0].id);
+          }
+        } catch {
+          // Ignore post-start device enumeration failures
+        }
+      }
+    } catch (err) {
+      await stopCamera();
+      setCameraError(
+        `${formatCameraErrorMessage(err)} You can scan an image file or enter a P-xxxx, BO-xxxx, MPN, or serial # below.`,
+      );
+    } finally {
+      setCameraBusy(false);
+    }
+  };
+
+  const handleScanImageFile = async (e: Event) => {
+    const input = e.target as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = "";
+    if (!file) return;
+    setCameraError(null);
+    setCameraBusy(true);
+    await stopCamera();
     try {
       const { Html5Qrcode } = await import("html5-qrcode");
       const scanner = new Html5Qrcode(readerDomId);
-      scannerRef.current = scanner;
-      await scanner.start(
-        { facingMode: "environment" },
-        { fps: 10, qrbox: { width: 240, height: 150 } },
-        (decodedText) => {
-          void stopCamera();
-          void lookupCode(decodedText);
-        },
-        () => {
-          // Ignore per-frame non-match scans
-        },
-      );
+      const decodedText = await scanner.scanFile(file, false);
+      try {
+        scanner.clear();
+      } catch {
+        // Ignore clear errors
+      }
+      await lookupCode(decodedText);
     } catch (err) {
-      setCameraActive(false);
       setCameraError(
         err instanceof Error && err.message
-          ? `Camera unavailable (${err.message}). Enter a P-xxxx unit ID, BO-xxxx box ID, MPN, or serial # below.`
-          : "Camera unavailable in this browser. Enter a P-xxxx unit ID, BO-xxxx box ID, MPN, or serial # below.",
+          ? `Could not decode a barcode or QR code from that image (${err.message}).`
+          : "No readable barcode or QR code was found in the selected image.",
       );
+    } finally {
+      setCameraBusy(false);
     }
   };
 
@@ -249,15 +361,58 @@ export function BarcodeScannerModal({
         <div class="scanner-body">
           <div class="scanner-camera-box">
             <div id={readerDomId} class="scanner-viewport" />
-            {!cameraActive ? (
-              <button type="button" class="btn btn-primary scanner-start-btn" onClick={() => void startCamera()}>
-                <Camera size={16} /> Start Camera Scanner
+            <input
+              ref={scanFileInputRef}
+              type="file"
+              accept="image/*"
+              class="sr-only"
+              onChange={(e) => void handleScanImageFile(e)}
+            />
+            <div class="scanner-camera-actions">
+              {!cameraActive ? (
+                <button
+                  type="button"
+                  class="btn btn-primary scanner-start-btn"
+                  disabled={cameraBusy}
+                  onClick={() => void startCamera()}
+                >
+                  <Camera size={16} /> {cameraBusy ? "Starting Camera..." : "Start Camera Scanner"}
+                </button>
+              ) : (
+                <>
+                  {cameras.length > 1 && (
+                    <select
+                      class="scanner-camera-select"
+                      aria-label="Select scanner camera"
+                      value={selectedCameraId}
+                      onChange={(e) => {
+                        const nextId = (e.target as HTMLSelectElement).value;
+                        setSelectedCameraId(nextId);
+                        void startCamera(nextId);
+                      }}
+                    >
+                      {cameras.map((cam) => (
+                        <option key={cam.id} value={cam.id}>
+                          {cam.label}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <button type="button" class="btn btn-sm" onClick={() => void stopCamera()}>
+                    Stop Camera
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                class="btn btn-sm"
+                disabled={cameraBusy}
+                onClick={() => scanFileInputRef.current?.click()}
+                title="Scan a barcode or QR label from an image file"
+              >
+                <ImagePlus size={15} /> Scan Image
               </button>
-            ) : (
-              <button type="button" class="btn btn-sm" onClick={() => void stopCamera()}>
-                Stop Camera
-              </button>
-            )}
+            </div>
           </div>
 
           {cameraError && <p class="text-muted scanner-error">{cameraError}</p>}

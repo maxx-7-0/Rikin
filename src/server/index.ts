@@ -145,6 +145,7 @@ app.use("*", async (c, next) => {
   await next();
   c.header("X-Content-Type-Options", "nosniff");
   c.header("Referrer-Policy", "strict-origin-when-cross-origin");
+  c.header("Permissions-Policy", "camera=(self), microphone=(self), geolocation=(self), fullscreen=(self)");
 });
 
 app.get("/api/health", async (c) => {

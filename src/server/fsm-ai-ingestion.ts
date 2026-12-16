@@ -39,7 +39,13 @@ import {
   type ParsedInvoicePayload,
 } from "./lib/doc-reader.js";
 
-const ATTACHMENTS_DIR = path.resolve(process.cwd(), ".data", "attachments");
+export function resolveAttachmentsDir(): string {
+  const uploadsEnv = (process.env.UPLOADS_DIR || "").trim();
+  if (uploadsEnv) {
+    return path.resolve(process.cwd(), uploadsEnv, "attachments");
+  }
+  return path.resolve(process.cwd(), ".data", "attachments");
+}
 
 const ErrorSchema = z.object({ error: z.string() });
 const json = <T extends z.ZodTypeAny>(schema: T) => ({ "application/json": { schema } });
@@ -59,9 +65,10 @@ function sanitizeFilename(raw: string | undefined, mimeType: string): string {
 }
 
 function resolveAttachmentPath(storageKey: string): string {
+  const dir = resolveAttachmentsDir();
   const safeKey = path.basename(storageKey);
-  const fullPath = path.resolve(ATTACHMENTS_DIR, safeKey);
-  if (!fullPath.startsWith(ATTACHMENTS_DIR + path.sep)) {
+  const fullPath = path.resolve(dir, safeKey);
+  if (!fullPath.startsWith(dir + path.sep)) {
     throw new Error("Invalid attachment path.");
   }
   return fullPath;
@@ -87,7 +94,7 @@ export async function saveAttachmentRecord(params: {
   uploadedBy?: string;
 }): Promise<StoredAttachment> {
   await ensureAiSchema();
-  await mkdir(ATTACHMENTS_DIR, { recursive: true });
+  await mkdir(resolveAttachmentsDir(), { recursive: true });
   const id = randomUUID();
   const safeName = sanitizeFilename(params.filename, params.mimeType);
   const ext = MIME_EXT[params.mimeType] || path.extname(safeName) || ".bin";

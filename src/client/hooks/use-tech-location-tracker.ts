@@ -117,6 +117,30 @@ export function useTechLocationTracker({
     setStatus(isOnline ? "requesting" : "offline");
     setErrorMessage(null);
 
+    let permissionStatus: PermissionStatus | null = null;
+    if (navigator.permissions?.query) {
+      navigator.permissions
+        .query({ name: "geolocation" })
+        .then((perm) => {
+          permissionStatus = perm;
+          if (perm.state === "denied") {
+            setStatus("denied");
+            setErrorMessage("Location permission blocked. Allow browser GPS access to share route position.");
+          }
+          perm.onchange = () => {
+            if (perm.state === "granted") {
+              setRetrySeq((n) => n + 1);
+            } else if (perm.state === "denied") {
+              setStatus("denied");
+              setErrorMessage("Location permission blocked. Allow browser GPS access to share route position.");
+            }
+          };
+        })
+        .catch(() => {
+          // Browsers without Permissions API geolocation support fall back cleanly to watchPosition
+        });
+    }
+
     const watchId = navigator.geolocation.watchPosition(
       (pos) => {
         const { latitude, longitude, accuracy, heading, speed } = pos.coords;
@@ -165,6 +189,9 @@ export function useTechLocationTracker({
 
     return () => {
       navigator.geolocation.clearWatch(watchId);
+      if (permissionStatus) {
+        permissionStatus.onchange = null;
+      }
     };
   }, [enabled, technicianId, paused, isOnline, retrySeq, flushFix]);
 

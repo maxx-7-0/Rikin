@@ -4,6 +4,7 @@ import http from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import vm from "node:vm";
 import { getRequestListener } from "@hono/node-server";
 
 function startMockBigcapitalServer() {
@@ -70,7 +71,7 @@ function startMockBigcapitalServer() {
             "Set-Cookie": "bc_session=upstream123; Path=/; HttpOnly",
           });
           res.end(
-            `<!doctype html><html><head><title>Bigcapital</title></head><body><script src="/assets/app.js"></script><img src="/static/logo.png" /><a href="/invoices">Invoices</a></body></html>`,
+            `<!doctype html><html><head><title>Bigcapital</title></head><body><script src="/assets/app.js"></script><img src="/static/logo.png" data-src="/static/lazy.png" /><form action="/search"></form><a href="/invoices">Invoices</a></body></html>`,
           );
           return;
         }
@@ -78,6 +79,18 @@ function startMockBigcapitalServer() {
         if (url === "/assets/app.js") {
           res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
           res.end(`window.__init = () => fetch("/api/customers").then(() => "/static/icon.svg");`);
+          return;
+        }
+
+        if (url === "/assets/styles.css") {
+          res.writeHead(200, { "Content-Type": "text/css; charset=utf-8" });
+          res.end(`body{background:url("/static/bg.png")}/* /api/test */`);
+          return;
+        }
+
+        if (url === "/status-304") {
+          res.writeHead(304, { ETag: '"bc-v1"' });
+          res.end();
           return;
         }
 
@@ -176,12 +189,25 @@ test("Bigcapital Accounting Integration: gating, settings & masking, reverse pro
   } = await import("../src/server/lib/auth-store.ts");
   const { hashSecret } = await import("../src/server/lib/crypto.ts");
   const { retryFailedAccountingSyncs } = await import("../src/server/services/bigcapitalSync.ts");
+  const { rewriteProxyTextBody } = await import("../src/server/routes/accounting.ts");
 
   const sqlite = openLocalDatabase(process.env.DATABASE_PATH);
   initDB(sqlite);
   await ensureAuthRbacSchema();
 
-  const server = http.createServer(getRequestListener((request) => app.fetch(request)));
+  const server = http.createServer(
+    getRequestListener(async (request) => {
+      const cleanHeaders = new Headers(request.headers);
+      cleanHeaders.delete("if-none-match");
+      cleanHeaders.delete("if-modified-since");
+      const cleanReq = new Request(request, { headers: cleanHeaders });
+      const res = await app.fetch(cleanReq);
+      if (res.status === 304) {
+        return new Response(null, { status: 204, headers: res.headers });
+      }
+      return res;
+    }),
+  );
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address();
   const baseUrl = `http://127.0.0.1:${port}`;
@@ -371,19 +397,111 @@ test("Bigcapital Accounting Integration: gating, settings & masking, reverse pro
     assert.ok(htmlBody.includes(`<base href="/accounting/" />`));
     assert.ok(htmlBody.includes(`src="/accounting/assets/app.js"`));
     assert.ok(htmlBody.includes(`src="/accounting/static/logo.png"`));
+    assert.ok(htmlBody.includes(`data-src="/accounting/static/lazy.png"`));
+    assert.ok(htmlBody.includes(`action="/accounting/search"`));
     assert.ok(htmlBody.includes(`href="/accounting/invoices"`));
+    assert.ok(cspHeader.includes("'unsafe-inline'"));
+
+    // Verify inline shim is injected inside <head> before Bigcapital's bundle script
+    const headEndIdx = htmlBody.indexOf("</head>");
+    const bundleScriptIdx = htmlBody.indexOf(`src="/accounting/assets/app.js"`);
+    const shimMatch = htmlBody.match(/<head><base href="\/accounting\/" \/><script>([\s\S]*?)<\/script>/);
+    assert.ok(shimMatch && shimMatch[1], "Expected inline shim script immediately after <base> inside <head>");
+    assert.ok(headEndIdx > 0 && headEndIdx < bundleScriptIdx);
+
+    // Execute the inline shim in a sandboxed browser-like context to verify history + fetch + XHR behavior
+    const historyCalls = [];
+    const fetchCalls = [];
+    const xhrOpenCalls = [];
+    const mockWindow = {
+      location: {
+        origin: "https://erp.example.com",
+        pathname: "/accounting/invoices",
+        search: "?tab=open",
+        hash: "#top",
+      },
+      history: {
+        state: { initial: true },
+        replaceState(state, title, url) {
+          historyCalls.push({ method: "replaceState", state, title, url });
+        },
+        pushState(state, title, url) {
+          historyCalls.push({ method: "pushState", state, title, url });
+        },
+      },
+      fetch(input, init) {
+        fetchCalls.push({ input, init });
+        return Promise.resolve({ ok: true });
+      },
+      XMLHttpRequest: function MockXHR() {},
+    };
+    mockWindow.XMLHttpRequest.prototype.open = function (method, url, asyncFlag) {
+      xhrOpenCalls.push({ method, url, asyncFlag });
+    };
+    vm.runInNewContext(shimMatch[1], {
+      window: mockWindow,
+      URL,
+      Request,
+    });
+
+    assert.deepEqual(historyCalls[0], {
+      method: "replaceState",
+      state: { initial: true },
+      title: "",
+      url: "/invoices?tab=open#top",
+    });
+
+    mockWindow.history.pushState({ a: 1 }, "", "/accounting/bills?page=2");
+    mockWindow.history.replaceState({ a: 2 }, "", "/accounting");
+    assert.equal(historyCalls[1].url, "/bills?page=2");
+    assert.equal(historyCalls[2].url, "/");
+
+    await mockWindow.fetch("/api/customers", { method: "GET" });
+    await mockWindow.fetch("https://erp.example.com/api/invoices?limit=10");
+    await mockWindow.fetch("/accounting/api/already");
+    assert.equal(fetchCalls[0].input, "/accounting/api/customers");
+    assert.equal(fetchCalls[1].input, "https://erp.example.com/accounting/api/invoices?limit=10");
+    assert.equal(fetchCalls[2].input, "/accounting/api/already");
+
+    const xhr = new mockWindow.XMLHttpRequest();
+    xhr.open("POST", "/api/payments", true);
+    xhr.open("GET", "/static/logo.png", true);
+    assert.equal(xhrOpenCalls[0].url, "/accounting/api/payments");
+    assert.equal(xhrOpenCalls[1].url, "/static/logo.png");
 
     // Verify Bearer header was injected and rikin_session cookie was stripped
     const lastHtmlReq = mockBigcapital.state.requests.find((r) => r.url === "/");
     assert.equal(lastHtmlReq.headers.authorization, "Bearer bc_live_key_9876");
     assert.ok(!(lastHtmlReq.headers.cookie || "").includes(SESSION_COOKIE_NAME));
 
-    // JS asset rewriting
+    // JS and CSS bundles must pass through byte-for-byte unchanged (never regex-rewritten)
+    const rawJsSample = `window.__init = () => fetch("/api/customers").then(() => "/static/icon.svg");`;
+    const rawCssSample = `body{background:url("/static/bg.png")}/* /api/test */`;
+    assert.equal(rewriteProxyTextBody(rawJsSample, false), rawJsSample);
+    assert.equal(rewriteProxyTextBody(rawCssSample, false), rawCssSample);
+
     const proxyJsRes = await fetch(`${baseUrl}/accounting/assets/app.js`, { headers: adminHeaders });
     assert.equal(proxyJsRes.status, 200);
     const jsBody = await proxyJsRes.text();
-    assert.ok(jsBody.includes(`fetch("/accounting/api/customers")`));
-    assert.ok(jsBody.includes(`"/accounting/static/icon.svg"`));
+    assert.equal(jsBody, rawJsSample);
+
+    const proxyCssRes = await fetch(`${baseUrl}/accounting/assets/styles.css`, { headers: adminHeaders });
+    assert.equal(proxyCssRes.status, 200);
+    const cssBody = await proxyCssRes.text();
+    assert.equal(cssBody, rawCssSample);
+
+    // Conditional headers are stripped and upstream HTTP 304 is converted to 204 without crashing Node 22 undici
+    const condRes = await fetch(`${baseUrl}/accounting/status-304`, {
+      headers: {
+        ...adminHeaders,
+        "If-None-Match": '"bc-v1"',
+        "If-Modified-Since": "Wed, 21 Oct 2015 07:28:00 GMT",
+      },
+    });
+    assert.equal(condRes.status, 204);
+    const req304 = mockBigcapital.state.requests.find((r) => r.url === "/status-304");
+    assert.equal(req304.headers["if-none-match"], undefined);
+    assert.equal(req304.headers["if-modified-since"], undefined);
 
     // Redirect Location rewriting (relative + absolute upstream origin)
     const relRedirRes = await fetch(`${baseUrl}/accounting/redirect-test`, {

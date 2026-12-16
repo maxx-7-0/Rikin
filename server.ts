@@ -107,7 +107,17 @@ async function start() {
     // Non-fatal: e.g. legacy integer DB needing UUID migration
   }
 
-  const honoListener = getRequestListener((request) => app.fetch(request));
+  const honoListener = getRequestListener(async (request) => {
+    const cleanHeaders = new Headers(request.headers);
+    cleanHeaders.delete("if-none-match");
+    cleanHeaders.delete("if-modified-since");
+    const cleanReq = new Request(request, { headers: cleanHeaders });
+    const res = await app.fetch(cleanReq);
+    if (res.status === 304) {
+      return new Response(null, { status: 204, headers: res.headers });
+    }
+    return res;
+  });
 
   const isProd = process.env.NODE_ENV === "production";
   const vite = isProd

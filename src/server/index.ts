@@ -142,10 +142,10 @@ app.use("*", async (c, next) => {
   await ensureReviewSchema();
   await ensureAccountingSchema();
   await ensureMobileSchema();
-  await next();
   c.header("X-Content-Type-Options", "nosniff");
   c.header("Referrer-Policy", "strict-origin-when-cross-origin");
   c.header("Permissions-Policy", "camera=(self), microphone=(self), geolocation=(self), fullscreen=(self)");
+  await next();
 });
 
 app.get("/api/health", async (c) => {

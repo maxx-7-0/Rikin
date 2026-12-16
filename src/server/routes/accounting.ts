@@ -220,6 +220,8 @@ const HOP_BY_HOP_REQUEST_HEADERS = new Set([
   "content-length",
   "accept-encoding",
   "authorization",
+  "if-none-match",
+  "if-modified-since",
 ]);
 
 const HOP_BY_HOP_RESPONSE_HEADERS = new Set([
@@ -249,7 +251,13 @@ function sanitizeCspFrameAncestors(csp: string): string {
     .split(";")
     .map((d) => d.trim())
     .filter(Boolean)
-    .filter((d) => !/^frame-ancestors\b/i.test(d));
+    .filter((d) => !/^frame-ancestors\b/i.test(d))
+    .map((d) => {
+      if (/^script-src\b/i.test(d) && !/'unsafe-inline'/i.test(d)) {
+        return `${d} 'unsafe-inline'`;
+      }
+      return d;
+    });
   directives.push("frame-ancestors 'self'");
   return directives.join("; ");
 }
@@ -296,25 +304,30 @@ function rewriteUpstreamLocation(rawLocation: string, baseOrigin: string, basePa
   return trimmed;
 }
 
-function rewriteProxyTextBody(body: string, isHtml: boolean): string {
-  // Rewrite root-relative /assets/, /static/, and /api/ references without corrupting http(s):// URLs or /accounting/* paths
+const ACCOUNTING_IFRAME_SHIM_SCRIPT = `<script>(function(){var P="/accounting";function stripPrefix(u){if(typeof u!=="string")return u;if(u===P||u===P+"/")return "/";if(u.indexOf(P+"/")===0)return u.slice(P.length)||"/";if(u.indexOf(P+"?")===0||u.indexOf(P+"#")===0)return "/"+u.slice(P.length);try{var parsed=new URL(u,window.location.origin);if(parsed.origin===window.location.origin){var p=parsed.pathname;if(p===P||p===P+"/"){return "/"+parsed.search+parsed.hash;}if(p.indexOf(P+"/")===0){return (p.slice(P.length)||"/")+parsed.search+parsed.hash;}}}catch(_e){}return u;}function rewriteApiUrl(u){if(typeof u==="string"){if(u==="/api"||u.indexOf("/api/")===0||u.indexOf("/api?")===0){return P+u;}var orig=window.location.origin;if(u===orig+"/api"||u.indexOf(orig+"/api/")===0||u.indexOf(orig+"/api?")===0){return orig+P+u.slice(orig.length);}return u;}if(typeof URL!=="undefined"&&u instanceof URL){if(u.origin===window.location.origin&&(u.pathname==="/api"||u.pathname.indexOf("/api/")===0)){var next=new URL(u.href);next.pathname=P+u.pathname;return next;}return u;}return u;}var origReplace=window.history.replaceState.bind(window.history);var origPush=window.history.pushState.bind(window.history);var curPath=window.location.pathname;if(curPath===P||curPath.indexOf(P+"/")===0){var norm=(curPath.slice(P.length)||"/")+window.location.search+window.location.hash;try{origReplace(window.history.state,"",norm);}catch(_e){}}window.history.pushState=function(state,title,url){if(url!=null){var nextUrl=typeof url==="string"?stripPrefix(url):(typeof URL!=="undefined"&&url instanceof URL)?stripPrefix(url.href):url;return origPush(state,title,nextUrl);}return origPush(state,title);};window.history.replaceState=function(state,title,url){if(url!=null){var nextUrl=typeof url==="string"?stripPrefix(url):(typeof URL!=="undefined"&&url instanceof URL)?stripPrefix(url.href):url;return origReplace(state,title,nextUrl);}return origReplace(state,title);};if(typeof window.fetch==="function"){var origFetch=window.fetch.bind(window);window.fetch=function(input,init){if(typeof input==="string"||(typeof URL!=="undefined"&&input instanceof URL)){return origFetch(rewriteApiUrl(input),init);}if(typeof Request!=="undefined"&&input instanceof Request){var rewritten=rewriteApiUrl(input.url);if(rewritten!==input.url){return origFetch(new Request(rewritten,input),init);}}return origFetch(input,init);};}if(typeof window.XMLHttpRequest!=="undefined"&&window.XMLHttpRequest.prototype){var origOpen=window.XMLHttpRequest.prototype.open;window.XMLHttpRequest.prototype.open=function(method,url){var args=Array.prototype.slice.call(arguments);if(typeof url==="string"||(typeof URL!=="undefined"&&url instanceof URL)){args[1]=rewriteApiUrl(url);}return origOpen.apply(this,args);};}})();</script>`;
+
+export function rewriteProxyTextBody(body: string, isHtml: boolean): string {
+  // Never mutate minified JS or CSS bundles with regex replacements
+  if (!isHtml) {
+    return body;
+  }
+
   let rewritten = body.replace(
-    /(["'`(\s])\/(assets|static|api)(\/|(?=["'`)\s?#]))/g,
-    (_m, lead: string, seg: string, tail: string) => `${lead}/accounting/${seg}${tail}`,
+    /\b(href|src|action|data-src)=(["'])\/(?!\/|accounting(?:\/|$|["'#?]))/gi,
+    (_m, attr: string, quote: string) => `${attr}=${quote}/accounting/`,
+  );
+  rewritten = rewritten.replace(
+    /\b(href|src|action|data-src)=(["'])\/(?=["'])/gi,
+    (_m, attr: string, quote: string) => `${attr}=${quote}/accounting/`,
   );
 
-  if (isHtml) {
-    rewritten = rewritten.replace(
-      /\b(href|src|action)=(["'])\/(?!\/|accounting(?:\/|$|["'#?]))/gi,
-      (_m, attr: string, quote: string) => `${attr}=${quote}/accounting/`,
-    );
-    rewritten = rewritten.replace(
-      /\b(href|src|action)=(["'])\/(?=["'])/gi,
-      (_m, attr: string, quote: string) => `${attr}=${quote}/accounting/`,
-    );
-    if (!/<base\s/i.test(rewritten) && /<head\b[^>]*>/i.test(rewritten)) {
-      rewritten = rewritten.replace(/<head\b[^>]*>/i, (headTag) => `${headTag}<base href="/accounting/" />`);
-    }
+  const baseTag = /<base\s/i.test(rewritten) ? "" : `<base href="/accounting/" />`;
+  const headInjection = `${baseTag}${ACCOUNTING_IFRAME_SHIM_SCRIPT}`;
+
+  if (/<head\b[^>]*>/i.test(rewritten)) {
+    rewritten = rewritten.replace(/<head\b[^>]*>/i, (headTag) => `${headTag}${headInjection}`);
+  } else {
+    rewritten = `${headInjection}${rewritten}`;
   }
   return rewritten;
 }
@@ -440,6 +453,10 @@ async function handleAccountingProxy(c: Context) {
     if (singleCookie) {
       outHeaders.append("Set-Cookie", rewriteProxySetCookie(singleCookie));
     }
+  }
+
+  if (upstreamRes.status === 304) {
+    return new Response(null, { status: 204, headers: outHeaders });
   }
 
   const contentType = (upstreamRes.headers.get("content-type") || "").toLowerCase();

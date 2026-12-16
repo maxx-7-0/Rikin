@@ -12,6 +12,7 @@ import {
   FileText,
   Keyboard,
   KeyRound,
+  Landmark,
   Lock,
   LogOut,
   Map as MapIcon,
@@ -25,6 +26,7 @@ import {
   Send,
   ShieldCheck,
   SlidersHorizontal,
+  Smartphone,
   Sparkles,
   Sun,
   Tag,
@@ -66,6 +68,8 @@ import { isValidHexColor } from "../branding";
 import { FieldsTagsManager } from "./fields-tags-manager";
 import { CommsSettingsTab } from "./comms-settings-tab";
 import { BrowserBridgeSettings } from "./browser-bridge-settings";
+import { AccountingSettingsTab } from "./accounting-settings-tab";
+import { MobileAppSettingsTab } from "./mobile-app-settings-tab";
 
 export type SettingsTab =
   | "appearance"
@@ -75,6 +79,8 @@ export type SettingsTab =
   | "field"
   | "bridge"
   | "comms"
+  | "accounting"
+  | "mobile"
   | "customization"
   | "access";
 
@@ -119,6 +125,8 @@ const SETTINGS_TABS: Array<{ id: SettingsTab; label: string; icon: typeof Palett
   { id: "field", label: "Field Tools & AI", icon: SlidersHorizontal },
   { id: "bridge", label: "Browser Bridge", icon: Plug },
   { id: "comms", label: "Communications", icon: Bell },
+  { id: "accounting", label: "Accounting", icon: Landmark },
+  { id: "mobile", label: "Mobile App", icon: Smartphone },
   { id: "customization", label: "Fields & Tags", icon: Tag },
   { id: "access", label: "Users & Roles", icon: ShieldCheck },
 ];
@@ -169,7 +177,15 @@ export function SettingsView({
   const visibleTabs = SETTINGS_TABS.filter((t) => {
     if (t.id === "appearance" || t.id === "account") return true;
     if (t.id === "access") return canManageUsers;
-    if (t.id === "customization" || t.id === "comms" || t.id === "bridge") return isSystemAdmin;
+    if (
+      t.id === "customization" ||
+      t.id === "comms" ||
+      t.id === "bridge" ||
+      t.id === "accounting" ||
+      t.id === "mobile"
+    ) {
+      return isSystemAdmin;
+    }
     return canManageSettings;
   });
 
@@ -2241,6 +2257,29 @@ export function SettingsView({
           adminUnlocked={isAdminUnlocked}
           onRequestAdminPin={onRequestAdminPin}
         />
+      )}
+
+      {isSystemAdmin && activeTab === "accounting" && (
+        requiresPinUnlock ? (
+          renderSudoGate("Accounting Integration & Bigcapital Sync")
+        ) : (
+          <AccountingSettingsTab
+            onSaved={() => refreshWorkspace()}
+            onBanner={setSavedBanner}
+            onError={setError}
+          />
+        )
+      )}
+
+      {isSystemAdmin && activeTab === "mobile" && (
+        requiresPinUnlock ? (
+          renderSudoGate("Android APK Distribution & Mobile App")
+        ) : (
+          <MobileAppSettingsTab
+            onBanner={setSavedBanner}
+            onError={setError}
+          />
+        )
       )}
 
       {isSystemAdmin && activeTab === "customization" && (

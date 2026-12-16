@@ -82,6 +82,13 @@ import {
   scheduleReviewRequestForInvoice,
   scheduleReviewRequestForWorkOrder,
 } from "./routes/reviews.js";
+import { accountingApp } from "./routes/accounting.js";
+import {
+  ensureAccountingSchema,
+  triggerCustomerSync,
+  triggerPaidInvoiceSync,
+} from "./services/bigcapitalSync.js";
+import { ensureMobileSchema, mobileApp } from "./routes/mobile.js";
 
 type Env = { Bindings: DBEnv };
 
@@ -133,6 +140,8 @@ app.use("*", async (c, next) => {
   await ensureLiveGpsSchema();
   await ensureBridgeSchema();
   await ensureReviewSchema();
+  await ensureAccountingSchema();
+  await ensureMobileSchema();
   await next();
   c.header("X-Content-Type-Options", "nosniff");
   c.header("Referrer-Policy", "strict-origin-when-cross-origin");
@@ -180,6 +189,8 @@ app.route("/", fsmBrandingApp);
 app.route("/", fsmLiveGpsApp);
 app.route("/", bridgeApp);
 app.route("/", reviewsApp);
+app.route("/", accountingApp);
+app.route("/", mobileApp);
 
 // ── First-run data ─────────────────────────────────────────────────
 // A deploy applies `schema.sql` as DDL only — a seed INSERT there fails the
@@ -1388,6 +1399,9 @@ app.openapi(createCustomer, async (c) => {
     const tagRes = await assignTagIdsToEntity("customer", String(rawCustomer.id), pendingTagIds, actor.actorName);
     if (tagRes.ok) assignedTags = tagRes.tags;
   }
+  if (rawCustomer?.id) {
+    triggerCustomerSync(String(rawCustomer.id));
+  }
   return c.json(
     {
       ...rawCustomer!,
@@ -2422,12 +2436,15 @@ app.openapi(updateInvoice, async (c) => {
       origin: resolveRequestPublicOrigin(c),
     });
   }
-  if (existing && data.status === "paid" && existing.status !== "paid" && existing.job_id) {
-    await scheduleReviewRequestForInvoice({
-      invoiceId: id,
-      triggerEvent: "invoice_paid",
-      origin: resolveRequestPublicOrigin(c),
-    });
+  if (existing && data.status === "paid" && existing.status !== "paid") {
+    triggerPaidInvoiceSync(id);
+    if (existing.job_id) {
+      await scheduleReviewRequestForInvoice({
+        invoiceId: id,
+        triggerEvent: "invoice_paid",
+        origin: resolveRequestPublicOrigin(c),
+      });
+    }
   }
   if (existing && data.status === "overdue" && existing.status !== "overdue") {
     void emitWebhookEvent("invoice.overdue", {

@@ -69,6 +69,7 @@ const DEFAULT_WORKSPACE: WorkspaceSettings = {
   app_icon_180_url: null,
   app_icon_192_url: null,
   app_icon_512_url: null,
+  accounting_enabled: false,
 };
 
 export function useAppState(

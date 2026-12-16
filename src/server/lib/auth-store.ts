@@ -237,10 +237,14 @@ export async function ensureAuthRbacSchema(): Promise<void> {
       }
     }
 
-    // Always lock `action.users.manage` ON for built-in Admin role
+    // Always lock `action.users.manage` and `can_access_accounting` ON for built-in Admin role
     const adminRoleId = roleIdByName.get("admin")!;
     await run(
       "INSERT INTO role_permissions (role_id, permission_key, enabled) VALUES (?, 'action.users.manage', 1) ON CONFLICT(role_id, permission_key) DO UPDATE SET enabled = 1",
+      [adminRoleId],
+    );
+    await run(
+      "INSERT INTO role_permissions (role_id, permission_key, enabled) VALUES (?, 'can_access_accounting', 1) ON CONFLICT(role_id, permission_key) DO UPDATE SET enabled = 1",
       [adminRoleId],
     );
 

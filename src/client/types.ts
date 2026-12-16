@@ -54,6 +54,7 @@ export type View =
   | "rate"
   | "settings"
   | "users"
+  | "accounting"
   | "login";
 
 export type StaffRole = "admin" | "dispatcher" | "technician";
@@ -87,6 +88,7 @@ export interface AuthStatusState {
   adminUnlockedUntil?: string | null;
   sessionExpiresAt?: string | null;
   landingRoute?: string;
+  accounting_enabled?: boolean;
   user: StaffSessionUser | null;
 }
 
@@ -149,6 +151,63 @@ export interface WorkspaceSettings {
   app_icon_180_url?: string | null;
   app_icon_192_url?: string | null;
   app_icon_512_url?: string | null;
+  accounting_enabled?: boolean;
+}
+
+export type AccountingEntityType = "customer" | "invoice" | "payment" | "bill";
+
+export interface AccountingSyncRecord {
+  id: string;
+  entity_type: AccountingEntityType;
+  local_id: string;
+  external_id: string;
+  sync_status: "synced" | "failed";
+  last_synced_at: string;
+  error_message: string | null;
+}
+
+export interface AccountingSyncLogSummary {
+  failed: AccountingSyncRecord[];
+  recent: AccountingSyncRecord[];
+  counts: {
+    synced: number;
+    failed: number;
+  };
+}
+
+export interface AccountingSettingsPublic {
+  enabled: boolean;
+  accounting_enabled: boolean;
+  bigcapital_url: string;
+  api_key_masked: string;
+  has_api_key: boolean;
+  auto_sync_invoices: boolean;
+  auto_sync_customers: boolean;
+  auto_sync_bills: boolean;
+  last_sync_at: string | null;
+  last_error: string | null;
+  sync_log?: AccountingSyncLogSummary;
+}
+
+export interface AccountingConnectionTestResult {
+  ok: boolean;
+  status?: number;
+  endpoint?: string;
+  organization?: string | null;
+  message?: string;
+  error?: string;
+  latency_ms: number;
+}
+
+export interface MobileAppVersionInfo {
+  nativeVersion: string | null;
+  minSupportedVersion: string | null;
+  apkAvailable: boolean;
+  originalFilename?: string | null;
+  fileSizeBytes: number;
+  updatedAt: string | null;
+  downloadPath: string;
+  publicOrigin?: string;
 }
 
 export interface PricebookLinkedPart {

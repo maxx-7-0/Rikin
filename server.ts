@@ -117,6 +117,8 @@ async function start() {
     if (
       url.pathname === "/api" ||
       url.pathname.startsWith("/api/") ||
+      url.pathname === "/accounting" ||
+      url.pathname.startsWith("/accounting/") ||
       url.pathname === "/service-worker.js" ||
       url.pathname === "/llms.txt"
     ) {

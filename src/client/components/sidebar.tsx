@@ -18,6 +18,7 @@ import {
   Clock,
   FileSpreadsheet,
   FileText,
+  Landmark,
   LayoutDashboard,
   Lock,
   LogOut,
@@ -42,7 +43,7 @@ import {
 import { api } from "../api";
 import { useStaffRealtime } from "../hooks/use-realtime";
 import type { PermissionKey } from "../../shared/permissions";
-import type { AuthStatusState, CommsUnreadSummary, View } from "../types";
+import type { AuthStatusState, CommsUnreadSummary, MobileAppVersionInfo, View } from "../types";
 import { PWAInstallButton } from "./pwa-install-button";
 import { BrandLogo } from "./brand-logo";
 
@@ -109,6 +110,8 @@ export function Sidebar({
   onLockAdminPin,
   onLogout,
   onOpenSearch,
+  mobileAppVersion,
+  onOpenAndroidModal,
 }: {
   currentView: View;
   authStatus: AuthStatusState;
@@ -120,6 +123,8 @@ export function Sidebar({
   onLockAdminPin: () => void;
   onLogout: () => void;
   onOpenSearch: () => void;
+  mobileAppVersion?: MobileAppVersionInfo | null;
+  onOpenAndroidModal?: () => void;
 }) {
   const { navigate, stats, liveDataLoaded, workspace, hasPermission } = useApp();
   const [collapsed, setCollapsed] = useState(false);
@@ -138,11 +143,27 @@ export function Sidebar({
     });
   }, []);
 
+  const canAccessAccounting =
+    Boolean(workspace.accounting_enabled) &&
+    Boolean(authStatus.user?.isSystemAdmin || hasPermission("can_access_accounting"));
+
   const visibleGroups = navGroups
-    .map((group) => ({
-      ...group,
-      items: group.items.filter((item) => item.permissions.some((p) => hasPermission(p))),
-    }))
+    .map((group) => {
+      const filtered = group.items.filter((item) => item.permissions.some((p) => hasPermission(p)));
+      if (group.title === "Finance" && canAccessAccounting) {
+        filtered.push({
+          view: "accounting",
+          path: "/accounting",
+          label: "Accounting",
+          icon: Landmark,
+          permissions: ["can_access_accounting"],
+        });
+      }
+      return {
+        ...group,
+        items: filtered,
+      };
+    })
     .filter((group) => group.items.length > 0);
 
   const canRapidIntake = hasPermission("action.jobs.create_edit");
@@ -382,6 +403,21 @@ export function Sidebar({
                     <LogOut size={14} />
                   </button>
                 </div>
+
+                {mobileAppVersion?.apkAvailable && onOpenAndroidModal && (
+                  <button
+                    type="button"
+                    class="sidebar-android-btn"
+                    onClick={() => {
+                      onCloseMobile();
+                      onOpenAndroidModal();
+                    }}
+                    title="Download the Rikin Android Field App"
+                  >
+                    <Smartphone size={13} />
+                    <span>Get Android App</span>
+                  </button>
+                )}
 
                 {authStatus.user.isSystemAdmin && (
                   <button

@@ -27,6 +27,7 @@ import { getEntityTagsMap } from "./fsm-customization.js";
 import { parseCustomFieldsJson } from "../shared/field-rules.js";
 import { computeEnhancedAnalytics, getKpiTargets, saveKpiTargets } from "./fsm-analytics.js";
 import { resolveRequestPublicOrigin, scheduleReviewRequestForInvoice } from "./routes/reviews.js";
+import { triggerPaidInvoiceSync, triggerVendorBillSync } from "./services/bigcapitalSync.js";
 
 export const fsmSuiteApp = new OpenAPIHono({
   defaultHook: (result, c) => {
@@ -3279,6 +3280,7 @@ fsmSuiteApp.openapi(
     );
     const summary = await reconcileInvoiceBalance(id, paidDate);
     if (summary?.status === "paid") {
+      triggerPaidInvoiceSync(id);
       await scheduleReviewRequestForInvoice({
         invoiceId: id,
         triggerEvent: "invoice_paid",
@@ -3480,6 +3482,7 @@ async function recordVerifiedStripePayment(params: {
 
   const summary = await reconcileInvoiceBalance(inv.id, paidDate);
   if (summary?.status === "paid") {
+    triggerPaidInvoiceSync(inv.id);
     void emitWebhookEvent("invoice.paid", {
       invoice_id: inv.id,
       identifier: inv.identifier,
@@ -3986,6 +3989,10 @@ fsmSuiteApp.openapi(
       }
     }
 
+    if (nextStatus === "submitted" || nextStatus === "received") {
+      triggerVendorBillSync(id);
+    }
+
     return c.json({ purchase_order: await loadPurchaseOrderDetail(id) }, 200);
   },
 );
@@ -4211,6 +4218,10 @@ fsmSuiteApp.openapi(
        WHERE id = ?`,
       [nextPoStatus, nowIso, nextPoStatus, nowIso, id],
     );
+
+    if (nextPoStatus === "received") {
+      triggerVendorBillSync(id);
+    }
 
     return c.json({ ok: true, purchase_order: await loadPurchaseOrderDetail(id), minted_units: allMintedUnits }, 200);
   },

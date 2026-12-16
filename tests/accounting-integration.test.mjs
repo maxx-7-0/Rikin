@@ -1,0 +1,537 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { getRequestListener } from "@hono/node-server";
+
+function startMockBigcapitalServer() {
+  return new Promise((resolve, reject) => {
+    const state = {
+      requests: [],
+      failApi: false,
+      customersPosted: 0,
+      invoicesPosted: 0,
+      paymentsPosted: 0,
+      billsPosted: 0,
+    };
+
+    const server = http.createServer((req, res) => {
+      const chunks = [];
+      req.on("data", (chunk) => chunks.push(chunk));
+      req.on("end", () => {
+        const rawBody = Buffer.concat(chunks).toString("utf8");
+        let parsedBody = null;
+        if (rawBody) {
+          try {
+            parsedBody = JSON.parse(rawBody);
+          } catch {
+            parsedBody = rawBody;
+          }
+        }
+        const url = req.url || "/";
+        state.requests.push({
+          method: req.method,
+          url,
+          headers: { ...req.headers },
+          body: parsedBody,
+        });
+
+        if (url === "/api/organization/current") {
+          if (state.failApi) {
+            res.writeHead(503, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ message: "Bigcapital maintenance" }));
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ organization: { name: "Universal Ledger" } }));
+          return;
+        }
+
+        if (url === "/redirect-test") {
+          res.writeHead(302, { Location: "/login?next=/dashboard" });
+          res.end();
+          return;
+        }
+
+        if (url.startsWith("/abs-redirect-test")) {
+          const addr = server.address();
+          res.writeHead(302, { Location: `http://127.0.0.1:${addr.port}/journals?tab=1` });
+          res.end();
+          return;
+        }
+
+        if (url === "/" || url === "/index.html") {
+          res.writeHead(200, {
+            "Content-Type": "text/html; charset=utf-8",
+            "X-Frame-Options": "SAMEORIGIN",
+            "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; script-src 'self'",
+            "Set-Cookie": "bc_session=upstream123; Path=/; HttpOnly",
+          });
+          res.end(
+            `<!doctype html><html><head><title>Bigcapital</title></head><body><script src="/assets/app.js"></script><img src="/static/logo.png" /><a href="/invoices">Invoices</a></body></html>`,
+          );
+          return;
+        }
+
+        if (url === "/assets/app.js") {
+          res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
+          res.end(`window.__init = () => fetch("/api/customers").then(() => "/static/icon.svg");`);
+          return;
+        }
+
+        if (url === "/api/customers" && req.method === "POST") {
+          if (state.failApi) {
+            res.writeHead(502, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "Upstream unavailable" }));
+            return;
+          }
+          state.customersPosted += 1;
+          res.writeHead(201, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: `bc-cust-${state.customersPosted}` }));
+          return;
+        }
+
+        if (url === "/api/sales/invoices" && req.method === "POST") {
+          if (state.failApi) {
+            res.writeHead(500, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "Invoice write failed" }));
+            return;
+          }
+          state.invoicesPosted += 1;
+          res.writeHead(201, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: `bc-inv-${state.invoicesPosted}` }));
+          return;
+        }
+
+        if (url === "/api/payments-received" && req.method === "POST") {
+          if (state.failApi) {
+            res.writeHead(500, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "Payment write failed" }));
+            return;
+          }
+          state.paymentsPosted += 1;
+          res.writeHead(201, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: `bc-pay-${state.paymentsPosted}` }));
+          return;
+        }
+
+        if (url === "/api/bills" && req.method === "POST") {
+          if (state.failApi) {
+            res.writeHead(500, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "Bill write failed" }));
+            return;
+          }
+          state.billsPosted += 1;
+          res.writeHead(201, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: `bc-bill-${state.billsPosted}` }));
+          return;
+        }
+
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Not found" }));
+      });
+    });
+
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      resolve({
+        port: addr.port,
+        baseUrl: `http://127.0.0.1:${addr.port}`,
+        state,
+        close: () => new Promise((r) => server.close(() => r())),
+      });
+    });
+  });
+}
+
+async function waitForCondition(checkFn, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const val = await checkFn();
+    if (val) return val;
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  return await checkFn();
+}
+
+test("Bigcapital Accounting Integration: gating, settings & masking, reverse proxy rewriting, RBAC permissions, idempotent sync & failure recovery", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "rikin-accounting-"));
+  const prevDbPath = process.env.DATABASE_PATH;
+  const prevEncKey = process.env.SETTINGS_ENCRYPTION_KEY;
+  process.env.DATABASE_PATH = join(dir, "rikin.db");
+  process.env.SETTINGS_ENCRYPTION_KEY = "test-accounting-encryption-key-256-bit";
+
+  const mockBigcapital = await startMockBigcapitalServer();
+
+  const { closeLocalDatabase, initDB, openLocalDatabase, get, query, run } = await import("../src/server/db.ts");
+  const { default: app } = await import("../src/server/index.ts");
+  const {
+    ensureAuthRbacSchema,
+    createUserSession,
+    unlockAdminSudoWindow,
+    SESSION_COOKIE_NAME,
+  } = await import("../src/server/lib/auth-store.ts");
+  const { hashSecret } = await import("../src/server/lib/crypto.ts");
+  const { retryFailedAccountingSyncs } = await import("../src/server/services/bigcapitalSync.ts");
+
+  const sqlite = openLocalDatabase(process.env.DATABASE_PATH);
+  initDB(sqlite);
+  await ensureAuthRbacSchema();
+
+  const server = http.createServer(getRequestListener((request) => app.fetch(request)));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // Warm up app & seed Admin session (unlocked with Admin PIN) + Dispatcher user (without can_access_accounting)
+    await fetch(`${baseUrl}/api/auth/me`);
+    const adminUser = await get("SELECT id FROM users WHERE lower(username) = 'admin' LIMIT 1");
+    assert.ok(adminUser?.id);
+    const adminSession = await createUserSession({ userId: adminUser.id, userAgent: "test", ipAddress: "127.0.0.1" });
+    await unlockAdminSudoWindow(adminSession.sessionId);
+
+    const dispatcherRole = await get("SELECT id FROM roles WHERE lower(name) = 'dispatcher' LIMIT 1");
+    assert.ok(dispatcherRole?.id);
+    const pwHash = await hashSecret("disp1234");
+    const dispatcherUser = await get(
+      `INSERT INTO users (username, display_name, role_id, password_hash, is_active, must_change_password)
+       VALUES ('disp.acct', 'Dispatcher User', ?, ?, 1, 0) RETURNING id`,
+      [dispatcherRole.id, pwHash],
+    );
+    const dispatcherSession = await createUserSession({
+      userId: dispatcherUser.id,
+      userAgent: "test",
+      ipAddress: "127.0.0.1",
+    });
+
+    const adminHeaders = {
+      Cookie: `${SESSION_COOKIE_NAME}=${adminSession.rawToken}`,
+      "Content-Type": "application/json",
+      "X-Requested-With": "XMLHttpRequest",
+    };
+    const dispHeaders = {
+      Cookie: `${SESSION_COOKIE_NAME}=${dispatcherSession.rawToken}`,
+      "Content-Type": "application/json",
+      "X-Requested-With": "XMLHttpRequest",
+    };
+
+    // ── 1. Gating when disabled ────────────────────────────────────────
+    const wsDisabledRes = await fetch(`${baseUrl}/api/settings/workspace`, { headers: adminHeaders });
+    assert.equal(wsDisabledRes.status, 200);
+    const wsDisabled = await wsDisabledRes.json();
+    assert.equal(wsDisabled.accounting_enabled, false);
+
+    const meDisabledRes = await fetch(`${baseUrl}/api/auth/me`, { headers: adminHeaders });
+    const meDisabled = await meDisabledRes.json();
+    assert.equal(meDisabled.accounting_enabled, false);
+    assert.equal(meDisabled.user.effectivePermissions.can_access_accounting, true);
+
+    const meDispRes = await fetch(`${baseUrl}/api/auth/me`, { headers: dispHeaders });
+    const meDisp = await meDispRes.json();
+    assert.equal(meDisp.user.effectivePermissions.can_access_accounting, false);
+
+    const proxyOffRoot = await fetch(`${baseUrl}/accounting`, { headers: adminHeaders });
+    assert.equal(proxyOffRoot.status, 404);
+    const proxyOffSub = await fetch(`${baseUrl}/accounting/assets/app.js`, { headers: adminHeaders });
+    assert.equal(proxyOffSub.status, 404);
+
+    // Non-admin dispatcher cannot read/write accounting settings
+    const nonAdminSettings = await fetch(`${baseUrl}/api/settings/accounting`, { headers: dispHeaders });
+    assert.equal(nonAdminSettings.status, 403);
+
+    // ── 2. URL validation, settings persistence, key masking & connection test ──
+    const badProtoRes = await fetch(`${baseUrl}/api/settings/accounting`, {
+      method: "PUT",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        enabled: true,
+        bigcapital_url: "ftp://bigcapital:3000",
+        api_key: "bc_secret_1234",
+        auto_sync_invoices: true,
+        auto_sync_customers: true,
+        auto_sync_bills: true,
+      }),
+    });
+    assert.equal(badProtoRes.status, 400);
+
+    const metadataHostRes = await fetch(`${baseUrl}/api/settings/accounting`, {
+      method: "PUT",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        enabled: true,
+        bigcapital_url: "http://169.254.169.254/latest/meta-data",
+        api_key: "bc_secret_1234",
+        auto_sync_invoices: true,
+        auto_sync_customers: true,
+        auto_sync_bills: true,
+      }),
+    });
+    assert.equal(metadataHostRes.status, 400);
+
+    // Save valid settings
+    const saveRes = await fetch(`${baseUrl}/api/settings/accounting`, {
+      method: "PUT",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        enabled: true,
+        bigcapital_url: `${mockBigcapital.baseUrl}/`,
+        api_key: "bc_live_key_9876",
+        auto_sync_invoices: true,
+        auto_sync_customers: true,
+        auto_sync_bills: true,
+      }),
+    });
+    assert.equal(saveRes.status, 200);
+    const savedPayload = await saveRes.json();
+    assert.equal(savedPayload.enabled, true);
+    assert.equal(savedPayload.accounting_enabled, true);
+    assert.equal(savedPayload.bigcapital_url, mockBigcapital.baseUrl);
+    assert.equal(savedPayload.has_api_key, true);
+    assert.equal(savedPayload.api_key_masked, "bc_••••••••9876");
+    assert.equal(savedPayload.api_key, undefined);
+
+    // Blank or unchanged mask preserves existing api_key
+    const preserveBlankRes = await fetch(`${baseUrl}/api/settings/accounting`, {
+      method: "PUT",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        enabled: true,
+        bigcapital_url: mockBigcapital.baseUrl,
+        api_key: "",
+        auto_sync_invoices: true,
+        auto_sync_customers: true,
+        auto_sync_bills: true,
+      }),
+    });
+    assert.equal(preserveBlankRes.status, 200);
+    const preserved1 = await preserveBlankRes.json();
+    assert.equal(preserved1.api_key_masked, "bc_••••••••9876");
+
+    const preserveMaskRes = await fetch(`${baseUrl}/api/settings/accounting`, {
+      method: "PUT",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        enabled: true,
+        bigcapital_url: mockBigcapital.baseUrl,
+        api_key: "bc_••••••••9876",
+        auto_sync_invoices: true,
+        auto_sync_customers: true,
+        auto_sync_bills: true,
+      }),
+    });
+    assert.equal(preserveMaskRes.status, 200);
+    const storedRow = await get("SELECT api_key FROM accounting_settings WHERE id = 1");
+    assert.equal(storedRow.api_key, "bc_live_key_9876");
+
+    // Test connection endpoint
+    const testOkRes = await fetch(`${baseUrl}/api/settings/accounting/test`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({}),
+    });
+    assert.equal(testOkRes.status, 200);
+    const testOk = await testOkRes.json();
+    assert.equal(testOk.ok, true);
+    assert.equal(testOk.organization, "Universal Ledger");
+
+    // ── 3. Proxy auth gating, RBAC, header stripping & rewriting ───────
+    const wsEnabledRes = await fetch(`${baseUrl}/api/settings/workspace`, { headers: adminHeaders });
+    const wsEnabled = await wsEnabledRes.json();
+    assert.equal(wsEnabled.accounting_enabled, true);
+
+    // Unauthenticated request rejected 401
+    const unauthProxyRes = await fetch(`${baseUrl}/accounting`);
+    assert.equal(unauthProxyRes.status, 401);
+
+    // Dispatcher without can_access_accounting rejected 403
+    const dispForbiddenRes = await fetch(`${baseUrl}/accounting`, { headers: dispHeaders });
+    assert.equal(dispForbiddenRes.status, 403);
+
+    // Granting can_access_accounting to Dispatcher role allows /accounting access
+    await run(
+      "INSERT INTO role_permissions (role_id, permission_key, enabled) VALUES (?, 'can_access_accounting', 1) ON CONFLICT(role_id, permission_key) DO UPDATE SET enabled = 1",
+      [dispatcherRole.id],
+    );
+    const dispAllowedRes = await fetch(`${baseUrl}/accounting`, { headers: dispHeaders });
+    assert.equal(dispAllowedRes.status, 200);
+
+    // Admin fetches proxied HTML
+    const proxyHtmlRes = await fetch(`${baseUrl}/accounting`, { headers: adminHeaders });
+    assert.equal(proxyHtmlRes.status, 200);
+    assert.equal(proxyHtmlRes.headers.get("x-frame-options"), null);
+    const cspHeader = proxyHtmlRes.headers.get("content-security-policy") || "";
+    assert.ok(!cspHeader.includes("frame-ancestors 'none'"));
+    assert.ok(cspHeader.includes("frame-ancestors 'self'"));
+
+    const htmlBody = await proxyHtmlRes.text();
+    assert.ok(htmlBody.includes(`<base href="/accounting/" />`));
+    assert.ok(htmlBody.includes(`src="/accounting/assets/app.js"`));
+    assert.ok(htmlBody.includes(`src="/accounting/static/logo.png"`));
+    assert.ok(htmlBody.includes(`href="/accounting/invoices"`));
+
+    // Verify Bearer header was injected and rikin_session cookie was stripped
+    const lastHtmlReq = mockBigcapital.state.requests.find((r) => r.url === "/");
+    assert.equal(lastHtmlReq.headers.authorization, "Bearer bc_live_key_9876");
+    assert.ok(!(lastHtmlReq.headers.cookie || "").includes(SESSION_COOKIE_NAME));
+
+    // JS asset rewriting
+    const proxyJsRes = await fetch(`${baseUrl}/accounting/assets/app.js`, { headers: adminHeaders });
+    assert.equal(proxyJsRes.status, 200);
+    const jsBody = await proxyJsRes.text();
+    assert.ok(jsBody.includes(`fetch("/accounting/api/customers")`));
+    assert.ok(jsBody.includes(`"/accounting/static/icon.svg"`));
+
+    // Redirect Location rewriting (relative + absolute upstream origin)
+    const relRedirRes = await fetch(`${baseUrl}/accounting/redirect-test`, {
+      headers: adminHeaders,
+      redirect: "manual",
+    });
+    assert.equal(relRedirRes.status, 302);
+    assert.equal(relRedirRes.headers.get("location"), "/accounting/login?next=/dashboard");
+
+    const absRedirRes = await fetch(`${baseUrl}/accounting/abs-redirect-test`, {
+      headers: adminHeaders,
+      redirect: "manual",
+    });
+    assert.equal(absRedirRes.status, 302);
+    assert.equal(absRedirRes.headers.get("location"), "/accounting/journals?tab=1");
+
+    // ── 4. Background idempotent sync & offline resilience ─────────────
+    // Create customer (triggers background customer sync)
+    const custRes = await fetch(`${baseUrl}/api/customers`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        name: "Northwind Logistics",
+        email: "ap@northwind.example",
+        phone: "555-0199",
+        address: "100 Harbor Way",
+        city: "Portland",
+        state: "OR",
+        zip: "97201",
+      }),
+    });
+    assert.equal(custRes.status, 201);
+    const createdCustomer = await custRes.json();
+
+    const custMap = await waitForCondition(() =>
+      get("SELECT * FROM accounting_sync_map WHERE entity_type = 'customer' AND local_id = ?", [createdCustomer.id]),
+    );
+    assert.equal(custMap.sync_status, "synced");
+    assert.equal(custMap.external_id, "bc-cust-1");
+
+    // Create invoice and record full payment (triggers paid invoice + payment sync)
+    const invRow = await get(
+      `INSERT INTO invoices (identifier, customer_id, status, subtotal, tax_rate, tax_amount, total, due_date)
+       VALUES ('INV-TEST-001', ?, 'sent', 200, 0, 0, 200, '2026-12-31') RETURNING *`,
+      [createdCustomer.id],
+    );
+    await run(
+      `INSERT INTO invoice_lines (invoice_id, description, quantity, unit_price, total)
+       VALUES (?, 'Diagnostic & Calibration', 1, 200, 200)`,
+      [invRow.id],
+    );
+
+    const payRes = await fetch(`${baseUrl}/api/invoices/${invRow.id}/payments`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        amount: 200,
+        method: "card",
+        reference: "CH-TEST-1",
+      }),
+    });
+    assert.equal(payRes.status, 201);
+
+    const invMap = await waitForCondition(async () => {
+      const i = await get("SELECT * FROM accounting_sync_map WHERE entity_type = 'invoice' AND local_id = ?", [
+        invRow.id,
+      ]);
+      const p = await get("SELECT * FROM accounting_sync_map WHERE entity_type = 'payment' LIMIT 1");
+      return i && p ? { i, p } : null;
+    });
+    assert.equal(invMap.i.sync_status, "synced");
+    assert.equal(invMap.p.sync_status, "synced");
+    assert.equal(mockBigcapital.state.customersPosted, 1);
+    assert.equal(mockBigcapital.state.invoicesPosted, 1);
+    assert.equal(mockBigcapital.state.paymentsPosted, 1);
+
+    // Re-marking paid via PUT must NOT duplicate invoice/customer/payment posts
+    const putAgainRes = await fetch(`${baseUrl}/api/invoices/${invRow.id}`, {
+      method: "PUT",
+      headers: adminHeaders,
+      body: JSON.stringify({ status: "paid" }),
+    });
+    assert.equal(putAgainRes.status, 200);
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(mockBigcapital.state.customersPosted, 1);
+    assert.equal(mockBigcapital.state.invoicesPosted, 1);
+    assert.equal(mockBigcapital.state.paymentsPosted, 1);
+
+    // Test failure logging when Bigcapital is down & non-blocking PO submission
+    mockBigcapital.state.failApi = true;
+    const poRow = await get(
+      `INSERT INTO purchase_orders (identifier, vendor_name, vendor_invoice_number, status, subtotal, tax_amount, total)
+       VALUES ('PO-TEST-001', 'Supply House Co', 'VINV-77', 'draft', 145, 0, 145) RETURNING *`,
+    );
+    await run(
+      `INSERT INTO purchase_order_items (purchase_order_id, part_name, part_number, qty_ordered, unit_cost, total)
+       VALUES (?, 'Control Board', 'CB-900', 1, 145, 145)`,
+      [poRow.id],
+    );
+
+    const poSubmitRes = await fetch(`${baseUrl}/api/purchase-orders/${poRow.id}`, {
+      method: "PUT",
+      headers: adminHeaders,
+      body: JSON.stringify({ status: "submitted" }),
+    });
+    // Primary Rikin mutation succeeds even while Bigcapital returns 500
+    assert.equal(poSubmitRes.status, 200);
+
+    const failedBillMap = await waitForCondition(async () => {
+      const m = await get("SELECT * FROM accounting_sync_map WHERE entity_type = 'bill' AND local_id = ?", [poRow.id]);
+      return m && m.sync_status === "failed" ? m : null;
+    });
+    assert.equal(failedBillMap.sync_status, "failed");
+    assert.ok(failedBillMap.error_message.includes("HTTP 500"));
+
+    const settingsWithErr = await get("SELECT last_error FROM accounting_settings WHERE id = 1");
+    assert.ok(settingsWithErr.last_error.includes("HTTP 500"));
+
+    // Restore Bigcapital & retry failed via endpoint
+    mockBigcapital.state.failApi = false;
+    const retryRes = await fetch(`${baseUrl}/api/settings/accounting/retry-failed`, {
+      method: "POST",
+      headers: adminHeaders,
+    });
+    assert.equal(retryRes.status, 200);
+    const retryPayload = await retryRes.json();
+    assert.equal(retryPayload.attempted, 1);
+    assert.equal(retryPayload.succeeded, 1);
+    assert.equal(retryPayload.failed, 0);
+    assert.equal(mockBigcapital.state.billsPosted, 1);
+
+    const recoveredBill = await get("SELECT * FROM accounting_sync_map WHERE entity_type = 'bill' AND local_id = ?", [
+      poRow.id,
+    ]);
+    assert.equal(recoveredBill.sync_status, "synced");
+    assert.equal(recoveredBill.external_id, "bc-bill-1");
+    assert.equal(recoveredBill.error_message, null);
+
+    // Suppress unused helper warning while confirming helper export works cleanly
+    assert.equal(typeof retryFailedAccountingSyncs, "function");
+  } finally {
+    await new Promise((resolve) => server.close(() => resolve()));
+    await mockBigcapital.close();
+    closeLocalDatabase();
+    if (prevDbPath === undefined) delete process.env.DATABASE_PATH;
+    else process.env.DATABASE_PATH = prevDbPath;
+    if (prevEncKey === undefined) delete process.env.SETTINGS_ENCRYPTION_KEY;
+    else process.env.SETTINGS_ENCRYPTION_KEY = prevEncKey;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

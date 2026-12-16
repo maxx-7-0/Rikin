@@ -13,6 +13,7 @@ export type PermissionKey =
   | "tab.analytics"
   | "tab.ai_import"
   | "tab.settings"
+  | "can_access_accounting"
   // Group B: Operational & Financial Actions
   | "action.jobs.create_edit"
   | "action.jobs.assign_dispatch"
@@ -108,6 +109,12 @@ export const PERMISSIONS_CATALOG: readonly PermissionDefinition[] = [
     group: "tab",
     label: "System & AI Settings",
     description: "Access system configuration, webhooks, AI providers, and workspace defaults.",
+  },
+  {
+    key: "can_access_accounting",
+    group: "tab",
+    label: "Bigcapital Accounting Workspace",
+    description: "View the Accounting sidebar tab and access the integrated accounting workspace when enabled.",
   },
 
   // Group B: Operational & Financial Actions

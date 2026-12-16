@@ -29,6 +29,7 @@ import {
   type AuthenticatedSession,
 } from "./lib/auth-store.js";
 import { checkPermission, getSessionFromContext } from "./middleware/permissions.js";
+import { isAccountingActive } from "./services/bigcapitalSync.js";
 
 const ErrorSchema = z.object({ error: z.string(), code: z.string().optional() });
 const OkSchema = z.object({ ok: z.boolean() });
@@ -77,12 +78,14 @@ fsmAdminUsersApp.openapi(
     await ensureAuthRbacSchema();
     const session = await getSessionFromContext(c);
     const envAdminConfigured = (process.env.ADMIN_PIN || "").trim().length >= 4;
+    const accountingEnabled = session ? await isAccountingActive() : false;
     return c.json(
       {
         rbacEnabled: true,
         envAdminConfigured,
         needsAdminSetup: false,
         authenticated: Boolean(session),
+        accounting_enabled: accountingEnabled,
         user: session ? formatClientSessionUser(session) : null,
         effectivePermissions: session ? session.effectivePermissions : null,
         adminUnlocked: session ? session.adminUnlocked : false,

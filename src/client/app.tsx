@@ -35,16 +35,20 @@ import { PartsQueueView } from "./components/parts-queue-view";
 import { RecurringView } from "./components/recurring-view";
 import { RapidIntakeDrawer } from "./components/rapid-intake-drawer";
 import { AnalyticsView } from "./components/analytics-view";
+import { AccountingView } from "./components/accounting-view";
 import { LoginView } from "./components/login-view";
 import { AdminPinModal } from "./components/admin-pin-modal";
 import { GlobalSearchModal } from "./components/global-search-modal";
 import { MessagesInboxView } from "./components/messages-inbox-view";
 import { GMP_QUOTA_EVENT } from "./maps/google-loader";
 import { BrandLogo } from "./components/brand-logo";
+import { AndroidAppModal } from "./components/android-app-modal";
+import { NativeUpdateBanner } from "./components/native-update-banner";
+import { MOBILE_APK_UPDATED_EVENT } from "./components/mobile-app-settings-tab";
 import { syncDocumentBranding } from "./branding";
 import { loadDisplayPreferences, subscribeDisplayPreferences } from "./preferences";
 import { Menu, Search, ShieldAlert, Zap } from "lucide-preact";
-import type { AuthStatusState, StaffSessionUser } from "./types";
+import type { AuthStatusState, MobileAppVersionInfo, StaffSessionUser } from "./types";
 
 const INITIAL_AUTH: AuthStatusState = {
   rbacEnabled: true,
@@ -86,6 +90,8 @@ export function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatusState>(INITIAL_AUTH);
   const [loginNotice, setLoginNotice] = useState<string | null>(null);
   const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
+  const [mobileAppVersion, setMobileAppVersion] = useState<MobileAppVersionInfo | null>(null);
+  const [showAndroidAppModal, setShowAndroidAppModal] = useState(false);
 
   const openAdminPinModal = useCallback(() => setShowAdminPinModal(true), []);
   const openAuthModal = useCallback(() => {
@@ -289,6 +295,45 @@ export function App() {
     return () => window.removeEventListener(GMP_QUOTA_EVENT, onQuota);
   }, []);
 
+  // Poll /api/public/app-version on launch, visibility resume, and Admin APK upload/delete events
+  useEffect(() => {
+    if (view === "portal" || view === "rate") return;
+    let cancelled = false;
+    const fetchVersion = async () => {
+      try {
+        const res = await fetch("/api/public/app-version", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = (await res.json()) as MobileAppVersionInfo;
+        if (!cancelled) setMobileAppVersion(data);
+      } catch {
+        // Ignore transient offline/network errors
+      }
+    };
+    void fetchVersion();
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        void fetchVersion();
+      }
+    };
+    const onApkUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<MobileAppVersionInfo | undefined>).detail;
+      if (detail) {
+        setMobileAppVersion(detail);
+      } else {
+        void fetchVersion();
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener(MOBILE_APK_UPDATED_EVENT, onApkUpdated);
+    return () => {
+      cancelled = true;
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener(MOBILE_APK_UPDATED_EVENT, onApkUpdated);
+    };
+  }, [view]);
+
   // If the app booted on `/` while offline, land on the cached Schedule view
   useEffect(() => {
     if (
@@ -407,7 +452,31 @@ export function App() {
     </div>
   );
 
+  const canAccessAccounting =
+    Boolean(appState.workspace.accounting_enabled) &&
+    Boolean(authStatus.user?.isSystemAdmin || appState.hasPermission("can_access_accounting"));
+
+  useEffect(() => {
+    if (appState.liveDataLoaded && view === "accounting" && !appState.workspace.accounting_enabled) {
+      replace(landingFallback);
+    }
+  }, [appState.liveDataLoaded, appState.workspace.accounting_enabled, landingFallback, replace, view]);
+
+  const isAccountingActive = view === "accounting" && canAccessAccounting;
+
   const renderMain = () => {
+    if (view === "accounting") {
+      if (!appState.workspace.accounting_enabled) {
+        return appState.hasPermission("tab.dispatch") ? <Dashboard /> : <FieldHud jobId={null} />;
+      }
+      if (!canAccessAccounting) {
+        return renderRestricted(
+          "Accounting Access Restricted",
+          "Your role does not include permission to access the Accounting workspace.",
+        );
+      }
+      return <AccountingView />;
+    }
     if (view === "users") {
       return (
         <UsersRolesView
@@ -604,8 +673,11 @@ export function App() {
           onLockAdminPin={() => void handleLockAdminPin()}
           onLogout={() => void handleLogout()}
           onOpenSearch={() => setShowGlobalSearch(true)}
+          mobileAppVersion={mobileAppVersion}
+          onOpenAndroidModal={() => setShowAndroidAppModal(true)}
         />
-        <main class="main-content">
+        <main class={`main-content ${isAccountingActive ? "main-content-flush" : ""}`}>
+          <NativeUpdateBanner versionInfo={mobileAppVersion} />
           {gmpQuotaExceeded && (
             <div class="gmp-quota-banner" role="status">
               <span>
@@ -636,6 +708,12 @@ export function App() {
           )}
         </main>
       </div>
+      {showAndroidAppModal && mobileAppVersion?.apkAvailable && (
+        <AndroidAppModal
+          versionInfo={mobileAppVersion}
+          onClose={() => setShowAndroidAppModal(false)}
+        />
+      )}
       {showGlobalSearch && (
         <GlobalSearchModal onClose={() => setShowGlobalSearch(false)} />
       )}

@@ -3,6 +3,7 @@ import { isIP } from "node:net";
 import type { Context } from "hono";
 import { query, get, run } from "./db.js";
 import { getSessionFromContext, isAgentBypassRequest } from "./middleware/permissions.js";
+import { isAccountingActive } from "./services/bigcapitalSync.js";
 
 export type StaffRole = "admin" | "dispatcher" | "technician";
 
@@ -597,10 +598,11 @@ export interface WorkspaceSettings {
   app_icon_180_url: string | null;
   app_icon_192_url: string | null;
   app_icon_512_url: string | null;
+  accounting_enabled: boolean;
 }
 
 export async function getWorkspaceSettings(): Promise<WorkspaceSettings> {
-  const [settingsRows, metaRows, assetRows] = await Promise.all([
+  const [settingsRows, metaRows, assetRows, accountingEnabled] = await Promise.all([
     query<{ key: string; value: string }>(
       `SELECT key, value FROM app_settings
        WHERE key IN ('company_name','company_tagline','support_phone','support_email','default_tax_rate','default_payment_terms_days','currency_symbol','brand_accent_color','browser_title_suffix')`,
@@ -611,6 +613,7 @@ export async function getWorkspaceSettings(): Promise<WorkspaceSettings> {
     query<{ slot: string; version_hash: string }>(
       "SELECT slot, version_hash FROM workspace_brand_assets",
     ).catch(() => [] as Array<{ slot: string; version_hash: string }>),
+    isAccountingActive(),
   ]);
 
   const sMap = new Map(settingsRows.map((r) => [r.key, r.value]));
@@ -645,6 +648,7 @@ export async function getWorkspaceSettings(): Promise<WorkspaceSettings> {
     app_icon_180_url: assetUrl("app_icon_180"),
     app_icon_192_url: assetUrl("app_icon_192"),
     app_icon_512_url: assetUrl("app_icon_512"),
+    accounting_enabled: accountingEnabled,
   };
 }
 

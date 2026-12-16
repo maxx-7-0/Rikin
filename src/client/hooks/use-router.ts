@@ -31,6 +31,7 @@ const VIEW_ROUTES: Record<string, View> = {
   "rate": "rate",
   "settings": "settings",
   "users": "users",
+  "accounting": "accounting",
   "login": "login",
 };
 

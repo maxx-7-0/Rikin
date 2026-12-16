@@ -11,6 +11,8 @@ import app from "./src/server/index.js";
 const rootDir = fileURLToPath(new URL(".", import.meta.url));
 const distDir = resolve(rootDir, "dist");
 const distPrefix = distDir.endsWith(sep) ? distDir : `${distDir}${sep}`;
+const publicDir = resolve(rootDir, "public");
+const publicPrefix = publicDir.endsWith(sep) ? publicDir : `${publicDir}${sep}`;
 
 function parseServerArgs() {
   let port = Number(process.env.PORT) || 3000;
@@ -65,6 +67,22 @@ function sendFile(res: http.ServerResponse, filePath: string, cacheControl?: str
   res.end(body);
 }
 
+function hasLocalDistAsset(pathname: string, allowPublicFallback = false): boolean {
+  const safePath = pathname.replace(/^\/+/, "");
+  if (!safePath || safePath.includes("..")) return false;
+  const distCandidate = resolve(distDir, safePath);
+  if (distCandidate.startsWith(distPrefix) && existsSync(distCandidate) && statSync(distCandidate).isFile()) {
+    return true;
+  }
+  if (allowPublicFallback) {
+    const publicCandidate = resolve(publicDir, safePath);
+    if (publicCandidate.startsWith(publicPrefix) && existsSync(publicCandidate) && statSync(publicCandidate).isFile()) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function serveStatic(res: http.ServerResponse, pathname: string) {
   const safePath = pathname.replace(/^\/+/, "");
   if (safePath && !safePath.includes("..")) {
@@ -74,8 +92,8 @@ function serveStatic(res: http.ServerResponse, pathname: string) {
       sendFile(res, distCandidate, isHashed ? "public, max-age=31536000, immutable" : "no-cache");
       return;
     }
-    const publicCandidate = resolve(rootDir, "public", safePath);
-    if (existsSync(publicCandidate) && statSync(publicCandidate).isFile()) {
+    const publicCandidate = resolve(publicDir, safePath);
+    if (publicCandidate.startsWith(publicPrefix) && existsSync(publicCandidate) && statSync(publicCandidate).isFile()) {
       sendFile(res, publicCandidate, "no-cache");
       return;
     }
@@ -87,12 +105,17 @@ function serveStatic(res: http.ServerResponse, pathname: string) {
       }
     }
   }
+  if (pathname.startsWith("/assets/")) {
+    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("Not found");
+    return;
+  }
   const indexHtml = resolve(distDir, "index.html");
   if (existsSync(indexHtml)) {
     sendFile(res, indexHtml, "no-cache");
     return;
   }
-  res.writeHead(404, { "Content-Type": "text/plain" });
+  res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
   res.end("Not found");
 }
 
@@ -138,6 +161,15 @@ async function start() {
       url.pathname === "/service-worker.js" ||
       url.pathname === "/llms.txt"
     ) {
+      void honoListener(req, res);
+      return;
+    }
+    const isAccountingAssetFallbackPath =
+      url.pathname.startsWith("/assets/") ||
+      url.pathname.startsWith("/favicons/") ||
+      url.pathname === "/manifest.json";
+    if (isAccountingAssetFallbackPath && !hasLocalDistAsset(url.pathname, Boolean(vite))) {
+      req.url = `/accounting${url.pathname}${url.search}`;
       void honoListener(req, res);
       return;
     }

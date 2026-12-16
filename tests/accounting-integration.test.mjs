@@ -12,6 +12,7 @@ function startMockBigcapitalServer() {
     const state = {
       requests: [],
       failApi: false,
+      failValidation: false,
       customersPosted: 0,
       invoicesPosted: 0,
       paymentsPosted: 0,
@@ -88,6 +89,18 @@ function startMockBigcapitalServer() {
           return;
         }
 
+        if (url === "/favicons/icon.png") {
+          res.writeHead(200, { "Content-Type": "image/png" });
+          res.end(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+          return;
+        }
+
+        if (url === "/manifest.json") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ name: "Bigcapital" }));
+          return;
+        }
+
         if (url === "/status-304") {
           res.writeHead(304, { ETag: '"bc-v1"' });
           res.end();
@@ -95,6 +108,16 @@ function startMockBigcapitalServer() {
         }
 
         if (url === "/api/customers" && req.method === "POST") {
+          if (state.failValidation) {
+            res.writeHead(400, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                message: { code: "VALIDATION_ERROR", field: "email" },
+                errors: [{ field: "email", detail: "must be valid" }],
+              }),
+            );
+            return;
+          }
           if (state.failApi) {
             res.writeHead(502, { "Content-Type": "application/json" });
             res.end(JSON.stringify({ error: "Upstream unavailable" }));
@@ -188,26 +211,38 @@ test("Bigcapital Accounting Integration: gating, settings & masking, reverse pro
     SESSION_COOKIE_NAME,
   } = await import("../src/server/lib/auth-store.ts");
   const { hashSecret } = await import("../src/server/lib/crypto.ts");
-  const { retryFailedAccountingSyncs } = await import("../src/server/services/bigcapitalSync.ts");
+  const { retryFailedAccountingSyncs, formatBigcapitalErrorMessage } = await import(
+    "../src/server/services/bigcapitalSync.ts"
+  );
   const { rewriteProxyTextBody } = await import("../src/server/routes/accounting.ts");
 
   const sqlite = openLocalDatabase(process.env.DATABASE_PATH);
   initDB(sqlite);
   await ensureAuthRbacSchema();
 
-  const server = http.createServer(
-    getRequestListener(async (request) => {
-      const cleanHeaders = new Headers(request.headers);
-      cleanHeaders.delete("if-none-match");
-      cleanHeaders.delete("if-modified-since");
-      const cleanReq = new Request(request, { headers: cleanHeaders });
-      const res = await app.fetch(cleanReq);
-      if (res.status === 304) {
-        return new Response(null, { status: 204, headers: res.headers });
-      }
-      return res;
-    }),
-  );
+  const honoListener = getRequestListener(async (request) => {
+    const cleanHeaders = new Headers(request.headers);
+    cleanHeaders.delete("if-none-match");
+    cleanHeaders.delete("if-modified-since");
+    const cleanReq = new Request(request, { headers: cleanHeaders });
+    const res = await app.fetch(cleanReq);
+    if (res.status === 304) {
+      return new Response(null, { status: 204, headers: res.headers });
+    }
+    return res;
+  });
+
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+    if (
+      url.pathname.startsWith("/assets/") ||
+      url.pathname.startsWith("/favicons/") ||
+      url.pathname === "/manifest.json"
+    ) {
+      req.url = `/accounting${url.pathname}${url.search}`;
+    }
+    void honoListener(req, res);
+  });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address();
   const baseUrl = `http://127.0.0.1:${port}`;
@@ -409,10 +444,44 @@ test("Bigcapital Accounting Integration: gating, settings & masking, reverse pro
     assert.ok(shimMatch && shimMatch[1], "Expected inline shim script immediately after <base> inside <head>");
     assert.ok(headEndIdx > 0 && headEndIdx < bundleScriptIdx);
 
-    // Execute the inline shim in a sandboxed browser-like context to verify history + fetch + XHR behavior
+    // Execute the inline shim in a sandboxed browser-like context to verify history + fetch + XHR + DOM preloader behavior
     const historyCalls = [];
     const fetchCalls = [];
     const xhrOpenCalls = [];
+    class MockElement {
+      constructor(tag) {
+        this.tagName = tag.toUpperCase();
+        this.attrs = {};
+      }
+      setAttribute(name, value) {
+        this.attrs[name.toLowerCase()] = value;
+      }
+      getAttribute(name) {
+        return this.attrs[name.toLowerCase()] ?? null;
+      }
+    }
+    class MockScriptElement extends MockElement {
+      constructor() {
+        super("script");
+      }
+      get src() {
+        return this.attrs.src || "";
+      }
+      set src(v) {
+        this.attrs.src = v;
+      }
+    }
+    class MockLinkElement extends MockElement {
+      constructor() {
+        super("link");
+      }
+      get href() {
+        return this.attrs.href || "";
+      }
+      set href(v) {
+        this.attrs.href = v;
+      }
+    }
     const mockWindow = {
       location: {
         origin: "https://erp.example.com",
@@ -434,12 +503,23 @@ test("Bigcapital Accounting Integration: gating, settings & masking, reverse pro
         return Promise.resolve({ ok: true });
       },
       XMLHttpRequest: function MockXHR() {},
+      Element: MockElement,
+      document: {
+        createElement(tag) {
+          const lower = String(tag).toLowerCase();
+          if (lower === "script") return new MockScriptElement();
+          if (lower === "link") return new MockLinkElement();
+          return new MockElement(lower);
+        },
+      },
     };
     mockWindow.XMLHttpRequest.prototype.open = function (method, url, asyncFlag) {
       xhrOpenCalls.push({ method, url, asyncFlag });
     };
     vm.runInNewContext(shimMatch[1], {
       window: mockWindow,
+      Element: MockElement,
+      document: mockWindow.document,
       URL,
       Request,
     });
@@ -469,6 +549,25 @@ test("Bigcapital Accounting Integration: gating, settings & masking, reverse pro
     assert.equal(xhrOpenCalls[0].url, "/accounting/api/payments");
     assert.equal(xhrOpenCalls[1].url, "/static/logo.png");
 
+    // Verify dynamic Vite modulepreload <script> & <link> rewriting via property setters and setAttribute
+    const dynScript = mockWindow.document.createElement("script");
+    dynScript.src = "/assets/lazy-chunk.js";
+    assert.equal(dynScript.src, "/accounting/assets/lazy-chunk.js");
+    dynScript.setAttribute("src", "/static/worker.js");
+    assert.equal(dynScript.getAttribute("src"), "/accounting/static/worker.js");
+    dynScript.src = "/accounting/assets/already.js";
+    assert.equal(dynScript.src, "/accounting/assets/already.js");
+    dynScript.src = "https://cdn.example.com/lib.js";
+    assert.equal(dynScript.src, "https://cdn.example.com/lib.js");
+
+    const dynLink = mockWindow.document.createElement("link");
+    dynLink.href = "/assets/lazy-chunk.css";
+    assert.equal(dynLink.href, "/accounting/assets/lazy-chunk.css");
+    dynLink.setAttribute("href", "/favicons/icon-32.png");
+    assert.equal(dynLink.getAttribute("href"), "/accounting/favicons/icon-32.png");
+    dynLink.href = "https://erp.example.com/assets/vendor.js";
+    assert.equal(dynLink.href, "https://erp.example.com/accounting/assets/vendor.js");
+
     // Verify Bearer header was injected and rikin_session cookie was stripped
     const lastHtmlReq = mockBigcapital.state.requests.find((r) => r.url === "/");
     assert.equal(lastHtmlReq.headers.authorization, "Bearer bc_live_key_9876");
@@ -489,6 +588,19 @@ test("Bigcapital Accounting Integration: gating, settings & masking, reverse pro
     assert.equal(proxyCssRes.status, 200);
     const cssBody = await proxyCssRes.text();
     assert.equal(cssBody, rawCssSample);
+
+    // Root-level missing /assets/*, /favicons/*, and /manifest.json requests forward into /accounting proxy
+    const rootAssetRes = await fetch(`${baseUrl}/assets/app.js`, { headers: adminHeaders });
+    assert.equal(rootAssetRes.status, 200);
+    assert.equal(await rootAssetRes.text(), rawJsSample);
+
+    const rootFaviconRes = await fetch(`${baseUrl}/favicons/icon.png`, { headers: adminHeaders });
+    assert.equal(rootFaviconRes.status, 200);
+    assert.equal(rootFaviconRes.headers.get("content-type"), "image/png");
+
+    const rootManifestRes = await fetch(`${baseUrl}/manifest.json`, { headers: adminHeaders });
+    assert.equal(rootManifestRes.status, 200);
+    assert.deepEqual(await rootManifestRes.json(), { name: "Bigcapital" });
 
     // Conditional headers are stripped and upstream HTTP 304 is converted to 204 without crashing Node 22 undici
     const condRes = await fetch(`${baseUrl}/accounting/status-304`, {
@@ -639,6 +751,42 @@ test("Bigcapital Accounting Integration: gating, settings & masking, reverse pro
     assert.equal(recoveredBill.sync_status, "synced");
     assert.equal(recoveredBill.external_id, "bc-bill-1");
     assert.equal(recoveredBill.error_message, null);
+
+    // Verify structured Bigcapital HTTP 400 validation errors serialize with JSON.stringify (never [object Object])
+    assert.equal(
+      formatBigcapitalErrorMessage({ message: { code: "BAD_INPUT", field: "name" } }, "", 400, "Bad Request"),
+      `{"code":"BAD_INPUT","field":"name"}`,
+    );
+    assert.equal(
+      formatBigcapitalErrorMessage({ error: ["field_a required", "field_b invalid"] }, "", 400, "Bad Request"),
+      `["field_a required","field_b invalid"]`,
+    );
+    assert.equal(
+      formatBigcapitalErrorMessage({ errors: [{ field: "total", msg: "must be > 0" }] }, "", 400, "Bad Request"),
+      `[{"field":"total","msg":"must be > 0"}]`,
+    );
+
+    mockBigcapital.state.failValidation = true;
+    const badCustRes = await fetch(`${baseUrl}/api/customers`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        name: "Validation Failure Test Co",
+        email: "invalid-email",
+      }),
+    });
+    assert.equal(badCustRes.status, 201);
+    const badCust = await badCustRes.json();
+    const badCustMap = await waitForCondition(async () => {
+      const m = await get("SELECT * FROM accounting_sync_map WHERE entity_type = 'customer' AND local_id = ?", [
+        badCust.id,
+      ]);
+      return m && m.sync_status === "failed" ? m : null;
+    });
+    assert.ok(badCustMap.error_message.includes("HTTP 400:"));
+    assert.ok(!badCustMap.error_message.includes("[object Object]"));
+    assert.ok(badCustMap.error_message.includes(`"code":"VALIDATION_ERROR"`));
+    mockBigcapital.state.failValidation = false;
 
     // Suppress unused helper warning while confirming helper export works cleanly
     assert.equal(typeof retryFailedAccountingSyncs, "function");

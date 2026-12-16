@@ -273,6 +273,59 @@ function extractExternalId(payload: unknown): string {
   return "";
 }
 
+export function formatBigcapitalErrorMessage(
+  parsed: unknown,
+  rawText: string,
+  status: number,
+  statusText: string,
+): string {
+  const stringifyValue = (value: unknown): string => {
+    if (value === null || value === undefined) return "";
+    if (typeof value === "string") return value.trim();
+    if (typeof value === "object") {
+      try {
+        return JSON.stringify(value);
+      } catch {
+        return String(value);
+      }
+    }
+    return String(value);
+  };
+
+  let msg = "";
+  if (parsed && typeof parsed === "object") {
+    const record = parsed as Record<string, unknown>;
+    const candidate =
+      record.message !== undefined && record.message !== null && record.message !== ""
+        ? record.message
+        : record.error !== undefined && record.error !== null && record.error !== ""
+          ? record.error
+          : record.errors !== undefined && record.errors !== null
+            ? record.errors
+            : undefined;
+    if (candidate !== undefined) {
+      msg = stringifyValue(candidate);
+      if (
+        typeof candidate === "string" &&
+        record.errors !== undefined &&
+        record.errors !== null &&
+        candidate !== record.errors
+      ) {
+        const details = stringifyValue(record.errors);
+        if (details && details !== "{}" && details !== "[]") {
+          msg = `${msg}: ${details}`;
+        }
+      }
+    } else {
+      msg = stringifyValue(parsed);
+    }
+  } else if (rawText.trim()) {
+    msg = rawText.trim().slice(0, 400);
+  }
+
+  return msg || `HTTP ${status} ${statusText}`.trim();
+}
+
 async function bigcapitalRequest(params: {
   baseUrl: string;
   apiKey: string;
@@ -310,10 +363,7 @@ async function bigcapitalRequest(params: {
   }
 
   if (!res.ok) {
-    const msg =
-      (parsed && typeof parsed === "object" && ("message" in parsed || "error" in parsed)
-        ? String((parsed as Record<string, unknown>).message || (parsed as Record<string, unknown>).error)
-        : rawText.slice(0, 240)) || `HTTP ${res.status} ${res.statusText}`;
+    const msg = formatBigcapitalErrorMessage(parsed, rawText, res.status, res.statusText);
     return { ok: false, status: res.status, data: parsed, errorText: `HTTP ${res.status}: ${msg}` };
   }
 

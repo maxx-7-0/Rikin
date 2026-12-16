@@ -226,12 +226,19 @@ export function SettingsView({
 
   // AI Document Parser (write-only server vault)
   const [aiSettings, setAiSettings] = useState<AiSettingsPublic | null>(null);
-  const [aiForm, setAiForm] = useState({
+  const [aiForm, setAiForm] = useState<{
+    enabled: boolean;
+    provider_mode: AiProviderMode | "";
+    base_url: string;
+    model: string;
+    cli_command: string;
+    timeout_sec: number;
+  }>({
     enabled: true,
-    provider_mode: "openai_compat" as AiProviderMode,
-    base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
-    model: "gemini-2.5-flash",
-    cli_command: "ollama run qwen3:8b --format json",
+    provider_mode: "",
+    base_url: "",
+    model: "",
+    cli_command: "",
     timeout_sec: 45,
   });
   const [aiKeyInput, setAiKeyInput] = useState("");
@@ -243,9 +250,10 @@ export function SettingsView({
     ok: boolean;
     message?: string;
     error?: string;
-    durationMs?: number;
-    providerMode?: string;
-    modelUsed?: string;
+    duration_ms?: number;
+    provider_mode?: string;
+    model_used?: string;
+    sample?: { status: string; echo: string };
   } | null>(null);
   const [aiLogs, setAiLogs] = useState<AiIngestionLog[]>([]);
   const [showAiLogs, setShowAiLogs] = useState(false);
@@ -287,12 +295,12 @@ export function SettingsView({
   const applyAiSettingsState = (res: AiSettingsPublic) => {
     setAiSettings(res);
     setAiForm({
-      enabled: res.enabled,
-      provider_mode: res.provider_mode,
-      base_url: res.base_url,
-      model: res.model,
-      cli_command: res.cli_command,
-      timeout_sec: res.timeout_sec,
+      enabled: Boolean(res.enabled),
+      provider_mode: res.provider_mode || "",
+      base_url: res.base_url || "",
+      model: res.model || "",
+      cli_command: res.cli_command || "",
+      timeout_sec: res.timeout_sec || 45,
     });
     setEditingAiKey(false);
     setAiKeyInput("");
@@ -575,14 +583,15 @@ export function SettingsView({
     setSavingAi(true);
     setSavedBanner(null);
     setAiTestResult(null);
-    const trimmedKey = aiKeyInput.trim();
+    const trimmedKey = (aiKeyInput || "").trim();
+    const trimmedMode = (aiForm.provider_mode || "").trim();
     try {
       const updated = await api<AiSettingsPublic>("PUT", "/api/settings/ai", {
         enabled: aiForm.enabled,
-        provider_mode: aiForm.provider_mode,
-        base_url: aiForm.base_url.trim(),
-        model: aiForm.model.trim(),
-        cli_command: aiForm.cli_command.trim(),
+        ...(trimmedMode ? { provider_mode: trimmedMode as AiProviderMode } : {}),
+        base_url: (aiForm.base_url || "").trim(),
+        model: (aiForm.model || "").trim(),
+        cli_command: (aiForm.cli_command || "").trim(),
         timeout_sec: Math.max(5, Math.min(180, Math.round(Number(aiForm.timeout_sec) || 45))),
         ...(trimmedKey ? { api_key: trimmedKey } : {}),
       });
@@ -621,30 +630,31 @@ export function SettingsView({
     if (testingAi) return;
     setTestingAi(true);
     setAiTestResult(null);
-    const trimmedKey = aiKeyInput.trim();
+    const trimmedKey = (aiKeyInput || "").trim();
+    const trimmedMode = (aiForm.provider_mode || "").trim();
     try {
       const res = await api<{
         ok: boolean;
         provider_mode: string;
         model_used: string;
         duration_ms: number;
-        message?: string;
+        sample?: { status: string; echo: string };
         error?: string;
       }>("POST", "/api/ai/test", {
-        provider_mode: aiForm.provider_mode,
-        base_url: aiForm.base_url.trim(),
-        model: aiForm.model.trim(),
-        cli_command: aiForm.cli_command.trim(),
+        ...(trimmedMode ? { provider_mode: trimmedMode as AiProviderMode } : {}),
+        base_url: (aiForm.base_url || "").trim(),
+        model: (aiForm.model || "").trim(),
+        cli_command: (aiForm.cli_command || "").trim(),
         timeout_sec: Math.max(5, Math.min(180, Math.round(Number(aiForm.timeout_sec) || 45))),
         ...(trimmedKey ? { api_key: trimmedKey } : {}),
       });
       setAiTestResult({
         ok: res.ok,
-        message: res.message,
         error: res.error,
-        durationMs: res.duration_ms,
-        providerMode: res.provider_mode,
-        modelUsed: res.model_used,
+        duration_ms: res.duration_ms,
+        provider_mode: res.provider_mode,
+        model_used: res.model_used,
+        sample: res.sample,
       });
       await refreshAiLogs();
     } catch (err) {
@@ -1917,9 +1927,9 @@ export function SettingsView({
                 </div>
               </div>
 
-              {(aiSettings?.has_env_override || aiSettings?.has_gemini_fallback) && (
+              {(Object.values(aiSettings?.env_overrides || {}).some(Boolean) || aiSettings?.has_env_gemini_fallback) && (
                 <div class="ai-env-notice">
-                  {aiSettings.has_env_override ? (
+                  {Object.values(aiSettings?.env_overrides || {}).some(Boolean) ? (
                     <span>
                       Server environment variables (<code>AI_PROVIDER_MODE</code> / <code>AI_BASE_URL</code> / <code>AI_API_KEY</code>) override matching fields below at runtime.
                     </span>
@@ -1947,10 +1957,10 @@ export function SettingsView({
                             setAiTestResult(null);
                             setAiForm((prev) => ({
                               ...prev,
-                              provider_mode: preset.provider_mode,
-                              base_url: preset.base_url || prev.base_url,
-                              model: preset.model || prev.model,
-                              cli_command: preset.cli_command || prev.cli_command,
+                              provider_mode: preset.provider_mode || "",
+                              base_url: preset.base_url || "",
+                              model: preset.model || "",
+                              cli_command: preset.cli_command || "",
                             }));
                           }}
                         >
@@ -1971,10 +1981,15 @@ export function SettingsView({
                       onChange={(e) =>
                         setAiForm({
                           ...aiForm,
-                          provider_mode: (e.target as HTMLSelectElement).value as AiProviderMode,
+                          provider_mode: (e.target as HTMLSelectElement).value as AiProviderMode | "",
                         })
                       }
                     >
+                      {!aiForm.provider_mode && (
+                        <option value="" disabled>
+                          Select provider transport mode...
+                        </option>
+                      )}
                       <option value="openai_compat">OpenAI-Compatible HTTP API (Gemini, OpenAI, OpenRouter, LM Studio)</option>
                       <option value="ollama">Native Ollama HTTP API (Grammar-Constrained JSON)</option>
                       {aiSettings?.cli_available && (
@@ -2049,7 +2064,7 @@ export function SettingsView({
                 </div>
 
                 {aiForm.provider_mode !== "cli" && (
-                  aiSettings?.has_saved_api_key && !editingAiKey ? (
+                  aiSettings?.has_saved_key && !editingAiKey ? (
                     <div class="vault-status-box">
                       <div class="vault-status-info">
                         <Lock size={15} class="vault-lock-icon" />
@@ -2144,7 +2159,7 @@ export function SettingsView({
                 <div class={aiTestResult.ok ? "settings-saved-banner" : "alert-error"} role="status">
                   <span>
                     {aiTestResult.ok
-                      ? `${aiTestResult.message || "Connected and validated JSON schema."} (${aiTestResult.providerMode} · ${aiTestResult.modelUsed} · ${aiTestResult.durationMs}ms)`
+                      ? `${aiTestResult.message || "Connected and validated JSON schema."} (${aiTestResult.provider_mode || aiForm.provider_mode || "provider"} · ${aiTestResult.model_used || aiForm.model || "default"} · ${aiTestResult.duration_ms ?? 0}ms)`
                       : `Connection test failed: ${aiTestResult.error || "Unknown error"}`}
                   </span>
                 </div>

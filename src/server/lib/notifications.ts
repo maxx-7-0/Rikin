@@ -1068,10 +1068,8 @@ async function loadJobNotificationContext(
   const cleanOrigin = (options?.origin || "").replace(/\/+$/, "");
   const relativePortal = `/portal/${portalToken}`;
   const portalUrl = cleanOrigin ? `${cleanOrigin}${relativePortal}` : relativePortal;
-  const logoAbsoluteUrl =
-    ws.logo_light_url && cleanOrigin
-      ? `${cleanOrigin}${ws.logo_light_url}`
-      : ws.logo_light_url || null;
+  const effectiveLogoPath = ws.logo_light_url || "/assets/aistudio/1797393625025_5df67f48.jpg";
+  const logoAbsoluteUrl = cleanOrigin ? `${cleanOrigin}${effectiveLogoPath}` : effectiveLogoPath;
 
   const assetBits = [row.asset_manufacturer, row.asset_model].filter(Boolean).join(" ").trim();
   const serialBit = row.asset_serial ? `(S/N ${row.asset_serial})` : "";
@@ -1448,8 +1446,8 @@ export async function sendTestSmtpEmail(params: {
 }> {
   const [smtp, ws] = await Promise.all([getLiveSmtpSettings(), getWorkspaceSettings()]);
   const cleanOrigin = (params.origin || "").replace(/\/+$/, "");
-  const logoAbsoluteUrl =
-    ws.logo_light_url && cleanOrigin ? `${cleanOrigin}${ws.logo_light_url}` : ws.logo_light_url || null;
+  const effectiveLogoPath = ws.logo_light_url || "/assets/aistudio/1797393625025_5df67f48.jpg";
+  const logoAbsoluteUrl = cleanOrigin ? `${cleanOrigin}${effectiveLogoPath}` : effectiveLogoPath;
 
   const subject = `${ws.company_name || "Service Elite"} — SMTP Test Email`;
   const text = `This is a test email from ${ws.company_name || "Service Elite"} confirming your SMTP settings (${smtp.smtp_host}:${smtp.smtp_port}, ${smtp.smtp_secure ? "SSL/TLS" : "STARTTLS"}) are working.`;

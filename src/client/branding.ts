@@ -177,12 +177,12 @@ export function syncDocumentBranding(params: {
 
   applyWorkspaceAccentColor(ws?.brand_accent_color);
 
-  const faviconHref = ws?.favicon_url || "/icon.svg";
+  const faviconHref = ws?.favicon_url || "/assets/aistudio/1797393625025_5df67f48.jpg";
   updateLinkTag("icon", faviconHref, {
-    type: ws?.favicon_url ? null : "image/svg+xml",
+    type: ws?.favicon_url ? null : "image/jpeg",
   });
 
-  const appleTouchHref = ws?.app_icon_180_url || "/apple-touch-icon.png";
+  const appleTouchHref = ws?.app_icon_180_url || "/assets/aistudio/1797393625025_5df67f48.jpg";
   updateLinkTag("apple-touch-icon", appleTouchHref);
 
   const manifestKey = encodeURIComponent(

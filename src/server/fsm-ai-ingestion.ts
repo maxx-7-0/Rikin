@@ -498,7 +498,21 @@ fsmAiIngestionApp.openapi(
         ),
       },
     },
-    responses: { 200: { description: "AI provider connection test result", content: json(z.any()) } },
+    responses: {
+      200: {
+        description: "AI provider connection test result",
+        content: json(
+          z.object({
+            ok: z.boolean(),
+            provider_mode: z.string(),
+            model_used: z.string(),
+            duration_ms: z.number(),
+            sample: z.object({ status: z.string(), echo: z.string() }).optional(),
+            error: z.string().optional(),
+          }),
+        ),
+      },
+    },
   }),
   async (c) => {
     const { session, errorResponse } = await checkPermission(c, "tab.settings", {
@@ -508,7 +522,17 @@ fsmAiIngestionApp.openapi(
     if (errorResponse) return errorResponse as never;
     const draft = c.req.valid("json");
     const result = await testAiProviderConnection(draft, session?.username || "admin");
-    return c.json(result, 200);
+    return c.json(
+      {
+        ok: result.ok,
+        provider_mode: result.provider_mode,
+        model_used: result.model_used,
+        duration_ms: result.duration_ms,
+        ...(result.sample !== undefined ? { sample: result.sample } : {}),
+        ...(result.error !== undefined ? { error: result.error } : {}),
+      },
+      200,
+    );
   },
 );
 

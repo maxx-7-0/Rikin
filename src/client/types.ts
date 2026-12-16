@@ -1044,21 +1044,31 @@ export interface AiPresetDefinition {
   model: string;
   cli_command: string;
   requires_key: boolean;
+  vision_capable: boolean;
   notes: string;
 }
 
 export interface AiSettingsPublic {
   enabled: boolean;
+  configured: boolean;
   provider_mode: AiProviderMode;
   base_url: string;
   model: string;
   cli_command: string;
   timeout_sec: number;
-  has_saved_api_key: boolean;
-  has_env_override: boolean;
-  has_gemini_fallback: boolean;
-  configured: boolean;
+  has_saved_key: boolean;
+  has_env_key: boolean;
+  has_env_gemini_fallback: boolean;
+  using_env_fallback: boolean;
+  env_overrides: {
+    provider_mode: boolean;
+    base_url: boolean;
+    api_key: boolean;
+    model: boolean;
+    cli_command: boolean;
+  };
   cli_available: boolean;
+  cli_unavailable_reason: string;
   allowed_cli_executables: string[];
   presets: AiPresetDefinition[];
 }

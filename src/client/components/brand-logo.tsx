@@ -9,6 +9,8 @@ import type { WorkspaceSettings } from "../types";
 
 export type BrandLogoVariant = "sidebar" | "collapsed" | "login" | "document" | "portal";
 
+export const DEFAULT_PLATFORM_LOGO = "/assets/aistudio/1797393625025_5df67f48.jpg";
+
 export function resolveBrandLogoSrc(
   branding: Partial<WorkspaceSettings> | null | undefined,
   options: {
@@ -17,23 +19,26 @@ export function resolveBrandLogoSrc(
     forceLightSurface?: boolean;
   } = {},
 ): string | null {
-  if (!branding) return null;
   const variant = options.variant || "sidebar";
-  if (variant === "collapsed") {
-    return (
-      branding.favicon_url ||
-      branding.app_icon_192_url ||
-      (options.theme === "dark"
+  if (branding) {
+    if (variant === "collapsed") {
+      const customCollapsed =
+        branding.favicon_url ||
+        branding.app_icon_192_url ||
+        (options.theme === "dark"
+          ? branding.logo_dark_url || branding.logo_light_url
+          : branding.logo_light_url || branding.logo_dark_url);
+      if (customCollapsed) return customCollapsed;
+    } else {
+      const useDark = options.theme === "dark" && !options.forceLightSurface;
+      const customLogo = useDark
         ? branding.logo_dark_url || branding.logo_light_url
-        : branding.logo_light_url || branding.logo_dark_url) ||
-      null
-    );
+        : branding.logo_light_url || branding.logo_dark_url;
+      if (customLogo) return customLogo;
+    }
   }
-  const useDark = options.theme === "dark" && !options.forceLightSurface;
-  if (useDark) {
-    return branding.logo_dark_url || branding.logo_light_url || null;
-  }
-  return branding.logo_light_url || branding.logo_dark_url || null;
+  // Default platform logo until changed by admin in settings
+  return DEFAULT_PLATFORM_LOGO;
 }
 
 export function BrandLogo({

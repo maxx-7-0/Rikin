@@ -472,7 +472,8 @@ export async function processDueReviewRequests(options?: {
     const ws = await getWorkspaceSettings();
     const baseOrigin = await resolvePublicOrigin(options?.origin);
     const companyName = ws.company_name || "Rikin";
-    const logoUrl = ws.logo_light_url ? `${baseOrigin}${ws.logo_light_url}` : "";
+    const effectiveLogoPath = ws.logo_light_url || "/assets/aistudio/1797393625025_5df67f48.jpg";
+    const logoUrl = `${baseOrigin}${effectiveLogoPath}`;
 
     let skipped = 0;
     let sent = 0;

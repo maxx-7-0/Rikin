@@ -9784,6 +9784,36 @@ tr.is-selected-row,
   border-radius: var(--radius-sm);
 }
 
+.brand-slot-status-default {
+  color: var(--text-muted);
+  background: var(--bg-hover);
+  border: 1px solid var(--border);
+}
+
+.brand-slot-default-wrapper {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 4px;
+}
+
+.brand-slot-default-img {
+  width: 44px;
+  height: 44px;
+  object-fit: cover;
+  border-radius: 6px;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.2);
+}
+
+.brand-slot-default-tag {
+  font-size: 10px;
+  font-weight: 600;
+  opacity: 0.85;
+  letter-spacing: 0.02em;
+}
+
 .brand-slot-body p {
   margin: 0;
   font-size: 12px;

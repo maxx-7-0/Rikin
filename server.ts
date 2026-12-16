@@ -70,8 +70,13 @@ function serveStatic(res: http.ServerResponse, pathname: string) {
   if (safePath && !safePath.includes("..")) {
     const distCandidate = resolve(distDir, safePath);
     if (distCandidate.startsWith(distPrefix) && existsSync(distCandidate) && statSync(distCandidate).isFile()) {
-      const isHashed = pathname.startsWith("/assets/");
+      const isHashed = pathname.startsWith("/assets/") && !pathname.startsWith("/assets/aistudio/");
       sendFile(res, distCandidate, isHashed ? "public, max-age=31536000, immutable" : "no-cache");
+      return;
+    }
+    const publicCandidate = resolve(rootDir, "public", safePath);
+    if (existsSync(publicCandidate) && statSync(publicCandidate).isFile()) {
+      sendFile(res, publicCandidate, "no-cache");
       return;
     }
     if (safePath === "manifest.json" || safePath === "icon.svg") {

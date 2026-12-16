@@ -15,12 +15,12 @@ export type AiProviderMode = "openai_compat" | "ollama" | "cli";
 export interface AiPresetDefinition {
   id: string;
   label: string;
-  mode: AiProviderMode;
-  baseUrl: string;
+  provider_mode: AiProviderMode;
+  base_url: string;
   model: string;
-  cliCommand: string;
-  requiresKey: boolean;
-  visionCapable: boolean;
+  cli_command: string;
+  requires_key: boolean;
+  vision_capable: boolean;
   notes: string;
 }
 
@@ -37,78 +37,78 @@ export const AI_PRESETS: AiPresetDefinition[] = [
   {
     id: "ollama_local",
     label: "Ollama (Local SLM)",
-    mode: "ollama",
-    baseUrl: "http://127.0.0.1:11434",
+    provider_mode: "ollama",
+    base_url: "http://127.0.0.1:11434",
     model: "qwen3:8b",
-    cliCommand: "",
-    requiresKey: false,
-    visionCapable: true,
+    cli_command: "",
+    requires_key: false,
+    vision_capable: true,
     notes: "Uses native Ollama /api/chat grammar-constrained decoding on 3B–9B models (use qwen2.5vl or llama3.2-vision for scans).",
   },
   {
     id: "lm_studio",
     label: "LM Studio / llama.cpp",
-    mode: "openai_compat",
-    baseUrl: "http://127.0.0.1:1234/v1",
+    provider_mode: "openai_compat",
+    base_url: "http://127.0.0.1:1234/v1",
     model: "local-model",
-    cliCommand: "",
-    requiresKey: false,
-    visionCapable: true,
+    cli_command: "",
+    requires_key: false,
+    vision_capable: true,
     notes: "Connects to local OpenAI-compatible inference servers on ports 1234 or 8080.",
   },
   {
     id: "google_gemini",
     label: "Google Gemini API",
-    mode: "openai_compat",
-    baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+    provider_mode: "openai_compat",
+    base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
     model: "gemini-2.5-flash",
-    cliCommand: "",
-    requiresKey: true,
-    visionCapable: true,
+    cli_command: "",
+    requires_key: true,
+    vision_capable: true,
     notes: "Fast cloud extraction with full scanned PDF and image vision support via Gemini OpenAI-compatible API.",
   },
   {
     id: "openai_api",
     label: "OpenAI API",
-    mode: "openai_compat",
-    baseUrl: "https://api.openai.com/v1",
+    provider_mode: "openai_compat",
+    base_url: "https://api.openai.com/v1",
     model: "gpt-4o-mini",
-    cliCommand: "",
-    requiresKey: true,
-    visionCapable: true,
+    cli_command: "",
+    requires_key: true,
+    vision_capable: true,
     notes: "Structured JSON schema extraction with vision support.",
   },
   {
     id: "openrouter",
     label: "OpenRouter",
-    mode: "openai_compat",
-    baseUrl: "https://openrouter.ai/api/v1",
+    provider_mode: "openai_compat",
+    base_url: "https://openrouter.ai/api/v1",
     model: "google/gemini-2.5-flash",
-    cliCommand: "",
-    requiresKey: true,
-    visionCapable: true,
+    cli_command: "",
+    requires_key: true,
+    vision_capable: true,
     notes: "Route across hosted open or commercial models through a single API key.",
   },
   {
     id: "local_cli",
     label: "Local CLI Command",
-    mode: "cli",
-    baseUrl: "",
+    provider_mode: "cli",
+    base_url: "",
     model: "qwen3:8b",
-    cliCommand: "ollama run qwen3:8b --format json",
-    requiresKey: false,
-    visionCapable: false,
+    cli_command: "ollama run qwen3:8b --format json",
+    requires_key: false,
+    vision_capable: false,
     notes: "Pipes extracted text + schema prompt via stdin to an allowlisted local CLI tool (text-only PDFs).",
   },
   {
     id: "custom",
     label: "Custom Endpoint",
-    mode: "openai_compat",
-    baseUrl: "",
+    provider_mode: "openai_compat",
+    base_url: "",
     model: "",
-    cliCommand: "",
-    requiresKey: false,
-    visionCapable: true,
+    cli_command: "",
+    requires_key: false,
+    vision_capable: true,
     notes: "Configure any vLLM, Together, Groq, or self-hosted OpenAI-compatible server.",
   },
 ];
@@ -116,25 +116,25 @@ export const AI_PRESETS: AiPresetDefinition[] = [
 export interface AiSettingsPublic {
   enabled: boolean;
   configured: boolean;
-  providerMode: AiProviderMode;
-  baseUrl: string;
+  provider_mode: AiProviderMode;
+  base_url: string;
   model: string;
-  cliCommand: string;
-  timeoutSec: number;
-  hasSavedKey: boolean;
-  hasEnvKey: boolean;
-  hasEnvGeminiFallback: boolean;
-  usingEnvFallback: boolean;
-  envOverrides: {
-    providerMode: boolean;
-    baseUrl: boolean;
-    apiKey: boolean;
+  cli_command: string;
+  timeout_sec: number;
+  has_saved_key: boolean;
+  has_env_key: boolean;
+  has_env_gemini_fallback: boolean;
+  using_env_fallback: boolean;
+  env_overrides: {
+    provider_mode: boolean;
+    base_url: boolean;
+    api_key: boolean;
     model: boolean;
-    cliCommand: boolean;
+    cli_command: boolean;
   };
-  cliAvailable: boolean;
-  cliUnavailableReason: string;
-  allowedCliExecutables: string[];
+  cli_available: boolean;
+  cli_unavailable_reason: string;
+  allowed_cli_executables: string[];
   presets: AiPresetDefinition[];
 }
 
@@ -240,7 +240,7 @@ export function isCliExecutionAvailable(): { available: boolean; reason: string 
 }
 
 export function validateAiBaseUrl(rawUrl: string): { valid: boolean; normalized?: string; reason?: string } {
-  const trimmed = rawUrl.trim();
+  const trimmed = (rawUrl || "").trim();
   if (!trimmed) return { valid: false, reason: "Base URL is required for HTTP provider modes." };
   let parsed: URL;
   try {
@@ -270,7 +270,7 @@ export function parseCliCommandTemplate(command: string): {
   args?: string[];
   reason?: string;
 } {
-  const trimmed = command.trim();
+  const trimmed = (command || "").trim();
   if (!trimmed) {
     return { valid: false, reason: "CLI command template is empty." };
   }
@@ -326,7 +326,8 @@ async function getPlainSetting(key: string): Promise<string> {
 }
 
 async function setPlainSetting(key: string, value: string): Promise<void> {
-  if (!value.trim()) {
+  const trimmed = (value || "").trim();
+  if (!trimmed) {
     await deleteAppSetting(key);
     return;
   }
@@ -334,7 +335,7 @@ async function setPlainSetting(key: string, value: string): Promise<void> {
     `INSERT INTO app_settings (key, value, updated_at)
      VALUES (?, ?, datetime('now'))
      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
-    [key, value.trim()],
+    [key, trimmed],
   );
 }
 
@@ -432,25 +433,25 @@ export async function getAiPublicSettings(): Promise<AiSettingsPublic> {
   return {
     enabled: resolved.enabled,
     configured: resolved.configured,
-    providerMode: resolved.providerMode,
-    baseUrl: resolved.usingEnvGeminiFallback ? dbBaseUrl : resolved.baseUrl,
+    provider_mode: resolved.providerMode,
+    base_url: resolved.usingEnvGeminiFallback ? dbBaseUrl : resolved.baseUrl,
     model: resolved.usingEnvGeminiFallback ? dbModel : resolved.model,
-    cliCommand: resolved.cliCommand || dbCli,
-    timeoutSec: resolved.timeoutSec,
-    hasSavedKey,
-    hasEnvKey: Boolean((process.env.AI_API_KEY || "").trim()),
-    hasEnvGeminiFallback: Boolean((process.env.GEMINI_API_KEY || "").trim()),
-    usingEnvFallback: resolved.usingEnvGeminiFallback,
-    envOverrides: {
-      providerMode: Boolean((process.env.AI_PROVIDER_MODE || "").trim()) && (process.env.AI_PROVIDER_MODE || "").trim() !== dbMode,
-      baseUrl: Boolean((process.env.AI_BASE_URL || "").trim()) && (process.env.AI_BASE_URL || "").trim() !== dbBaseUrl,
-      apiKey: Boolean((process.env.AI_API_KEY || "").trim()),
+    cli_command: resolved.cliCommand || dbCli,
+    timeout_sec: resolved.timeoutSec,
+    has_saved_key: hasSavedKey,
+    has_env_key: Boolean((process.env.AI_API_KEY || "").trim()),
+    has_env_gemini_fallback: Boolean((process.env.GEMINI_API_KEY || "").trim()),
+    using_env_fallback: resolved.usingEnvGeminiFallback,
+    env_overrides: {
+      provider_mode: Boolean((process.env.AI_PROVIDER_MODE || "").trim()) && (process.env.AI_PROVIDER_MODE || "").trim() !== dbMode,
+      base_url: Boolean((process.env.AI_BASE_URL || "").trim()) && (process.env.AI_BASE_URL || "").trim() !== dbBaseUrl,
+      api_key: Boolean((process.env.AI_API_KEY || "").trim()),
       model: Boolean((process.env.AI_MODEL || "").trim()) && (process.env.AI_MODEL || "").trim() !== dbModel,
-      cliCommand: Boolean((process.env.AI_CLI_COMMAND || "").trim()) && (process.env.AI_CLI_COMMAND || "").trim() !== dbCli,
+      cli_command: Boolean((process.env.AI_CLI_COMMAND || "").trim()) && (process.env.AI_CLI_COMMAND || "").trim() !== dbCli,
     },
-    cliAvailable: cliCheck.available,
-    cliUnavailableReason: cliCheck.reason,
-    allowedCliExecutables: [...ALLOWED_CLI_EXECUTABLES],
+    cli_available: cliCheck.available,
+    cli_unavailable_reason: cliCheck.reason,
+    allowed_cli_executables: [...ALLOWED_CLI_EXECUTABLES],
     presets: AI_PRESETS,
   };
 }
@@ -464,8 +465,9 @@ export async function saveAiSettings(patch: AiSettingsPatch): Promise<AiSettings
     await setPlainSetting("ai_provider_mode", patch.provider_mode);
   }
   if (patch.base_url !== undefined) {
-    if (patch.base_url.trim()) {
-      const check = validateAiBaseUrl(patch.base_url);
+    const trimmedBaseUrl = (patch.base_url || "").trim();
+    if (trimmedBaseUrl) {
+      const check = validateAiBaseUrl(trimmedBaseUrl);
       if (!check.valid) throw new Error(check.reason || "Invalid AI Base URL");
       await setPlainSetting("ai_base_url", check.normalized || "");
     } else {
@@ -474,18 +476,19 @@ export async function saveAiSettings(patch: AiSettingsPatch): Promise<AiSettings
   }
   if (patch.clear_api_key) {
     await deleteAppSetting("ai_api_key");
-  } else if (patch.api_key !== undefined && patch.api_key.trim()) {
-    await setEncryptedAppSetting("ai_api_key", patch.api_key.trim());
+  } else if (patch.api_key !== undefined && (patch.api_key || "").trim()) {
+    await setEncryptedAppSetting("ai_api_key", (patch.api_key || "").trim());
   }
   if (patch.model !== undefined) {
-    await setPlainSetting("ai_model", patch.model);
+    await setPlainSetting("ai_model", (patch.model || "").trim());
   }
   if (patch.cli_command !== undefined) {
-    if (patch.cli_command.trim()) {
-      const check = parseCliCommandTemplate(patch.cli_command);
+    const trimmedCli = (patch.cli_command || "").trim();
+    if (trimmedCli) {
+      const check = parseCliCommandTemplate(trimmedCli);
       if (!check.valid) throw new Error(check.reason || "Invalid CLI command template");
     }
-    await setPlainSetting("ai_cli_command", patch.cli_command);
+    await setPlainSetting("ai_cli_command", trimmedCli);
   }
   if (patch.timeout_sec !== undefined) {
     const clamped = Math.max(5, Math.min(180, Math.round(patch.timeout_sec)));
@@ -987,9 +990,9 @@ export async function testAiProviderConnection(
   username?: string,
 ): Promise<{
   ok: boolean;
-  providerMode: string;
-  modelUsed: string;
-  durationMs: number;
+  provider_mode: string;
+  model_used: string;
+  duration_ms: number;
   sample?: { status: string; echo: string };
   error?: string;
 }> {
@@ -997,10 +1000,10 @@ export async function testAiProviderConnection(
   const override: Partial<AiResolvedConfig> = {
     enabled: true,
     providerMode: draft?.provider_mode ?? existing.providerMode,
-    baseUrl: draft?.base_url !== undefined ? draft.base_url.trim().replace(/\/+$/, "") : existing.baseUrl,
-    apiKey: draft?.clear_api_key ? "" : draft?.api_key?.trim() ? draft.api_key.trim() : existing.apiKey,
-    model: draft?.model !== undefined ? draft.model.trim() : existing.model,
-    cliCommand: draft?.cli_command !== undefined ? draft.cli_command.trim() : existing.cliCommand,
+    baseUrl: draft?.base_url !== undefined ? (draft.base_url || "").trim().replace(/\/+$/, "") : existing.baseUrl,
+    apiKey: draft?.clear_api_key ? "" : (draft?.api_key || "").trim() ? (draft?.api_key || "").trim() : existing.apiKey,
+    model: draft?.model !== undefined ? (draft.model || "").trim() : existing.model,
+    cliCommand: draft?.cli_command !== undefined ? (draft.cli_command || "").trim() : existing.cliCommand,
     timeoutSec: draft?.timeout_sec ?? existing.timeoutSec,
   };
 
@@ -1031,9 +1034,9 @@ export async function testAiProviderConnection(
 
   return {
     ok: result.status === "success",
-    providerMode: result.providerMode,
-    modelUsed: result.modelUsed,
-    durationMs: result.durationMs,
+    provider_mode: result.providerMode,
+    model_used: result.modelUsed,
+    duration_ms: result.durationMs,
     sample: result.data,
     error: result.error,
   };

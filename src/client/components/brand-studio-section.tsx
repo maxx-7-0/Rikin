@@ -182,17 +182,25 @@ export function BrandStudioSection({
                       class={meta.slot === "favicon" ? "brand-slot-img-square" : "brand-slot-img-wide"}
                     />
                   ) : (
-                    <span class="brand-slot-empty">
-                      <ImagePlus size={18} />
-                      <span>No image</span>
-                    </span>
+                    <div class="brand-slot-default-wrapper">
+                      <img
+                        src="/assets/aistudio/1797393625025_5df67f48.jpg"
+                        alt="Default platform logo"
+                        class="brand-slot-default-img"
+                      />
+                      <span class="brand-slot-default-tag">Default Mark</span>
+                    </div>
                   )}
                 </div>
 
                 <div class="brand-slot-body">
                   <div class="brand-slot-title-row">
                     <strong>{meta.title}</strong>
-                    {currentUrl && <span class="brand-slot-status">Active</span>}
+                    {currentUrl ? (
+                      <span class="brand-slot-status">Custom Active</span>
+                    ) : (
+                      <span class="brand-slot-status brand-slot-status-default">Default Mark</span>
+                    )}
                   </div>
                   <p class="text-muted">{meta.hint}</p>
 
@@ -216,7 +224,7 @@ export function BrandStudioSection({
                       onClick={() => fileInputsRef.current[meta.slot]?.click()}
                     >
                       <Upload size={13} />
-                      {isUploading ? "Uploading..." : currentUrl ? "Replace Image" : "Upload PNG / SVG / WebP"}
+                      {isUploading ? "Uploading..." : currentUrl ? "Replace Custom Logo" : "Upload Custom Logo"}
                     </button>
 
                     {currentUrl &&

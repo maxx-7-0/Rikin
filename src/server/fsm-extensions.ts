@@ -20,6 +20,7 @@ import {
 } from "./middleware/permissions.js";
 import { buildEntityTagFilterSql, getEntityTagsMap } from "./fsm-customization.js";
 import { parseCustomFieldsJson } from "../shared/field-rules.js";
+import { isFieldScopedSession } from "../shared/permissions.js";
 import { enrichJobsWithOperationalSignals } from "./fsm-templates-sla.js";
 import { attachHelpersToJobs } from "./fsm-ops-upgrade.js";
 import { ensureLiveGpsSchema, pruneExpiredTechnicianLocations } from "./fsm-live-gps.js";
@@ -806,7 +807,7 @@ fsmExtensionsApp.openapi(
     const q = c.req.valid("query");
     const date = q.date || new Date().toISOString().split("T")[0];
     const session = await resolveAuthSession(c);
-    const techFilterId = session?.role === "technician" && session.technicianId ? session.technicianId : null;
+    const techFilterId = isFieldScopedSession(session) ? session!.technicianId : null;
     const settings = await getMapSettings();
     const tagFilter = buildEntityTagFilterSql("job", "j.id", q.tag_ids, q.tag_match);
     const params: unknown[] = [date];

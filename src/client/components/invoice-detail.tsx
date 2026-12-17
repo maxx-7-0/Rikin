@@ -3,6 +3,7 @@ import { ArrowLeft, CreditCard, Plus, Printer, Trash2 } from "lucide-preact";
 import { StatusBadge } from "./status-badge";
 import { BrandLogo } from "./brand-logo";
 import { useApp } from "../context";
+import { useBackHandler } from "../hooks/use-back-layer";
 import type { InvoiceStatus, PaymentMethod } from "../types";
 
 const ALL_STATUSES: InvoiceStatus[] = ["draft", "sent", "paid", "overdue", "cancelled"];
@@ -52,6 +53,11 @@ export function InvoiceDetail() {
     setConfirmDeleteInv(false);
     setConfirmVoidPaymentId(null);
   }, [invoice?.id, computedBalance]);
+
+  useBackHandler(true, () => {
+    navigate("/invoices");
+    return true;
+  });
 
   if (!invoice) return null;
 

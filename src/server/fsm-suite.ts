@@ -25,6 +25,7 @@ import { ensureAiSchema } from "./lib/ai-provider.js";
 import { canViewWholesaleCosts, checkPermission, redactWholesaleFields } from "./middleware/permissions.js";
 import { getEntityTagsMap } from "./fsm-customization.js";
 import { parseCustomFieldsJson } from "../shared/field-rules.js";
+import { isFieldScopedSession } from "../shared/permissions.js";
 import { computeEnhancedAnalytics, getKpiTargets, saveKpiTargets } from "./fsm-analytics.js";
 import { resolveRequestPublicOrigin, scheduleReviewRequestForInvoice } from "./routes/reviews.js";
 import { triggerPaidInvoiceSync, triggerVendorBillSync } from "./services/bigcapitalSync.js";
@@ -724,9 +725,9 @@ fsmSuiteApp.openapi(
       where += " AND q.status = ?";
       params.push(q.status);
     }
-    if (session?.role === "technician" && session.technicianId) {
+    if (isFieldScopedSession(session)) {
       where += " AND (q.job_id IS NULL OR EXISTS (SELECT 1 FROM jobs j2 WHERE j2.id = q.job_id AND j2.technician_id = ?))";
-      params.push(session.technicianId);
+      params.push(session!.technicianId);
     }
     const rows = await query<{ id: string }>(
       `SELECT q.id FROM quotes q ${where} ORDER BY q.created_at DESC LIMIT 100`,
@@ -1885,13 +1886,16 @@ fsmSuiteApp.openapi(
       supplier: string;
       unit: string;
       unit_cost: number;
+      retail_price: number;
+      markup_pct: number | null;
       in_stock: number;
       reorder_point: number;
       custom_fields: string;
     }>(
       `SELECT id, COALESCE(part_code, '') as part_code, name, COALESCE(sku, '') as sku,
          COALESCE(part_number, '') as part_number, COALESCE(supplier, '') as supplier,
-         unit, unit_cost, in_stock, COALESCE(reorder_point, 5) as reorder_point,
+         unit, unit_cost, COALESCE(retail_price, 0) as retail_price, markup_pct,
+         in_stock, COALESCE(reorder_point, 5) as reorder_point,
          COALESCE(custom_fields, '{}') as custom_fields
        FROM materials ORDER BY name ASC`,
     );
@@ -1910,7 +1914,7 @@ fsmSuiteApp.openapi(
     }
 
     const assignedLocation =
-      session?.role === "technician" && session.technicianId
+      session?.technicianId
         ? locations.find((l) => l.technician_id === session.technicianId) || null
         : null;
 
@@ -1920,8 +1924,10 @@ fsmSuiteApp.openapi(
       const totalStock = Object.keys(byLocation).length > 0 ? locSum : Number(m.in_stock || 0);
       const boxSummary = boxQtyMap.get(m.id);
       const unitSummary = unitSummaryMap.get(m.id);
+      const effectiveRetail = Number(m.retail_price || 0) > 0 ? Number(m.retail_price) : Number(m.unit_cost || 0);
       return {
         ...m,
+        retail_price: effectiveRetail,
         custom_fields: parseCustomFieldsJson(m.custom_fields),
         tags: tagsMap.get(m.id) || [],
         in_stock: totalStock,
@@ -1982,11 +1988,15 @@ fsmSuiteApp.openapi(
     if (errorResponse) return errorResponse as never;
     const b = c.req.valid("json");
 
-    // Technicians may only adjust their assigned van
-    if (session?.role === "technician") {
+    // Field-scoped users (or users without inventory receive/mint capability) may only adjust their assigned van
+    if (
+      session &&
+      (isFieldScopedSession(session) ||
+        (!session.isSystemAdmin && session.effectivePermissions?.["action.inventory.receive_mint"] !== true))
+    ) {
       const loc = await get<{ technician_id: string | null }>("SELECT technician_id FROM locations WHERE id = ?", [b.location_id]);
-      if (!loc || loc.technician_id !== session.technicianId) {
-        return c.json({ error: "Technicians can only adjust their assigned van stock." }, 403);
+      if (!loc || !session.technicianId || loc.technician_id !== session.technicianId) {
+        return c.json({ error: "You can only adjust stock in your assigned van." }, 403);
       }
     }
 
@@ -2043,19 +2053,23 @@ fsmSuiteApp.openapi(
       where += " AND po.status = ?";
       params.push(q.status);
     }
+    const allowCosts = await canViewWholesaleCosts(c);
     const orders = await query<Record<string, unknown>>(
       `SELECT po.*, j.identifier AS job_identifier, j.status AS job_status, j.scheduled_date AS job_date,
-         c.name AS customer_name, t.name AS technician_name, l.name AS destination_location_name
+         j.technician_id AS job_technician_id,
+         c.name AS customer_name, t.name AS technician_name, l.name AS destination_location_name,
+         m.sku AS material_sku, COALESCE(m.retail_price, 0) AS material_retail_price
        FROM parts_orders po
        JOIN jobs j ON j.id = po.job_id
        LEFT JOIN customers c ON c.id = j.customer_id
-       LEFT JOIN technicians t ON t.id = po.requested_by_technician_id
+       LEFT JOIN technicians t ON t.id = COALESCE(po.requested_by_technician_id, j.technician_id)
        LEFT JOIN locations l ON l.id = po.destination_location_id
+       LEFT JOIN materials m ON m.id = po.material_id
        ${where}
        ORDER BY CASE po.status WHEN 'requested' THEN 0 WHEN 'ordered' THEN 1 WHEN 'received' THEN 2 ELSE 3 END, po.requested_at DESC`,
       params,
     );
-    return c.json({ orders }, 200);
+    return c.json({ orders: redactWholesaleFields(orders, allowCosts) }, 200);
   },
 );
 

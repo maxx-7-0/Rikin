@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { Camera, Check, Loader2, RefreshCw, RotateCcw, SwitchCamera, X } from "lucide-preact";
+import { useBackLayer } from "../hooks/use-back-layer";
 import {
   formatCameraErrorMessage,
   openCameraStreamWithFallback,
@@ -44,6 +45,17 @@ export function CameraCaptureModal({
     });
     setCapturedFile(null);
   }, []);
+
+  useBackLayer({
+    open: true,
+    id: "camera-capture-modal",
+    disabled: saving,
+    stopMedia: () => {
+      releaseStream();
+      clearPreview();
+    },
+    onClose,
+  });
 
   const startStream = useCallback(
     async (opts?: { deviceId?: string | null; facing?: CameraFacing }) => {

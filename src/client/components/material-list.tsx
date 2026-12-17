@@ -4,6 +4,7 @@ import { useApp } from "../context";
 import { useConnectivity } from "../hooks/use-connectivity";
 import { isOfflineReadUnavailable } from "../offline";
 import { OfflineUnavailable } from "./offline-unavailable";
+import { useBackLayer } from "../hooks/use-back-layer";
 import { BarcodeScannerModal } from "./barcode-scanner-modal";
 import { PartsBoxActionModal, PartsBoxesPanel } from "./parts-boxes-panel";
 import { QrLabelModal, type QrLabelTarget } from "./qr-label-modal";
@@ -50,7 +51,9 @@ interface StockMatrixItem {
   part_number: string;
   supplier: string;
   unit: string;
-  unit_cost: number;
+  unit_cost?: number;
+  retail_price?: number;
+  markup_pct?: number | null;
   in_stock: number;
   reorder_point: number;
   by_location: Record<string, number>;
@@ -93,7 +96,7 @@ export function MaterialList() {
     getCustomFields,
   } = useApp();
   const { readOnly } = useConnectivity();
-  const canViewCosts = hasPermission("action.financials.view_costs");
+  const canViewCosts = hasPermission("action.view_part_cost");
   const canReceiveMint = hasPermission("action.inventory.receive_mint");
   const canAiImport = hasPermission("tab.ai_import") && canReceiveMint;
   const canViewBoxes = hasPermission("tab.boxes");
@@ -138,6 +141,18 @@ export function MaterialList() {
     action?: "request" | "mark_shipped" | "mark_credited" | "cancel";
   } | null>(null);
 
+  useBackLayer({
+    open: showNewLoc,
+    id: "inventory-new-location-modal",
+    onClose: () => setShowNewLoc(false),
+  });
+
+  useBackLayer({
+    open: Boolean(transferModal),
+    id: "inventory-transfer-modal",
+    onClose: () => setTransferModal(null),
+  });
+
   const [editingId, setEditingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [editForm, setEditForm] = useState({
@@ -148,6 +163,8 @@ export function MaterialList() {
     supplier: "",
     unit: "",
     unit_cost: 0,
+    retail_price: 0,
+    markup_pct: "",
     in_stock: 0,
     reorder_point: 5,
     custom_fields: {} as Record<string, unknown>,
@@ -160,6 +177,8 @@ export function MaterialList() {
     distributor_invoice_number: "",
     unit: "ea",
     unit_cost: 0,
+    retail_price: 0,
+    markup_pct: "",
     in_stock: 0,
     reorder_point: 5,
     custom_fields: {} as Record<string, unknown>,
@@ -272,7 +291,9 @@ export function MaterialList() {
     part_number?: string;
     supplier?: string;
     unit: string;
-    unit_cost: number;
+    unit_cost?: number;
+    retail_price?: number;
+    markup_pct?: number | null;
     in_stock: number;
     reorder_point?: number;
     custom_fields?: Record<string, unknown>;
@@ -284,7 +305,9 @@ export function MaterialList() {
       part_number: m.part_number || "",
       supplier: m.supplier || "",
       unit: m.unit,
-      unit_cost: m.unit_cost,
+      unit_cost: Number(m.unit_cost ?? 0),
+      retail_price: Number(m.retail_price ?? 0),
+      markup_pct: m.markup_pct != null ? String(m.markup_pct) : "",
       in_stock: m.in_stock,
       reorder_point: m.reorder_point ?? 5,
       custom_fields: { ...(m.custom_fields || {}) },
@@ -296,12 +319,16 @@ export function MaterialList() {
     const payload: Record<string, unknown> = {
       custom_fields: editForm.custom_fields,
       in_stock: editForm.in_stock,
+      retail_price: editForm.retail_price,
     };
     if (mpnMeta.can_edit) payload.part_number = editForm.part_number;
     if (nameMeta.can_edit) payload.name = editForm.name;
     if (supplierMeta.can_edit) payload.supplier = editForm.supplier;
     if (skuMeta.can_edit) payload.sku = editForm.sku;
-    if (costMeta.can_edit) payload.unit_cost = editForm.unit_cost;
+    if (canViewCosts && costMeta.can_edit) {
+      payload.unit_cost = editForm.unit_cost;
+      payload.markup_pct = editForm.markup_pct.trim() === "" ? null : parseFloat(editForm.markup_pct);
+    }
     if (unitMeta.can_edit) payload.unit = editForm.unit;
     if (reorderMeta.can_edit) payload.reorder_point = editForm.reorder_point;
     await updateMaterial(id, payload as Partial<Material>);
@@ -318,6 +345,7 @@ export function MaterialList() {
       const payload: Record<string, unknown> = {
         distributor_invoice_number: newForm.distributor_invoice_number.trim() || undefined,
         in_stock: newForm.in_stock,
+        retail_price: newForm.retail_price,
         custom_fields: newForm.custom_fields,
         tag_ids: newForm.tag_ids,
       };
@@ -326,7 +354,12 @@ export function MaterialList() {
       if (skuMeta.can_edit) payload.sku = newForm.sku.trim();
       if (supplierMeta.can_edit) payload.supplier = newForm.supplier.trim();
       if (unitMeta.can_edit) payload.unit = newForm.unit || "ea";
-      if (costMeta.can_edit) payload.unit_cost = newForm.unit_cost;
+      if (canViewCosts && costMeta.can_edit) {
+        payload.unit_cost = newForm.unit_cost;
+        if (newForm.markup_pct.trim() !== "") {
+          payload.markup_pct = parseFloat(newForm.markup_pct);
+        }
+      }
       if (reorderMeta.can_edit) payload.reorder_point = newForm.reorder_point;
 
       const res = await api<{ ok: boolean; material: Material; minted_units?: PartUnit[] }>(
@@ -342,6 +375,8 @@ export function MaterialList() {
         distributor_invoice_number: "",
         unit: "ea",
         unit_cost: 0,
+        retail_price: 0,
+        markup_pct: "",
         in_stock: 0,
         reorder_point: 5,
         custom_fields: {},
@@ -437,6 +472,8 @@ export function MaterialList() {
           supplier: m.supplier || "",
           unit: m.unit,
           unit_cost: m.unit_cost,
+          retail_price: m.retail_price,
+          markup_pct: m.markup_pct,
           in_stock: m.in_stock,
           reorder_point: m.reorder_point ?? 5,
           by_location: {},
@@ -515,7 +552,7 @@ export function MaterialList() {
     .filter((u) => u.status === "rma_credited")
     .reduce((sum, u) => sum + Number(u.rma_credit_amount || 0), 0);
 
-  const colSpanTotal = 6 + Math.min(4, visibleLocations.length);
+  const colSpanTotal = (canViewCosts ? 7 : 6) + Math.min(4, visibleLocations.length);
 
   return (
     <div class="page">
@@ -635,14 +672,18 @@ export function MaterialList() {
                 {rmaUnits.filter((u) => u.status === "rma_pending" || u.status === "rma_returned").length}
               </strong>
             </div>
-            <div class="rma-summary-metric">
-              <span class="text-muted">Pending Credit Value</span>
-              <strong class="mono-num unit-status-warn">${openRmaPendingCredit.toFixed(2)}</strong>
-            </div>
-            <div class="rma-summary-metric">
-              <span class="text-muted">Credits Received</span>
-              <strong class="mono-num unit-status-stock">${totalRmaCredited.toFixed(2)}</strong>
-            </div>
+            {canViewCosts && (
+              <>
+                <div class="rma-summary-metric">
+                  <span class="text-muted">Pending Credit Value</span>
+                  <strong class="mono-num unit-status-warn">${openRmaPendingCredit.toFixed(2)}</strong>
+                </div>
+                <div class="rma-summary-metric">
+                  <span class="text-muted">Credits Received</span>
+                  <strong class="mono-num unit-status-stock">${totalRmaCredited.toFixed(2)}</strong>
+                </div>
+              </>
+            )}
           </div>
 
           {loadingRmas ? (
@@ -664,7 +705,7 @@ export function MaterialList() {
                     <th>Distributor &amp; Orig. Inv #</th>
                     <th>RMA # &amp; Reason</th>
                     <th>Status</th>
-                    <th class="text-right">Cost / Credit</th>
+                    {canViewCosts && <th class="text-right">Cost / Credit</th>}
                     <th>Actions</th>
                   </tr>
                 </thead>
@@ -695,14 +736,16 @@ export function MaterialList() {
                           </div>
                         )}
                       </td>
-                      <td class="text-right mono-num">
-                        <div>${Number(u.unit_cost || 0).toFixed(2)}</div>
-                        {u.status === "rma_credited" && (
-                          <div class="unit-status-stock" style={{ fontSize: "11.5px" }}>
-                            +${Number(u.rma_credit_amount || 0).toFixed(2)} credit
-                          </div>
-                        )}
-                      </td>
+                      {canViewCosts && (
+                        <td class="text-right mono-num">
+                          <div>{u.unit_cost != null ? `$${Number(u.unit_cost).toFixed(2)}` : "—"}</div>
+                          {u.status === "rma_credited" && (
+                            <div class="unit-status-stock" style={{ fontSize: "11.5px" }}>
+                              +${Number(u.rma_credit_amount || 0).toFixed(2)} credit
+                            </div>
+                          )}
+                        </td>
+                      )}
                       <td>
                         <div class="action-btns">
                           {u.status === "rma_pending" && (
@@ -894,7 +937,8 @@ export function MaterialList() {
                     <th style={{ width: "36px" }}></th>
                     <th>{mpnMeta.label} &amp; {nameMeta.label}</th>
                     <th>{supplierMeta.label} / {skuMeta.label}</th>
-                    <th>{costMeta.label}</th>
+                    <th>Retail Price</th>
+                    {canViewCosts && <th>{costMeta.label} / Markup</th>}
                     {visibleLocations.slice(0, 4).map((loc) => (
                       <th key={loc.id} class="text-right">{loc.name}</th>
                     ))}
@@ -959,16 +1003,66 @@ export function MaterialList() {
                           <input
                             type="number"
                             step="0.01"
-                            value={newForm.unit_cost}
-                            disabled={!costMeta.can_edit}
-                            title={!costMeta.can_edit ? "Read-only for your role" : undefined}
+                            min="0"
+                            value={newForm.retail_price}
                             onInput={(e) =>
-                              setNewForm({ ...newForm, unit_cost: parseFloat((e.target as HTMLInputElement).value) || 0 })
+                              setNewForm({ ...newForm, retail_price: parseFloat((e.target as HTMLInputElement).value) || 0 })
                             }
-                            class={`inline-input${!costMeta.can_edit ? " is-field-locked" : ""}`}
-                            style={{ width: 80 }}
+                            class="inline-input"
+                            placeholder="Retail $"
+                            style={{ width: 84 }}
                           />
                         </td>
+                        {canViewCosts && (
+                          <td>
+                            <div style={{ display: "flex", gap: "4px", flexDirection: "column" }}>
+                              <input
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                value={newForm.unit_cost}
+                                disabled={!costMeta.can_edit}
+                                title={!costMeta.can_edit ? "Read-only for your role" : "Wholesale Unit Cost"}
+                                onInput={(e) => {
+                                  const nextCost = parseFloat((e.target as HTMLInputElement).value) || 0;
+                                  const pct = parseFloat(newForm.markup_pct);
+                                  setNewForm({
+                                    ...newForm,
+                                    unit_cost: nextCost,
+                                    retail_price:
+                                      !Number.isNaN(pct) && newForm.markup_pct.trim() !== ""
+                                        ? Math.round(nextCost * (1 + pct / 100) * 100) / 100
+                                        : newForm.retail_price,
+                                  });
+                                }}
+                                class={`inline-input${!costMeta.can_edit ? " is-field-locked" : ""}`}
+                                placeholder="Cost $"
+                                style={{ width: 84 }}
+                              />
+                              <input
+                                type="number"
+                                step="0.1"
+                                value={newForm.markup_pct}
+                                disabled={!costMeta.can_edit}
+                                onInput={(e) => {
+                                  const raw = (e.target as HTMLInputElement).value;
+                                  const pct = parseFloat(raw);
+                                  setNewForm({
+                                    ...newForm,
+                                    markup_pct: raw,
+                                    retail_price:
+                                      !Number.isNaN(pct) && raw.trim() !== ""
+                                        ? Math.round(newForm.unit_cost * (1 + pct / 100) * 100) / 100
+                                        : newForm.retail_price,
+                                  });
+                                }}
+                                class="inline-input"
+                                placeholder="Markup %"
+                                style={{ width: 84, fontSize: "11.5px" }}
+                              />
+                            </div>
+                          </td>
+                        )}
                         {visibleLocations.slice(0, 4).map((loc) => (
                           <td key={loc.id} class="text-right text-muted">—</td>
                         ))}
@@ -1076,16 +1170,64 @@ export function MaterialList() {
                                 <input
                                   type="number"
                                   step="0.01"
-                                  value={editForm.unit_cost}
-                                  disabled={!costMeta.can_edit}
-                                  title={!costMeta.can_edit ? "Read-only for your role" : undefined}
+                                  min="0"
+                                  value={editForm.retail_price}
                                   onInput={(e) =>
-                                    setEditForm({ ...editForm, unit_cost: parseFloat((e.target as HTMLInputElement).value) || 0 })
+                                    setEditForm({ ...editForm, retail_price: parseFloat((e.target as HTMLInputElement).value) || 0 })
                                   }
-                                  class={`inline-input${!costMeta.can_edit ? " is-field-locked" : ""}`}
-                                  style={{ width: 80 }}
+                                  class="inline-input"
+                                  style={{ width: 84 }}
                                 />
                               </td>
+                              {canViewCosts && (
+                                <td>
+                                  <div style={{ display: "flex", gap: "4px", flexDirection: "column" }}>
+                                    <input
+                                      type="number"
+                                      step="0.01"
+                                      min="0"
+                                      value={editForm.unit_cost}
+                                      disabled={!costMeta.can_edit}
+                                      title={!costMeta.can_edit ? "Read-only for your role" : "Wholesale Unit Cost"}
+                                      onInput={(e) => {
+                                        const nextCost = parseFloat((e.target as HTMLInputElement).value) || 0;
+                                        const pct = parseFloat(editForm.markup_pct);
+                                        setEditForm({
+                                          ...editForm,
+                                          unit_cost: nextCost,
+                                          retail_price:
+                                            !Number.isNaN(pct) && editForm.markup_pct.trim() !== ""
+                                              ? Math.round(nextCost * (1 + pct / 100) * 100) / 100
+                                              : editForm.retail_price,
+                                        });
+                                      }}
+                                      class={`inline-input${!costMeta.can_edit ? " is-field-locked" : ""}`}
+                                      style={{ width: 84 }}
+                                    />
+                                    <input
+                                      type="number"
+                                      step="0.1"
+                                      value={editForm.markup_pct}
+                                      disabled={!costMeta.can_edit}
+                                      onInput={(e) => {
+                                        const raw = (e.target as HTMLInputElement).value;
+                                        const pct = parseFloat(raw);
+                                        setEditForm({
+                                          ...editForm,
+                                          markup_pct: raw,
+                                          retail_price:
+                                            !Number.isNaN(pct) && raw.trim() !== ""
+                                              ? Math.round(editForm.unit_cost * (1 + pct / 100) * 100) / 100
+                                              : editForm.retail_price,
+                                        });
+                                      }}
+                                      class="inline-input"
+                                      placeholder="Markup %"
+                                      style={{ width: 84, fontSize: "11.5px" }}
+                                    />
+                                  </div>
+                                </td>
+                              )}
                               {visibleLocations.slice(0, 4).map((loc) => (
                                 <td key={loc.id} class="text-right text-muted">—</td>
                               ))}
@@ -1153,9 +1295,19 @@ export function MaterialList() {
                                 <div>{m.supplier || "—"}</div>
                                 {m.sku && <div class="mono-num" style={{ fontSize: "11.5px" }}>SKU {m.sku}</div>}
                               </td>
-                              <td class="tabular-nums">
-                                {canViewCosts && m.unit_cost != null ? `$${Number(m.unit_cost).toFixed(2)}` : "—"}
+                              <td class="tabular-nums text-bold">
+                                ${Number(m.retail_price ?? 0).toFixed(2)}
                               </td>
+                              {canViewCosts && (
+                                <td class="tabular-nums">
+                                  <div>{m.unit_cost != null ? `$${Number(m.unit_cost).toFixed(2)}` : "—"}</div>
+                                  {m.markup_pct != null && (
+                                    <div class="text-muted" style={{ fontSize: "11px" }}>
+                                      +{Number(m.markup_pct).toFixed(0)}%
+                                    </div>
+                                  )}
+                                </td>
+                              )}
                               {visibleLocations.slice(0, 4).map((loc) => {
                                 const qty = m.by_location[loc.id] ?? 0;
                                 return (
@@ -1387,7 +1539,7 @@ export function MaterialList() {
                                         <th>Source Distributor &amp; Invoice #</th>
                                         <th>Status &amp; Custody</th>
                                         <th>Location / Job</th>
-                                        <th class="text-right">Cost &amp; Received</th>
+                                        <th class="text-right">{canViewCosts ? "Cost & Received" : "Received"}</th>
                                         <th class="text-right">Actions</th>
                                       </tr>
                                     </thead>
@@ -1448,11 +1600,11 @@ export function MaterialList() {
                                             )}
                                           </td>
                                           <td class="text-right mono-num" style={{ fontSize: "12px" }}>
-                                            <div>
-                                              {canViewCosts && u.unit_cost != null
-                                                ? `$${Number(u.unit_cost).toFixed(2)}`
-                                                : "—"}
-                                            </div>
+                                            {canViewCosts && (
+                                              <div>
+                                                {u.unit_cost != null ? `$${Number(u.unit_cost).toFixed(2)}` : "—"}
+                                              </div>
+                                            )}
                                             <div class="text-muted">{formatShortDate(u.received_at)}</div>
                                           </td>
                                           <td class="text-right">
@@ -1524,9 +1676,13 @@ export function MaterialList() {
                     </div>
                     <div class="text-right">
                       <strong class={m.low_stock ? "text-danger mono-num" : "mono-num"}>{m.in_stock} {m.unit}</strong>
+                      <div class="mono-num" style={{ fontSize: 12 }}>
+                        Retail ${Number(m.retail_price ?? 0).toFixed(2)}
+                      </div>
                       {canViewCosts && m.unit_cost != null && (
-                        <div class="text-muted mono-num" style={{ fontSize: 12 }}>
-                          ${Number(m.unit_cost).toFixed(2)}
+                        <div class="text-muted mono-num" style={{ fontSize: 11.5 }}>
+                          Cost ${Number(m.unit_cost).toFixed(2)}
+                          {m.markup_pct != null ? ` (+${Number(m.markup_pct).toFixed(0)}%)` : ""}
                         </div>
                       )}
                       {m.with_tech_qty > 0 && (

@@ -76,7 +76,7 @@ export async function setJobHelperTechnicians(
   if (cleanIds.length > 0) {
     const placeholders = cleanIds.map(() => "?").join(", ");
     const validTechs = await query<{ id: string }>(
-      `SELECT id FROM technicians WHERE id IN (${placeholders})`,
+      `SELECT id FROM technicians WHERE id IN (${placeholders}) AND active = 1`,
       cleanIds,
     );
     for (const t of validTechs) {

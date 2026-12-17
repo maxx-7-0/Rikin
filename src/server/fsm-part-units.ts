@@ -811,11 +811,12 @@ fsmPartUnitsApp.openapi(
     );
     if (!job) return c.json({ error: "Job not found" }, 404);
 
-    const mat = await get<{ name: string; unit_cost: number }>(
-      "SELECT name, unit_cost FROM materials WHERE id = ?",
+    const mat = await get<{ name: string; unit_cost: number; retail_price: number }>(
+      "SELECT name, unit_cost, COALESCE(retail_price, 0) AS retail_price FROM materials WHERE id = ?",
       [unit.material_id],
     );
     const cost = Number(unit.unit_cost || mat?.unit_cost || 0);
+    const retail = Number(mat?.retail_price || 0) > 0 ? Number(mat?.retail_price) : cost;
 
     await run(
       `UPDATE part_units
@@ -835,9 +836,9 @@ fsmPartUnitsApp.openapi(
     }
 
     await run(
-      `INSERT INTO job_materials (job_id, material_id, quantity, unit_cost, part_unit_id, unit_code)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      [job.id, unit.material_id, unit.quantity || 1, cost, unit.id, unit.unit_code],
+      `INSERT INTO job_materials (job_id, material_id, quantity, unit_cost, unit_cost_snapshot, retail_price_snapshot, part_unit_id, unit_code, occurred_at, synced_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))`,
+      [job.id, unit.material_id, unit.quantity || 1, cost, cost, retail, unit.id, unit.unit_code],
     );
 
     await syncLocationAndMaterialStock(unit.material_id, unit.location_id, -(unit.quantity || 1));

@@ -15,6 +15,7 @@ import { api } from "../api";
 import { useApp } from "../context";
 import { applyOutboxToBoxes } from "../offline";
 import type { Material, PartsBox, PartUnit, StockLocation } from "../types";
+import { useBackLayer } from "../hooks/use-back-layer";
 import { QrLabelModal } from "./qr-label-modal";
 
 interface DraftBoxLine {
@@ -47,6 +48,13 @@ export function PartsBoxActionModal({
   const [mode, setMode] = useState<"tech" | "warehouse">(defaultMode);
   const [saving, setSaving] = useState(false);
   const [notes, setNotes] = useState(box.notes || "");
+
+  useBackLayer({
+    open: true,
+    id: "parts-box-action-modal",
+    onClose,
+    disabled: saving,
+  });
 
   // Tech Checkoff state: qty_used per item_id
   const [usedByItem, setUsedByItem] = useState<Record<string, number>>(() => {
@@ -441,6 +449,13 @@ export function PartsBoxesPanel({
   const [showFallbackCatalog, setShowFallbackCatalog] = useState(false);
   const [packLines, setPackLines] = useState<DraftBoxLine[]>([]);
   const [packing, setPacking] = useState(false);
+
+  useBackLayer({
+    open: showPackModal,
+    id: "parts-box-pack-modal",
+    onClose: () => setShowPackModal(false),
+    disabled: packing,
+  });
 
   const loadBoxesAndLocations = async () => {
     setLoading(true);

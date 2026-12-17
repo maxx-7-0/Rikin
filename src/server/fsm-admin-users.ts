@@ -3,6 +3,7 @@ import { get, query, run } from "./db.js";
 import {
   ALL_PERMISSION_KEYS,
   PERMISSIONS_CATALOG,
+  canUserOptInAboveRole,
   getDefaultLandingRoute,
   isValidPermissionKey,
   type PermissionKey,
@@ -28,6 +29,11 @@ import {
   verifyAdminPinForUser,
   type AuthenticatedSession,
 } from "./lib/auth-store.js";
+import {
+  deactivateTechnicianForDeletedUser,
+  syncUserTechnicianProfile,
+} from "./lib/technician-sync.js";
+import { emitRealtimeEvent } from "./lib/realtime-bus.js";
 import { checkPermission, getSessionFromContext } from "./middleware/permissions.js";
 import { isAccountingActive } from "./services/bigcapitalSync.js";
 
@@ -614,6 +620,13 @@ fsmAdminUsersApp.openapi(
       "SELECT id, name, description, is_system, created_at FROM roles WHERE id = ?",
       [id],
     );
+    const affectedUsers = await query<{ id: string }>("SELECT id FROM users WHERE role_id = ?", [id]);
+    for (const u of affectedUsers) {
+      await syncUserTechnicianProfile(u.id);
+    }
+    void emitRealtimeEvent({ type: "technician.updated", id: `role:${id}` });
+    void emitRealtimeEvent({ type: "user.updated", id: `role:${id}` });
+
     const permissions = await getRolePermissionsMap(id);
     return c.json({ role: { ...updated!, is_system: Number(updated!.is_system) === 1, permissions } }, 200);
   },
@@ -669,6 +682,10 @@ async function loadAllUsersSummary() {
     is_system_role: number;
     technician_id: string | null;
     technician_name: string | null;
+    technician_email: string | null;
+    technician_phone: string | null;
+    technician_color: string | null;
+    technician_active: number | null;
     assigned_box_id: string | null;
     assigned_box_identifier: string | null;
     is_active: number;
@@ -678,18 +695,26 @@ async function loadAllUsersSummary() {
     last_login_at: string | null;
     active_session_count: number;
     override_count: number;
+    is_field_assignable: number;
   }>(
     `SELECT
        u.id, u.username, u.display_name, u.role_id,
        r.name AS role_name, r.is_system AS is_system_role,
        u.technician_id, t.name AS technician_name,
+       t.email AS technician_email, t.phone AS technician_phone,
+       t.color AS technician_color, t.active AS technician_active,
        u.assigned_box_id, b.identifier AS assigned_box_identifier,
        u.is_active,
        CASE WHEN u.admin_pin_hash IS NOT NULL AND u.admin_pin_hash != '' THEN 1 ELSE 0 END AS has_admin_pin,
        u.must_change_password,
        u.created_at, u.last_login_at,
        (SELECT COUNT(*) FROM user_sessions s WHERE s.user_id = u.id AND s.expires_at > datetime('now')) AS active_session_count,
-       (SELECT COUNT(*) FROM user_permissions up WHERE up.user_id = u.id AND up.enabled = 0) AS override_count
+       (SELECT COUNT(*) FROM user_permissions up WHERE up.user_id = u.id) AS override_count,
+       COALESCE(
+         (SELECT up.enabled FROM user_permissions up WHERE up.user_id = u.id AND up.permission_key = 'action.field_assignable'),
+         (SELECT rp.enabled FROM role_permissions rp WHERE rp.role_id = u.role_id AND rp.permission_key = 'action.field_assignable'),
+         0
+       ) AS is_field_assignable
      FROM users u
      JOIN roles r ON r.id = u.role_id
      LEFT JOIN technicians t ON t.id = u.technician_id
@@ -704,6 +729,8 @@ async function loadAllUsersSummary() {
     must_change_password: Number(u.must_change_password) === 1,
     active_session_count: Number(u.active_session_count || 0),
     override_count: Number(u.override_count || 0),
+    is_field_assignable: Number(u.is_field_assignable) === 1,
+    technician_active: u.technician_active != null ? Number(u.technician_active) === 1 : null,
   }));
 }
 
@@ -742,6 +769,9 @@ fsmAdminUsersApp.openapi(
             admin_pin: z.string().trim().min(4).max(32).nullable().optional(),
             technician_id: z.string().uuid().nullable().optional(),
             assigned_box_id: z.string().uuid().nullable().optional(),
+            email: z.string().trim().max(160).optional(),
+            phone: z.string().trim().max(64).optional(),
+            color: z.string().trim().max(32).optional(),
             is_active: z.boolean().optional().default(true),
           }),
         ),
@@ -795,6 +825,15 @@ fsmAdminUsersApp.openapi(
       ],
     );
 
+    await syncUserTechnicianProfile(created!.id, {
+      email: b.email,
+      phone: b.phone,
+      color: b.color,
+      preferredTechnicianId: b.technician_id,
+    });
+    void emitRealtimeEvent({ type: "technician.updated", id: created!.id });
+    void emitRealtimeEvent({ type: "user.updated", id: created!.id });
+
     const allUsers = await loadAllUsersSummary();
     const user = allUsers.find((u) => u.id === created!.id);
     return c.json({ user }, 201);
@@ -816,6 +855,9 @@ fsmAdminUsersApp.openapi(
             admin_pin: z.string().trim().min(4).max(32).nullable().optional(),
             technician_id: z.string().uuid().nullable().optional(),
             assigned_box_id: z.string().uuid().nullable().optional(),
+            email: z.string().trim().max(160).optional(),
+            phone: z.string().trim().max(64).optional(),
+            color: z.string().trim().max(32).optional(),
             is_active: z.boolean().optional(),
           }),
         ),
@@ -923,6 +965,15 @@ fsmAdminUsersApp.openapi(
       await revokeAllUserSessions(id);
     }
 
+    await syncUserTechnicianProfile(id, {
+      email: b.email,
+      phone: b.phone,
+      color: b.color,
+      preferredTechnicianId: b.technician_id,
+    });
+    void emitRealtimeEvent({ type: "technician.updated", id });
+    void emitRealtimeEvent({ type: "user.updated", id });
+
     const allUsers = await loadAllUsersSummary();
     const user = allUsers.find((u) => u.id === id);
     return c.json({ user }, 200);
@@ -963,8 +1014,11 @@ fsmAdminUsersApp.openapi(
         return c.json({ error: "Cannot delete the last remaining active Admin account." }, 400);
       }
     }
+    await deactivateTechnicianForDeletedUser(id);
     await revokeAllUserSessions(id);
     await run("DELETE FROM users WHERE id = ?", [id]);
+    void emitRealtimeEvent({ type: "technician.updated", id });
+    void emitRealtimeEvent({ type: "user.updated", id });
     return c.json({ ok: true }, 200);
   },
 );
@@ -1065,7 +1119,24 @@ fsmAdminUsersApp.openapi(
 
     for (const [key, desired] of Object.entries(overrides)) {
       if (!isValidPermissionKey(key)) continue;
-      // Strict Role-Ceiling Enforcement: ignore or keep false if role has it disabled
+
+      if (canUserOptInAboveRole(key)) {
+        // Opt-in capable permissions (e.g. action.field_assignable) may be toggled ON or OFF relative to role default
+        const roleDefault = rolePerms[key] === true;
+        if (Boolean(desired) === roleDefault) {
+          await run("DELETE FROM user_permissions WHERE user_id = ? AND permission_key = ?", [id, key]);
+        } else {
+          await run(
+            `INSERT INTO user_permissions (user_id, permission_key, enabled)
+             VALUES (?, ?, ?)
+             ON CONFLICT(user_id, permission_key) DO UPDATE SET enabled = excluded.enabled`,
+            [id, key, desired ? 1 : 0],
+          );
+        }
+        continue;
+      }
+
+      // Strict Role-Ceiling Enforcement for all other permissions: ignore or keep false if role has it disabled
       if (!rolePerms[key]) {
         await run("DELETE FROM user_permissions WHERE user_id = ? AND permission_key = ?", [id, key]);
         continue;
@@ -1088,6 +1159,10 @@ fsmAdminUsersApp.openapi(
         await run("DELETE FROM user_permissions WHERE user_id = ? AND permission_key = ?", [id, key]);
       }
     }
+
+    await syncUserTechnicianProfile(id);
+    void emitRealtimeEvent({ type: "technician.updated", id });
+    void emitRealtimeEvent({ type: "user.updated", id });
 
     const updated = await getUserEffectivePermissions(user.id, user.role_id);
     return c.json({ user, ...updated }, 200);
@@ -1120,6 +1195,10 @@ fsmAdminUsersApp.openapi(
     if (!user) return c.json({ error: "User not found." }, 404);
 
     await run("DELETE FROM user_permissions WHERE user_id = ?", [id]);
+    await syncUserTechnicianProfile(id);
+    void emitRealtimeEvent({ type: "technician.updated", id });
+    void emitRealtimeEvent({ type: "user.updated", id });
+
     const updated = await getUserEffectivePermissions(user.id, user.role_id);
     return c.json({ user, ...updated }, 200);
   },

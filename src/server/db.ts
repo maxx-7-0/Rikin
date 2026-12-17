@@ -158,3 +158,24 @@ export async function run(
     lastInsertRowid: Number(res.lastInsertRowid ?? 0),
   };
 }
+
+/**
+ * Executes a synchronous callback inside a single SQLite BEGIN IMMEDIATE transaction.
+ * Guarantees atomic multi-statement reads/writes with automatic ROLLBACK on error.
+ */
+export function runInTransactionSync<T>(fn: (db: DatabaseSync) => T): T {
+  const db = getRawDatabase();
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = fn(db);
+    db.exec("COMMIT");
+    return result;
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // ignore secondary rollback failure
+    }
+    throw err;
+  }
+}

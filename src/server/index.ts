@@ -57,6 +57,7 @@ import {
   validateAndPrepareEntityCustomFields,
 } from "./fsm-customization.js";
 import { parseCustomFieldsJson } from "../shared/field-rules.js";
+import { isFieldScopedSession } from "../shared/permissions.js";
 import { ensureCommsSchema, fsmCommsApp, triggerCustomerNotification } from "./fsm-comms.js";
 import { dispatchLifecycleNotification } from "./lib/notifications.js";
 import {
@@ -89,6 +90,15 @@ import {
   triggerPaidInvoiceSync,
 } from "./services/bigcapitalSync.js";
 import { ensureMobileSchema, mobileApp } from "./routes/mobile.js";
+import { emitRealtimeEvent, ensureRealtimeSchema, realtimeEventsApp } from "./lib/realtime-bus.js";
+import {
+  ensureTicketWorkflowSchema,
+  mapLegacyStatusToDefaultKey,
+  resolveStatusByIdOrKey,
+  ticketWorkflowsApp,
+} from "./routes/ticket-workflows.js";
+import { partsQueueUpgradeApp } from "./routes/parts-queue-upgrade.js";
+import { canViewPartCost, findUnauthorizedCostWriteFields } from "./middleware/permissions.js";
 
 type Env = { Bindings: DBEnv };
 
@@ -98,12 +108,15 @@ const app = createApp<Env>({
   description:
     "Field service scheduling and business management with customers, technicians, service types, and job tracking.",
   offline: {
+    version: "v4",
     routes: [
       "/api/schedule",
       "/api/dispatch",
       "/api/jobs",
       "/api/jobs/:id",
       "/api/jobs/:id/photos",
+      "/api/tickets/:id",
+      "/api/ticket-statuses",
       "/api/materials",
       "/api/pricebook",
       "/api/quotes",
@@ -142,6 +155,8 @@ app.use("*", async (c, next) => {
   await ensureReviewSchema();
   await ensureAccountingSchema();
   await ensureMobileSchema();
+  await ensureRealtimeSchema();
+  await ensureTicketWorkflowSchema();
   c.header("X-Content-Type-Options", "nosniff");
   c.header("Referrer-Policy", "strict-origin-when-cross-origin");
   c.header("Permissions-Policy", "camera=(self), microphone=(self), geolocation=(self), fullscreen=(self)");
@@ -174,6 +189,9 @@ app.get("/api/health", async (c) => {
 app.use("/api/*", globalApiAuthMiddleware);
 app.use("/api/*", idempotentMutationMiddleware);
 
+app.route("/", realtimeEventsApp);
+app.route("/", ticketWorkflowsApp);
+app.route("/", partsQueueUpgradeApp);
 app.route("/", fsmAdminUsersApp);
 app.route("/", fsmCustomizationApp);
 app.route("/", fsmCommsApp);
@@ -298,6 +316,11 @@ const TechnicianSchema = z.object({
   phone: z.string(),
   color: z.string(),
   active: z.number().int(),
+  user_id: z.string().uuid().nullable().optional(),
+  username: z.string().nullable().optional(),
+  user_display_name: z.string().nullable().optional(),
+  user_role_name: z.string().nullable().optional(),
+  user_is_active: z.number().int().nullable().optional(),
   job_count: z.number().int().optional(),
   created_at: z.string(),
 }).openapi("Technician");
@@ -514,7 +537,7 @@ app.openapi(listJobs, async (c) => {
     params.push(q.date);
   }
   const effectiveTechId =
-    session?.role === "technician" && session.technicianId ? session.technicianId : q.technician_id;
+    isFieldScopedSession(session) ? session!.technicianId : q.technician_id;
   if (effectiveTechId) {
     where +=
       " AND (j.technician_id = ? OR EXISTS (SELECT 1 FROM job_technicians jt WHERE jt.job_id = j.id AND jt.technician_id = ?))";
@@ -662,19 +685,52 @@ app.openapi(getJob, async (c) => {
     [job.customer_id, id],
   );
   const portalUrl = portalTokenRow?.token ? `/portal/${portalTokenRow.token}` : null;
-  const allowCosts = await canViewWholesaleCosts(c);
-  const [jobTags, helpersMap, [enrichedJob]] = await Promise.all([
+  const allowCosts = await canViewPartCost(c);
+  const [jobTags, helpersMap, [enrichedJob], statusHistory, timerLogs, partRequests, statusRow] = await Promise.all([
     getEntityTags("job", id),
     getJobHelpersMap([id]),
     enrichJobsWithOperationalSignals([job]),
+    query<Record<string, unknown>>(
+      `SELECT h.*, ts.key AS status_key, ts.label AS status_label, ts.color_hex AS status_color_hex,
+         ts.system_effect AS status_system_effect, fs.label AS from_status_label
+       FROM ticket_status_history h
+       LEFT JOIN ticket_statuses ts ON ts.id = h.status_id
+       LEFT JOIN ticket_statuses fs ON fs.id = h.from_status_id
+       WHERE h.ticket_id = ?
+       ORDER BY h.occurred_at DESC, h.rowid DESC`,
+      [id],
+    ),
+    query<Record<string, unknown>>(
+      "SELECT * FROM ticket_timer_logs WHERE ticket_id = ? ORDER BY occurred_at DESC, rowid DESC",
+      [id],
+    ),
+    query<Record<string, unknown>>(
+      "SELECT * FROM parts_orders WHERE job_id = ? ORDER BY requested_at DESC",
+      [id],
+    ),
+    (job as unknown as Record<string, unknown>).status_id
+      ? get<Record<string, unknown>>("SELECT * FROM ticket_statuses WHERE id = ?", [
+          String((job as unknown as Record<string, unknown>).status_id),
+        ])
+      : Promise.resolve(undefined),
   ]);
   const helperInfo = helpersMap.get(id);
+  const rawJobRec = job as unknown as Record<string, unknown>;
   return c.json({
     job: {
       ...enrichedJob,
+      version: Number(rawJobRec.version || 1),
+      status_id: rawJobRec.status_id ?? null,
+      status_key: statusRow?.key ?? null,
+      status_label: statusRow?.label ?? null,
+      status_color_hex: statusRow?.color_hex ?? null,
+      status_system_effect: statusRow?.system_effect ?? null,
+      has_sync_conflict: Number(rawJobRec.has_sync_conflict || 0),
+      equipment_model: String(rawJobRec.model_number || rawJobRec.asset_model || ""),
+      equipment_serial: String(rawJobRec.serial_number || rawJobRec.asset_serial_number || ""),
       helper_technician_ids: helperInfo?.ids || [],
       helper_technicians: helperInfo?.techs || [],
-      custom_fields: parseCustomFieldsJson((job as unknown as Record<string, unknown>).custom_fields),
+      custom_fields: parseCustomFieldsJson(rawJobRec.custom_fields),
       tags: jobTags,
       portal_url: portalUrl,
       job_notes: notes,
@@ -684,6 +740,9 @@ app.openapi(getJob, async (c) => {
       signature: signature ?? null,
       edit_history: editHistory,
       parts_boxes: redactWholesaleFields(partsBoxes, allowCosts),
+      status_history: statusHistory,
+      timer_logs: timerLogs,
+      part_requests: redactWholesaleFields(partRequests, allowCosts),
     },
   }, 200);
 });
@@ -732,6 +791,18 @@ app.openapi(createJob, async (c) => {
   const data = c.req.valid("json");
   if (data.asset_id != null && !await get("SELECT id FROM assets WHERE id = ? AND customer_id = ?", [data.asset_id, data.customer_id])) {
     return c.json({ error: "Equipment must belong to the job customer" }, 400);
+  }
+  if (data.technician_id != null) {
+    const assignedTech = await get<{ id: string; active: number }>(
+      "SELECT id, active FROM technicians WHERE id = ?",
+      [data.technician_id],
+    );
+    if (!assignedTech) {
+      return c.json({ error: "Selected technician was not found." }, 400);
+    }
+    if (assignedTech.active !== 1) {
+      return c.json({ error: "Selected technician is inactive and cannot be assigned." }, 400);
+    }
   }
   const fieldPerm = await assertFieldEditPermissions({
     entityType: "job",
@@ -795,17 +866,21 @@ app.openapi(createJob, async (c) => {
     }
   }
 
+  const initialStatusStr = data.status || "scheduled";
+  const initialStatusRow = await resolveStatusByIdOrKey(mapLegacyStatusToDefaultKey(initialStatusStr));
+
   await run(
-    `INSERT INTO jobs (identifier, customer_id, asset_id, technician_id, service_type_id, status, priority,
+    `INSERT INTO jobs (identifier, customer_id, asset_id, technician_id, service_type_id, status, status_id, version, priority,
        scheduled_date, scheduled_time, duration, price, address, lat, lng, place_id, geocoded_at, notes, is_recurring, recurrence_interval, attachment_id, custom_fields)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       identifier,
       data.customer_id,
       data.asset_id ?? null,
       data.technician_id ?? null,
       data.service_type_id ?? null,
-      data.status || "scheduled",
+      initialStatusStr,
+      initialStatusRow?.id ?? null,
       data.priority || "normal",
       data.scheduled_date,
       data.scheduled_time || "09:00",
@@ -979,6 +1054,22 @@ app.openapi(updateJob, async (c) => {
   if (assetId != null && !await get("SELECT id FROM assets WHERE id = ? AND customer_id = ?", [assetId, customerId])) {
     return c.json({ error: "Equipment must belong to the job customer" }, 400);
   }
+  if (
+    data.technician_id !== undefined &&
+    data.technician_id !== null &&
+    data.technician_id !== existing.technician_id
+  ) {
+    const assignedTech = await get<{ id: string; active: number }>(
+      "SELECT id, active FROM technicians WHERE id = ?",
+      [data.technician_id],
+    );
+    if (!assignedTech) {
+      return c.json({ error: "Selected technician was not found." }, 400);
+    }
+    if (assignedTech.active !== 1) {
+      return c.json({ error: "Selected technician is inactive and cannot be assigned." }, 400);
+    }
+  }
 
   // Automatic Drive vs. Wrench time tracking on status transitions (preserves explicit offline timestamps)
   const { helper_technician_ids: incomingHelpers, ...dbUpdateRaw } = data;
@@ -1031,6 +1122,11 @@ app.openapi(updateJob, async (c) => {
     helperNamesAfter,
   });
 
+  if (payload.status && typeof payload.status === "string" && payload.status !== existing.status) {
+    const mappedStatus = await resolveStatusByIdOrKey(mapLegacyStatusToDefaultKey(payload.status));
+    if (mappedStatus) payload.status_id = mappedStatus.id;
+  }
+
   const fields: string[] = [];
   const vals: unknown[] = [];
   for (const [k, v] of Object.entries(payload)) {
@@ -1040,8 +1136,16 @@ app.openapi(updateJob, async (c) => {
     }
   }
   if (fields.length > 0) {
+    fields.push("version = COALESCE(version, 1) + 1");
     fields.push("updated_at = datetime('now')");
     await run(`UPDATE jobs SET ${fields.join(", ")} WHERE id = ?`, [...vals, id]);
+    const verRow = await get<{ version: number }>("SELECT version FROM jobs WHERE id = ?", [id]);
+    void emitRealtimeEvent({
+      type: "ticket.updated",
+      id,
+      version: Number(verRow?.version || Number(existing.version || 1) + 1),
+      actor_mutation_id: c.req.header("X-Mutation-Id") || null,
+    });
   }
   if (diff.changes.length > 0) {
     const actor = await resolveActorFromContext(c);
@@ -1535,8 +1639,14 @@ const listTechnicians = createRoute({
 
 app.openapi(listTechnicians, async (c) => {
   const technicians = await query<z.infer<typeof TechnicianSchema>>(
-    `SELECT t.*, COALESCE(jc.cnt, 0) as job_count
+    `SELECT t.*, COALESCE(jc.cnt, 0) as job_count,
+       u.username AS username,
+       u.display_name AS user_display_name,
+       u.is_active AS user_is_active,
+       r.name AS user_role_name
      FROM technicians t
+     LEFT JOIN users u ON u.id = t.user_id
+     LEFT JOIN roles r ON r.id = u.role_id
      LEFT JOIN (
        SELECT technician_id, COUNT(*) as cnt
        FROM jobs
@@ -1595,6 +1705,13 @@ app.openapi(createTechnician, async (c) => {
     "INSERT INTO technicians (name, email, phone, color) VALUES (?, ?, ?, ?) RETURNING *",
     [data.name, data.email || "", data.phone || "", data.color || "#16a34a"]
   );
+  if (tech?.id) {
+    void emitRealtimeEvent({
+      type: "technician.updated",
+      id: tech.id,
+      actor_mutation_id: c.req.header("X-Mutation-Id") || null,
+    });
+  }
   return c.json(tech!, 201);
 });
 
@@ -1636,6 +1753,11 @@ app.openapi(updateTechnician, async (c) => {
   }
   if (fields.length > 0) {
     await run(`UPDATE technicians SET ${fields.join(", ")} WHERE id = ?`, [...vals, id]);
+    void emitRealtimeEvent({
+      type: "technician.updated",
+      id,
+      actor_mutation_id: c.req.header("X-Mutation-Id") || null,
+    });
   }
   return c.json({ ok: true }, 200);
 });
@@ -1657,6 +1779,11 @@ app.openapi(deleteTechnician, async (c) => {
   if (errorResponse) return errorResponse as never;
   const { id } = c.req.valid("param");
   await run("DELETE FROM technicians WHERE id = ?", [id]);
+  void emitRealtimeEvent({
+    type: "technician.updated",
+    id,
+    actor_mutation_id: c.req.header("X-Mutation-Id") || null,
+  });
   return c.json({ ok: true }, 200);
 });
 
@@ -1814,7 +1941,7 @@ app.openapi(getSchedule, async (c) => {
   let where = "WHERE j.scheduled_date >= ? AND j.scheduled_date <= ?";
   const params: unknown[] = [q.start, q.end];
   const effectiveTechId =
-    session?.role === "technician" && session.technicianId ? session.technicianId : q.technician_id;
+    isFieldScopedSession(session) ? session!.technicianId : q.technician_id;
   if (effectiveTechId) {
     where +=
       " AND (j.technician_id = ? OR EXISTS (SELECT 1 FROM job_technicians jt WHERE jt.job_id = j.id AND jt.technician_id = ?))";
@@ -1941,8 +2068,10 @@ app.openapi(listMaterials, async (c) => {
     const unitSummary = unitSummaryMap.get(id);
     const withTechQty = Math.max(boxSummary?.with_tech_qty ?? 0, (unitSummary?.with_tech_units ?? 0) + (unitSummary?.awaiting_return_units ?? 0));
     const awaitingReturnQty = Math.max(boxSummary?.awaiting_return_qty ?? 0, unitSummary?.awaiting_return_units ?? 0);
+    const effectiveRetail = Number(m.retail_price || 0) > 0 ? Number(m.retail_price) : Number(m.unit_cost || 0);
     return {
       ...m,
+      retail_price: effectiveRetail,
       custom_fields: parseCustomFieldsJson(m.custom_fields),
       tags: tagMap.get(id) || [],
       part_code: String(m.part_code || ""),
@@ -1976,6 +2105,8 @@ const createMaterial = createRoute({
       reorder_point: z.number().optional(),
       unit: z.string().optional(),
       unit_cost: z.number().optional(),
+      retail_price: z.number().min(0).optional(),
+      markup_pct: z.number().nullable().optional(),
       in_stock: z.number().optional(),
       custom_fields: z.record(z.string(), z.any()).optional(),
       tag_ids: z.array(z.string().uuid()).max(50).optional(),
@@ -1992,6 +2123,11 @@ app.openapi(createMaterial, async (c) => {
   const { session, errorResponse } = await checkPermission(c, "action.inventory.receive_mint");
   if (errorResponse) return errorResponse as never;
   const data = c.req.valid("json");
+  const allowCosts = await canViewPartCost(c);
+  const badCostFields = findUnauthorizedCostWriteFields(data as unknown as Record<string, unknown>, allowCosts);
+  if (badCostFields.length > 0) {
+    return c.json({ error: `Permission denied: cannot set restricted cost field(s): ${badCostFields.join(", ")}` }, 403);
+  }
   const fieldPerm = await assertFieldEditPermissions({
     entityType: "inventory",
     c,
@@ -2012,9 +2148,17 @@ app.openapi(createMaterial, async (c) => {
     return c.json({ error: Object.values(cfCheck.errors)[0] || "Invalid custom field values" }, 400);
   }
   const partCode = data.part_code?.trim() || await nextPartCode();
+  const safeCost = allowCosts ? Number(data.unit_cost || 0) : 0;
+  const safeMarkup = allowCosts && data.markup_pct !== undefined ? data.markup_pct : null;
+  const computedRetail =
+    data.retail_price !== undefined
+      ? Number(data.retail_price)
+      : safeMarkup != null && safeCost > 0
+        ? Math.round(safeCost * (1 + safeMarkup / 100) * 100) / 100
+        : safeCost;
   const created = await get<Record<string, unknown>>(
-    "INSERT INTO materials (part_code, name, sku, part_number, supplier, reorder_point, unit, unit_cost, in_stock, custom_fields) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
-    [partCode, data.name, data.sku || "", data.part_number || "", data.supplier || "", data.reorder_point ?? 5, data.unit || "ea", data.unit_cost || 0, data.in_stock || 0, cfCheck.sanitizedJson],
+    "INSERT INTO materials (part_code, name, sku, part_number, supplier, reorder_point, unit, unit_cost, retail_price, markup_pct, in_stock, custom_fields) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
+    [partCode, data.name, data.sku || "", data.part_number || "", data.supplier || "", data.reorder_point ?? 5, data.unit || "ea", safeCost, computedRetail, safeMarkup, data.in_stock || 0, cfCheck.sanitizedJson],
   );
   const actor = await resolveActorFromContext(c);
   let assignedTags: unknown[] = [];
@@ -2040,16 +2184,19 @@ app.openapi(createMaterial, async (c) => {
       qty: Number(data.in_stock || 0),
       distributorName: data.supplier || "",
       distributorInvoiceNumber: data.distributor_invoice_number || "",
-      unitCost: data.unit_cost || 0,
+      unitCost: safeCost,
       locationId: targetLocId,
       actorName: actor.actorName,
     });
   }
+  if (created?.id) {
+    void emitRealtimeEvent({ type: "inventory.updated", id: String(created.id) });
+  }
   return c.json(
     {
       ok: true,
-      material: { ...created!, custom_fields: cfCheck.sanitized, tags: assignedTags },
-      minted_units: mintedUnits,
+      material: redactWholesaleFields({ ...created!, custom_fields: cfCheck.sanitized, tags: assignedTags }, allowCosts),
+      minted_units: redactWholesaleFields(mintedUnits, allowCosts),
     },
     201,
   );
@@ -2069,6 +2216,8 @@ const updateMaterial = createRoute({
       reorder_point: z.number().optional(),
       unit: z.string().optional(),
       unit_cost: z.number().optional(),
+      retail_price: z.number().min(0).optional(),
+      markup_pct: z.number().nullable().optional(),
       in_stock: z.number().optional(),
       custom_fields: z.record(z.string(), z.any()).optional(),
     }) } } },
@@ -2088,6 +2237,11 @@ app.openapi(updateMaterial, async (c) => {
   const existing = await get<Record<string, unknown>>("SELECT * FROM materials WHERE id = ?", [id]);
   if (!existing) return c.json({ error: "Part not found" }, 404);
   const data = c.req.valid("json");
+  const allowCosts = await canViewPartCost(c);
+  const badCostFields = findUnauthorizedCostWriteFields(data as unknown as Record<string, unknown>, allowCosts);
+  if (badCostFields.length > 0) {
+    return c.json({ error: `Permission denied: cannot modify restricted cost field(s): ${badCostFields.join(", ")}` }, 403);
+  }
   const fieldPerm = await assertFieldEditPermissions({
     entityType: "inventory",
     c,
@@ -2116,7 +2270,10 @@ app.openapi(updateMaterial, async (c) => {
   for (const [k, v] of Object.entries(payload)) {
     if (v !== undefined) { fields.push(`${k} = ?`); vals.push(v); }
   }
-  if (fields.length > 0) await run(`UPDATE materials SET ${fields.join(", ")} WHERE id = ?`, [...vals, id]);
+  if (fields.length > 0) {
+    await run(`UPDATE materials SET ${fields.join(", ")} WHERE id = ?`, [...vals, id]);
+    void emitRealtimeEvent({ type: "inventory.updated", id });
+  }
   return c.json({ ok: true }, 200);
 });
 
@@ -2134,6 +2291,7 @@ app.openapi(deleteMaterial, async (c) => {
   if (errorResponse) return errorResponse as never;
   const { id } = c.req.valid("param");
   await run("DELETE FROM materials WHERE id = ?", [id]);
+  void emitRealtimeEvent({ type: "inventory.updated", id });
   return c.json({ ok: true }, 200);
 });
 
@@ -2148,10 +2306,12 @@ const addJobMaterial = createRoute({
       material_id: z.string().uuid(),
       quantity: z.number(),
       unit_cost: z.number().optional(),
+      retail_price: z.number().min(0).optional(),
     }) } } },
   },
   responses: {
     201: { description: "Added", content: { "application/json": { schema: OkSchema } } },
+    403: { description: "Forbidden cost override", content: { "application/json": { schema: ErrorSchema } } },
   },
 });
 
@@ -2160,13 +2320,25 @@ app.openapi(addJobMaterial, async (c) => {
   if (errorResponse) return errorResponse as never;
   const { id } = c.req.valid("param");
   const data = c.req.valid("json");
-  const mat = await get<{ name: string; unit: string; unit_cost: number }>(
-    "SELECT name, unit, unit_cost FROM materials WHERE id = ?",
+  const allowCosts = await canViewPartCost(c);
+  const badCostFields = findUnauthorizedCostWriteFields(data as unknown as Record<string, unknown>, allowCosts);
+  if (badCostFields.length > 0) {
+    return c.json({ error: `Permission denied: cannot set restricted cost field(s): ${badCostFields.join(", ")}` }, 403);
+  }
+  const mat = await get<{ name: string; unit: string; unit_cost: number; retail_price: number }>(
+    "SELECT name, unit, unit_cost, COALESCE(retail_price, 0) AS retail_price FROM materials WHERE id = ?",
     [data.material_id],
   );
-  const cost = data.unit_cost !== undefined ? data.unit_cost : (mat?.unit_cost || 0);
-  await run("INSERT INTO job_materials (job_id, material_id, quantity, unit_cost) VALUES (?, ?, ?, ?)",
-    [id, data.material_id, data.quantity, cost]);
+  const cost = allowCosts && data.unit_cost !== undefined ? data.unit_cost : (mat?.unit_cost || 0);
+  const baseRetail = Number(mat?.retail_price || 0) > 0 ? Number(mat?.retail_price) : cost;
+  const retail =
+    data.retail_price !== undefined && (data.retail_price > 0 || (allowCosts && data.retail_price === 0))
+      ? data.retail_price
+      : baseRetail;
+  await run(
+    "INSERT INTO job_materials (job_id, material_id, quantity, unit_cost, unit_cost_snapshot, retail_price_snapshot, occurred_at, synced_at) VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))",
+    [id, data.material_id, data.quantity, cost, cost, retail],
+  );
   // Automatically deduct logged quantity from technician's assigned van stock (or Main Warehouse fallback)
   await deductTechnicianVanStock(id, data.material_id, data.quantity);
   const actor = await resolveActorFromContext(c);
@@ -2178,6 +2350,8 @@ app.openapi(addJobMaterial, async (c) => {
     summary: `Added ${data.quantity} ${mat?.unit || "ea"} of ${mat?.name || "material"}`,
     changes: [{ field: "materials", label: "Material Added", before: "—", after: `${data.quantity} ${mat?.unit || "ea"} × ${mat?.name || "Material"}` }],
   });
+  void emitRealtimeEvent({ type: "ticket.part_added", id });
+  void emitRealtimeEvent({ type: "inventory.updated", id: data.material_id });
   return c.json({ ok: true }, 201);
 });
 
@@ -2254,9 +2428,9 @@ app.openapi(listInvoices, async (c) => {
     const s = `%${q.search}%`;
     params.push(s, s);
   }
-  if (session?.role === "technician" && session.technicianId) {
+  if (isFieldScopedSession(session)) {
     where += " AND EXISTS (SELECT 1 FROM jobs j2 WHERE j2.id = i.job_id AND j2.technician_id = ?)";
-    params.push(session.technicianId);
+    params.push(session!.technicianId);
   }
 
   const countRow = await get<{ count: number }>(
@@ -2501,9 +2675,11 @@ app.openapi(invoiceFromJob, async (c) => {
   const identifier = await nextInvoiceIdentifier();
   const price = job.price as number;
 
-  // Gather materials used
+  // Gather materials used (bill customer using retail_price_snapshot / material retail_price)
   const mats = await query<Record<string, unknown>>(
-    `SELECT jm.*, m.name as material_name FROM job_materials jm
+    `SELECT jm.*, m.name as material_name, COALESCE(m.retail_price, 0) as material_retail_price,
+       COALESCE(m.unit_cost, 0) as material_unit_cost
+     FROM job_materials jm
      LEFT JOIN materials m ON jm.material_id = m.id WHERE jm.job_id = ?`, [id]
   );
 
@@ -2512,11 +2688,22 @@ app.openapi(invoiceFromJob, async (c) => {
     { description: (job.service_type_name as string) || "Service", quantity: 1, unit_price: price, total: price },
   ];
   for (const m of mats) {
-    const lineTotal = (m.quantity as number) * (m.unit_cost as number);
+    const qty = Number(m.quantity || 0);
+    const retailSnap = Number(m.retail_price_snapshot || 0);
+    const matRetail = Number(m.material_retail_price || 0);
+    const unitPrice =
+      retailSnap > 0
+        ? retailSnap
+        : matRetail > 0
+          ? matRetail
+          : Number(m.unit_cost || 0) > 0
+            ? Number(m.unit_cost)
+            : Number(m.material_unit_cost || 0);
+    const lineTotal = Math.round(qty * unitPrice * 100) / 100;
     lines.push({
-      description: m.material_name as string,
-      quantity: m.quantity as number,
-      unit_price: m.unit_cost as number,
+      description: String(m.material_name || "Part"),
+      quantity: qty,
+      unit_price: unitPrice,
       total: lineTotal,
     });
     subtotal += lineTotal;

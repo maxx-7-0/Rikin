@@ -86,7 +86,16 @@ export interface AppContextValue {
   deleteJobMaterial: (id: string) => Promise<void>;
   addJobPhoto: (
     jobId: string,
-    payload: { data_url: string; category: PhotoCategory; caption?: string; asset_id?: string | null; width?: number; height?: number },
+    payload: {
+      data_url: string;
+      blob?: Blob;
+      mime_type?: string;
+      category: PhotoCategory;
+      caption?: string;
+      asset_id?: string | null;
+      width?: number;
+      height?: number;
+    },
   ) => Promise<void>;
   deleteJobPhoto: (photoId: string) => Promise<void>;
   saveJobSignature: (
@@ -115,6 +124,7 @@ export interface AppContextValue {
 
   // Technicians
   technicians: Technician[];
+  refreshTechnicians: () => Promise<void>;
   addTechnician: (data: Partial<Technician>) => Promise<void>;
   updateTechnician: (id: string, data: Partial<Technician>) => Promise<void>;
   deleteTechnician: (id: string) => Promise<void>;
@@ -129,6 +139,7 @@ export interface AppContextValue {
 
   // Materials
   materials: Material[];
+  refreshMaterials: () => Promise<void>;
   addMaterial: (data: Partial<Material> & { tag_ids?: string[] }) => Promise<void>;
   updateMaterial: (id: string, data: Partial<Material>) => Promise<void>;
   deleteMaterial: (id: string) => Promise<void>;
@@ -161,6 +172,7 @@ export interface AppContextValue {
   technicianLookup: TechnicianLookup[];
 
   outboxMutations: QueuedMutation[];
+  flushOutbox: () => Promise<boolean>;
   confirmPartsBoxTechOffline: (
     boxId: string,
     payload: { items: Array<{ item_id: string; qty_used: number; qty_unused: number }>; notes?: string },

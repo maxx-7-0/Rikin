@@ -10,6 +10,7 @@ import {
   Eye,
   EyeOff,
   FileText,
+  HardDriveDownload,
   Keyboard,
   KeyRound,
   Landmark,
@@ -22,6 +23,7 @@ import {
   Palette,
   Plug,
   RefreshCw,
+  RotateCw,
   Save,
   Send,
   ShieldCheck,
@@ -70,12 +72,22 @@ import { CommsSettingsTab } from "./comms-settings-tab";
 import { BrowserBridgeSettings } from "./browser-bridge-settings";
 import { AccountingSettingsTab } from "./accounting-settings-tab";
 import { MobileAppSettingsTab } from "./mobile-app-settings-tab";
+import { TicketStatusesSettings } from "./ticket-statuses-settings";
+import { PortalModal } from "./portal-modal";
+import { useConnectivity } from "../hooks/use-connectivity";
+import {
+  clearSavedFieldData,
+  enableOfflineStorage,
+  getPendingOutboxCount,
+  purgeCostReadCachesOnly,
+} from "../offline";
 
 export type SettingsTab =
   | "appearance"
   | "account"
   | "branding"
   | "services"
+  | "ticket-statuses"
   | "field"
   | "bridge"
   | "comms"
@@ -122,6 +134,7 @@ const SETTINGS_TABS: Array<{ id: SettingsTab; label: string; icon: typeof Palett
   { id: "account", label: "Account & Security", icon: UserCog },
   { id: "branding", label: "Branding & Defaults", icon: Building2 },
   { id: "services", label: "Service Types", icon: Wrench },
+  { id: "ticket-statuses", label: "Ticket Statuses", icon: Tag },
   { id: "field", label: "Field Tools & AI", icon: SlidersHorizontal },
   { id: "bridge", label: "Browser Bridge", icon: Plug },
   { id: "comms", label: "Communications", icon: Bell },
@@ -147,6 +160,16 @@ export function SettingsView({
   onRefreshAuth: () => Promise<void>;
 }) {
   const { setError, hasPermission, workspace, refreshWorkspace } = useApp();
+  const {
+    isOffline,
+    usingSavedData,
+    hasSavedData,
+    offlineStorageEnabled,
+    pendingCount,
+    failedMutations,
+    syncing,
+    syncNow,
+  } = useConnectivity();
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [prefs, setPrefs] = useState<DisplayPreferences>(() => loadDisplayPreferences());
 
@@ -154,6 +177,10 @@ export function SettingsView({
   const [saving, setSaving] = useState(false);
   const [savingWorkspace, setSavingWorkspace] = useState(false);
   const [savedBanner, setSavedBanner] = useState<string | null>(null);
+  const [clearModalOpen, setClearModalOpen] = useState(false);
+  const [clearOutboxCount, setClearOutboxCount] = useState(0);
+  const [confirmDiscardOutbox, setConfirmDiscardOutbox] = useState(false);
+  const [clearingOfflineData, setClearingOfflineData] = useState(false);
 
   // Account & Security forms
   const [currentPassword, setCurrentPassword] = useState("");
@@ -179,6 +206,7 @@ export function SettingsView({
     if (t.id === "access") return canManageUsers;
     if (
       t.id === "customization" ||
+      t.id === "ticket-statuses" ||
       t.id === "comms" ||
       t.id === "bridge" ||
       t.id === "accounting" ||
@@ -1018,6 +1046,75 @@ export function SettingsView({
               <div class="settings-shortcut-row">
                 <span>Close Modal / Drawer</span>
                 <kbd class="settings-shortcut-kbd">Esc</kbd>
+              </div>
+            </div>
+          </section>
+
+          <section class="settings-card settings-card-full">
+            <div class="settings-card-head">
+              <HardDriveDownload size={18} />
+              <div>
+                <h2>Offline Storage &amp; Saved Data</h2>
+                <p class="text-muted">
+                  Manage locally cached schedules, job packets, and queued offline changes on this device.
+                </p>
+              </div>
+            </div>
+
+            <div class="settings-offline-summary">
+              <div class="settings-offline-metrics">
+                <span class={`badge ${offlineStorageEnabled ? "badge-success" : "badge-muted"}`}>
+                  {offlineStorageEnabled ? "Offline access enabled" : "Offline access disabled"}
+                </span>
+                <span class="text-muted" style={{ fontSize: "13px" }}>
+                  {hasSavedData ? "Saved schedule & job packets present on device" : "No cached offline packets stored"}
+                </span>
+                {(pendingCount > 0 || failedMutations.length > 0) && (
+                  <span class="text-warning text-bold" style={{ fontSize: "13px" }}>
+                    {pendingCount} pending · {failedMutations.length} needs review
+                  </span>
+                )}
+              </div>
+
+              <div class="action-btns" style={{ flexWrap: "wrap" }}>
+                {!offlineStorageEnabled && (
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    onClick={() => {
+                      void enableOfflineStorage().then(() => {
+                        setSavedBanner("Offline access enabled on this device.");
+                      });
+                    }}
+                  >
+                    <HardDriveDownload size={14} /> Enable Offline Access
+                  </button>
+                )}
+                {!isOffline && pendingCount > 0 && (
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-primary"
+                    disabled={syncing}
+                    onClick={() => void syncNow()}
+                  >
+                    <RotateCw size={14} /> {syncing ? "Syncing..." : `Sync Now (${pendingCount})`}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  class="btn btn-sm btn-danger"
+                  disabled={!hasSavedData && pendingCount === 0 && failedMutations.length === 0}
+                  onClick={() => {
+                    void getPendingOutboxCount().then((dbCount) => {
+                      const total = Math.max(dbCount, pendingCount + failedMutations.length);
+                      setClearOutboxCount(total);
+                      setConfirmDiscardOutbox(false);
+                      setClearModalOpen(true);
+                    });
+                  }}
+                >
+                  <Trash2 size={14} /> Clear saved data
+                </button>
               </div>
             </div>
           </section>
@@ -2297,6 +2394,13 @@ export function SettingsView({
         )
       )}
 
+      {isSystemAdmin && activeTab === "ticket-statuses" && (
+        <TicketStatusesSettings
+          onBanner={setSavedBanner}
+          onError={setError}
+        />
+      )}
+
       {isSystemAdmin && activeTab === "customization" && (
         requiresPinUnlock ? (
           renderSudoGate("Core Field Labels, Custom Fields & Admin Tags")
@@ -2359,6 +2463,114 @@ export function SettingsView({
           onClose={() => setPreviewAttachment(null)}
         />
       )}
+
+      <PortalModal
+        open={clearModalOpen}
+        title="Clear Saved Offline Data"
+        subtitle={
+          clearOutboxCount > 0
+            ? `${clearOutboxCount} unsynced offline change${clearOutboxCount === 1 ? "" : "s"} still queued on this device.`
+            : "Remove cached offline schedule and ticket packets from this browser."
+        }
+        onClose={() => {
+          if (!clearingOfflineData) setClearModalOpen(false);
+        }}
+        busy={clearingOfflineData}
+        size="sm"
+        testId="settings-clear-saved-data-modal"
+      >
+        {clearOutboxCount > 0 ? (
+          <>
+            <div class="portal-modal-error" role="alert" style={{ marginBottom: "12px" }}>
+              <AlertTriangle size={16} />
+              <span>
+                Clearing all offline storage will permanently discard {clearOutboxCount} queued change
+                {clearOutboxCount === 1 ? "" : "s"} that have not synced to the server yet.
+              </span>
+            </div>
+            <label class="checkbox-label" style={{ marginBottom: "14px" }}>
+              <input
+                type="checkbox"
+                checked={confirmDiscardOutbox}
+                disabled={clearingOfflineData}
+                onChange={(e) => setConfirmDiscardOutbox((e.target as HTMLInputElement).checked)}
+              />
+              <span>
+                I understand this will permanently discard {clearOutboxCount} unsynced offline change
+                {clearOutboxCount === 1 ? "" : "s"}.
+              </span>
+            </label>
+          </>
+        ) : (
+          <p style={{ margin: "0 0 14px", fontSize: "13.5px", lineHeight: 1.5 }}>
+            This removes cached schedule and ticket read data from this device and pauses background offline caching until re-enabled.
+          </p>
+        )}
+
+        <div class="action-btns" style={{ flexWrap: "wrap", justifyContent: "flex-end" }}>
+          <button
+            type="button"
+            class="btn"
+            disabled={clearingOfflineData}
+            onClick={() => setClearModalOpen(false)}
+          >
+            Cancel
+          </button>
+          {clearOutboxCount > 0 && !isOffline && (
+            <button
+              type="button"
+              class="btn"
+              disabled={clearingOfflineData || syncing}
+              onClick={() => {
+                void syncNow().then(async () => {
+                  const next = await getPendingOutboxCount();
+                  setClearOutboxCount(next);
+                });
+              }}
+            >
+              <RotateCw size={14} /> {syncing ? "Syncing..." : "Sync Now First"}
+            </button>
+          )}
+          {clearOutboxCount > 0 && (
+            <button
+              type="button"
+              class="btn"
+              disabled={clearingOfflineData}
+              onClick={() => {
+                setClearingOfflineData(true);
+                void purgeCostReadCachesOnly()
+                  .then(() => {
+                    setClearModalOpen(false);
+                    setSavedBanner("Cleared cached read data while preserving queued offline mutations.");
+                  })
+                  .finally(() => setClearingOfflineData(false));
+              }}
+            >
+              Clear Read Cache Only
+            </button>
+          )}
+          <button
+            type="button"
+            class="btn btn-danger"
+            disabled={clearingOfflineData || (clearOutboxCount > 0 && !confirmDiscardOutbox)}
+            onClick={() => {
+              setClearingOfflineData(true);
+              void clearSavedFieldData()
+                .then(() => {
+                  setClearModalOpen(false);
+                  setSavedBanner("Saved offline data cleared from this device.");
+                  if (isOffline || usingSavedData) {
+                    window.location.reload();
+                  }
+                })
+                .finally(() => setClearingOfflineData(false));
+            }}
+          >
+            <Trash2 size={14} />{" "}
+            {clearOutboxCount > 0 ? "Discard Outbox & Clear All" : "Clear Saved Data"}
+          </button>
+        </div>
+      </PortalModal>
     </div>
   );
 }

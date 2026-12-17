@@ -2,6 +2,7 @@ import { useEffect, useState } from "preact/hooks";
 import { CalendarSync, CheckCircle2, Pause, Play, Plus, RefreshCw, Trash2, X } from "lucide-preact";
 import { api } from "../api";
 import { useApp } from "../context";
+import { useBackLayer } from "../hooks/use-back-layer";
 import type { RecurringSchedule } from "../types";
 
 const INTERVAL_LABELS: Record<RecurringSchedule["interval"], string> = {
@@ -18,6 +19,12 @@ export function RecurringView() {
   const [generating, setGenerating] = useState(false);
   const [banner, setBanner] = useState<string | null>(null);
   const [showCreate, setShowCreate] = useState(false);
+
+  useBackLayer({
+    open: showCreate,
+    id: "recurring-create-modal",
+    onClose: () => setShowCreate(false),
+  });
 
   const [form, setForm] = useState({
     customer_id: "",

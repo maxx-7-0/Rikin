@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { api } from "../api";
 import { useApp } from "../context";
+import { useBackLayer } from "../hooks/use-back-layer";
 import {
   Briefcase,
   Cpu,
@@ -28,6 +29,12 @@ export function GlobalSearchModal({ onClose }: { onClose: () => void }) {
   const [results, setResults] = useState<GlobalSearchResults | null>(null);
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+
+  useBackLayer({
+    open: true,
+    id: "global-search-modal",
+    onClose,
+  });
 
   useEffect(() => {
     inputRef.current?.focus();

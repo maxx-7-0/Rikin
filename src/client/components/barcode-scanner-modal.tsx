@@ -3,6 +3,7 @@ import { Box, Camera, Clock, ImagePlus, Package, QrCode, Search, Tag, Wrench, X 
 import { api, OfflineError } from "../api";
 import { applyOutboxToBoxes, getOfflineResponse } from "../offline";
 import { useApp } from "../context";
+import { useBackLayer } from "../hooks/use-back-layer";
 import type { Asset, Material, PartsBox, PartUnit, StockLocation } from "../types";
 import {
   formatCameraErrorMessage,
@@ -74,6 +75,15 @@ export function BarcodeScannerModal({
     }
     setCameraActive(false);
   };
+
+  useBackLayer({
+    open: !activeBoxModal && !labelUnit && !rmaUnit && !detailUnit,
+    id: "barcode-scanner-modal",
+    stopMedia: () => {
+      void stopCamera();
+    },
+    onClose,
+  });
 
   useEffect(() => {
     return () => {

@@ -3,10 +3,19 @@ import { AppContext } from "./context";
 import { useAppState } from "./hooks/use-app";
 import { useConnectivity } from "./hooks/use-connectivity";
 import { useRouter } from "./hooks/use-router";
-import { shouldRedirectToScheduleOffline } from "./offline";
+import { useBackLayer } from "./hooks/use-back-layer";
+import { useRealtimeSync } from "./hooks/use-realtime-sync";
+import {
+  clearOfflineOutbox,
+  getPendingOutboxCount,
+  purgeCostReadCachesOnly,
+  shouldRedirectToScheduleOffline,
+} from "./offline";
 import { AUTH_EXPIRED_EVENT, api, setAuthToken } from "./api";
 import { clearCachedSession, loadCachedSession, saveCachedSession } from "./offline-auth";
 import { getDefaultLandingRoute } from "../shared/permissions";
+import { NeedsReviewDrawer } from "./components/needs-review-drawer";
+import { PortalModal } from "./components/portal-modal";
 import { Sidebar } from "./components/sidebar";
 import { Dashboard } from "./components/dashboard";
 import { DispatchBoard } from "./components/dispatch-board";
@@ -92,6 +101,12 @@ export function App() {
   const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
   const [mobileAppVersion, setMobileAppVersion] = useState<MobileAppVersionInfo | null>(null);
   const [showAndroidAppModal, setShowAndroidAppModal] = useState(false);
+  const [logoutOutboxPromptCount, setLogoutOutboxPromptCount] = useState<number>(0);
+  const [logoutBusy, setLogoutBusy] = useState(false);
+  const prevSessionRef = useRef<{ userId: string | null; canViewCost: boolean }>({
+    userId: null,
+    canViewCost: false,
+  });
 
   const openAdminPinModal = useCallback(() => setShowAdminPinModal(true), []);
   const openAuthModal = useCallback(() => {
@@ -104,6 +119,34 @@ export function App() {
 
   const appState = useAppState(isAgent, navigate, authStatus, openAuthModal, openAdminPinModal);
 
+  // Real-time SSE sync + catch-up + 60s disconnected fallback poll
+  useRealtimeSync({
+    enabled: Boolean(
+      (isAgent || authStatus.authenticated) && view !== "portal" && view !== "rate" && view !== "login",
+    ),
+    onRefreshTickets: appState.refreshJobs,
+    onRefreshInventory: appState.refreshMaterials,
+    onRefreshTechnicians: appState.refreshTechnicians,
+    onFullResync: () => appState.refreshAll().then(() => undefined),
+    onTriggerOutboxFlush: appState.flushOutbox,
+  });
+
+  // Safe cost read-cache purge on user switch or action.view_part_cost permission downgrade
+  useEffect(() => {
+    const nextUserId = authStatus.user?.userId || null;
+    const nextCanViewCost = Boolean(
+      authStatus.user?.isSystemAdmin ||
+        authStatus.user?.effectivePermissions?.["action.view_part_cost"] === true,
+    );
+    const prev = prevSessionRef.current;
+    const switchedUser = Boolean(prev.userId && nextUserId && prev.userId !== nextUserId);
+    const downgradedCostPerm = prev.canViewCost && !nextCanViewCost;
+    if (switchedUser || downgradedCostPerm) {
+      void purgeCostReadCachesOnly();
+    }
+    prevSessionRef.current = { userId: nextUserId, canViewCost: nextCanViewCost };
+  }, [authStatus.user]);
+
   // Sync dynamic browser title, favicon, Apple Touch icon, PWA manifest, and brand accent color
   useEffect(() => {
     const sync = () => syncDocumentBranding({ workspace: appState.workspace, view });
@@ -113,6 +156,7 @@ export function App() {
 
   const forceSignOutToLogin = useCallback(
     async (notice?: string) => {
+      await purgeCostReadCachesOnly();
       await clearCachedSession();
       setAuthToken(null);
       setAuthStatus(INITIAL_AUTH);
@@ -283,6 +327,13 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [view, isAgent, authStatus.authenticated, canRapidIntake, mobileNavOpen, shortcutsEnabled]);
 
+  useBackLayer({
+    open: mobileNavOpen,
+    id: "mobile-nav-drawer",
+    closeOnEscape: false,
+    onClose: () => setMobileNavOpen(false),
+  });
+
   // Close mobile drawer automatically on route change
   useEffect(() => {
     setMobileNavOpen(false);
@@ -387,13 +438,31 @@ export function App() {
     replace(resolvedLanding || "/");
   };
 
-  const handleLogout = async () => {
+  const executeLogout = async (discardOutbox: boolean) => {
+    setLogoutBusy(true);
     try {
-      await api("POST", "/api/auth/logout", {});
-    } catch {
-      // Ignore network errors on sign out
+      if (discardOutbox) {
+        await clearOfflineOutbox();
+      }
+      try {
+        await api("POST", "/api/auth/logout", {});
+      } catch {
+        // Ignore network errors on sign out
+      }
+      setLogoutOutboxPromptCount(0);
+      await forceSignOutToLogin();
+    } finally {
+      setLogoutBusy(false);
     }
-    await forceSignOutToLogin();
+  };
+
+  const handleLogout = async () => {
+    const pendingCount = await getPendingOutboxCount();
+    if (pendingCount > 0) {
+      setLogoutOutboxPromptCount(pendingCount);
+      return;
+    }
+    await executeLogout(false);
   };
 
   const handleLockAdminPin = async () => {
@@ -437,7 +506,7 @@ export function App() {
   const landingFallback = authStatus.user
     ? getDefaultLandingRoute(authStatus.user.effectivePermissions, authStatus.user.roleName)
     : "/";
-  const hideCosts = !appState.hasPermission("action.financials.view_costs");
+  const hideCosts = !appState.hasPermission("action.view_part_cost");
 
   const renderRestricted = (title: string, message: string) => (
     <div class="page">
@@ -454,7 +523,10 @@ export function App() {
 
   const canAccessAccounting =
     Boolean(appState.workspace.accounting_enabled) &&
-    Boolean(authStatus.user?.isSystemAdmin || appState.hasPermission("can_access_accounting"));
+    Boolean(
+      authStatus.user?.isSystemAdmin ||
+        (appState.hasPermission("can_access_accounting") && appState.hasPermission("action.view_part_cost")),
+    );
 
   useEffect(() => {
     if (appState.liveDataLoaded && view === "accounting" && !appState.workspace.accounting_enabled) {
@@ -738,6 +810,47 @@ export function App() {
           }}
         />
       )}
+      <NeedsReviewDrawer />
+      <PortalModal
+        open={logoutOutboxPromptCount > 0}
+        title="Unsynced Offline Changes"
+        subtitle={`You have ${logoutOutboxPromptCount} queued offline change${logoutOutboxPromptCount === 1 ? "" : "s"} not yet uploaded to the server.`}
+        onClose={() => setLogoutOutboxPromptCount(0)}
+        busy={logoutBusy}
+        size="sm"
+        testId="logout-outbox-warning-modal"
+      >
+        <p style={{ margin: "0 0 14px", fontSize: "13.5px", lineHeight: 1.5 }}>
+          Cached cost &amp; inventory read data will be cleared immediately on sign-out, while your pending offline
+          mutations can be kept safely on this device or discarded.
+        </p>
+        <div class="action-btns" style={{ flexWrap: "wrap", justifyContent: "flex-end" }}>
+          <button
+            type="button"
+            class="btn"
+            disabled={logoutBusy}
+            onClick={() => setLogoutOutboxPromptCount(0)}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            class="btn btn-danger"
+            disabled={logoutBusy}
+            onClick={() => void executeLogout(true)}
+          >
+            Discard Queued &amp; Sign Out
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary"
+            disabled={logoutBusy}
+            onClick={() => void executeLogout(false)}
+          >
+            Sign Out &amp; Keep Queued
+          </button>
+        </div>
+      </PortalModal>
       <ErrorBanner />
     </AppContext.Provider>
   );

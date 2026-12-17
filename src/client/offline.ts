@@ -2,14 +2,21 @@ import {
   clearOfflineOutbox,
   discardOfflineMutation,
   enqueueOfflineMutation,
+  enqueueOfflinePhotoMutation,
   flushOfflineOutbox,
   isOfflineOutboxSupported,
+  isRecentLocalMutationId,
   listOfflineMutations,
   OFFLINE_OUTBOX_EVENT,
+  recordLocalMutationId,
   retryOfflineMutation,
   subscribeOfflineOutbox,
+  updateOfflineMutationPayload,
+  type ConflictFieldDiff,
   type EnqueueMutationInput,
+  type EnqueuePhotoMutationInput,
   type FlushOutboxResult,
+  type MutationConflictData,
   type QueuedMutation,
 } from "./lib/offline-outbox";
 import type {
@@ -27,14 +34,21 @@ export {
   clearOfflineOutbox,
   discardOfflineMutation,
   enqueueOfflineMutation,
+  enqueueOfflinePhotoMutation,
   flushOfflineOutbox,
   isOfflineOutboxSupported,
+  isRecentLocalMutationId,
   listOfflineMutations,
   OFFLINE_OUTBOX_EVENT,
+  recordLocalMutationId,
   retryOfflineMutation,
   subscribeOfflineOutbox,
+  updateOfflineMutationPayload,
+  type ConflictFieldDiff,
   type EnqueueMutationInput,
+  type EnqueuePhotoMutationInput,
   type FlushOutboxResult,
+  type MutationConflictData,
   type QueuedMutation,
 };
 
@@ -129,9 +143,13 @@ export function isOfflineDataRequest(method: string, path: string): boolean {
     pathname === "/api/dispatch" ||
     pathname === "/api/jobs" ||
     /^\/api\/jobs\/[^/]+$/.test(pathname) ||
+    /^\/api\/tickets\/[^/]+$/.test(pathname) ||
     /^\/api\/jobs\/[^/]+\/photos$/.test(pathname) ||
     /^\/api\/jobs\/[^/]+\/messages$/.test(pathname) ||
+    pathname === "/api/ticket-statuses" ||
     pathname === "/api/materials" ||
+    pathname === "/api/inventory/stock" ||
+    pathname === "/api/parts-orders" ||
     pathname === "/api/pricebook" ||
     pathname === "/api/quotes" ||
     /^\/api\/quotes\/[^/]+$/.test(pathname) ||
@@ -478,19 +496,26 @@ export function applyOutboxToJob(
     } else if (m.method === "DELETE" && m.url.startsWith(`/api/entities/job/${job.id}/tags/`)) {
       const tagId = decodeURIComponent(m.url.slice(`/api/entities/job/${job.id}/tags/`.length));
       next.tags = (next.tags || []).filter((t) => t.id !== tagId);
-    } else if (m.method === "POST" && m.url === `/api/jobs/${job.id}/photos`) {
-      const dataUrl = typeof body.data_url === "string" ? body.data_url : "";
-      if (dataUrl) {
+    } else if (m.method === "POST" && (m.url === `/api/jobs/${job.id}/photos` || m.url === `/api/tickets/${job.id}/photos`)) {
+      const dataUrl =
+        (typeof body.data_url === "string" && body.data_url) ||
+        m.photoMeta?.preview_data_url ||
+        "";
+      if (dataUrl || m.photoBlobId) {
         next.photos = [
           {
             id: `offline-photo-${m.id}`,
             job_id: job.id,
-            asset_id: (body.asset_id as string | null) ?? job.asset_id,
-            category: ((body.category as string) || "before") as "before" | "after" | "data_plate" | "damage",
-            caption: typeof body.caption === "string" ? body.caption : "",
-            mime_type: "image/webp",
-            width: typeof body.width === "number" ? body.width : 0,
-            height: typeof body.height === "number" ? body.height : 0,
+            asset_id: (body.asset_id as string | null) ?? m.photoMeta?.asset_id ?? job.asset_id,
+            category: ((body.category as string) || m.photoMeta?.category || "before") as
+              | "before"
+              | "after"
+              | "data_plate"
+              | "damage",
+            caption: typeof body.caption === "string" ? body.caption : m.photoMeta?.caption || "",
+            mime_type: m.photoMeta?.mime_type || "image/webp",
+            width: typeof body.width === "number" ? body.width : m.photoMeta?.width || 0,
+            height: typeof body.height === "number" ? body.height : m.photoMeta?.height || 0,
             size_bytes: 0,
             created_at: new Date(m.createdAt).toISOString(),
             url: dataUrl,
@@ -523,7 +548,7 @@ export function applyOutboxToJob(
           },
         ];
       }
-    } else if (m.method === "POST" && m.url === `/api/jobs/${job.id}/notes`) {
+    } else if (m.method === "POST" && (m.url === `/api/jobs/${job.id}/notes` || m.url === `/api/tickets/${job.id}/notes`)) {
       const content = typeof body.content === "string" ? body.content : "";
       if (content) {
         next.job_notes = [
@@ -532,11 +557,12 @@ export function applyOutboxToJob(
             job_id: job.id,
             content,
             created_at: new Date(m.createdAt).toISOString(),
+            pending: true,
           },
           ...(next.job_notes || []),
         ];
       }
-    } else if (m.method === "POST" && m.url === `/api/jobs/${job.id}/signature`) {
+    } else if (m.method === "POST" && (m.url === `/api/jobs/${job.id}/signature` || m.url === `/api/tickets/${job.id}/signatures`)) {
       const signerName = typeof body.signer_name === "string" ? body.signer_name : "";
       const sigData = typeof body.signature_data === "string" ? body.signature_data : "";
       if (signerName && sigData) {
@@ -550,7 +576,7 @@ export function applyOutboxToJob(
           pending: true,
         };
       }
-    } else if (m.method === "POST" && m.url === `/api/jobs/${job.id}/materials`) {
+    } else if (m.method === "POST" && (m.url === `/api/jobs/${job.id}/materials` || m.url === `/api/tickets/${job.id}/parts`)) {
       const matId = typeof body.material_id === "string" ? body.material_id : "";
       const qty = typeof body.quantity === "number" ? body.quantity : Number(body.quantity) || 1;
       if (matId) {
@@ -564,7 +590,9 @@ export function applyOutboxToJob(
             material_name: mat?.name ?? "Material (pending sync)",
             material_unit: mat?.unit ?? "ea",
             quantity: qty,
-            unit_cost: mat?.unit_cost ?? 0,
+            retail_price_snapshot: mat?.retail_price ?? 0,
+            unit_cost: mat?.unit_cost,
+            pending: true,
           },
         ];
       }
@@ -711,6 +739,36 @@ export async function hasSavedFieldData(): Promise<boolean> {
 export async function isOfflineStorageEnabled(): Promise<boolean> {
   if (!("caches" in window)) return false;
   return !(await caches.keys()).includes(DISABLED_CACHE);
+}
+
+/**
+ * Clears read-only HTTP & Service Worker caches that may contain wholesale part costs
+ * (on logout, user switch, or permission downgrade) WITHOUT silently wiping pending
+ * unsynced offline outbox mutations.
+ */
+export async function purgeCostReadCachesOnly(): Promise<void> {
+  if (typeof window !== "undefined" && "caches" in window) {
+    await caches.delete(DATA_CACHE).catch(() => undefined);
+    const swCaches = (await caches.keys()).filter(
+      (n) => n.startsWith("rikin-offline-data-") || n === "rikin-offline-owner-v1",
+    );
+    await Promise.allSettled(swCaches.map((n) => caches.delete(n)));
+  }
+  if (typeof navigator !== "undefined" && navigator.serviceWorker?.controller) {
+    navigator.serviceWorker.controller.postMessage({ type: "CLEAR_OFFLINE_DATA" });
+  }
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event(OFFLINE_STORAGE_CHANGE_EVENT));
+  }
+}
+
+export async function getPendingOutboxCount(): Promise<number> {
+  try {
+    const items = await listOfflineMutations();
+    return items.length;
+  } catch {
+    return 0;
+  }
 }
 
 export async function clearSavedFieldData(): Promise<void> {

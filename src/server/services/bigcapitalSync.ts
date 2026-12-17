@@ -922,6 +922,190 @@ export async function syncVendorBillToBigcapital(
   }
 }
 
+export function normalizeVendorInvoiceKey(
+  vendorName: string | null | undefined,
+  poInvoiceNumber: string | null | undefined,
+): string {
+  const normInvoice = String(poInvoiceNumber || "").trim().toLowerCase();
+  if (!normInvoice) return "";
+  const normVendor = String(vendorName || "vendor").trim().toLowerCase() || "vendor";
+  return `parts_bill:${normVendor}::${normInvoice}`;
+}
+
+/**
+ * Syncs one or more Parts Queue rows sharing the same normalized (vendor_name, po_invoice_number)
+ * as a single idempotent Bigcapital Vendor Bill.
+ * Requires a non-empty po_invoice_number before pushing.
+ */
+export async function syncPartsQueueVendorBillToBigcapital(params: {
+  vendorName: string;
+  poInvoiceNumber: string;
+  forceSettingOverride?: boolean;
+}): Promise<{
+  ok: boolean;
+  skipped?: boolean;
+  reason?: string;
+  already_synced?: boolean;
+  external_id?: string;
+  grouped_count?: number;
+}> {
+  const billKey = normalizeVendorInvoiceKey(params.vendorName, params.poInvoiceNumber);
+  if (!billKey) {
+    return { ok: false, skipped: true, reason: "po_invoice_number_required" };
+  }
+
+  const settings = await getAccountingSettingsRow();
+  if (Number(settings.enabled) !== 1 || !settings.bigcapital_url.trim()) {
+    return { ok: false, skipped: true, reason: "accounting_disabled" };
+  }
+  if (!params.forceSettingOverride && Number(settings.auto_sync_bills) !== 1) {
+    return { ok: false, skipped: true, reason: "auto_sync_bills_disabled" };
+  }
+
+  const normVendor = String(params.vendorName || "vendor").trim().toLowerCase() || "vendor";
+  const normInvoice = String(params.poInvoiceNumber || "").trim().toLowerCase();
+
+  // Check existing sync map first for strict idempotency
+  const existingMap = await get<AccountingSyncMapRow>(
+    "SELECT * FROM accounting_sync_map WHERE entity_type = 'bill' AND local_id = ?",
+    [billKey],
+  );
+  if (existingMap && existingMap.sync_status === "synced" && existingMap.external_id) {
+    await run(
+      `UPDATE parts_orders
+       SET external_accounting_id = ?
+       WHERE lower(trim(COALESCE(NULLIF(vendor_name, ''), supplier, 'vendor'))) = ?
+         AND lower(trim(COALESCE(po_invoice_number, ''))) = ?
+         AND (external_accounting_id IS NULL OR external_accounting_id = '')`,
+      [existingMap.external_id, normVendor, normInvoice],
+    );
+    return { ok: true, already_synced: true, external_id: existingMap.external_id };
+  }
+
+  // Group all parts_orders sharing this normalized (vendor, po_invoice_number)
+  const matchingOrders = await query<{
+    id: string;
+    part_name: string;
+    part_number: string;
+    quantity: number;
+    received_qty: number;
+    unit_cost: number;
+    vendor_name: string;
+    supplier: string;
+    po_invoice_number: string;
+    ordered_at: string;
+    received_at: string;
+    external_accounting_id: string;
+  }>(
+    `SELECT id, part_name, part_number, quantity, received_qty, unit_cost,
+       vendor_name, supplier, po_invoice_number, ordered_at, received_at, external_accounting_id
+     FROM parts_orders
+     WHERE lower(trim(COALESCE(NULLIF(vendor_name, ''), supplier, 'vendor'))) = ?
+       AND lower(trim(COALESCE(po_invoice_number, ''))) = ?
+       AND status != 'cancelled'
+     ORDER BY requested_at ASC`,
+    [normVendor, normInvoice],
+  );
+
+  if (matchingOrders.length === 0) {
+    return { ok: false, skipped: true, reason: "no_matching_orders" };
+  }
+
+  // Secondary idempotency guard via external_accounting_id on any matching row
+  const alreadyLinked = matchingOrders.find((o) => String(o.external_accounting_id || "").trim().length > 0);
+  if (alreadyLinked) {
+    await run(
+      `UPDATE parts_orders
+       SET external_accounting_id = ?
+       WHERE lower(trim(COALESCE(NULLIF(vendor_name, ''), supplier, 'vendor'))) = ?
+         AND lower(trim(COALESCE(po_invoice_number, ''))) = ?`,
+      [alreadyLinked.external_accounting_id, normVendor, normInvoice],
+    );
+    return {
+      ok: true,
+      already_synced: true,
+      external_id: alreadyLinked.external_accounting_id,
+      grouped_count: matchingOrders.length,
+    };
+  }
+
+  const displayVendor = matchingOrders[0].vendor_name || matchingOrders[0].supplier || params.vendorName || "Vendor";
+  const displayInvoice = matchingOrders[0].po_invoice_number || params.poInvoiceNumber.trim();
+  const billDate = (matchingOrders[0].received_at || matchingOrders[0].ordered_at || new Date().toISOString()).slice(0, 10);
+
+  let subtotal = 0;
+  const entries = matchingOrders.map((o, idx) => {
+    const qty = Number(o.received_qty || 0) > 0 ? Number(o.received_qty) : Number(o.quantity || 1);
+    const rate = Number(o.unit_cost || 0);
+    const amount = Math.round(qty * rate * 100) / 100;
+    subtotal += amount;
+    return {
+      index: idx + 1,
+      name: o.part_name || o.part_number || "Part",
+      description: o.part_number ? `SKU/MPN: ${o.part_number}` : o.part_name || "",
+      quantity: qty,
+      rate,
+      amount,
+    };
+  });
+  subtotal = Math.round(subtotal * 100) / 100;
+
+  const billPayload = {
+    vendor_name: displayVendor,
+    bill_number: displayInvoice,
+    reference_no: billKey,
+    bill_date: billDate,
+    due_date: billDate,
+    subtotal,
+    total: subtotal,
+    entries,
+  };
+
+  try {
+    const res = await bigcapitalRequest({
+      baseUrl: settings.bigcapital_url,
+      apiKey: settings.api_key,
+      method: "POST",
+      path: "/api/bills",
+      body: billPayload,
+      timeoutMs: 10_000,
+    });
+
+    if (!res.ok) {
+      await recordSyncMap({
+        entityType: "bill",
+        localId: billKey,
+        externalId: existingMap?.external_id || "",
+        status: "failed",
+        errorMessage: res.errorText,
+      });
+      return { ok: false, reason: res.errorText };
+    }
+
+    const externalId = extractExternalId(res.data) || `bc-pqbill-${randomUUID().slice(0, 8)}`;
+    await recordSyncMap({
+      entityType: "bill",
+      localId: billKey,
+      externalId,
+      status: "synced",
+    });
+    for (const o of matchingOrders) {
+      await run("UPDATE parts_orders SET external_accounting_id = ? WHERE id = ?", [externalId, o.id]);
+    }
+    return { ok: true, external_id: externalId, grouped_count: matchingOrders.length };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Failed to reach Bigcapital";
+    await recordSyncMap({
+      entityType: "bill",
+      localId: billKey,
+      externalId: existingMap?.external_id || "",
+      status: "failed",
+      errorMessage: msg,
+    });
+    return { ok: false, reason: msg };
+  }
+}
+
 export async function retryFailedAccountingSyncs(): Promise<{
   attempted: number;
   succeeded: number;
@@ -961,7 +1145,22 @@ export async function retryFailedAccountingSyncs(): Promise<{
         }
       }
     } else if (row.entity_type === "bill") {
-      ok = await syncVendorBillToBigcapital(row.local_id, { forceSettingOverride: true });
+      if (row.local_id.startsWith("parts_bill:")) {
+        const rest = row.local_id.slice("parts_bill:".length);
+        const sepIdx = rest.indexOf("::");
+        if (sepIdx > -1) {
+          const vendorName = rest.slice(0, sepIdx);
+          const poInvoiceNumber = rest.slice(sepIdx + 2);
+          const res = await syncPartsQueueVendorBillToBigcapital({
+            vendorName,
+            poInvoiceNumber,
+            forceSettingOverride: true,
+          });
+          ok = res.ok;
+        }
+      } else {
+        ok = await syncVendorBillToBigcapital(row.local_id, { forceSettingOverride: true });
+      }
     }
 
     if (ok) succeeded += 1;

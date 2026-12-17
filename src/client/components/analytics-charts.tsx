@@ -1,5 +1,6 @@
 import { useState } from "preact/hooks";
 import { Lock, Target, X } from "lucide-preact";
+import { useBackLayer } from "../hooks/use-back-layer";
 
 export interface RevenuePeriodRow {
   period: string;
@@ -743,6 +744,13 @@ export function KpiTargetsModal({
   const [form, setForm] = useState<KpiTargets>({ ...targets });
   const [saving, setSaving] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+
+  useBackLayer({
+    open: true,
+    id: "kpi-targets-modal",
+    onClose,
+    disabled: saving,
+  });
 
   const handleSubmit = async (e: Event) => {
     e.preventDefault();

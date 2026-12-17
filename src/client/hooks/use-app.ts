@@ -8,11 +8,13 @@ import {
   applyOutboxToJob,
   applyOutboxToJobs,
   enqueueOfflineMutation,
+  enqueueOfflinePhotoMutation,
   flushOutboxWithBackoff,
   isOfflineOutboxSupported,
   isOfflineStorageEnabled,
   listOfflineMutations,
   OFFLINE_SYNC_COMPLETE_EVENT,
+  recordLocalMutationId,
   selectOfflinePrefetchIds,
   selectSchedulePrefetchIds,
   subscribeOfflineOutbox,
@@ -305,6 +307,10 @@ export function useAppState(
     if (t.status === "fulfilled") setTechnicianLookup(t.value.technicians);
     if (c.status === "rejected" && t.status === "rejected") throw t.reason;
   }, []);
+
+  const refreshTechnicians = useCallback(async () => {
+    await Promise.allSettled([fetchTechnicians(), fetchLookups(), fetchStats()]);
+  }, [fetchTechnicians, fetchLookups, fetchStats]);
 
   const jobsQueryRef = useRef({
     pag: jobsPag,
@@ -655,9 +661,16 @@ export function useAppState(
   }, []);
 
   const addJobNote = useCallback(async (jobId: string, content: string) => {
+    const clientMutationId =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `note-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const occurredAt = new Date().toISOString();
+    recordLocalMutationId(clientMutationId);
+    const body = { content, client_mutation_id: clientMutationId, occurred_at: occurredAt };
     await enqueueIfOffline(
-      { method: "POST", url: `/api/jobs/${jobId}/notes`, body: { content }, entityKey: `job:${jobId}`, label: "Add job note" },
-      () => api("POST", `/api/jobs/${jobId}/notes`, { content }).then(() => undefined),
+      { method: "POST", url: `/api/tickets/${jobId}/notes`, body, entityKey: `job:${jobId}`, label: "Add job note" },
+      () => api("POST", `/api/tickets/${jobId}/notes`, body).then(() => undefined),
       async () => {
         const res = await api<{ job: Job }>("GET", `/api/jobs/${jobId}`);
         setSelectedJob(res.job);
@@ -750,23 +763,114 @@ export function useAppState(
 
   const addJobPhoto = useCallback(async (
     jobId: string,
-    payload: { data_url: string; category: PhotoCategory; caption?: string; asset_id?: string | null; width?: number; height?: number },
+    payload: {
+      data_url: string;
+      blob?: Blob;
+      mime_type?: string;
+      category: PhotoCategory;
+      caption?: string;
+      asset_id?: string | null;
+      width?: number;
+      height?: number;
+    },
   ) => {
+    const clientMutationId =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `photo-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const occurredAt = new Date().toISOString();
+    recordLocalMutationId(clientMutationId);
+
+    const refreshIfSelected = async () => {
+      if (selectedJobIdRef.current === jobId) {
+        const res = await api<{ job: Job }>("GET", `/api/jobs/${jobId}`);
+        setSelectedJob(res.job);
+      }
+    };
+
+    const queueBinaryPhoto = async (blob: Blob) => {
+      await enqueueOfflinePhotoMutation({
+        url: `/api/tickets/${jobId}/photos`,
+        blob,
+        photoMeta: {
+          category: payload.category,
+          caption: payload.caption || "",
+          asset_id: payload.asset_id || null,
+          width: payload.width,
+          height: payload.height,
+          mime_type: payload.mime_type || blob.type || "image/jpeg",
+          preview_data_url: payload.data_url,
+          occurred_at: occurredAt,
+        },
+        entityKey: `job:${jobId}`,
+        label: `Upload ${payload.category.replace("_", " ")} photo`,
+        idempotencyKey: clientMutationId,
+      });
+    };
+
+    if (payload.blob) {
+      if (!navigator.onLine && isOfflineOutboxSupported()) {
+        await queueBinaryPhoto(payload.blob);
+        return;
+      }
+      try {
+        const form = new FormData();
+        const mime = payload.mime_type || payload.blob.type || "image/jpeg";
+        const ext = mime.includes("png") ? "png" : mime.includes("webp") ? "webp" : "jpg";
+        form.append("file", payload.blob, `photo-${Date.now()}.${ext}`);
+        form.append("category", payload.category);
+        if (payload.caption) form.append("caption", payload.caption);
+        if (payload.asset_id) form.append("asset_id", payload.asset_id);
+        if (payload.width) form.append("width", String(payload.width));
+        if (payload.height) form.append("height", String(payload.height));
+        form.append("client_mutation_id", clientMutationId);
+        form.append("occurred_at", occurredAt);
+
+        const token = getAuthToken();
+        const headers: Record<string, string> = {};
+        if (token) headers.Authorization = `Bearer ${token}`;
+
+        const res = await fetch(`/api/tickets/${jobId}/photos`, {
+          method: "POST",
+          credentials: "include",
+          headers,
+          body: form,
+        });
+        if (res.status === 401) {
+          window.dispatchEvent(new Event(AUTH_EXPIRED_EVENT));
+          throw new Error("Session expired. Please sign in again.");
+        }
+        if (!res.ok) {
+          const errBody = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+          throw new Error((errBody as { error?: string }).error || `Photo upload failed (${res.status})`);
+        }
+        await refreshIfSelected().catch(() => undefined);
+        return;
+      } catch (err) {
+        const isNetwork = err instanceof TypeError || err instanceof OfflineError || !navigator.onLine;
+        if (isNetwork && isOfflineOutboxSupported()) {
+          await queueBinaryPhoto(payload.blob);
+          return;
+        }
+        throw err;
+      }
+    }
+
+    const jsonBody = {
+      ...payload,
+      client_mutation_id: clientMutationId,
+      occurred_at: occurredAt,
+    };
     await enqueueIfOffline(
       {
         method: "POST",
-        url: `/api/jobs/${jobId}/photos`,
-        body: payload,
+        url: `/api/tickets/${jobId}/photos`,
+        body: jsonBody,
         entityKey: `job:${jobId}`,
         label: `Upload ${payload.category.replace("_", " ")} photo`,
       },
-      () => api("POST", `/api/jobs/${jobId}/photos`, payload).then(() => undefined),
-      async () => {
-        if (selectedJobIdRef.current === jobId) {
-          const res = await api<{ job: Job }>("GET", `/api/jobs/${jobId}`);
-          setSelectedJob(res.job);
-        }
-      },
+      () => api("POST", `/api/tickets/${jobId}/photos`, jsonBody).then(() => undefined),
+      refreshIfSelected,
     );
   }, [enqueueIfOffline]);
 
@@ -785,15 +889,27 @@ export function useAppState(
     jobId: string,
     payload: { signer_name: string; signature_data: string; signed_at?: string },
   ) => {
+    const clientMutationId =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `sig-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const occurredAt = payload.signed_at || new Date().toISOString();
+    recordLocalMutationId(clientMutationId);
+    const body = {
+      ...payload,
+      signed_at: occurredAt,
+      client_mutation_id: clientMutationId,
+      occurred_at: occurredAt,
+    };
     await enqueueIfOffline(
       {
         method: "POST",
-        url: `/api/jobs/${jobId}/signature`,
-        body: payload,
+        url: `/api/tickets/${jobId}/signatures`,
+        body,
         entityKey: `job:${jobId}`,
         label: `Customer signature (${payload.signer_name})`,
       },
-      () => api("POST", `/api/jobs/${jobId}/signature`, payload).then(() => undefined),
+      () => api("POST", `/api/tickets/${jobId}/signatures`, body).then(() => undefined),
       async () => {
         if (selectedJobIdRef.current === jobId) {
           const res = await api<{ job: Job }>("GET", `/api/jobs/${jobId}`);
@@ -1302,16 +1418,16 @@ export function useAppState(
     customersTagFilter, setCustomersTagFilter, customersTagMatch, setCustomersTagMatch,
     addCustomer, updateCustomer, deleteCustomer,
     selectedCustomer, selectedCustomerJobs, selectCustomer,
-    technicians, addTechnician, updateTechnician, deleteTechnician,
+    technicians, refreshTechnicians, addTechnician, updateTechnician, deleteTechnician,
     serviceTypes, addServiceType, updateServiceType, deleteServiceType,
     addServiceTypeChecklistItem, deleteServiceTypeChecklistItem,
-    materials, addMaterial, updateMaterial, deleteMaterial,
+    materials, refreshMaterials: fetchMaterials, addMaterial, updateMaterial, deleteMaterial,
     invoices, invoicesPag, setInvoicesPage, invoicesStatusFilter, setInvoicesStatusFilter,
     selectedInvoice, selectInvoice, addInvoice, updateInvoice, deleteInvoice,
     addInvoicePayment, deleteInvoicePayment,
     scheduleJobs: effectiveScheduleJobs, scheduleStart, scheduleEnd, setScheduleRange,
     customerLookup, technicianLookup,
-    outboxMutations, confirmPartsBoxTechOffline, usePartUnitOffline, saveQuoteOffline,
+    outboxMutations, flushOutbox: flushAndRefresh, confirmPartsBoxTechOffline, usePartUnitOffline, saveQuoteOffline,
     loading, liveDataLoaded, scheduleError, retryLoad, refresh: retryLoad, refreshAll: retryLoad, error, setError,
   };
 }

@@ -31,7 +31,32 @@ const label = (value: string) =>
   CUSTOM_LABELS[value as JobStatus | InvoiceStatus] ||
   value.charAt(0).toUpperCase() + value.slice(1).replaceAll("_", " ");
 
-export function StatusBadge({ status, unassigned }: { status: JobStatus | InvoiceStatus; unassigned?: boolean }) {
+export function StatusBadge({
+  status,
+  unassigned,
+  customLabel,
+  customColor,
+}: {
+  status: JobStatus | InvoiceStatus;
+  unassigned?: boolean;
+  customLabel?: string | null;
+  customColor?: string | null;
+}) {
+  if (customLabel && customColor && /^#[0-9a-fA-F]{6}$/.test(customColor)) {
+    return (
+      <span
+        class="status-badge"
+        style={{
+          backgroundColor: `${customColor}1f`,
+          color: customColor,
+          borderColor: `${customColor}4d`,
+        }}
+      >
+        <span class="status-dot" style={{ backgroundColor: customColor }} />
+        {customLabel}
+      </span>
+    );
+  }
   if (unassigned && (status === "scheduled" || status === "confirmed")) {
     return (
       <span class="status-badge badge-unassigned">
@@ -43,7 +68,7 @@ export function StatusBadge({ status, unassigned }: { status: JobStatus | Invoic
   return (
     <span class={`status-badge badge-${STATUS_TONES[status] || "muted"}`}>
       <span class="status-dot" />
-      {label(status)}
+      {customLabel || label(status)}
     </span>
   );
 }

@@ -4,7 +4,30 @@ export const OFFLINE_OUTBOX_EVENT = "rikin:offline-outbox-change";
 export const DEFAULT_OUTBOX_CACHE_PREFIX = "rikin-offline";
 
 export type OfflineMutationMethod = "POST" | "PUT" | "PATCH" | "DELETE";
-export type OfflineMutationStatus = "pending" | "failed";
+export type OfflineMutationStatus = "pending" | "failed" | "conflict";
+
+export interface ConflictFieldDiff {
+  field: string;
+  base?: unknown;
+  client?: unknown;
+  server?: unknown;
+}
+
+export interface MutationConflictData {
+  latest_ticket?: Record<string, unknown>;
+  conflicting_fields?: ConflictFieldDiff[];
+}
+
+export interface QueuedPhotoMeta {
+  category: string;
+  caption?: string;
+  asset_id?: string | null;
+  width?: number;
+  height?: number;
+  mime_type?: string;
+  preview_data_url?: string;
+  occurred_at?: string;
+}
 
 export interface QueuedMutation {
   id: number;
@@ -12,6 +35,8 @@ export interface QueuedMutation {
   method: OfflineMutationMethod;
   url: string;
   body?: unknown;
+  photoBlobId?: string;
+  photoMeta?: QueuedPhotoMeta;
   entityKey?: string;
   label?: string;
   owner?: string;
@@ -19,12 +44,23 @@ export interface QueuedMutation {
   attempts: number;
   status: OfflineMutationStatus;
   lastError?: string;
+  conflictData?: MutationConflictData;
 }
 
 export interface EnqueueMutationInput {
   method: OfflineMutationMethod;
   url: string;
   body?: unknown;
+  entityKey?: string;
+  label?: string;
+  idempotencyKey?: string;
+  owner?: string;
+}
+
+export interface EnqueuePhotoMutationInput {
+  url: string;
+  blob: Blob;
+  photoMeta: QueuedPhotoMeta;
   entityKey?: string;
   label?: string;
   idempotencyKey?: string;
@@ -44,17 +80,44 @@ export interface FlushOutboxOptions extends OutboxOptions {
 export interface FlushOutboxResult {
   synced: number;
   failed: number;
+  conflicts: number;
   remaining: number;
   authFailed: boolean;
   skippedLocked: boolean;
 }
 
 const STORE_NAME = "mutations";
-const DB_VERSION = 1;
+const PHOTO_STORE_NAME = "photo_blobs";
+const DB_VERSION = 2;
 const DEFAULT_MAX_QUEUED = 100;
 const FLUSH_FETCH_TIMEOUT_MS = 25_000;
 const IDEMPOTENCY_KEY_RE = /^[a-zA-Z0-9._:-]{8,128}$/;
 const activeFlushes = new Map<string, Promise<FlushOutboxResult>>();
+
+// Track recently sent local mutation IDs so SSE echoes of our own writes are skipped
+const recentLocalMutationIds = new Map<string, number>();
+
+export function recordLocalMutationId(mutationId: string | null | undefined): void {
+  if (!mutationId) return;
+  const now = Date.now();
+  recentLocalMutationIds.set(mutationId, now);
+  if (recentLocalMutationIds.size > 200) {
+    for (const [k, ts] of recentLocalMutationIds.entries()) {
+      if (now - ts > 120_000) recentLocalMutationIds.delete(k);
+    }
+  }
+}
+
+export function isRecentLocalMutationId(mutationId: string | null | undefined): boolean {
+  if (!mutationId) return false;
+  const ts = recentLocalMutationIds.get(mutationId);
+  if (!ts) return false;
+  if (Date.now() - ts > 120_000) {
+    recentLocalMutationIds.delete(mutationId);
+    return false;
+  }
+  return true;
+}
 
 function outboxDbName(cachePrefix?: string): string {
   const prefix = (cachePrefix || DEFAULT_OUTBOX_CACHE_PREFIX).trim() || DEFAULT_OUTBOX_CACHE_PREFIX;
@@ -143,6 +206,9 @@ function openOutboxDb(cachePrefix?: string): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(STORE_NAME)) {
         db.createObjectStore(STORE_NAME, { keyPath: "id", autoIncrement: true });
       }
+      if (!db.objectStoreNames.contains(PHOTO_STORE_NAME)) {
+        db.createObjectStore(PHOTO_STORE_NAME, { keyPath: "id" });
+      }
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error ?? new Error("Failed to open offline outbox database."));
@@ -209,6 +275,86 @@ export async function enqueueOfflineMutation(
   }
 }
 
+/**
+ * Store a compressed photo as a binary Blob inside IndexedDB `photo_blobs` and enqueue
+ * an individual multipart upload mutation (never stores base64 strings in localStorage).
+ */
+export async function enqueueOfflinePhotoMutation(
+  input: EnqueuePhotoMutationInput,
+  opts?: OutboxOptions,
+): Promise<QueuedMutation> {
+  if (!isOfflineOutboxSupported()) {
+    throw new Error("Offline storage (IndexedDB) is unavailable in this browser.");
+  }
+  const url = normalizeMutationUrl(input.url);
+  const maxQueued = opts?.maxQueued ?? DEFAULT_MAX_QUEUED;
+  const key = (input.idempotencyKey?.trim() || generateIdempotencyKey()).trim();
+  if (!IDEMPOTENCY_KEY_RE.test(key)) {
+    throw new Error("Invalid idempotencyKey format.");
+  }
+  const owner = input.owner ?? (await readCurrentOfflineOwner(opts?.cachePrefix));
+  const photoBlobId = `photo-blob-${key}`;
+  const db = await openOutboxDb(opts?.cachePrefix);
+  try {
+    const tx = db.transaction([STORE_NAME, PHOTO_STORE_NAME], "readwrite");
+    const store = tx.objectStore(STORE_NAME);
+    const photoStore = tx.objectStore(PHOTO_STORE_NAME);
+    const existingCount = await idbReq(store.count());
+    if (existingCount >= maxQueued) {
+      tx.abort();
+      throw new Error(`Offline queue is full (${maxQueued} pending changes). Reconnect to sync first.`);
+    }
+    await idbReq(
+      photoStore.put({
+        id: photoBlobId,
+        blob: input.blob,
+        mimeType: input.blob.type || input.photoMeta.mime_type || "image/webp",
+        createdAt: Date.now(),
+      }),
+    );
+    const record: Omit<QueuedMutation, "id"> = {
+      idempotencyKey: key,
+      method: "POST",
+      url,
+      photoBlobId,
+      photoMeta: {
+        ...input.photoMeta,
+        occurred_at: input.photoMeta.occurred_at || new Date().toISOString(),
+      },
+      ...(input.entityKey ? { entityKey: input.entityKey } : {}),
+      ...(input.label ? { label: input.label } : {}),
+      ...(owner ? { owner } : {}),
+      createdAt: Date.now(),
+      attempts: 0,
+      status: "pending",
+    };
+    const assignedId = Number(await idbReq(store.add(record)));
+    await txDone(tx);
+    notifyOutboxChanged();
+    return { id: assignedId, ...record };
+  } finally {
+    db.close();
+  }
+}
+
+async function getPhotoBlobRecord(
+  photoBlobId: string,
+  cachePrefix?: string,
+): Promise<{ id: string; blob: Blob; mimeType?: string } | undefined> {
+  if (typeof indexedDB === "undefined") return undefined;
+  const db = await openOutboxDb(cachePrefix);
+  try {
+    const tx = db.transaction(PHOTO_STORE_NAME, "readonly");
+    return (await idbReq(tx.objectStore(PHOTO_STORE_NAME).get(photoBlobId))) as
+      | { id: string; blob: Blob; mimeType?: string }
+      | undefined;
+  } catch {
+    return undefined;
+  } finally {
+    db.close();
+  }
+}
+
 export async function listOfflineMutations(opts?: OutboxOptions): Promise<QueuedMutation[]> {
   if (!isOfflineOutboxSupported()) return [];
   const db = await openOutboxDb(opts?.cachePrefix);
@@ -247,6 +393,32 @@ export async function retryOfflineMutation(id: number, opts?: OutboxOptions): Pr
     if (existing) {
       existing.status = "pending";
       delete existing.lastError;
+      delete existing.conflictData;
+      await idbReq(store.put(existing));
+    }
+    await txDone(tx);
+    notifyOutboxChanged();
+  } finally {
+    db.close();
+  }
+}
+
+export async function updateOfflineMutationPayload(
+  id: number,
+  nextBody: unknown,
+  opts?: OutboxOptions,
+): Promise<void> {
+  if (!isOfflineOutboxSupported()) return;
+  const db = await openOutboxDb(opts?.cachePrefix);
+  try {
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    const store = tx.objectStore(STORE_NAME);
+    const existing = (await idbReq(store.get(id))) as QueuedMutation | undefined;
+    if (existing) {
+      existing.body = nextBody;
+      existing.status = "pending";
+      delete existing.lastError;
+      delete existing.conflictData;
       await idbReq(store.put(existing));
     }
     await txDone(tx);
@@ -260,9 +432,13 @@ export async function discardOfflineMutation(id: number, opts?: OutboxOptions): 
   if (!isOfflineOutboxSupported()) return;
   const db = await openOutboxDb(opts?.cachePrefix);
   try {
-    const tx = db.transaction(STORE_NAME, "readwrite");
+    const tx = db.transaction([STORE_NAME, PHOTO_STORE_NAME], "readwrite");
     const store = tx.objectStore(STORE_NAME);
+    const existing = (await idbReq(store.get(id))) as QueuedMutation | undefined;
     await idbReq(store.delete(id));
+    if (existing?.photoBlobId) {
+      await idbReq(tx.objectStore(PHOTO_STORE_NAME).delete(existing.photoBlobId));
+    }
     await txDone(tx);
     notifyOutboxChanged();
   } finally {
@@ -286,20 +462,22 @@ export async function clearOfflineOutbox(opts?: OutboxOptions): Promise<void> {
   notifyOutboxChanged();
 }
 
-async function readErrorMessage(res: Response): Promise<string> {
+async function readErrorPayload(res: Response): Promise<{ message: string; json?: Record<string, unknown> }> {
   try {
     const text = await res.clone().text();
-    if (!text) return `Server error (${res.status})`;
+    if (!text) return { message: `Server error (${res.status})` };
     try {
-      const parsed = JSON.parse(text) as { error?: string; message?: string };
-      if (typeof parsed.error === "string" && parsed.error.trim()) return parsed.error.trim();
-      if (typeof parsed.message === "string" && parsed.message.trim()) return parsed.message.trim();
+      const parsed = JSON.parse(text) as Record<string, unknown>;
+      const msg =
+        (typeof parsed.error === "string" && parsed.error.trim()) ||
+        (typeof parsed.message === "string" && parsed.message.trim()) ||
+        `Server error (${res.status})`;
+      return { message: msg, json: parsed };
     } catch {
-      // ignore non-json
+      return { message: text.slice(0, 200) };
     }
-    return text.slice(0, 200);
   } catch {
-    return `Server error (${res.status})`;
+    return { message: `Server error (${res.status})` };
   }
 }
 
@@ -322,11 +500,18 @@ async function updateMutationRecord(
   }
 }
 
-async function deleteMutationRecord(id: number, cachePrefix?: string): Promise<void> {
+async function deleteMutationAndBlobRecord(
+  id: number,
+  photoBlobId: string | undefined,
+  cachePrefix?: string,
+): Promise<void> {
   const db = await openOutboxDb(cachePrefix);
   try {
-    const tx = db.transaction(STORE_NAME, "readwrite");
+    const tx = db.transaction([STORE_NAME, PHOTO_STORE_NAME], "readwrite");
     await idbReq(tx.objectStore(STORE_NAME).delete(id));
+    if (photoBlobId) {
+      await idbReq(tx.objectStore(PHOTO_STORE_NAME).delete(photoBlobId));
+    }
     await txDone(tx);
   } finally {
     db.close();
@@ -345,11 +530,12 @@ async function runFlushUnlocked(opts?: FlushOutboxOptions): Promise<FlushOutboxR
   const fetcher = opts?.fetchImpl ?? fetch;
   const items = await listOfflineMutations(opts);
   if (items.length === 0) {
-    return { synced: 0, failed: 0, remaining: 0, authFailed: false, skippedLocked: false };
+    return { synced: 0, failed: 0, conflicts: 0, remaining: 0, authFailed: false, skippedLocked: false };
   }
   const currentOwner = opts?.owner ?? (await readCurrentOfflineOwner(opts?.cachePrefix));
   let synced = 0;
   let failed = 0;
+  let conflicts = 0;
   let authFailed = false;
   const blockedEntityKeys = new Set<string>();
   let unkeyedBlocked = false;
@@ -357,7 +543,7 @@ async function runFlushUnlocked(opts?: FlushOutboxOptions): Promise<FlushOutboxR
   for (const snapshot of items) {
     const item = await getMutationRecord(snapshot.id, opts?.cachePrefix);
     if (!item) continue;
-    if (item.status === "failed") {
+    if (item.status === "failed" || item.status === "conflict") {
       if (item.entityKey) blockedEntityKeys.add(item.entityKey);
       else unkeyedBlocked = true;
       continue;
@@ -375,12 +561,40 @@ async function runFlushUnlocked(opts?: FlushOutboxOptions): Promise<FlushOutboxR
 
     const headers: Record<string, string> = {
       [OFFLINE_IDEMPOTENCY_HEADER]: item.idempotencyKey,
+      "X-Mutation-Id": item.idempotencyKey,
     };
-    let body: string | undefined;
-    if (item.body !== undefined) {
+    let reqBody: BodyInit | undefined;
+
+    if (item.photoBlobId) {
+      const blobRecord = await getPhotoBlobRecord(item.photoBlobId, opts?.cachePrefix);
+      if (!blobRecord?.blob) {
+        await updateMutationRecord(
+          item.id,
+          { status: "failed", lastError: "Queued photo binary blob missing from local storage." },
+          opts?.cachePrefix,
+        );
+        failed += 1;
+        notifyOutboxChanged();
+        continue;
+      }
+      const form = new FormData();
+      const ext = (blobRecord.mimeType || "image/webp").includes("jpeg") ? "jpg" : "webp";
+      form.append("file", blobRecord.blob, `field-photo-${item.id}.${ext}`);
+      form.append("category", item.photoMeta?.category || "before");
+      if (item.photoMeta?.caption) form.append("caption", item.photoMeta.caption);
+      if (item.photoMeta?.asset_id) form.append("asset_id", item.photoMeta.asset_id);
+      if (item.photoMeta?.width) form.append("width", String(item.photoMeta.width));
+      if (item.photoMeta?.height) form.append("height", String(item.photoMeta.height));
+      form.append("client_mutation_id", item.idempotencyKey);
+      form.append("occurred_at", item.photoMeta?.occurred_at || new Date(item.createdAt).toISOString());
+      reqBody = form;
+    } else if (item.body !== undefined) {
       headers["Content-Type"] = "application/json";
-      body = JSON.stringify(item.body);
+      reqBody = JSON.stringify(item.body);
     }
+
+    recordLocalMutationId(item.idempotencyKey);
+
     const signal =
       typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
         ? AbortSignal.timeout(FLUSH_FETCH_TIMEOUT_MS)
@@ -393,7 +607,7 @@ async function runFlushUnlocked(opts?: FlushOutboxOptions): Promise<FlushOutboxR
         credentials: "same-origin",
         redirect: "manual",
         headers,
-        ...(body !== undefined ? { body } : {}),
+        ...(reqBody !== undefined ? { body: reqBody } : {}),
         ...(signal ? { signal } : {}),
       });
     } catch (err) {
@@ -412,13 +626,13 @@ async function runFlushUnlocked(opts?: FlushOutboxOptions): Promise<FlushOutboxR
     }
 
     if (res.ok) {
-      await deleteMutationRecord(item.id, opts?.cachePrefix);
+      await deleteMutationAndBlobRecord(item.id, item.photoBlobId, opts?.cachePrefix);
       synced += 1;
       notifyOutboxChanged();
       continue;
     }
 
-    const errMsg = await readErrorMessage(res);
+    const { message: errMsg, json: errJson } = await readErrorPayload(res);
     const isInProgressConflict =
       res.status === 409 && res.headers.get(OFFLINE_IDEMPOTENCY_IN_PROGRESS_HEADER) === "true";
     if (res.status >= 500 || res.status === 408 || res.status === 429 || isInProgressConflict) {
@@ -429,6 +643,32 @@ async function runFlushUnlocked(opts?: FlushOutboxOptions): Promise<FlushOutboxR
       ).catch(() => undefined);
       notifyOutboxChanged();
       break;
+    }
+
+    if (res.status === 409) {
+      await updateMutationRecord(
+        item.id,
+        {
+          attempts: item.attempts + 1,
+          status: "conflict",
+          lastError: errMsg,
+          conflictData: {
+            latest_ticket:
+              errJson?.latest_ticket && typeof errJson.latest_ticket === "object"
+                ? (errJson.latest_ticket as Record<string, unknown>)
+                : undefined,
+            conflicting_fields: Array.isArray(errJson?.conflicting_fields)
+              ? (errJson.conflicting_fields as ConflictFieldDiff[])
+              : [],
+          },
+        },
+        opts?.cachePrefix,
+      );
+      conflicts += 1;
+      if (item.entityKey) blockedEntityKeys.add(item.entityKey);
+      else unkeyedBlocked = true;
+      notifyOutboxChanged();
+      continue;
     }
 
     await updateMutationRecord(
@@ -446,12 +686,12 @@ async function runFlushUnlocked(opts?: FlushOutboxOptions): Promise<FlushOutboxR
   }
 
   const remaining = (await listOfflineMutations(opts)).length;
-  return { synced, failed, remaining, authFailed, skippedLocked: false };
+  return { synced, failed, conflicts, remaining, authFailed, skippedLocked: false };
 }
 
 export async function flushOfflineOutbox(opts?: FlushOutboxOptions): Promise<FlushOutboxResult> {
   if (!isOfflineOutboxSupported()) {
-    return { synced: 0, failed: 0, remaining: 0, authFailed: false, skippedLocked: false };
+    return { synced: 0, failed: 0, conflicts: 0, remaining: 0, authFailed: false, skippedLocked: false };
   }
   const lockKey = outboxLockName(opts?.cachePrefix);
   const existing = activeFlushes.get(lockKey);
@@ -463,7 +703,7 @@ export async function flushOfflineOutbox(opts?: FlushOutboxOptions): Promise<Flu
       return locks.request(lockKey, { ifAvailable: true }, async (lock) => {
         if (!lock) {
           const remaining = (await listOfflineMutations(opts)).length;
-          return { synced: 0, failed: 0, remaining, authFailed: false, skippedLocked: true };
+          return { synced: 0, failed: 0, conflicts: 0, remaining, authFailed: false, skippedLocked: true };
         }
         return runFlushUnlocked(opts);
       });

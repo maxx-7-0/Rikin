@@ -258,11 +258,18 @@ export function requireAdminSudo(): MiddlewareHandler {
   });
 }
 
+export async function canViewPartCost(c: Context): Promise<boolean> {
+  if (isAgentBypassRequest(c)) return true;
+  const session = await getSessionFromContext(c);
+  if (!session) return false;
+  return session.effectivePermissions["action.view_part_cost"] === true;
+}
+
 export async function canViewWholesaleCosts(c: Context): Promise<boolean> {
   if (isAgentBypassRequest(c)) return true;
   const session = await getSessionFromContext(c);
   if (!session) return false;
-  return session.effectivePermissions["action.financials.view_costs"] === true;
+  return session.effectivePermissions["action.view_part_cost"] === true;
 }
 
 export async function getActorAttribution(c: Context): Promise<{
@@ -285,11 +292,16 @@ export async function getActorAttribution(c: Context): Promise<{
   };
 }
 
-const WHOLESALE_REDACTED_KEYS = new Set<string>([
+export const COST_REDACTED_KEYS = new Set<string>([
   "unit_cost",
+  "unit_cost_snapshot",
+  "markup_pct",
   "extended_cost",
   "distributor_invoice_number",
   "vendor_invoice_number",
+  "vendor_bill_total",
+  "supplier_bill_total",
+  "supplier_cost",
   "margin",
   "margin_dollars",
   "margin_percent",
@@ -304,10 +316,58 @@ const WHOLESALE_REDACTED_KEYS = new Set<string>([
   "credit_amount",
 ]);
 
+export const COST_WRITE_PROTECTED_KEYS = new Set<string>([
+  "unit_cost",
+  "unit_cost_snapshot",
+  "markup_pct",
+  "supplier_cost",
+  "vendor_bill_total",
+  "supplier_bill_total",
+  "subtotal",
+  "tax_amount",
+  "shipping_cost",
+  "labor_cost",
+  "parts_cost",
+]);
+
 /**
- * Automatically nullify wholesale cost, distributor invoice number, and margin fields
- * on inventory, part units, purchase orders, pricebook, and quote payloads when
- * the requesting user lacks `action.financials.view_costs`.
+ * Checks whether a write payload contains restricted cost/supplier-bill dollar fields.
+ */
+export function findUnauthorizedCostWriteFields(
+  payload: Record<string, unknown> | null | undefined,
+  allowCosts: boolean,
+): string[] {
+  if (allowCosts || !payload || typeof payload !== "object") return [];
+  const found: string[] = [];
+  for (const [k, v] of Object.entries(payload)) {
+    if (COST_WRITE_PROTECTED_KEYS.has(k) && v !== undefined && v !== null && v !== "") {
+      found.push(k);
+    }
+  }
+  return found;
+}
+
+/**
+ * Strips restricted cost/supplier-bill dollar fields from write payloads when requester lacks action.view_part_cost.
+ */
+export function stripUnauthorizedCostWriteFields<T extends Record<string, unknown>>(
+  payload: T,
+  allowCosts: boolean,
+): T {
+  if (allowCosts || !payload || typeof payload !== "object") return payload;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(payload)) {
+    if (!COST_WRITE_PROTECTED_KEYS.has(k)) {
+      out[k] = v;
+    }
+  }
+  return out as T;
+}
+
+/**
+ * Strictly strips wholesale cost, markup, margin, and supplier invoice dollar fields
+ * from all read, search, 409 Conflict, and SSE payloads when the requesting user lacks
+ * `action.view_part_cost`. Keys are omitted completely rather than nulled.
  */
 export function redactWholesaleFields<T>(value: T, allowCosts: boolean): T {
   if (allowCosts || value === null || value === undefined) return value;
@@ -317,11 +377,10 @@ export function redactWholesaleFields<T>(value: T, allowCosts: boolean): T {
   if (typeof value === "object") {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (WHOLESALE_REDACTED_KEYS.has(k)) {
-        out[k] = null;
-      } else {
-        out[k] = redactWholesaleFields(v, false);
+      if (COST_REDACTED_KEYS.has(k)) {
+        continue;
       }
+      out[k] = redactWholesaleFields(v, false);
     }
     return out as T;
   }

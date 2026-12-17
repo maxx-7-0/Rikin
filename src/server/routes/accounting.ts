@@ -357,9 +357,16 @@ async function handleAccountingProxy(c: Context) {
     return c.json({ error: "Authentication required. Please sign in.", code: "AUTH_REQUIRED" }, 401);
   }
 
-  if (!session.isSystemAdmin && session.effectivePermissions["can_access_accounting"] !== true) {
+  const hasAccountingAccess =
+    session.isSystemAdmin ||
+    (session.effectivePermissions["can_access_accounting"] === true &&
+      session.effectivePermissions["action.view_part_cost"] === true);
+  if (!hasAccountingAccess) {
     return c.json(
-      { error: "Forbidden: your role does not allow access to Accounting.", code: "FORBIDDEN" },
+      {
+        error: "Forbidden: your role requires Admin or both Accounting and Part Cost permissions.",
+        code: "FORBIDDEN",
+      },
       403,
     );
   }
@@ -454,6 +461,9 @@ async function handleAccountingProxy(c: Context) {
       outHeaders.append("Set-Cookie", rewriteProxySetCookie(singleCookie));
     }
   }
+
+  outHeaders.set("X-Rikin-Proxy", "accounting");
+  outHeaders.set("Cache-Control", "no-store");
 
   if (upstreamRes.status === 304) {
     return new Response(null, { status: 204, headers: outHeaders });

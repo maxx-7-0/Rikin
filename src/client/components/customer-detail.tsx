@@ -6,6 +6,7 @@ import { StatusBadge } from "./status-badge";
 import { EntityTagsPicker } from "./entity-tags-picker";
 import { DynamicCustomFields } from "./dynamic-custom-fields";
 import { api } from "../api";
+import { useBackHandler } from "../hooks/use-back-layer";
 import { ArrowLeft, Copy, Edit3, ExternalLink, Link2, Save, Trash2, X } from "lucide-preact";
 
 export function CustomerDetail() {
@@ -37,6 +38,11 @@ export function CustomerDetail() {
     email_opt_in: 1,
     sms_opt_in: 1,
     custom_fields: {} as Record<string, unknown>,
+  });
+
+  useBackHandler(true, () => {
+    navigate("/customers");
+    return true;
   });
 
   if (!customer) return null;

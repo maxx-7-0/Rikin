@@ -25,6 +25,8 @@ import { api } from "../api";
 import { calendarDate } from "../calendar";
 import { useApp } from "../context";
 import { useStaffRealtime } from "../hooks/use-realtime";
+import { TECHNICIANS_REFRESH_EVENT } from "../hooks/use-realtime-sync";
+import { useBackLayer } from "../hooks/use-back-layer";
 import type {
   CommsUnreadSummary,
   Job,
@@ -133,6 +135,19 @@ export function DispatchBoard() {
   const [seqStartTime, setSeqStartTime] = useState("08:00");
   const [seqRecalcTimes, setSeqRecalcTimes] = useState(true);
   const [savingSequence, setSavingSequence] = useState(false);
+
+  useBackLayer({
+    open: Boolean(commsDrawerJob),
+    id: "dispatch-comms-drawer",
+    onClose: () => setCommsDrawerJob(null),
+  });
+
+  useBackLayer({
+    open: Boolean(sequencingTech),
+    id: "dispatch-sequence-modal",
+    onClose: () => setSequencingTech(null),
+    disabled: savingSequence,
+  });
   const [canViewLiveLocationServer, setCanViewLiveLocationServer] = useState(false);
   const [selectedTechId, setSelectedTechId] = useState<string | null>(null);
   const selectedTechIdRef = useRef<string | null>(null);
@@ -310,6 +325,14 @@ export function DispatchBoard() {
     setRouteNotice(null);
     setSelectedJobId(null);
     void loadDispatch(date, tagFilterIds, tagMatchMode);
+  }, [date, tagFilterIds, tagMatchMode, loadDispatch]);
+
+  useEffect(() => {
+    const onTechniciansUpdated = () => {
+      void loadDispatch(date, tagFilterIds, tagMatchMode);
+    };
+    window.addEventListener(TECHNICIANS_REFRESH_EVENT, onTechniciansUpdated);
+    return () => window.removeEventListener(TECHNICIANS_REFRESH_EVENT, onTechniciansUpdated);
   }, [date, tagFilterIds, tagMatchMode, loadDispatch]);
 
   // Lazily geocode up to 5 ungeocoded jobs with text addresses when a day is opened

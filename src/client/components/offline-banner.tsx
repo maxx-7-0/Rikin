@@ -1,7 +1,6 @@
-import { useState } from "preact/hooks";
-import { AlertTriangle, CloudOff, HardDriveDownload, RotateCw, Trash2, X } from "lucide-preact";
+import { AlertTriangle, CloudOff, HardDriveDownload, RotateCw, X } from "lucide-preact";
 import { useConnectivity } from "../hooks/use-connectivity";
-import { clearSavedFieldData, enableOfflineStorage } from "../offline";
+import { enableOfflineStorage } from "../offline";
 
 export function OfflineBanner() {
   const {
@@ -18,7 +17,6 @@ export function OfflineBanner() {
     retryMutation,
     discardMutation,
   } = useConnectivity();
-  const [confirmClear, setConfirmClear] = useState(false);
 
   const hasConnectionIssue = isOffline || usingSavedData;
   const totalQueued = pendingCount + failedMutations.length;
@@ -26,20 +24,6 @@ export function OfflineBanner() {
   if (!hasConnectionIssue && !hasSavedData && offlineStorageEnabled && totalQueued === 0 && !syncAuthError) {
     return null;
   }
-
-  const executeClearSavedData = async () => {
-    setConfirmClear(false);
-    await clearSavedFieldData();
-    if (hasConnectionIssue) window.location.reload();
-  };
-
-  const handleClearClick = () => {
-    if (totalQueued > 0 && !confirmClear) {
-      setConfirmClear(true);
-      return;
-    }
-    void executeClearSavedData();
-  };
 
   const enableStorage = async () => {
     await enableOfflineStorage();
@@ -96,22 +80,6 @@ export function OfflineBanner() {
         <button type="button" class="btn btn-ghost" onClick={() => window.location.reload()}>
           <RotateCw size={14} /> Retry
         </button>
-      )}
-      {(hasSavedData || totalQueued > 0) && !confirmClear && (
-        <button type="button" class="btn btn-ghost" onClick={handleClearClick}>
-          <Trash2 size={14} /> Clear saved data
-        </button>
-      )}
-      {confirmClear && (
-        <span class="outbox-confirm-clear">
-          <span>Discard {totalQueued} unsynced change{totalQueued === 1 ? "" : "s"}?</span>
-          <button type="button" class="btn btn-sm btn-danger" onClick={() => void executeClearSavedData()}>
-            Confirm Clear
-          </button>
-          <button type="button" class="btn btn-sm" onClick={() => setConfirmClear(false)}>
-            Cancel
-          </button>
-        </span>
       )}
       {!hasConnectionIssue && !offlineStorageEnabled && (
         <button type="button" class="btn btn-ghost" onClick={enableStorage}>

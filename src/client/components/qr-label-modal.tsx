@@ -2,6 +2,7 @@ import { useEffect, useState } from "preact/hooks";
 import QRCode from "qrcode";
 import { Printer, QrCode, X } from "lucide-preact";
 import type { Asset, Material, PartsBox, PartUnit } from "../types";
+import { useBackLayer } from "../hooks/use-back-layer";
 
 export type QrLabelTarget =
   | { kind: "part"; material: Material }
@@ -27,6 +28,12 @@ export function QrLabelModal({
   const [svgMarkup, setSvgMarkup] = useState("");
   const [batchSvgs, setBatchSvgs] = useState<Record<string, string>>({});
   const [qrError, setQrError] = useState<string | null>(null);
+
+  useBackLayer({
+    open: true,
+    id: "qr-label-modal",
+    onClose,
+  });
 
   const qrValue =
     target.kind === "unit"

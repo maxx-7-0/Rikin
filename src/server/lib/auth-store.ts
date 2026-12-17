@@ -1,5 +1,5 @@
 import type { Context } from "hono";
-import { get, query, run } from "../db.js";
+import { get, getRawDatabase, query, run } from "../db.js";
 import {
   ALL_PERMISSION_KEYS,
   SYSTEM_ROLE_SEEDS,
@@ -16,6 +16,7 @@ import {
   sha256Hex,
   verifySecret,
 } from "./crypto.js";
+import { backfillUsersAndTechnicians } from "./technician-sync.js";
 
 const UUID_DEFAULT_EXPR =
   "(lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-' || substr('89ab', abs(random() % 4) + 1, 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6))))";
@@ -79,7 +80,7 @@ export interface UserSummaryRecord {
   active_session_count: number;
 }
 
-let authSchemaReady = false;
+let authSchemaDbRef: unknown = null;
 let authSchemaPromise: Promise<void> | null = null;
 
 async function ensureColumn(table: string, column: string, definition: string): Promise<void> {
@@ -105,7 +106,8 @@ export function mapRoleNameToLegacyRole(roleName: string): LegacyStaffRole {
 }
 
 export async function ensureAuthRbacSchema(): Promise<void> {
-  if (authSchemaReady) return;
+  const currentDb = getRawDatabase();
+  if (authSchemaDbRef === currentDb) return;
   if (authSchemaPromise) return authSchemaPromise;
 
   authSchemaPromise = (async () => {
@@ -326,10 +328,14 @@ export async function ensureAuthRbacSchema(): Promise<void> {
       }
     }
 
-    authSchemaReady = true;
+    // 4. Idempotent backfill & sync of assignable users <-> technicians (+ default van locations)
+    await backfillUsersAndTechnicians();
+
+    authSchemaDbRef = currentDb;
+    authSchemaPromise = null;
   })().catch((err) => {
     authSchemaPromise = null;
-    authSchemaReady = false;
+    authSchemaDbRef = null;
     console.error("Auth/RBAC schema migration error:", err);
     throw err;
   });

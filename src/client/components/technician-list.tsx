@@ -129,7 +129,19 @@ export function TechnicianList() {
                     ) : (
                       <>
                         <td><span class="color-swatch" style={{ background: t.color }} /></td>
-                        <td class="text-bold">{t.name}</td>
+                        <td>
+                          <div class="text-bold">{t.name}</div>
+                          <div class="tech-origin-meta">
+                            {t.user_id ? (
+                              <span class="badge badge-info">
+                                Synced · @{t.username || "user"}
+                                {t.user_role_name ? ` (${t.user_role_name})` : ""}
+                              </span>
+                            ) : (
+                              <span class="badge badge-muted">Standalone</span>
+                            )}
+                          </div>
+                        </td>
                         <td class="text-muted">{t.email || "—"}</td>
                         <td class="text-muted">{t.phone || "—"}</td>
                         <td class="mono-num">{t.job_count || 0}</td>
@@ -163,6 +175,13 @@ export function TechnicianList() {
                   <div class="mobile-card-title-row">
                     <span class="color-swatch" style={{ background: t.color }} />
                     <strong>{t.name}</strong>
+                    {t.user_id ? (
+                      <span class="badge badge-info">
+                        Synced · @{t.username || "user"}
+                      </span>
+                    ) : (
+                      <span class="badge badge-muted">Standalone</span>
+                    )}
                   </div>
                   <button
                     type="button"

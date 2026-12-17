@@ -1,5 +1,6 @@
 import { useState } from "preact/hooks";
 import { CheckCircle2, ExternalLink, MessageSquareWarning, RotateCcw, Star, X } from "lucide-preact";
+import { useBackLayer } from "../hooks/use-back-layer";
 
 export interface LowRatingFeedbackItem {
   id: number;
@@ -54,6 +55,13 @@ export function CustomerFeedbackDrawer({
 }) {
   const [filter, setFilter] = useState<"open" | "resolved">("open");
   const [busyId, setBusyId] = useState<number | null>(null);
+
+  useBackLayer({
+    open,
+    id: "customer-feedback-drawer",
+    disabled: busyId !== null,
+    onClose,
+  });
 
   if (!open) return null;
 

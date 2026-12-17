@@ -1,5 +1,6 @@
 export interface CompressedImageResult {
   dataUrl: string;
+  blob: Blob;
   mimeType: string;
   width: number;
   height: number;
@@ -27,9 +28,32 @@ function loadImage(src: string): Promise<HTMLImageElement> {
   });
 }
 
+function dataUrlToBlob(dataUrl: string, fallbackMime: string): Blob {
+  const [header, b64] = dataUrl.split(",");
+  const mimeMatch = header?.match(/^data:([^;]+);base64$/i);
+  const mime = mimeMatch ? mimeMatch[1] : fallbackMime;
+  const binary = atob(b64 || "");
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mime });
+}
+
+function canvasToBlob(canvas: HTMLCanvasElement, mimeType: string, quality: number): Promise<Blob | null> {
+  return new Promise((resolve) => {
+    if (typeof canvas.toBlob !== "function") {
+      resolve(null);
+      return;
+    }
+    canvas.toBlob((blob) => resolve(blob), mimeType, quality);
+  });
+}
+
 /**
  * Compresses an uploaded or camera-captured image on the client using canvas
- * to at most 1600px on the longest edge, encoded as WebP (with JPEG fallback).
+ * to at most 1600px on the longest edge, returning both a binary Blob (for
+ * IndexedDB & multipart uploads) and a preview dataUrl.
  */
 export async function compressImageFile(file: File): Promise<CompressedImageResult> {
   const srcDataUrl = await readFileAsDataUrl(file);
@@ -58,8 +82,8 @@ export async function compressImageFile(file: File): Promise<CompressedImageResu
     mimeType = "image/jpeg";
   }
 
-  const base64Part = dataUrl.split(",")[1] || "";
-  const sizeBytes = Math.round((base64Part.length * 3) / 4);
+  const blob = (await canvasToBlob(canvas, mimeType, QUALITY)) || dataUrlToBlob(dataUrl, mimeType);
+  const sizeBytes = blob.size;
 
-  return { dataUrl, mimeType, width, height, sizeBytes };
+  return { dataUrl, blob, mimeType, width, height, sizeBytes };
 }

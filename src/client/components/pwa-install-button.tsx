@@ -1,10 +1,17 @@
 import { useState } from "preact/hooks";
 import { Download, Share, X } from "lucide-preact";
 import { usePWAInstall } from "../hooks/use-pwa-install";
+import { useBackLayer } from "../hooks/use-back-layer";
 
 export function PWAInstallButton({ compact = false }: { compact?: boolean }) {
   const { canInstall, isInstalled, isIOS, promptInstall } = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
+
+  useBackLayer({
+    open: showIOSGuide,
+    id: "pwa-ios-guide-modal",
+    onClose: () => setShowIOSGuide(false),
+  });
 
   if (isInstalled) return null;
   if (!canInstall && !isIOS) return null;

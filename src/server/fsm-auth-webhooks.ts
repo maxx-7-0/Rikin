@@ -4,6 +4,7 @@ import type { Context } from "hono";
 import { query, get, run } from "./db.js";
 import { getSessionFromContext, isAgentBypassRequest } from "./middleware/permissions.js";
 import { isAccountingActive } from "./services/bigcapitalSync.js";
+import type { EffectivePermissionsMap } from "../shared/permissions.js";
 
 export type StaffRole = "admin" | "dispatcher" | "technician";
 
@@ -14,6 +15,8 @@ export interface AuthSession {
   role: StaffRole;
   roleName?: string;
   technicianId: string | null;
+  isSystemAdmin?: boolean;
+  effectivePermissions?: Partial<EffectivePermissionsMap>;
 }
 
 const UUID_DEFAULT_EXPR =
@@ -700,6 +703,8 @@ export async function resolveAuthSession(c: Context): Promise<AuthSession | null
     role: session.role,
     roleName: session.roleName,
     technicianId: session.technicianId,
+    isSystemAdmin: session.isSystemAdmin,
+    effectivePermissions: session.effectivePermissions,
   };
 }
 

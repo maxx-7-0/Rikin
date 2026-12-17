@@ -57,6 +57,7 @@ import { JobOperationalAlerts } from "./job-operational-alerts";
 import { applyOutboxToQuotes } from "../offline";
 import type { JobStatus, PartsBox, PricebookItem, QuoteRecord, StockLocation } from "../types";
 import { useConnectivity } from "../hooks/use-connectivity";
+import { useBackHandler } from "../hooks/use-back-layer";
 
 const ALL_STATUSES: JobStatus[] = [
   "scheduled",
@@ -108,6 +109,11 @@ export function JobDetail() {
   } = useApp();
   const { readOnly, canEditOffline } = useConnectivity();
   const editDisabled = readOnly && !canEditOffline;
+
+  useBackHandler(true, () => {
+    navigate("/jobs");
+    return true;
+  });
   const [checklistText, setChecklistText] = useState("");
   const [showAddMaterial, setShowAddMaterial] = useState(false);
   const [materialId, setMaterialId] = useState("");
@@ -613,33 +619,45 @@ export function JobDetail() {
                     <tr>
                       <th>Material</th>
                       <th>Qty</th>
-                      {hasPermission("action.financials.view_costs") && <th>Unit Cost</th>}
-                      {hasPermission("action.financials.view_costs") && <th>Total</th>}
+                      <th>Retail</th>
+                      {hasPermission("action.view_part_cost") && <th>Unit Cost</th>}
+                      <th>Line Total</th>
                       {isAgent && <th></th>}
                     </tr>
                   </thead>
                   <tbody>
-                    {(job.job_materials || []).map((jm) => (
-                      <tr key={jm.id} class="table-row">
-                        <td>
-                          {jm.unit_code && <span class="mono-num text-bold">{jm.unit_code} · </span>}
-                          {jm.material_part_number && <span class="mono-num">{jm.material_part_number} · </span>}
-                          {jm.material_name || "—"}
-                        </td>
-                        <td>{jm.quantity} {jm.material_unit}</td>
-                        {hasPermission("action.financials.view_costs") && (
-                          <td>{jm.unit_cost != null ? `$${Number(jm.unit_cost).toFixed(2)}` : "—"}</td>
-                        )}
-                        {hasPermission("action.financials.view_costs") && (
-                          <td class="text-bold">
-                            {jm.unit_cost != null ? `$${(jm.quantity * Number(jm.unit_cost)).toFixed(2)}` : "—"}
+                    {(job.job_materials || []).map((jm) => {
+                      const retailPrice = jm.retail_price_snapshot ?? 0;
+                      return (
+                        <tr key={jm.id} class="table-row">
+                          <td>
+                            {jm.unit_code && <span class="mono-num text-bold">{jm.unit_code} · </span>}
+                            {jm.material_part_number && <span class="mono-num">{jm.material_part_number} · </span>}
+                            {jm.material_name || "—"}
+                            {jm.stock_discrepancy === 1 && (
+                              <span class="text-danger" style={{ fontSize: "11px", marginLeft: "6px" }}>
+                                (Stock Discrepancy)
+                              </span>
+                            )}
                           </td>
-                        )}
-                        {isAgent && (
-                          <td><button class="btn-icon danger" disabled={readOnly || jm.id.startsWith("offline-")} onClick={() => deleteJobMaterial(jm.id)}><Trash2 size={12} /></button></td>
-                        )}
-                      </tr>
-                    ))}
+                          <td>{jm.quantity} {jm.material_unit}</td>
+                          <td class="tabular-nums">${Number(retailPrice).toFixed(2)}</td>
+                          {hasPermission("action.view_part_cost") && (
+                            <td class="tabular-nums">
+                              {(jm.unit_cost_snapshot ?? jm.unit_cost) != null
+                                ? `$${Number(jm.unit_cost_snapshot ?? jm.unit_cost).toFixed(2)}`
+                                : "—"}
+                            </td>
+                          )}
+                          <td class="text-bold tabular-nums">
+                            ${(jm.quantity * Number(retailPrice)).toFixed(2)}
+                          </td>
+                          {isAgent && (
+                            <td><button class="btn-icon danger" disabled={readOnly || jm.id.startsWith("offline-")} onClick={() => deleteJobMaterial(jm.id)}><Trash2 size={12} /></button></td>
+                          )}
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -651,7 +669,8 @@ export function JobDetail() {
                   {materials.map((m) => (
                     <option key={m.id} value={m.id}>
                       {m.name} {m.sku ? `(${m.sku}) ` : ""}
-                      {hasPermission("action.financials.view_costs") && m.unit_cost != null ? `($${m.unit_cost}/${m.unit})` : ""}
+                      {m.retail_price != null ? `— $${Number(m.retail_price).toFixed(2)}/${m.unit}` : ""}
+                      {hasPermission("action.view_part_cost") && m.unit_cost != null ? ` (cost $${Number(m.unit_cost).toFixed(2)})` : ""}
                     </option>
                   ))}
                 </select>

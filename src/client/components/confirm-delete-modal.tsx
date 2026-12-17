@@ -1,5 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
 import { AlertTriangle, Trash2, X } from "lucide-preact";
+import { useBackLayer } from "../hooks/use-back-layer";
 
 export interface ConfirmDeleteModalProps {
   title: string;
@@ -24,6 +25,13 @@ export function ConfirmDeleteModal({
 }: ConfirmDeleteModalProps) {
   const [secondsLeft, setSecondsLeft] = useState(countdownSeconds);
 
+  useBackLayer({
+    open: true,
+    id: "confirm-delete-modal",
+    disabled: busy,
+    onClose: onCancel,
+  });
+
   useEffect(() => {
     setSecondsLeft(countdownSeconds);
     if (countdownSeconds <= 0) return;
@@ -38,17 +46,6 @@ export function ConfirmDeleteModal({
     }, 1000);
     return () => window.clearInterval(timer);
   }, [title, itemName, countdownSeconds]);
-
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !busy) {
-        e.preventDefault();
-        onCancel();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [busy, onCancel]);
 
   const progressPct =
     countdownSeconds > 0

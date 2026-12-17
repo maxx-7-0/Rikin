@@ -27,6 +27,7 @@ import { ConfirmDeleteModal } from "./confirm-delete-modal";
 import { QrLabelModal } from "./qr-label-modal";
 import { AiInvoiceModal } from "./ai-invoice-modal";
 import { AttachmentPreviewModal } from "./attachment-preview-modal";
+import { useBackLayer } from "../hooks/use-back-layer";
 
 export interface DraftPoLine {
   material_id: string;
@@ -125,6 +126,20 @@ export function PurchaseOrdersPanel({
   const [printPo, setPrintPo] = useState<PurchaseOrder | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<PurchaseOrder | null>(null);
   const [deletingBusy, setDeletingBusy] = useState(false);
+
+  useBackLayer({
+    open: showCreate,
+    id: "po-create-modal",
+    onClose: () => setShowCreate(false),
+    disabled: submittingPo,
+  });
+
+  useBackLayer({
+    open: Boolean(receiveTarget) && !previewAttachment,
+    id: "po-receive-modal",
+    onClose: () => setReceiveTarget(null),
+    disabled: receivingBusy || uploadingReceiveFile,
+  });
 
   const defaultWarehouseId =
     locations.find((l) => l.type === "warehouse")?.id || locations[0]?.id || "";

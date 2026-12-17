@@ -145,7 +145,10 @@ export function Sidebar({
 
   const canAccessAccounting =
     Boolean(workspace.accounting_enabled) &&
-    Boolean(authStatus.user?.isSystemAdmin || hasPermission("can_access_accounting"));
+    Boolean(
+      authStatus.user?.isSystemAdmin ||
+        (hasPermission("can_access_accounting") && hasPermission("action.view_part_cost")),
+    );
 
   const visibleGroups = navGroups
     .map((group) => {

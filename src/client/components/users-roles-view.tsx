@@ -22,7 +22,10 @@ import {
 } from "lucide-preact";
 import { api } from "../api";
 import { useApp } from "../context";
+import { useBackLayer } from "../hooks/use-back-layer";
+import { TECHNICIANS_REFRESH_EVENT } from "../hooks/use-realtime-sync";
 import {
+  canUserOptInAboveRole,
   PERMISSIONS_CATALOG,
   type EffectivePermissionsMap,
   type PermissionKey,
@@ -103,7 +106,7 @@ export function UsersRolesView({
   onRequestAdminPin,
   onRefreshAuth,
 }: UsersRolesViewProps) {
-  const { technicianLookup, hasPermission, setError } = useApp();
+  const { technicianLookup, refreshTechnicians, hasPermission, setError } = useApp();
   const [subTab, setSubTab] = useState<"users" | "roles">("users");
   const [loading, setLoading] = useState(false);
   const [roles, setRoles] = useState<AdminRoleRecord[]>([]);
@@ -137,6 +140,9 @@ export function UsersRolesView({
     admin_pin: "",
     technician_id: "",
     assigned_box_id: "",
+    email: "",
+    phone: "",
+    color: "#16a34a",
     is_active: true,
   });
   const [savingUser, setSavingUser] = useState(false);
@@ -160,6 +166,33 @@ export function UsersRolesView({
     | null
   >(null);
   const [deleting, setDeleting] = useState(false);
+
+  useBackLayer({
+    open: showRoleModal,
+    id: "admin-role-modal",
+    onClose: () => setShowRoleModal(false),
+    disabled: creatingRole,
+  });
+
+  useBackLayer({
+    open: userModalOpen,
+    id: "admin-user-modal",
+    onClose: () => setUserModalOpen(false),
+    disabled: savingUser,
+  });
+
+  useBackLayer({
+    open: Boolean(overrideTarget),
+    id: "admin-user-override-modal",
+    onClose: () => setOverrideTarget(null),
+    disabled: savingOverrides,
+  });
+
+  useBackLayer({
+    open: Boolean(sessionsTarget),
+    id: "admin-user-sessions-modal",
+    onClose: () => setSessionsTarget(null),
+  });
 
   const isAdmin = Boolean(authStatus.user?.isSystemAdmin) && hasPermission("action.users.manage");
   const isUnlocked = Boolean(authStatus.adminUnlocked);
@@ -233,6 +266,8 @@ export function UsersRolesView({
         permissions: roleDraftPerms,
       });
       await loadAdminData();
+      await refreshTechnicians();
+      window.dispatchEvent(new Event(TECHNICIANS_REFRESH_EVENT));
       await onRefreshAuth();
       setStatusMessage(`Saved permission matrix for "${selectedRole.name}".`);
     } catch (err) {
@@ -277,7 +312,7 @@ export function UsersRolesView({
 
   const openNewUserModal = () => {
     const defaultRole =
-      roles.find((r) => r.name.toLowerCase() === "technician") || roles[0] || null;
+      roles.find((r) => r.permissions["action.field_assignable"]) || roles[0] || null;
     setEditingUser(null);
     setUserForm({
       username: "",
@@ -287,6 +322,9 @@ export function UsersRolesView({
       admin_pin: "",
       technician_id: "",
       assigned_box_id: "",
+      email: "",
+      phone: "",
+      color: "#16a34a",
       is_active: true,
     });
     setLocalError(null);
@@ -303,6 +341,9 @@ export function UsersRolesView({
       admin_pin: "",
       technician_id: user.technician_id || "",
       assigned_box_id: user.assigned_box_id || "",
+      email: user.technician_email || "",
+      phone: user.technician_phone || "",
+      color: user.technician_color || "#16a34a",
       is_active: user.is_active,
     });
     setLocalError(null);
@@ -311,6 +352,11 @@ export function UsersRolesView({
 
   const selectedModalRole = roles.find((r) => r.id === userForm.role_id) || null;
   const selectedModalRoleIsAdmin = selectedModalRole?.name.trim().toLowerCase() === "admin";
+  const showFieldProfileFields = Boolean(
+    selectedModalRole?.permissions["action.field_assignable"] ||
+      editingUser?.is_field_assignable ||
+      userForm.technician_id,
+  );
 
   const handleSaveUser = async (e: Event) => {
     e.preventDefault();
@@ -319,6 +365,13 @@ export function UsersRolesView({
     setLocalError(null);
     setStatusMessage(null);
     try {
+      const contactFields = showFieldProfileFields
+        ? {
+            email: userForm.email.trim(),
+            phone: userForm.phone.trim(),
+            color: userForm.color || "#16a34a",
+          }
+        : {};
       if (editingUser) {
         await api("PUT", `/api/admin/users/${editingUser.id}`, {
           display_name: userForm.display_name.trim(),
@@ -329,6 +382,7 @@ export function UsersRolesView({
             : {}),
           technician_id: userForm.technician_id || null,
           assigned_box_id: userForm.assigned_box_id || null,
+          ...contactFields,
           is_active: userForm.is_active,
         });
         setStatusMessage(`Updated user @${editingUser.username}.`);
@@ -343,12 +397,15 @@ export function UsersRolesView({
             : {}),
           technician_id: userForm.technician_id || null,
           assigned_box_id: userForm.assigned_box_id || null,
+          ...contactFields,
           is_active: userForm.is_active,
         });
         setStatusMessage(`Created account @${userForm.username.trim().toLowerCase()}.`);
       }
       setUserModalOpen(false);
       await loadAdminData();
+      await refreshTechnicians();
+      window.dispatchEvent(new Event(TECHNICIANS_REFRESH_EVENT));
       await onRefreshAuth();
     } catch (err) {
       setLocalError((err as Error).message);
@@ -363,6 +420,8 @@ export function UsersRolesView({
     try {
       await api("PUT", `/api/admin/users/${user.id}`, { is_active: !user.is_active });
       await loadAdminData();
+      await refreshTechnicians();
+      window.dispatchEvent(new Event(TECHNICIANS_REFRESH_EVENT));
       setStatusMessage(
         !user.is_active
           ? `Reactivated @${user.username}.`
@@ -401,7 +460,7 @@ export function UsersRolesView({
     try {
       const payload: Record<string, boolean> = {};
       for (const perm of PERMISSIONS_CATALOG) {
-        if (overrideData.rolePermissions[perm.key]) {
+        if (overrideData.rolePermissions[perm.key] || canUserOptInAboveRole(perm.key)) {
           payload[perm.key] = Boolean(overrideDraft[perm.key]);
         }
       }
@@ -410,6 +469,8 @@ export function UsersRolesView({
       });
       setOverrideTarget(null);
       await loadAdminData();
+      await refreshTechnicians();
+      window.dispatchEvent(new Event(TECHNICIANS_REFRESH_EVENT));
       await onRefreshAuth();
       setStatusMessage(`Updated per-user permission overrides for @${overrideTarget.username}.`);
     } catch (err) {
@@ -436,6 +497,9 @@ export function UsersRolesView({
       }
       setOverrideDraft(nextDraft);
       await loadAdminData();
+      await refreshTechnicians();
+      window.dispatchEvent(new Event(TECHNICIANS_REFRESH_EVENT));
+      await onRefreshAuth();
       setStatusMessage(`Reset @${overrideTarget.username} to "${res.user.role_name}" role defaults.`);
     } catch (err) {
       setLocalError((err as Error).message);
@@ -501,6 +565,8 @@ export function UsersRolesView({
       }
       setPendingDelete(null);
       await loadAdminData();
+      await refreshTechnicians();
+      window.dispatchEvent(new Event(TECHNICIANS_REFRESH_EVENT));
     } catch (err) {
       setLocalError((err as Error).message);
       setPendingDelete(null);
@@ -645,9 +711,9 @@ export function UsersRolesView({
                     <td>
                       <span
                         class={`role-pill ${
-                          u.role_name.toLowerCase() === "admin"
+                          u.is_system_admin
                             ? "role-pill-admin"
-                            : u.role_name.toLowerCase().includes("tech")
+                            : u.is_field_assignable
                               ? "role-pill-tech"
                               : "role-pill-default"
                         }`}
@@ -657,11 +723,22 @@ export function UsersRolesView({
                     </td>
                     <td>
                       <div style={{ fontSize: "12.5px" }}>
-                        {u.technician_name ? <div>Tech: {u.technician_name}</div> : null}
+                        {u.technician_name ? (
+                          <div>
+                            Tech: {u.technician_name}
+                            {u.is_field_assignable && (
+                              <span class="badge badge-success" style={{ marginLeft: "6px" }}>
+                                Assignable
+                              </span>
+                            )}
+                          </div>
+                        ) : u.is_field_assignable ? (
+                          <span class="badge badge-success">Assignable</span>
+                        ) : null}
                         {u.assigned_box_identifier ? (
                           <div class="mono-num text-muted">Box: {u.assigned_box_identifier}</div>
                         ) : null}
-                        {!u.technician_name && !u.assigned_box_identifier && (
+                        {!u.technician_name && !u.is_field_assignable && !u.assigned_box_identifier && (
                           <span class="text-muted">—</span>
                         )}
                       </div>
@@ -679,7 +756,7 @@ export function UsersRolesView({
                     <td>
                       {u.override_count > 0 ? (
                         <span class="override-count-badge">
-                          {u.override_count} restricted
+                          {u.override_count} {u.override_count === 1 ? "override" : "overrides"}
                         </span>
                       ) : (
                         <span class="text-muted" style={{ fontSize: "12.5px" }}>Role defaults</span>
@@ -1075,7 +1152,18 @@ export function UsersRolesView({
                       setUserForm({ ...userForm, technician_id: (e.target as HTMLSelectElement).value })
                     }
                   >
-                    <option value="">None</option>
+                    <option value="">
+                      {selectedModalRole?.permissions["action.field_assignable"]
+                        ? "Auto-create / Sync Profile"
+                        : "None"}
+                    </option>
+                    {editingUser?.technician_id &&
+                      editingUser.technician_name &&
+                      !technicianLookup.some((t) => t.id === editingUser.technician_id) && (
+                        <option value={editingUser.technician_id}>
+                          {editingUser.technician_name} (Inactive)
+                        </option>
+                      )}
                     {technicianLookup.map((t) => (
                       <option key={t.id} value={t.id}>
                         {t.name}
@@ -1101,6 +1189,41 @@ export function UsersRolesView({
                   </select>
                 </div>
               </div>
+
+              {showFieldProfileFields && (
+                <div class="settings-form-grid">
+                  <div class="form-group">
+                    <label htmlFor="u-tech-email">Field Email (Optional)</label>
+                    <input
+                      id="u-tech-email"
+                      type="email"
+                      placeholder="tech@company.com"
+                      value={userForm.email}
+                      onInput={(e) => setUserForm({ ...userForm, email: (e.target as HTMLInputElement).value })}
+                    />
+                  </div>
+                  <div class="form-group">
+                    <label htmlFor="u-tech-phone">Field Phone (Optional)</label>
+                    <input
+                      id="u-tech-phone"
+                      type="tel"
+                      placeholder="(555) 234-5678"
+                      value={userForm.phone}
+                      onInput={(e) => setUserForm({ ...userForm, phone: (e.target as HTMLInputElement).value })}
+                    />
+                  </div>
+                  <div class="form-group">
+                    <label htmlFor="u-tech-color">Dispatch Color</label>
+                    <input
+                      id="u-tech-color"
+                      type="color"
+                      value={userForm.color || "#16a34a"}
+                      onChange={(e) => setUserForm({ ...userForm, color: (e.target as HTMLInputElement).value })}
+                      style={{ height: "38px", padding: "2px 4px" }}
+                    />
+                  </div>
+                </div>
+              )}
 
               <label class="checkbox-row" style={{ marginTop: "6px" }}>
                 <input
@@ -1145,8 +1268,10 @@ export function UsersRolesView({
             </div>
             <div class="modal-body">
               <p class="role-ceiling-note">
-                You may toggle OFF any permission allowed by the <strong>{overrideTarget.role_name}</strong> role for
-                this individual user. Permissions disabled at the role level are locked OFF and cannot be overridden.
+                Toggle permissions per user relative to the <strong>{overrideTarget.role_name}</strong> role. Most
+                permissions cannot exceed the role ceiling, while{" "}
+                <strong>Assignable to jobs (Technicians tab)</strong> can be opted in per user even when disabled on
+                their role.
               </p>
 
               {overrideLoading || !overrideData ? (
@@ -1162,20 +1287,26 @@ export function UsersRolesView({
                       <div class="perm-list">
                         {group.items.map((perm) => {
                           const roleAllowed = overrideData.rolePermissions[perm.key] === true;
-                          const effectiveOn = roleAllowed && Boolean(overrideDraft[perm.key]);
+                          const allowOptIn = canUserOptInAboveRole(perm.key);
+                          const canToggle = roleAllowed || allowOptIn;
+                          const effectiveOn = canToggle && Boolean(overrideDraft[perm.key]);
                           const isUserRestricted = roleAllowed && !effectiveOn;
+                          const isUserOptedIn = !roleAllowed && allowOptIn && effectiveOn;
                           return (
                             <label
                               key={perm.key}
-                              class={`perm-toggle-row${!roleAllowed ? " is-locked" : ""}`}
+                              class={`perm-toggle-row${!canToggle ? " is-locked" : ""}`}
                             >
                               <div class="perm-toggle-info">
                                 <div class="perm-title-line">
                                   <strong>{perm.label}</strong>
-                                  {!roleAllowed && (
+                                  {!canToggle && (
                                     <span class="perm-locked-badge">
                                       <Lock size={11} /> Disabled by Role
                                     </span>
+                                  )}
+                                  {isUserOptedIn && (
+                                    <span class="perm-optin-badge">Opted In (User Override)</span>
                                   )}
                                   {isUserRestricted && (
                                     <span class="perm-override-badge">User Override: Off</span>
@@ -1187,10 +1318,10 @@ export function UsersRolesView({
                                 type="button"
                                 role="switch"
                                 aria-checked={effectiveOn}
-                                disabled={!roleAllowed}
+                                disabled={!canToggle}
                                 class={`perm-switch${effectiveOn ? " is-on" : ""}`}
                                 onClick={() =>
-                                  roleAllowed &&
+                                  canToggle &&
                                   setOverrideDraft((prev) => ({
                                     ...prev,
                                     [perm.key]: !prev[perm.key],

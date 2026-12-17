@@ -1,6 +1,7 @@
 import { useEffect, useState } from "preact/hooks";
 import { Download, FileText, Loader2, X } from "lucide-preact";
 import { fetchAttachmentBlobUrl } from "../api";
+import { useBackLayer } from "../hooks/use-back-layer";
 
 export function AttachmentPreviewModal({
   attachmentId,
@@ -17,6 +18,12 @@ export function AttachmentPreviewModal({
   const [fetchedMimeType, setFetchedMimeType] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  useBackLayer({
+    open: true,
+    id: "attachment-preview-modal",
+    onClose,
+  });
 
   useEffect(() => {
     let active = true;

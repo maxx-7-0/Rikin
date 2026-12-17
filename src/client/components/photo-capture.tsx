@@ -1,6 +1,7 @@
 import { useRef, useState } from "preact/hooks";
 import { Camera, CloudOff, FolderOpen, Loader2, Smartphone, Trash2, Video, X } from "lucide-preact";
 import type { JobPhoto, PhotoCategory } from "../types";
+import { useBackLayer } from "../hooks/use-back-layer";
 import { compressImageFile } from "../utils/image-compress";
 import { CameraCaptureModal } from "./camera-capture-modal";
 
@@ -28,6 +29,8 @@ export function PhotoCapturePanel({
   photos: JobPhoto[];
   onUpload: (payload: {
     data_url: string;
+    blob?: Blob;
+    mime_type?: string;
     category: PhotoCategory;
     caption?: string;
     width?: number;
@@ -46,6 +49,12 @@ export function PhotoCapturePanel({
   const nativeCameraInputRef = useRef<HTMLInputElement>(null);
   const filePickerInputRef = useRef<HTMLInputElement>(null);
 
+  useBackLayer({
+    open: Boolean(previewPhoto),
+    id: "photo-lightbox",
+    onClose: () => setPreviewPhoto(null),
+  });
+
   const processAndUploadFile = async (file: File) => {
     setBusy(true);
     setError(null);
@@ -53,6 +62,8 @@ export function PhotoCapturePanel({
       const compressed = await compressImageFile(file);
       await onUpload({
         data_url: compressed.dataUrl,
+        blob: compressed.blob,
+        mime_type: compressed.mimeType,
         category,
         caption: caption.trim(),
         width: compressed.width,

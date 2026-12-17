@@ -29,6 +29,7 @@ import type {
 import { AttachmentPreviewModal } from "./attachment-preview-modal";
 import { EntityTagsPicker } from "./entity-tags-picker";
 import { DynamicCustomFields } from "./dynamic-custom-fields";
+import { useBackLayer } from "../hooks/use-back-layer";
 
 interface IntakeAsset {
   id: string;
@@ -164,10 +165,18 @@ export function RapidIntakeDrawer({
   const docInputRef = useRef<HTMLInputElement>(null);
   const didInitialFileRef = useRef(false);
 
+  useBackLayer({
+    open: !previewAttachmentOpen,
+    id: "rapid-intake-drawer",
+    disabled: submitting,
+    closeOnEscape: false,
+    onClose,
+  });
+
   useEffect(() => {
     searchInputRef.current?.focus();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape" && !previewAttachmentOpen && !submitting) onClose();
     };
     window.addEventListener("keydown", onKey);
     let active = true;
@@ -180,7 +189,7 @@ export function RapidIntakeDrawer({
       active = false;
       window.removeEventListener("keydown", onKey);
     };
-  }, [onClose]);
+  }, [onClose, previewAttachmentOpen, submitting]);
 
   const cNameMeta = getCoreFieldMeta("customer", "name");
   const cPhoneMeta = getCoreFieldMeta("customer", "phone");
@@ -478,9 +487,9 @@ export function RapidIntakeDrawer({
               <h2>Rapid Call Intake</h2>
               <span class="text-muted">
                 {loadDisplayPreferences().keyboardShortcutsEnabled ? (
-                  <>
+                  <span class="kbd-desktop-only">
                     Shortcut <kbd>{getShortcutLabels().intakeKbd}</kbd> ·{" "}
-                  </>
+                  </span>
                 ) : null}
                 Caller lookup or PDF/screenshot autofill
               </span>

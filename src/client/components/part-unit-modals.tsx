@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { api } from "../api";
 import type { DocumentAttachmentRef, Material, PartUnit, PartUnitStatus, StockLocation } from "../types";
 import { AttachmentPreviewModal } from "./attachment-preview-modal";
+import { useBackLayer } from "../hooks/use-back-layer";
 import {
   CheckCircle2,
   Clock,
@@ -146,6 +147,13 @@ export function ReceiveUnitsModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [mintedUnits, setMintedUnits] = useState<PartUnit[] | null>(null);
+
+  useBackLayer({
+    open: !previewAttachmentOpen,
+    id: "receive-units-modal",
+    onClose,
+    disabled: submitting,
+  });
 
   useEffect(() => {
     if (mode === "existing" && materialId) {
@@ -547,6 +555,13 @@ export function RmaWorkflowModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  useBackLayer({
+    open: true,
+    id: "rma-workflow-modal",
+    onClose,
+    disabled: submitting,
+  });
+
   const handleSubmit = async (e: Event) => {
     e.preventDefault();
     setError(null);
@@ -754,6 +769,12 @@ export function PartUnitDetailModal({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [previewInvoice, setPreviewInvoice] = useState(false);
+
+  useBackLayer({
+    open: !previewInvoice,
+    id: "part-unit-detail-modal",
+    onClose,
+  });
 
   const loadUnit = async () => {
     setLoading(true);

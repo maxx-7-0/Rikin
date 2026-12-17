@@ -84,15 +84,33 @@ const OFFLINE_HEADER = "X-Rikin-Offline";
 const UNAVAILABLE_MESSAGE = ${JSON.stringify(unavailableMessage)};
 const DATA_PATTERNS = ${JSON.stringify(patterns)}.map((src) => new RegExp(src));
 const MAX_DATA_ENTRIES = ${maxEntries};
-const SHELL_ROOT_PATHS = new Set(["/", "/manifest.json", "/manifest.webmanifest", "/icon.svg", "/favicon.ico", "/favicon.png"]);
+const SHELL_ROOT_PATHS = new Set(["/", "/manifest.webmanifest", "/icon.svg", "/favicon.ico", "/favicon.png"]);
 const STATIC_ASSET_EXT = /\\.(?:js|mjs|css|woff2?|ttf|otf|svg|png|jpe?g|webp|ico)$/i;
+
+function isBypassedPath(pathname) {
+  return (
+    pathname === "/api/events" ||
+    pathname.startsWith("/api/events/") ||
+    pathname === "/accounting" ||
+    pathname.startsWith("/accounting/") ||
+    pathname.startsWith("/favicons/") ||
+    pathname === "/manifest.json"
+  );
+}
+
+function isNonCacheableProxyResponse(res) {
+  if (!res) return true;
+  if (res.headers.get("X-Rikin-Proxy") === "accounting") return true;
+  const cc = (res.headers.get("Cache-Control") || "").toLowerCase();
+  return cc.includes("no-store");
+}
 
 function isAllowedDataPath(pathname) {
   return DATA_PATTERNS.some((re) => re.test(pathname));
 }
 
 function isShellAssetPath(pathname) {
-  if (pathname === "/service-worker.js" || pathname.startsWith("/api/")) return false;
+  if (pathname === "/service-worker.js" || pathname.startsWith("/api/") || isBypassedPath(pathname)) return false;
   if (SHELL_ROOT_PATHS.has(pathname)) return true;
   return (pathname.startsWith("/assets/") || pathname.startsWith("/icons/")) && STATIC_ASSET_EXT.test(pathname);
 }
@@ -168,8 +186,21 @@ self.addEventListener("fetch", (event) => {
 
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
+  if (isBypassedPath(url.pathname)) return;
+  if (req.referrer) {
+    try {
+      const refUrl = new URL(req.referrer);
+      if (
+        refUrl.origin === self.location.origin &&
+        (refUrl.pathname === "/accounting" || refUrl.pathname.startsWith("/accounting/"))
+      ) {
+        return;
+      }
+    } catch {}
+  }
 
   if (url.pathname.startsWith("/api/")) {
+    if (url.pathname === "/api/events" || url.pathname.startsWith("/api/events/")) return;
     if (!isAllowedDataPath(url.pathname)) return;
     event.respondWith(
       (async () => {
@@ -179,7 +210,7 @@ self.addEventListener("fetch", (event) => {
             await purgeOfflineDataCaches().catch(() => undefined);
             return networkRes;
           }
-          if (networkRes.ok && (await isOfflineEnabled())) {
+          if (networkRes.ok && !isNonCacheableProxyResponse(networkRes) && (await isOfflineEnabled())) {
             const cache = await caches.open(DATA_CACHE);
             await cache.put(req, networkRes.clone());
             await trimCache(cache, MAX_DATA_ENTRIES).catch(() => undefined);
@@ -214,7 +245,7 @@ self.addEventListener("fetch", (event) => {
       (async () => {
         try {
           const networkRes = await fetch(req);
-          if (networkRes.ok) {
+          if (networkRes.ok && !isNonCacheableProxyResponse(networkRes)) {
             const cache = await caches.open(SHELL_CACHE);
             await cache.put(req, networkRes.clone()).catch(() => undefined);
           }

@@ -412,17 +412,29 @@ test("Bigcapital Accounting Integration: gating, settings & masking, reverse pro
     const dispForbiddenRes = await fetch(`${baseUrl}/accounting`, { headers: dispHeaders });
     assert.equal(dispForbiddenRes.status, 403);
 
-    // Granting can_access_accounting to Dispatcher role allows /accounting access
+    // Granting ONLY can_access_accounting (without action.view_part_cost) must STILL reject 403
     await run(
       "INSERT INTO role_permissions (role_id, permission_key, enabled) VALUES (?, 'can_access_accounting', 1) ON CONFLICT(role_id, permission_key) DO UPDATE SET enabled = 1",
       [dispatcherRole.id],
     );
+    const dispWithoutCostPermRes = await fetch(`${baseUrl}/accounting`, { headers: dispHeaders });
+    assert.equal(dispWithoutCostPermRes.status, 403);
+
+    // Granting BOTH can_access_accounting AND action.view_part_cost (permission-key driven) allows /accounting access
+    await run(
+      "INSERT INTO role_permissions (role_id, permission_key, enabled) VALUES (?, 'action.view_part_cost', 1) ON CONFLICT(role_id, permission_key) DO UPDATE SET enabled = 1",
+      [dispatcherRole.id],
+    );
     const dispAllowedRes = await fetch(`${baseUrl}/accounting`, { headers: dispHeaders });
     assert.equal(dispAllowedRes.status, 200);
+    assert.equal(dispAllowedRes.headers.get("x-rikin-proxy"), "accounting");
+    assert.equal(dispAllowedRes.headers.get("cache-control"), "no-store");
 
     // Admin fetches proxied HTML
     const proxyHtmlRes = await fetch(`${baseUrl}/accounting`, { headers: adminHeaders });
     assert.equal(proxyHtmlRes.status, 200);
+    assert.equal(proxyHtmlRes.headers.get("x-rikin-proxy"), "accounting");
+    assert.equal(proxyHtmlRes.headers.get("cache-control"), "no-store");
     assert.equal(proxyHtmlRes.headers.get("x-frame-options"), null);
     const cspHeader = proxyHtmlRes.headers.get("content-security-policy") || "";
     assert.ok(!cspHeader.includes("frame-ancestors 'none'"));

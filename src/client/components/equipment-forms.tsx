@@ -6,10 +6,12 @@ import { AddressAutocomplete } from "./address-autocomplete";
 import { EntityTagsPicker } from "./entity-tags-picker";
 import { DynamicCustomFields } from "./dynamic-custom-fields";
 import { Lock } from "lucide-preact";
+import { useBackLayer } from "../hooks/use-back-layer";
 import type { Asset, EntityTagBadge, Site } from "../types";
 
 export function EquipmentDialog({ title, onClose, children, busy = false }: { title: string; onClose: () => void; children: ComponentChildren; busy?: boolean }) {
   const ref = useRef<HTMLDialogElement>(null);
+  useBackLayer({ open: true, id: "equipment-dialog", onClose, disabled: busy, closeOnEscape: false });
   useEffect(() => { ref.current?.showModal(); }, []);
   return <dialog ref={ref} class="modal equipment-dialog" aria-label={title} onClose={onClose} onCancel={(event) => { if (busy) event.preventDefault(); }}>
     <div class="modal-header"><h2>{title}</h2><button type="button" class="btn-icon" aria-label="Close" disabled={busy} onClick={onClose}>×</button></div>

@@ -19,6 +19,7 @@ import {
 } from "lucide-preact";
 import { api } from "../api";
 import { useApp } from "../context";
+import { useBackLayer } from "../hooks/use-back-layer";
 import {
   CORE_FIELD_REGISTRY,
   CUSTOM_FIELD_TYPES,
@@ -164,6 +165,13 @@ export function FieldsTagsManager({
   const [fieldModalOpen, setFieldModalOpen] = useState(false);
   const [fieldForm, setFieldForm] = useState<CustomFieldFormState>(() => emptyCustomFieldForm("job"));
   const [savingField, setSavingField] = useState(false);
+
+  useBackLayer({
+    open: fieldModalOpen,
+    id: "custom-field-modal",
+    onClose: () => setFieldModalOpen(false),
+    disabled: savingField,
+  });
 
   // Tag create/edit form state
   const [editingTagId, setEditingTagId] = useState<string | null>(null);

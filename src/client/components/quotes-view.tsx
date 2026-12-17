@@ -19,6 +19,7 @@ import { api } from "../api";
 import { useApp } from "../context";
 import { applyOutboxToQuotes } from "../offline";
 import { BrandLogo } from "./brand-logo";
+import { useBackLayer } from "../hooks/use-back-layer";
 import type { PricebookItem, QuoteOption, QuoteRecord, WorkspaceSettings } from "../types";
 
 export interface DraftQuoteItem {
@@ -124,6 +125,13 @@ export function QuoteBuilderModal({
   const [taxRate, setTaxRate] = useState(() => editingQuote?.tax_rate ?? workspace.default_tax_rate ?? 8.25);
   const [notes, setNotes] = useState(() => editingQuote?.notes || "");
   const [saving, setSaving] = useState(false);
+
+  useBackLayer({
+    open: true,
+    id: "quote-builder-modal",
+    onClose,
+    disabled: saving,
+  });
 
   const [draftOptions, setDraftOptions] = useState<DraftQuoteOption[]>(() => {
     if (editingQuote && editingQuote.options.length > 0) {
@@ -238,7 +246,11 @@ export function QuoteBuilderModal({
     const mat = materials.find((m) => m.id === matId);
     if (!mat) return;
     const label = mat.part_number ? `[${mat.part_number}] ${mat.name}` : mat.name;
-    const retailSuggest = Math.max(15, Math.round(mat.unit_cost * 2.2 * 100) / 100);
+    const unitCost = Number(mat.unit_cost ?? 0);
+    const retailSuggest =
+      Number(mat.retail_price ?? 0) > 0
+        ? Number(mat.retail_price)
+        : Math.max(15, Math.round(unitCost * 2.2 * 100) / 100);
     setDraftOptions((prev) =>
       prev.map((opt, idx) =>
         idx === optIdx
@@ -252,7 +264,7 @@ export function QuoteBuilderModal({
                   part_unit_id: null,
                   description: label,
                   quantity: 1,
-                  unit_cost: mat.unit_cost,
+                  unit_cost: unitCost,
                   unit_price: retailSuggest,
                   taxable: true,
                 },
@@ -561,6 +573,12 @@ export function QuotePresentationModal({
   onApprove: (quoteId: string, optionId: string) => Promise<void> | void;
   onClose: () => void;
 }) {
+  useBackLayer({
+    open: true,
+    id: "quote-presentation-modal",
+    onClose,
+  });
+
   return (
     <div class="modal-overlay" onClick={onClose}>
       <div class="modal modal-wide" onClick={(e) => e.stopPropagation()}>

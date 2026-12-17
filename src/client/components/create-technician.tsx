@@ -1,6 +1,7 @@
 import { useState } from "preact/hooks";
 import { useApp } from "../context";
 import { X } from "lucide-preact";
+import { useBackLayer } from "../hooks/use-back-layer";
 
 export function CreateTechnician({ onClose }: { onClose: () => void }) {
   const { addTechnician, setError } = useApp();
@@ -10,6 +11,13 @@ export function CreateTechnician({ onClose }: { onClose: () => void }) {
   const [phone, setPhone] = useState("");
   const [color, setColor] = useState("#16a34a");
   const [submitting, setSubmitting] = useState(false);
+
+  useBackLayer({
+    open: true,
+    id: "create-technician-modal",
+    disabled: submitting,
+    onClose,
+  });
 
   const handleSubmit = async (e: Event) => {
     e.preventDefault();

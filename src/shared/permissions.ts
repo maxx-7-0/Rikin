@@ -17,6 +17,7 @@ export type PermissionKey =
   // Group B: Operational & Financial Actions
   | "action.jobs.create_edit"
   | "action.jobs.assign_dispatch"
+  | "action.field_assignable"
   | "action.dispatch.view_live_location"
   | "action.jobs.delete"
   | "action.inventory.receive_mint"
@@ -24,6 +25,7 @@ export type PermissionKey =
   | "action.inventory.scan_use"
   | "action.inventory.manage_rmas"
   | "action.financials.view_costs"
+  | "action.view_part_cost"
   | "action.quotes.create_send"
   | "action.pricebook.edit"
   | "action.data.export"
@@ -131,6 +133,12 @@ export const PERMISSIONS_CATALOG: readonly PermissionDefinition[] = [
     description: "Assign technicians, drag-and-drop jobs, and optimize geospatial routes.",
   },
   {
+    key: "action.field_assignable",
+    group: "action",
+    label: "Assignable to jobs (Technicians tab)",
+    description: "Sync user to the Technicians tab and ticket assignee dropdowns. Can be opted in per user even if off for the role.",
+  },
+  {
     key: "action.dispatch.view_live_location",
     group: "action",
     label: "View Live Technician Locations",
@@ -171,6 +179,12 @@ export const PERMISSIONS_CATALOG: readonly PermissionDefinition[] = [
     group: "action",
     label: "View Wholesale Costs & Margins",
     description: "View wholesale P-xxxx unit costs, distributor invoice numbers/totals, and profit margins.",
+  },
+  {
+    key: "action.view_part_cost",
+    group: "action",
+    label: "View Part Wholesale Cost & Supplier Bills",
+    description: "View wholesale part costs, markup %, margins, and supplier invoice dollar totals across Materials, Vans, Tickets, and Parts Queue.",
   },
   {
     key: "action.quotes.create_send",
@@ -234,9 +248,19 @@ export function buildEmptyPermissionsMap(defaultValue = false): EffectivePermiss
 }
 
 /**
- * Strict Role-Ceiling Effective Permission Resolution:
- * effective_enabled = (role_permission.enabled === true) AND (user_permission.enabled !== false)
- * A user can NEVER have a permission enabled if it is disabled on their assigned role.
+ * Permissions that may be opted ON at the individual user level even when disabled on the role.
+ * Security and financial permissions still follow strict role-ceiling enforcement.
+ */
+export const USER_OPT_IN_PERMISSION_KEYS = new Set<PermissionKey>(["action.field_assignable"]);
+
+export function canUserOptInAboveRole(key: PermissionKey): boolean {
+  return USER_OPT_IN_PERMISSION_KEYS.has(key);
+}
+
+/**
+ * Effective Permission Resolution:
+ * - Strict role-ceiling by default: effective = (role === true) && (userOverride !== false)
+ * - Opt-in capable permissions (e.g. action.field_assignable): explicit user override (true/false) takes precedence over role default
  */
 export function resolveEffectivePermissions(
   rolePermissions: Partial<Record<PermissionKey, boolean>>,
@@ -246,9 +270,34 @@ export function resolveEffectivePermissions(
   for (const key of ALL_PERMISSION_KEYS) {
     const roleEnabled = rolePermissions[key] === true;
     const userOverride = userOverrides[key];
-    effective[key] = roleEnabled && userOverride !== false;
+    if (canUserOptInAboveRole(key) && typeof userOverride === "boolean") {
+      effective[key] = userOverride;
+    } else {
+      effective[key] = roleEnabled && userOverride !== false;
+    }
   }
   return effective;
+}
+
+/**
+ * Permission-driven field scoping helper (replaces legacy role-name checks).
+ * A user linked to a technician profile who lacks dispatch-wide assignment/board permissions
+ * is scoped to their own assigned jobs, van stock, and parts boxes.
+ */
+export function isFieldScopedSession(
+  user:
+    | {
+        isSystemAdmin?: boolean;
+        technicianId?: string | null;
+        effectivePermissions?: Partial<Record<PermissionKey, boolean>> | null;
+      }
+    | null
+    | undefined,
+): boolean {
+  if (!user || !user.technicianId) return false;
+  if (user.isSystemAdmin) return false;
+  const perms = user.effectivePermissions || {};
+  return perms["action.jobs.assign_dispatch"] !== true && perms["tab.dispatch"] !== true;
 }
 
 export interface SystemRoleSeed {
@@ -270,7 +319,10 @@ export const SYSTEM_ROLE_SEEDS: readonly SystemRoleSeed[] = [
   {
     name: "Admin",
     description: "Full operational, financial, settings, and user administration access.",
-    permissions: buildEmptyPermissionsMap(true),
+    permissions: {
+      ...buildEmptyPermissionsMap(true),
+      "action.field_assignable": false,
+    },
   },
   {
     name: "Dispatcher",
@@ -309,6 +361,7 @@ export const SYSTEM_ROLE_SEEDS: readonly SystemRoleSeed[] = [
       "tab.boxes",
       "tab.pricebook",
       "action.jobs.create_edit",
+      "action.field_assignable",
       "action.inventory.scan_use",
       "action.quotes.create_send",
       "action.comms.internal_chat",
@@ -330,10 +383,7 @@ export const SYSTEM_ROLE_SEEDS: readonly SystemRoleSeed[] = [
   },
 ] as const;
 
-export function getDefaultLandingRoute(perms: Partial<EffectivePermissionsMap>, roleName?: string): string {
-  const normalized = (roleName || "").trim().toLowerCase();
-  if (normalized === "technician" && perms["tab.jobs"]) return "/field";
-  if (normalized === "warehouse" && perms["tab.inventory"]) return "/materials";
+export function getDefaultLandingRoute(perms: Partial<EffectivePermissionsMap>, _roleName?: string): string {
   if (perms["tab.dispatch"]) return "/";
   if (perms["tab.jobs"]) return "/field";
   if (perms["tab.inventory"]) return "/materials";

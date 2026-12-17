@@ -1,6 +1,7 @@
 import { useState } from "preact/hooks";
 import { useApp } from "../context";
 import { X } from "lucide-preact";
+import { useBackLayer } from "../hooks/use-back-layer";
 
 export function CreateServiceType({ onClose }: { onClose: () => void }) {
   const { addServiceType, setError } = useApp();
@@ -11,6 +12,13 @@ export function CreateServiceType({ onClose }: { onClose: () => void }) {
   const [defaultPrice, setDefaultPrice] = useState(0);
   const [color, setColor] = useState("#6b7280");
   const [submitting, setSubmitting] = useState(false);
+
+  useBackLayer({
+    open: true,
+    id: "create-service-type-modal",
+    disabled: submitting,
+    onClose,
+  });
 
   const handleSubmit = async (e: Event) => {
     e.preventDefault();

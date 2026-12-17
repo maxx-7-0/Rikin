@@ -2,6 +2,7 @@ import { useEffect, useState } from "preact/hooks";
 import { Lock, X } from "lucide-preact";
 import { api } from "../api";
 import { useApp } from "../context";
+import { useBackLayer } from "../hooks/use-back-layer";
 import { AddressAutocomplete } from "./address-autocomplete";
 import { EntityTagsPicker } from "./entity-tags-picker";
 import { DynamicCustomFields } from "./dynamic-custom-fields";
@@ -22,6 +23,13 @@ export function EditCustomerModal({
   const [loading, setLoading] = useState(!initialCustomer);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState("");
+
+  useBackLayer({
+    open: true,
+    id: "edit-customer-modal",
+    disabled: saving,
+    onClose,
+  });
 
   const [name, setName] = useState(initialCustomer?.name || "");
   const [email, setEmail] = useState(initialCustomer?.email || "");

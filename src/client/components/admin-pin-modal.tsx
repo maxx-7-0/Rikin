@@ -1,6 +1,7 @@
 import { useState } from "preact/hooks";
 import { api, ApiError } from "../api";
 import { AlertCircle, ShieldAlert, X } from "lucide-preact";
+import { useBackLayer } from "../hooks/use-back-layer";
 
 export function AdminPinModal({
   title = "Admin Verification Required",
@@ -16,6 +17,13 @@ export function AdminPinModal({
   const [pin, setPin] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+
+  useBackLayer({
+    open: true,
+    id: "admin-pin-modal",
+    disabled: busy,
+    onClose,
+  });
 
   const submit = async (e: Event) => {
     e.preventDefault();

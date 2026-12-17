@@ -28,6 +28,7 @@ import type {
 import { AttachmentPreviewModal } from "./attachment-preview-modal";
 import { EntityTagsPicker } from "./entity-tags-picker";
 import { DynamicCustomFields } from "./dynamic-custom-fields";
+import { useBackLayer } from "../hooks/use-back-layer";
 
 const ACCEPTED_MIME_TYPES = new Set([
   "application/pdf",
@@ -135,6 +136,13 @@ export function AiInvoiceModal({
     units: PartUnit[];
     box: { id: string; identifier: string } | null;
   } | null>(null);
+
+  useBackLayer({
+    open: !previewOpen,
+    id: "ai-invoice-modal",
+    onClose,
+    disabled: parsing || submitting,
+  });
 
   useEffect(() => {
     void Promise.all([

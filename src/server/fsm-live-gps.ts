@@ -2,6 +2,7 @@ import { OpenAPIHono, createRoute, z } from "./app-factory.js";
 import { get, query, run } from "./db.js";
 import { checkPermission, getSessionFromContext, isAgentBypassRequest } from "./middleware/permissions.js";
 import { broadcastTechnicianLocation } from "./lib/realtime-hub.js";
+import { isFieldScopedSession } from "../shared/permissions.js";
 
 const ErrorSchema = z.object({ error: z.string(), code: z.string().optional() });
 const IdParam = z.object({ id: z.string().uuid() });
@@ -151,7 +152,9 @@ fsmLiveGpsApp.openapi(
     let targetTechId = body.technician_id || session?.technicianId || null;
 
     if (!isAgent && session) {
-      if (session.role === "technician") {
+      const canAssignDispatch =
+        session.isSystemAdmin || session.effectivePermissions["action.jobs.assign_dispatch"] === true;
+      if (isFieldScopedSession(session) || !canAssignDispatch) {
         if (!session.technicianId) {
           return c.json(
             { error: "Your account is not linked to a technician profile.", code: "TECH_UNLINKED" },
@@ -160,23 +163,13 @@ fsmLiveGpsApp.openapi(
         }
         if (body.technician_id && body.technician_id !== session.technicianId) {
           return c.json(
-            { error: "Technicians can only update their own GPS location.", code: "FORBIDDEN" },
+            { error: "You can only update your own GPS location.", code: "FORBIDDEN" },
             403,
           );
         }
         targetTechId = session.technicianId;
-      } else {
-        const canAssignDispatch =
-          session.isSystemAdmin || session.effectivePermissions["action.jobs.assign_dispatch"] === true;
-        if (body.technician_id && body.technician_id !== session.technicianId && !canAssignDispatch) {
-          return c.json(
-            { error: "Permission denied to report location for another technician.", code: "FORBIDDEN" },
-            403,
-          );
-        }
-        if (!targetTechId) {
-          return c.json({ error: "technician_id is required when user has no linked technician." }, 400);
-        }
+      } else if (!targetTechId) {
+        return c.json({ error: "technician_id is required when user has no linked technician." }, 400);
       }
     } else if (!targetTechId) {
       return c.json({ error: "technician_id is required." }, 400);

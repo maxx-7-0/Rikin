@@ -1,5 +1,6 @@
 import { Download, Info, Smartphone, X } from "lucide-preact";
 import type { MobileAppVersionInfo } from "../types";
+import { useBackLayer } from "../hooks/use-back-layer";
 import { InlineQrSvg } from "./inline-qr-svg";
 
 function formatFileMb(bytes: number): string {
@@ -14,6 +15,12 @@ export function AndroidAppModal({
   versionInfo: MobileAppVersionInfo;
   onClose: () => void;
 }) {
+  useBackLayer({
+    open: true,
+    id: "android-app-modal",
+    onClose,
+  });
+
   const publicOrigin = (
     versionInfo.publicOrigin || (typeof window !== "undefined" ? window.location.origin : "")
   ).replace(/\/+$/, "");

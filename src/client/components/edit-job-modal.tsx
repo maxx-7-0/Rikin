@@ -1,6 +1,7 @@
 import { useState } from "preact/hooks";
 import { Lock, Users, X } from "lucide-preact";
 import { useApp } from "../context";
+import { useBackLayer } from "../hooks/use-back-layer";
 import { AddressAutocomplete } from "./address-autocomplete";
 import { AssetPicker } from "./asset-picker";
 import { EntityTagsPicker } from "./entity-tags-picker";
@@ -36,6 +37,12 @@ export function EditJobModal({
   onSaved?: () => void;
 }) {
   const { updateJob, customerLookup, technicianLookup, serviceTypes, setError, getCoreFieldMeta, hasPermission } = useApp();
+
+  useBackLayer({
+    open: true,
+    id: "edit-job-modal",
+    onClose,
+  });
 
   const [customerId, setCustomerId] = useState(job.customer_id);
   const [assetId, setAssetId] = useState<string | null>(job.asset_id ?? null);

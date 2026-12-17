@@ -3,6 +3,7 @@ import { Lock, Users } from "lucide-preact";
 import { api } from "../api";
 import { calendarDate } from "../calendar";
 import { useApp } from "../context";
+import { useBackLayer } from "../hooks/use-back-layer";
 import { AssetPicker } from "./asset-picker";
 import { EquipmentDialog } from "./equipment-forms";
 import { AddressAutocomplete } from "./address-autocomplete";
@@ -22,6 +23,12 @@ export function CreateJob({
   onCreated?: (job: Job) => void;
 }) {
   const { addJob, customerLookup, technicianLookup, serviceTypes, getCoreFieldMeta, getAllowedTags, hasPermission } = useApp();
+
+  useBackLayer({
+    open: true,
+    id: "create-job-modal",
+    onClose,
+  });
 
   const [customerId, setCustomerId] = useState(initialAsset ? String(initialAsset.customer_id) : "");
   const [assetId, setAssetId] = useState<string | null>(initialAsset?.id ?? null);

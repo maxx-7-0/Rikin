@@ -1,6 +1,7 @@
 import { useMemo, useState } from "preact/hooks";
 import { useApp } from "../context";
 import { Lock, X } from "lucide-preact";
+import { useBackLayer } from "../hooks/use-back-layer";
 import { AddressAutocomplete } from "./address-autocomplete";
 import { EntityTagsPicker } from "./entity-tags-picker";
 import { DynamicCustomFields } from "./dynamic-custom-fields";
@@ -24,6 +25,13 @@ export function CreateCustomer({ onClose }: { onClose: () => void }) {
   const [customFields, setCustomFields] = useState<Record<string, unknown>>({});
   const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
+
+  useBackLayer({
+    open: true,
+    id: "create-customer-modal",
+    disabled: submitting,
+    onClose,
+  });
 
   const nameMeta = getCoreFieldMeta("customer", "name");
   const emailMeta = getCoreFieldMeta("customer", "email");

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "preact/hooks";
 import { BookOpen, Edit3, Lock, Package, Plus, Search, Trash2, X } from "lucide-preact";
 import { api } from "../api";
 import { useApp } from "../context";
+import { useBackLayer } from "../hooks/use-back-layer";
 import type { PartUnit, PricebookItem } from "../types";
 
 const CATEGORIES = ["Service", "Maintenance", "Repair", "Rebuild", "Replacement", "Upgrade"];
@@ -51,6 +52,13 @@ export function PricebookView({ hideCosts = false }: { hideCosts?: boolean }) {
   const [form, setForm] = useState<PricebookForm>(EMPTY_FORM);
   const [linkedParts, setLinkedParts] = useState<DraftLinkedPart[]>([]);
   const [saving, setSaving] = useState(false);
+
+  useBackLayer({
+    open: showModal,
+    id: "pricebook-item-modal",
+    onClose: () => setShowModal(false),
+    disabled: saving,
+  });
 
   const loadItems = async () => {
     setLoading(true);

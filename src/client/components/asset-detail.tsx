@@ -1,6 +1,7 @@
 import { useEffect, useState } from "preact/hooks";
 import { api } from "../api";
 import { useApp } from "../context";
+import { useBackHandler } from "../hooks/use-back-layer";
 import type { Asset, AssetHistory, JobPhoto, PhotoCategory, Site } from "../types";
 import { QrCode } from "lucide-preact";
 import { AssetForm } from "./equipment-forms";
@@ -24,6 +25,11 @@ export function AssetDetail({ id }: { id: string }) {
   const [editSites, setEditSites] = useState<Site[] | null>(null);
   const [scheduling, setScheduling] = useState(false);
   const [showQrModal, setShowQrModal] = useState(false);
+
+  useBackHandler(true, () => {
+    navigate(detail ? `/customers/${detail.asset.customer_id}` : "/customers");
+    return true;
+  });
 
   useEffect(() => {
     let current = true;

@@ -2,6 +2,7 @@ import { OpenAPIHono, createRoute, z } from "./app-factory.js";
 import { get, query, run } from "./db.js";
 import { deductTechnicianVanStock } from "./fsm-auth-webhooks.js";
 import { canViewWholesaleCosts, checkPermission, redactWholesaleFields } from "./middleware/permissions.js";
+import { isFieldScopedSession } from "../shared/permissions.js";
 import { recordJobAudit, resolveActorFromContext } from "./fsm-intake-audit.js";
 import {
   ensurePartUnitsSchema,
@@ -318,7 +319,7 @@ fsmPartsBoxesApp.openapi(
       params.push(q.job_id);
     }
     const effectiveTechId =
-      session?.role === "technician" && session.technicianId ? session.technicianId : q.technician_id || "";
+      isFieldScopedSession(session) ? session!.technicianId || "" : q.technician_id || "";
     if (effectiveTechId) {
       where += " AND COALESCE(pb.technician_id, j.technician_id) = ?";
       params.push(effectiveTechId);

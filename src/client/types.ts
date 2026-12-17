@@ -112,6 +112,11 @@ export interface AdminUserRecord {
   is_active: boolean;
   technician_id: string | null;
   technician_name: string | null;
+  technician_email?: string;
+  technician_phone?: string;
+  technician_color?: string;
+  technician_active?: boolean;
+  is_field_assignable?: boolean;
   assigned_box_id: string | null;
   assigned_box_identifier: string | null;
   must_change_password: boolean;
@@ -310,6 +315,63 @@ export interface StockLocation {
   notes?: string;
 }
 
+export type TicketStatusSystemEffect =
+  | "open"
+  | "in_progress"
+  | "waiting_parts"
+  | "rescheduled"
+  | "completed"
+  | "cancelled";
+
+export interface TicketStatus {
+  id: string;
+  key: string;
+  label: string;
+  color_hex: string;
+  sort_order: number;
+  is_active: number;
+  system_effect: TicketStatusSystemEffect;
+  triggers_review: number;
+  requires_note: number;
+  prompts_invoice: number;
+  tech_selectable: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface TicketStatusHistoryEntry {
+  id: string;
+  ticket_id: string;
+  status_id: string;
+  from_status_id: string | null;
+  status_label?: string;
+  status_color?: string;
+  status_key?: string;
+  status_system_effect?: TicketStatusSystemEffect;
+  from_status_label?: string | null;
+  note: string;
+  changed_by: string;
+  client_mutation_id: string | null;
+  occurred_at: string;
+  synced_at: string;
+  sync_conflict: number;
+  resolved_at: string | null;
+  resolved_by: string | null;
+}
+
+export interface TicketTimerLog {
+  id: string;
+  ticket_id: string;
+  technician_id: string | null;
+  started_at: string;
+  stopped_at: string | null;
+  duration_minutes: number;
+  note: string;
+  client_mutation_id: string | null;
+  occurred_at: string;
+  synced_at: string;
+}
+
 export interface PartsOrder {
   id: string;
   job_id: string;
@@ -321,10 +383,25 @@ export interface PartsOrder {
   part_name: string;
   part_number: string;
   quantity: number;
+  technician_id?: string | null;
   technician_name?: string | null;
+  destination_location_id?: string | null;
   destination_location_name?: string | null;
   status: "requested" | "ordered" | "received" | "cancelled";
   supplier: string;
+  vendor_name?: string;
+  po_invoice_number?: string;
+  invoice_attachment_id?: string | null;
+  invoice_pending?: number;
+  unit_cost?: number;
+  retail_price?: number;
+  equipment_model?: string;
+  equipment_serial?: string;
+  urgency?: "low" | "normal" | "high" | "urgent" | string;
+  destination_type?: "reserve_for_ticket" | "direct_to_van" | "main_warehouse" | "transfer_to_van" | "" | string;
+  received_qty?: number;
+  backorder_parent_id?: string | null;
+  external_accounting_id?: string | null;
   notes: string;
   dispatch_notified: number;
   requested_at: string;
@@ -447,6 +524,17 @@ export interface Job {
   signature?: JobSignature | null;
   edit_history?: JobEditHistoryEntry[];
   parts_boxes?: PartsBox[];
+  version?: number;
+  status_id?: string | null;
+  status_label?: string | null;
+  status_color?: string | null;
+  status_system_effect?: TicketStatusSystemEffect | null;
+  has_sync_conflict?: number;
+  model_number?: string;
+  serial_number?: string;
+  reschedule_date?: string | null;
+  status_history?: TicketStatusHistoryEntry[];
+  timer_logs?: TicketTimerLog[];
   attachment_id?: string | null;
   attachment_filename?: string | null;
   attachment_mime_type?: string | null;
@@ -562,6 +650,11 @@ export interface Technician {
   phone: string;
   color: string;
   active: number;
+  user_id?: string | null;
+  username?: string | null;
+  user_display_name?: string | null;
+  user_role_name?: string | null;
+  user_is_active?: number | null;
   job_count?: number;
   last_lat?: number | null;
   last_lng?: number | null;
@@ -618,6 +711,8 @@ export interface JobNote {
   job_id: string;
   content: string;
   created_at: string;
+  created_by?: string | null;
+  pending?: boolean;
 }
 
 export interface ChecklistItem {
@@ -714,7 +809,9 @@ export interface Material {
   part_number?: string;
   supplier?: string;
   unit: string;
-  unit_cost: number;
+  unit_cost?: number;
+  retail_price?: number;
+  markup_pct?: number | null;
   in_stock: number;
   reorder_point?: number;
   with_tech_qty?: number;
@@ -793,7 +890,11 @@ export interface JobMaterial {
   material_sku?: string;
   material_part_number?: string;
   quantity: number;
-  unit_cost: number;
+  unit_cost?: number;
+  unit_cost_snapshot?: number;
+  retail_price_snapshot?: number;
+  stock_discrepancy?: number;
+  pending?: boolean;
 }
 
 export type PaymentMethod = "card" | "ach" | "check" | "cash" | "other";

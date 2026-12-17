@@ -1,5 +1,6 @@
 import { CheckSquare, Printer, Square, X } from "lucide-preact";
 import type { ChecklistItem, JobPhoto, JobSignature, PhotoCategory, WorkspaceSettings } from "../types";
+import { useBackLayer } from "../hooks/use-back-layer";
 import { BrandLogo } from "./brand-logo";
 
 export interface ServiceReportJobData {
@@ -67,6 +68,12 @@ export function ServiceReportModal({
   customerAddress?: string;
   onClose: () => void;
 }) {
+  useBackLayer({
+    open: true,
+    id: "service-report-modal",
+    onClose,
+  });
+
   const companyName = branding?.company_name || "Rikin";
   const tagline = branding?.company_tagline || "Field Service Report";
   const supportLine = [branding?.support_phone, branding?.support_email].filter(Boolean).join(" · ");

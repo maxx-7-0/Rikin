@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { Mic, MicOff, Plus, Send, X } from "lucide-preact";
 import { api } from "../api";
+import { useBackHandler } from "../hooks/use-back-layer";
 import type { QuickNotePreset } from "../types";
 
 interface SpeechRecognitionAlternativeLike {
@@ -58,6 +59,21 @@ export function VoiceNoteInput({
   const [newContent, setNewContent] = useState("");
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const speechSupported = useRef<boolean>(Boolean(createSpeechRecognition()));
+
+  useBackHandler(addingPreset, () => {
+    setAddingPreset(false);
+    return true;
+  });
+
+  useBackHandler(listening, () => {
+    try {
+      recognitionRef.current?.stop();
+    } catch {
+      // Ignore stop error
+    }
+    setListening(false);
+    return true;
+  });
 
   const loadPresets = async () => {
     try {

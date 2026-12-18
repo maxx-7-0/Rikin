@@ -1,4 +1,4 @@
-const RAW_DEFAULT_SERVER_URL = "__RIKIN_DEFAULT_SERVER_URL__";
+const RAW_DEFAULT_SERVER_URL = "https://ais-dev-jbwhlzjof4mvheam3q4len-583194878609.us-west1.run.app";
 const DEFAULT_SERVER_URL = RAW_DEFAULT_SERVER_URL.startsWith("http")
   ? RAW_DEFAULT_SERVER_URL.replace(/\/+$/, "")
   : "";
@@ -21,6 +21,26 @@ function escapeRegex(str) {
   return str.replace(/[.+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function wildcardToRegex(str) {
+  return new RegExp(`^${escapeRegex(str).replace(/\*/g, ".*")}$`, "i");
+}
+
+function getProfileUrlPattern(profile) {
+  return String(profile?.url_pattern || profile?.urlPattern || "").trim();
+}
+
+function getProfileDispatchSelectors(profile) {
+  return profile?.dispatch_selectors || profile?.dispatchSelectors || {};
+}
+
+function getProfileClaimSelectors(profile) {
+  return profile?.claim_selectors || profile?.claimSelectors || {};
+}
+
+function getProfileDefaultTag(profile) {
+  return String(profile?.default_tag || profile?.defaultTag || "").trim();
+}
+
 function matchUrlPattern(url, pattern) {
   if (!url || !pattern) return false;
   const trimmed = String(pattern).trim();
@@ -35,11 +55,11 @@ function matchUrlPattern(url, pattern) {
 
   const m = /^(\*|https?):\/\/([^/]+)(\/.*)?$/i.exec(trimmed);
   if (!m) {
-    const generic = new RegExp(`^${escapeRegex(trimmed).replace(/\\\*/g, ".*")}$`, "i");
-    return generic.test(url);
+    return wildcardToRegex(trimmed).test(url);
   }
 
-  const [, scheme, hostPattern, pathPattern = "/*"] = m;
+  const [, scheme, hostPattern, rawPathPattern] = m;
+  const pathPattern = !rawPathPattern || rawPathPattern === "/" ? "/*" : rawPathPattern;
   const urlScheme = parsedUrl.protocol.replace(/:$/, "").toLowerCase();
   if (scheme === "*" && urlScheme !== "http" && urlScheme !== "https") return false;
   if (scheme !== "*" && scheme.toLowerCase() !== urlScheme) return false;
@@ -51,14 +71,69 @@ function matchUrlPattern(url, pattern) {
       const base = normHostPattern.slice(2);
       if (host !== base && !host.endsWith(`.${base}`)) return false;
     } else {
-      const hostRegex = new RegExp(`^${escapeRegex(normHostPattern).replace(/\\\*/g, ".*")}$`, "i");
-      if (!hostRegex.test(host)) return false;
+      if (!wildcardToRegex(normHostPattern).test(host)) return false;
     }
   }
 
   const fullPath = `${parsedUrl.pathname}${parsedUrl.search}`;
-  const pathRegex = new RegExp(`^${escapeRegex(pathPattern).replace(/\\\*/g, ".*")}$`, "i");
-  return pathRegex.test(fullPath);
+  return wildcardToRegex(pathPattern).test(fullPath);
+}
+
+function normalizeScrapedFields(scraped) {
+  const MONTHS = {
+    january: "01",
+    february: "02",
+    march: "03",
+    april: "04",
+    may: "05",
+    june: "06",
+    july: "07",
+    august: "08",
+    september: "09",
+    october: "10",
+    november: "11",
+    december: "12",
+  };
+
+  if (scraped.scheduledDate) {
+    const rawDate = String(scraped.scheduledDate).trim();
+    const slashMatch = rawDate.match(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/);
+    const isoMatch = rawDate.match(/\b(\d{4})-(\d{2})-(\d{2})\b/);
+    const monthMatch = rawDate.match(
+      /\b(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2})(?:,?\s+(\d{4}))?\b/i,
+    );
+
+    if (isoMatch) {
+      scraped.scheduledDate = isoMatch[0];
+    } else if (slashMatch) {
+      const mm = slashMatch[1].padStart(2, "0");
+      const dd = slashMatch[2].padStart(2, "0");
+      scraped.scheduledDate = `${slashMatch[3]}-${mm}-${dd}`;
+    } else if (monthMatch) {
+      const mm = MONTHS[monthMatch[1].toLowerCase()];
+      const dd = monthMatch[2].padStart(2, "0");
+      const yyyy = monthMatch[3] || String(new Date().getFullYear());
+      scraped.scheduledDate = `${yyyy}-${mm}-${dd}`;
+    } else {
+      scraped.scheduledDate = rawDate.slice(0, 32).trim();
+    }
+  }
+
+  if (scraped.scheduledTime) {
+    const rawTime = String(scraped.scheduledTime).trim();
+    const timeRangeMatch = rawTime.match(/\b(\d{1,2}:\d{2})\s*-\s*(\d{1,2}:\d{2})\b/);
+    const singleTimeMatch = rawTime.match(/\b\d{1,2}:\d{2}\b/);
+
+    if (timeRangeMatch) {
+      scraped.scheduledTime = `${timeRangeMatch[1]}-${timeRangeMatch[2]}`;
+    } else if (singleTimeMatch) {
+      scraped.scheduledTime = singleTimeMatch[0];
+    } else {
+      scraped.scheduledTime = rawTime.slice(0, 16).trim();
+    }
+  }
+
+  return scraped;
 }
 
 async function bridgeFetch(serverUrl, bridgeToken, path, options = {}) {
@@ -66,7 +141,7 @@ async function bridgeFetch(serverUrl, bridgeToken, path, options = {}) {
     throw new Error("Server URL is not configured. Open Connection Settings in the popup.");
   }
   if (!bridgeToken) {
-    throw new Error("Bridge Token is missing. Generate one in Rikin Settings → Browser Bridge.");
+    throw new Error("Bridge Token is missing. Generate one in Rikin Settings -> Browser Bridge.");
   }
 
   const res = await fetch(`${serverUrl}${path}`, {
@@ -86,8 +161,13 @@ async function bridgeFetch(serverUrl, bridgeToken, path, options = {}) {
 }
 
 async function getActiveTab() {
-  const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-  return tabs[0] || null;
+  const lastFocused = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  if (lastFocused[0]?.url && /^https?:\/\//i.test(lastFocused[0].url)) {
+    return lastFocused[0];
+  }
+
+  const allActive = await chrome.tabs.query({ active: true, windowType: "normal" });
+  return allActive.find((t) => t.url && /^https?:\/\//i.test(t.url)) || lastFocused[0] || null;
 }
 
 function readDomSelectorsInPage(selectorMap) {
@@ -197,7 +277,7 @@ function fillDomSelectorsInPage(selectorMap, closeoutData) {
 async function resolveMatchedProfile(serverUrl, bridgeToken, tabUrl) {
   const config = await bridgeFetch(serverUrl, bridgeToken, "/api/bridge/config", { method: "GET" });
   const profiles = Array.isArray(config.profiles) ? config.profiles : [];
-  const matched = profiles.find((p) => matchUrlPattern(tabUrl, p.url_pattern)) || null;
+  const matched = profiles.find((p) => matchUrlPattern(tabUrl, getProfileUrlPattern(p))) || null;
   return { profiles, matched };
 }
 
@@ -222,10 +302,9 @@ async function handleInspectTab() {
   let detectedDispatchNumber = "";
 
   if (matched && tab?.id != null) {
-    const dispatchSelector =
-      (matched.dispatch_selectors && matched.dispatch_selectors.dispatchNumber) ||
-      (matched.claim_selectors && matched.claim_selectors.dispatchNumber) ||
-      "";
+    const dispatchSelectors = getProfileDispatchSelectors(matched);
+    const claimSelectors = getProfileClaimSelectors(matched);
+    const dispatchSelector = dispatchSelectors.dispatchNumber || claimSelectors.dispatchNumber || "";
     if (dispatchSelector) {
       try {
         const execResults = await chrome.scripting.executeScript({
@@ -246,12 +325,16 @@ async function handleInspectTab() {
     serverUrl,
     tabUrl,
     enabledCount: profiles.length,
+    availablePatterns: profiles.map((p) => ({
+      name: p.name,
+      url_pattern: getProfileUrlPattern(p),
+    })),
     matchedProfile: matched
       ? {
           id: matched.id,
           name: matched.name,
-          url_pattern: matched.url_pattern,
-          default_tag: matched.default_tag || "",
+          url_pattern: getProfileUrlPattern(matched),
+          default_tag: getProfileDefaultTag(matched),
         }
       : null,
     detectedDispatchNumber,
@@ -270,26 +353,27 @@ async function handleImportDispatch() {
     throw new Error("No enabled Browser Bridge profile matches this page URL.");
   }
 
-  const selectorMap = matched.dispatch_selectors || {};
+  const selectorMap = getProfileDispatchSelectors(matched);
   const execResults = await chrome.scripting.executeScript({
     target: { tabId: tab.id },
     func: readDomSelectorsInPage,
     args: [selectorMap],
   });
-  const scraped = execResults?.[0]?.result || {};
+  const scraped = normalizeScrapedFields(execResults?.[0]?.result || {});
   if (!scraped.dispatchNumber) {
     throw new Error(
-      `Could not find a dispatch number on this page using selector "${selectorMap.dispatchNumber || "(unset)"}". Check your profile selectors in Settings → Browser Bridge.`,
+      `Could not find a dispatch number on this page using selector "${selectorMap.dispatchNumber || "(unset)"}". Check your profile selectors in Settings -> Browser Bridge.`,
     );
   }
 
+  const defaultTag = getProfileDefaultTag(matched);
   const res = await bridgeFetch(serverUrl, bridgeToken, "/api/bridge/import-dispatch", {
     method: "POST",
     body: JSON.stringify({
       ...scraped,
       profileId: matched.id,
       profileName: matched.name,
-      defaultTag: matched.default_tag || undefined,
+      defaultTag: defaultTag || undefined,
     }),
   });
 
@@ -325,7 +409,7 @@ async function handleFillCloseout(rawLookup) {
     { method: "GET" },
   );
 
-  const claimSelectors = matched.claim_selectors || {};
+  const claimSelectors = getProfileClaimSelectors(matched);
   const execResults = await chrome.scripting.executeScript({
     target: { tabId: tab.id },
     func: fillDomSelectorsInPage,

@@ -5,6 +5,7 @@
   "description": "Two-way warranty portal dispatch intake and claim closeout autofill for Rikin.",
   "permissions": [
     "activeTab",
+    "tabs",
     "scripting",
     "storage"
   ],

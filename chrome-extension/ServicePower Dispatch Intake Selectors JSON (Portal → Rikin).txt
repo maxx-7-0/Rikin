@@ -1,0 +1,16 @@
+{
+  "dispatchNumber": ".order-no span",
+  "customerName": "app-customer-detail-card p.important-data",
+  "phone": "app-customer-detail-card .row > div:nth-of-type(2) a[href^='tel:'], app-customer-detail-card a[href^='tel:']",
+  "email": "app-customer-detail-card a[href^='mailto:']",
+  "address": "app-address-card .card-body-list label span em:nth-of-type(1)",
+  "city": "app-address-card .card-body-list label span em:nth-of-type(2)",
+  "state": "app-address-card .card-body-list label span em:nth-of-type(3)",
+  "zip": "app-address-card .card-body-list label span em:nth-of-type(4)",
+  "scheduledDate": "app-description-card .card-body-view .elmnt-row:nth-of-type(4) .elemnts:nth-of-type(1) p span, app-appointment-card .conform-app-info h1",
+  "scheduledTime": "app-appointment-card .conform-app-info h1",
+  "brand": "app-product-card .prod-dsrp .elmnt-row:nth-of-type(1) .elemnts:nth-of-type(2) p span",
+  "model": "app-product-card .prod-dsrp .elmnt-row:nth-of-type(2) .elemnts:nth-of-type(2) p span",
+  "serial": "app-product-card .prod-dsrp .elmnt-row:nth-of-type(3) .elemnts:nth-of-type(1) p span",
+  "issueDescription": "app-description-card .card-body-view .elmnt-row:nth-of-type(1) .elemnts p span"
+}

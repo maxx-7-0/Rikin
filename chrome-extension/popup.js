@@ -1,4 +1,4 @@
-const RAW_DEFAULT_SERVER_URL = "__RIKIN_DEFAULT_SERVER_URL__";
+const RAW_DEFAULT_SERVER_URL = "https://serviceelite.app";
 const DEFAULT_SERVER_URL = RAW_DEFAULT_SERVER_URL.startsWith("http")
   ? RAW_DEFAULT_SERVER_URL.replace(/\/+$/, "")
   : "";

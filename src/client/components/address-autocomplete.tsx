@@ -85,62 +85,17 @@ export function AddressAutocomplete({
     return sessionTokenRef.current;
   };
 
-  const fetchOsmSuggestions = async (queryText: string, seq: number) => {
-    try {
-      const res = await api<{
-        provider: string;
-        suggestions: Array<{
-          id: string;
-          mainText: string;
-          secondaryText: string;
-          fullText: string;
-          street: string;
-          city: string;
-          state: string;
-          zip: string;
-          lat: number;
-          lng: number;
-          place_id: string;
-        }>;
-      }>("GET", `/api/geo/search?q=${encodeURIComponent(queryText)}`);
-      if (seq !== searchSeqRef.current) return;
-      const mapped: SuggestionItem[] = (res.suggestions || []).slice(0, 5).map((s) => ({
-        id: s.id,
-        mainText: s.mainText,
-        secondaryText: s.secondaryText,
-        fullText: s.fullText,
-        street: s.street,
-        city: s.city,
-        state: s.state,
-        zip: s.zip,
-        lat: s.lat,
-        lng: s.lng,
-        place_id: s.place_id,
-      }));
-      setSuggestions(mapped);
-      setOpen(mapped.length > 0);
-    } catch {
-      if (seq === searchSeqRef.current) {
-        setSuggestions([]);
-        setOpen(false);
-      }
-    }
-  };
-
   const handleInput = (nextValue: string) => {
     onChange(nextValue);
     setGeoStatus(null);
     if (debounceRef.current) window.clearTimeout(debounceRef.current);
 
-    if (nextValue.trim().length < 3) {
+    if (nextValue.trim().length < 3 || !canUseGoogleMapsJs()) {
       searchSeqRef.current++;
       setSuggestions([]);
       setOpen(false);
       return;
     }
-
-    const useGoogle = canUseGoogleMapsJs();
-    const delayMs = useGoogle ? 300 : 450;
 
     debounceRef.current = window.setTimeout(async () => {
       const seq = ++searchSeqRef.current;
@@ -184,12 +139,7 @@ export function AddressAutocomplete({
           }
         }
       }
-
-      // Default (and fallback): free OpenStreetMap Nominatim address search
-      if (navigator.onLine) {
-        await fetchOsmSuggestions(trimmed, seq);
-      }
-    }, delayMs);
+    }, 300);
   };
 
   const handlePickSuggestion = async (item: SuggestionItem) => {
@@ -280,7 +230,9 @@ export function AddressAutocomplete({
         lng: number | null;
         place_id: string;
         formatted_address?: string;
+        approximate?: boolean;
         quotaExceeded?: boolean;
+        error?: string;
       }>("POST", "/api/geo/geocode", { address: addr });
       if (res.quotaExceeded) notifyGmpQuotaExceeded();
       if (res.found && res.lat != null && res.lng != null) {
@@ -290,9 +242,9 @@ export function AddressAutocomplete({
           lng: res.lng,
           place_id: res.place_id || "",
         });
-        setGeoStatus("Pinned");
+        setGeoStatus(res.approximate ? "Pinned (approx. area)" : "Pinned");
       } else {
-        setGeoStatus("Not found");
+        setGeoStatus(res.error ? `Not found (${res.error})` : "Not found");
       }
     } catch {
       setGeoStatus("Offline");

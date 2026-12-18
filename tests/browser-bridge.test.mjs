@@ -337,7 +337,12 @@ test("Browser Bridge schema, PIN-gated admin settings, constant-time Bearer auth
     assert.equal(linkedAsset.model, "DLE8400BE.AEBEUUS");
     assert.equal(linkedAsset.serial_number, "608TNFA4R043");
 
-    // Verify invalid appliance type is NOT forced into dropdown; missing serial creates PENDING-<dispatchNumber>
+    // Rename cf_appliance_type display_label to "Product" (matching tenant setup) and verify
+    // unmatched product values are normalized, auto-appended to options_json, assigned to the job,
+    // and included in the newly created equipment name; missing serial creates PENDING-<dispatchNumber>.
+    await run(
+      "UPDATE custom_field_definitions SET display_label = 'Product' WHERE entity_type = 'job' AND field_key = 'cf_appliance_type'",
+    );
     const noSerialImport = await req("/api/bridge/import-dispatch", {
       method: "POST",
       token: bridgeToken,
@@ -349,7 +354,7 @@ test("Browser Bridge schema, PIN-gated admin settings, constant-time Bearer auth
         address: "1200 Lamar Blvd",
         brand: "samsung",
         model: "RF28R7351SG",
-        product: "NotARealApplianceType",
+        product: "  french   door   fridge  ",
         issueDescription: "Fresh food compartment warm",
       },
     });
@@ -359,13 +364,22 @@ test("Browser Bridge schema, PIN-gated admin settings, constant-time Bearer auth
     ]);
     const noSerialCf = JSON.parse(noSerialJob.custom_fields || "{}");
     assert.equal(noSerialCf.cf_brand, "Samsung");
-    assert.equal(noSerialCf.cf_appliance_type, undefined, "Invalid appliance type must not overwrite dropdown");
-    const pendingAsset = await get("SELECT id, serial_number, manufacturer, model FROM assets WHERE id = ?", [
+    assert.equal(noSerialCf.cf_appliance_type, "French Door Fridge");
+    const productDefRow = await get(
+      "SELECT options_json FROM custom_field_definitions WHERE entity_type = 'job' AND field_key = 'cf_appliance_type'",
+    );
+    const productOptions = JSON.parse(productDefRow.options_json || "[]");
+    assert.ok(
+      productOptions.includes("French Door Fridge"),
+      "New normalized product should be auto-appended to Product dropdown options",
+    );
+    const pendingAsset = await get("SELECT id, name, serial_number, manufacturer, model FROM assets WHERE id = ?", [
       noSerialJob.asset_id,
     ]);
     assert.equal(pendingAsset.serial_number, "PENDING-RNN261216000001");
     assert.equal(pendingAsset.manufacturer, "Samsung");
     assert.equal(pendingAsset.model, "RF28R7351SG");
+    assert.equal(pendingAsset.name, "Samsung French Door Fridge RF28R7351SG");
 
     // Follow-up dispatch for same customer + brand + model without serial reuses existing equipment
     const repeatUnitImport = await req("/api/bridge/import-dispatch", {

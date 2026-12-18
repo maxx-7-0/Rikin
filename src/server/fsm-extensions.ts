@@ -24,6 +24,12 @@ import { isFieldScopedSession } from "../shared/permissions.js";
 import { enrichJobsWithOperationalSignals } from "./fsm-templates-sla.js";
 import { attachHelpersToJobs } from "./fsm-ops-upgrade.js";
 import { ensureLiveGpsSchema, pruneExpiredTechnicianLocations } from "./fsm-live-gps.js";
+import {
+  geocodeAddressChain,
+  isQuotaError,
+  RIKIN_GEO_USER_AGENT,
+  type GeocodeResult,
+} from "./lib/geocoder.js";
 
 const rootDir = fileURLToPath(new URL("../..", import.meta.url));
 const uploadsDir = (process.env.UPLOADS_DIR || "").trim()
@@ -223,11 +229,18 @@ async function searchNominatimAddresses(q: string): Promise<NominatimSuggestion[
     const res = await fetch(url, {
       headers: {
         Accept: "application/json",
-        "User-Agent": "Rikin/1.0 (dispatch-address-lookup)",
+        "Accept-Language": "en-US,en;q=0.9",
+        "User-Agent": RIKIN_GEO_USER_AGENT,
       },
       signal: AbortSignal.timeout(6000),
     });
-    if (!res.ok) return [];
+    if (!res.ok) {
+      const body = await res.text().catch(() => "");
+      console.warn(
+        `[geo/search] provider=osm status=${res.status} query=${JSON.stringify(q.trim())} body=${JSON.stringify(body.slice(0, 240))}`,
+      );
+      return [];
+    }
     const rows = (await res.json()) as Array<{
       place_id?: number;
       lat?: string;
@@ -298,12 +311,6 @@ async function searchNominatimAddresses(q: string): Promise<NominatimSuggestion[
   }
 }
 
-function isQuotaError(status: number, bodyText: string): boolean {
-  if (status === 429) return true;
-  const lower = bodyText.toLowerCase();
-  return lower.includes("resource_exhausted") || lower.includes("quota") || lower.includes("over_query_limit");
-}
-
 function isCacheFresh(geocodedAt?: string | null): boolean {
   if (!geocodedAt) return false;
   const ts = Date.parse(geocodedAt.endsWith("Z") ? geocodedAt : `${geocodedAt}Z`);
@@ -311,96 +318,75 @@ function isCacheFresh(geocodedAt?: string | null): boolean {
   return Date.now() - ts < GEOCODE_TTL_DAYS * 24 * 60 * 60 * 1000;
 }
 
-interface GeocodeOutcome {
-  lat: number;
-  lng: number;
-  place_id: string;
-  formatted_address: string;
-  provider: "google" | "osm" | "cache";
-  quotaExceeded: boolean;
-}
-
-async function geocodeAddressServer(address: string, googleKeyOverride?: string): Promise<GeocodeOutcome | null> {
-  const cleaned = address.trim();
-  if (!cleaned) return null;
-
+export async function geocodeAddressServer(
+  address: string,
+  googleKeyOverride?: string,
+): Promise<GeocodeResult> {
   const googleKey =
     googleKeyOverride !== undefined ? googleKeyOverride : (await getMapSettings()).effectiveGoogleKey;
-  let quotaExceeded = false;
+  return geocodeAddressChain(address, {
+    googleKey,
+    gmpAttributionId: GMP_ATTRIBUTION_ID,
+  });
+}
 
-  if (googleKey) {
-    try {
-      const url = `https://geocode.googleapis.com/v4/geocode/address/${encodeURIComponent(cleaned)}`;
-      const res = await fetch(url, {
-        method: "GET",
-        headers: {
-          "X-Goog-Api-Key": googleKey,
-          "X-Goog-FieldMask": "results.placeId,results.location,results.formattedAddress",
-          "X-Goog-Maps-Solution-ID": GMP_ATTRIBUTION_ID,
-        },
-        signal: AbortSignal.timeout(7000),
-      });
-      if (res.ok) {
-        const data = (await res.json()) as {
-          results?: Array<{
-            placeId?: string;
-            formattedAddress?: string;
-            location?: { latitude?: number; longitude?: number };
-          }>;
-        };
-        const first = data.results?.[0];
-        if (first?.location?.latitude != null && first?.location?.longitude != null) {
-          return {
-            lat: Number(first.location.latitude),
-            lng: Number(first.location.longitude),
-            place_id: first.placeId || "",
-            formatted_address: first.formattedAddress || cleaned,
-            provider: "google",
-            quotaExceeded: false,
-          };
-        }
-      } else {
-        const text = await res.text().catch(() => "");
-        if (isQuotaError(res.status, text)) quotaExceeded = true;
-      }
-    } catch {
-      // Fall through cleanly to OSM Nominatim fallback
-    }
-  }
+/**
+ * Non-blocking helper to geocode a newly imported job's address and persist coordinates
+ * on the job (plus backfill its customer/site if they currently lack coordinates).
+ */
+export async function geocodeAndPersistJobAddress(params: {
+  jobId: string;
+  address: string;
+  customerId?: string | null;
+  assetId?: string | null;
+}): Promise<GeocodeResult | null> {
+  const cleaned = (params.address || "").trim();
+  if (!cleaned) return null;
 
-  // Graceful fallback to OpenStreetMap Nominatim
   try {
-    const osmUrl = `https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(cleaned)}`;
-    const res = await fetch(osmUrl, {
-      headers: {
-        Accept: "application/json",
-        "User-Agent": "Rikin/1.0 (dispatch-geocoder)",
-      },
-      signal: AbortSignal.timeout(7000),
-    });
-    if (res.ok) {
-      const rows = (await res.json()) as Array<{ lat?: string; lon?: string; display_name?: string; place_id?: number }>;
-      const first = rows?.[0];
-      if (first?.lat && first?.lon) {
-        const lat = Number(first.lat);
-        const lng = Number(first.lon);
-        if (Number.isFinite(lat) && Number.isFinite(lng)) {
-          return {
-            lat,
-            lng,
-            place_id: first.place_id ? `osm:${first.place_id}` : "",
-            formatted_address: first.display_name || cleaned,
-            provider: "osm",
-            quotaExceeded,
-          };
-        }
+    const result = await geocodeAddressServer(cleaned);
+    if (!result.found || result.lat == null || result.lng == null) {
+      return result;
+    }
+
+    await run(
+      `UPDATE jobs
+       SET lat = ?, lng = ?, place_id = ?, geocoded_at = datetime('now')
+       WHERE id = ? AND (lat IS NULL OR lng IS NULL)`,
+      [result.lat, result.lng, result.place_id, params.jobId],
+    );
+
+    if (params.customerId) {
+      await run(
+        `UPDATE customers
+         SET lat = ?, lng = ?, place_id = ?, geocoded_at = datetime('now')
+         WHERE id = ? AND (lat IS NULL OR lng IS NULL)`,
+        [result.lat, result.lng, result.place_id, params.customerId],
+      );
+    }
+
+    if (params.assetId) {
+      const assetRow = await get<{ site_id: string | null }>(
+        "SELECT site_id FROM assets WHERE id = ?",
+        [params.assetId],
+      );
+      if (assetRow?.site_id) {
+        await run(
+          `UPDATE sites
+           SET lat = ?, lng = ?, place_id = ?, geocoded_at = datetime('now')
+           WHERE id = ? AND (lat IS NULL OR lng IS NULL)`,
+          [result.lat, result.lng, result.place_id, assetRow.site_id],
+        );
       }
     }
-  } catch {
-    // No network or Nominatim timeout
-  }
 
-  return null;
+    return result;
+  } catch (err) {
+    console.warn(
+      `[geo/geocode] background job geocode failed jobId=${params.jobId}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return null;
+  }
 }
 
 function haversineKm(a: { lat: number; lng: number }, b: { lat: number; lng: number }): number {
@@ -768,8 +754,8 @@ fsmExtensionsApp.openapi(
     }
 
     const result = await geocodeAddressServer(address);
-    if (!result) {
-      return c.json({ found: false, lat: null, lng: null, place_id: "", provider: "osm", quotaExceeded: false }, 200);
+    if (!result.found || result.lat == null || result.lng == null) {
+      return c.json(result, 200);
     }
 
     if (entityType && entityId && ALLOWED_GEO_ENTITIES.has(entityType)) {
@@ -780,7 +766,7 @@ fsmExtensionsApp.openapi(
       );
     }
 
-    return c.json({ found: true, ...result }, 200);
+    return c.json(result, 200);
   },
 );
 
@@ -968,8 +954,8 @@ fsmExtensionsApp.openapi(
           [job.customer_address, job.customer_city, job.customer_state, job.customer_zip].filter(Boolean).join(", ");
         if (addr) {
           const geo = await geocodeAddressServer(addr, settings.effectiveGoogleKey);
-          if (geo?.quotaExceeded) quotaExceeded = true;
-          if (geo) {
+          if (geo.quotaExceeded) quotaExceeded = true;
+          if (geo.found && geo.lat != null && geo.lng != null) {
             job.lat = geo.lat;
             job.lng = geo.lng;
             job.place_id = geo.place_id;

@@ -13,6 +13,7 @@ import {
 import { checkPermission } from "../middleware/permissions.js";
 import { buildZipArchive } from "../lib/zip-packager.js";
 import { ensureCustomizationSchema, getActiveCustomFieldDefinitions } from "../fsm-customization.js";
+import { geocodeAndPersistJobAddress } from "../fsm-extensions.js";
 import { parseCustomFieldsJson, type CustomFieldDefinition } from "../../shared/field-rules.js";
 
 const ErrorSchema = z.object({ error: z.string(), code: z.string().optional() });
@@ -384,12 +385,65 @@ function matchDropdownOption(
   return null;
 }
 
-type BridgeMappedFieldKind = "warranty" | "brand" | "dispatch_source" | "appliance_type";
+type BridgeMappedFieldKind = "warranty" | "brand" | "dispatch_source" | "product";
+
+const UPPERCASE_PRODUCT_ACRONYMS = new Set([
+  "AC",
+  "BBQ",
+  "BTU",
+  "HE",
+  "HVAC",
+  "LED",
+  "LP",
+  "OTR",
+  "PTAC",
+  "RV",
+  "TV",
+]);
+
+function normalizeProductLabel(raw: string): string {
+  const collapsed = String(raw || "")
+    .trim()
+    .replace(/\s+/g, " ")
+    .slice(0, 80)
+    .trim();
+  if (!collapsed) return "";
+
+  const hasUpper = /[A-Z]/.test(collapsed);
+  const hasLower = /[a-z]/.test(collapsed);
+  const needsCaseNormalization = !hasUpper || !hasLower;
+
+  if (!needsCaseNormalization) {
+    return collapsed;
+  }
+
+  return collapsed
+    .split(" ")
+    .map((word) => {
+      if (word === "/" || word === "-" || word === "&") return word;
+      return word
+        .split(/([/-])/)
+        .map((part) => {
+          if (!part || part === "/" || part === "-") return part;
+          const upper = part.toUpperCase();
+          if (UPPERCASE_PRODUCT_ACRONYMS.has(upper)) return upper;
+          return part.charAt(0).toUpperCase() + part.slice(1).toLowerCase();
+        })
+        .join("");
+    })
+    .join(" ");
+}
 
 function findJobCustomFieldDef(
   defs: readonly CustomFieldDefinition[],
   kind: BridgeMappedFieldKind,
 ): CustomFieldDefinition | undefined {
+  if (kind === "product") {
+    // Prefer an explicit "Product" label match first (case-insensitive)
+    const byProductLabel = defs.find((d) => normalizeFieldToken(d.display_label) === "product");
+    if (byProductLabel) return byProductLabel;
+  }
+
   const keySets: Record<BridgeMappedFieldKind, ReadonlySet<string>> = {
     warranty: new Set([
       "cf_warranty_number",
@@ -403,7 +457,15 @@ function findJobCustomFieldDef(
     ]),
     brand: new Set(["cf_brand", "brand", "cf_manufacturer", "manufacturer"]),
     dispatch_source: new Set(["cf_dispatch_source", "dispatch_source", "cf_lead_source", "lead_source", "source"]),
-    appliance_type: new Set(["cf_appliance_type", "appliance_type", "cf_equipment_type", "equipment_type", "product_type"]),
+    product: new Set([
+      "cf_product",
+      "product",
+      "cf_appliance_type",
+      "appliance_type",
+      "cf_equipment_type",
+      "equipment_type",
+      "product_type",
+    ]),
   };
 
   const exactByKey = defs.find((d) => keySets[kind].has(d.field_key.toLowerCase()));
@@ -436,31 +498,32 @@ function findJobCustomFieldDef(
 
   return defs.find((d) => {
     const label = normalizeFieldToken(d.display_label);
-    return label === "appliance type" || label === "equipment type" || label === "product type";
+    return label === "product" || label === "product type" || label === "appliance type" || label === "equipment type";
   });
 }
 
-async function ensureDispatchSourceOption(
+async function ensureDropdownOption(
   def: CustomFieldDefinition,
-  rawPortalName: string,
+  rawValue: string,
+  allowSegmentMatch = false,
 ): Promise<string | null> {
-  const cleanName = rawPortalName.trim().slice(0, 80);
-  if (!cleanName) return null;
+  const cleanValue = rawValue.trim().slice(0, 80);
+  if (!cleanValue) return null;
 
   if (def.field_type !== "select" && def.field_type !== "multiselect") {
-    return cleanName;
+    return cleanValue;
   }
 
-  const matched = matchDropdownOption(def.options, cleanName, false);
+  const matched = matchDropdownOption(def.options, cleanValue, allowSegmentMatch);
   if (matched) return matched;
 
-  // Auto-add the portal name to the active dropdown options (before trailing "Other" if present)
+  // Auto-add the new option to the active dropdown options (before trailing "Other" if present)
   const nextOptions = [...def.options];
   const lastIdx = nextOptions.length - 1;
   if (lastIdx >= 0 && nextOptions[lastIdx].trim().toLowerCase() === "other") {
-    nextOptions.splice(lastIdx, 0, cleanName);
+    nextOptions.splice(lastIdx, 0, cleanValue);
   } else {
-    nextOptions.push(cleanName);
+    nextOptions.push(cleanValue);
   }
 
   await run(
@@ -468,7 +531,7 @@ async function ensureDispatchSourceOption(
     [JSON.stringify(nextOptions), def.id],
   );
   def.options = nextOptions;
-  return cleanName;
+  return cleanValue;
 }
 
 function isEmptyCustomFieldValue(val: unknown): boolean {
@@ -521,25 +584,27 @@ async function resolveBridgeCustomFields(params: {
   if (rawSource && sourceDef) {
     const alreadyPopulated = params.existingValues && !isEmptyCustomFieldValue(params.existingValues[sourceDef.field_key]);
     if (!alreadyPopulated) {
-      const resolvedSource = await ensureDispatchSourceOption(sourceDef, rawSource);
+      const resolvedSource = await ensureDropdownOption(sourceDef, rawSource, false);
       if (resolvedSource) {
         values[sourceDef.field_key] = sourceDef.field_type === "multiselect" ? [resolvedSource] : resolvedSource;
       }
     }
   }
 
-  const rawProduct = (params.product || params.applianceType || "").trim();
-  const applianceDef = findJobCustomFieldDef(defs, "appliance_type");
-  if (rawProduct && applianceDef) {
-    if (applianceDef.field_type === "select" || applianceDef.field_type === "multiselect") {
-      const matchedType = matchDropdownOption(applianceDef.options, rawProduct, true);
-      if (matchedType) {
-        normalizedApplianceType = matchedType;
-        values[applianceDef.field_key] = applianceDef.field_type === "multiselect" ? [matchedType] : matchedType;
+  const normalizedProductInput = normalizeProductLabel(params.product || params.applianceType || "");
+  if (normalizedProductInput) {
+    normalizedApplianceType = normalizedProductInput;
+  }
+  const productDef = findJobCustomFieldDef(defs, "product");
+  if (normalizedProductInput && productDef) {
+    const alreadyPopulated =
+      params.existingValues && !isEmptyCustomFieldValue(params.existingValues[productDef.field_key]);
+    if (!alreadyPopulated) {
+      const resolvedProduct = await ensureDropdownOption(productDef, normalizedProductInput, true);
+      if (resolvedProduct) {
+        normalizedApplianceType = resolvedProduct;
+        values[productDef.field_key] = productDef.field_type === "multiselect" ? [resolvedProduct] : resolvedProduct;
       }
-    } else if (applianceDef.field_type === "text" || applianceDef.field_type === "textarea") {
-      normalizedApplianceType = rawProduct;
-      values[applianceDef.field_key] = rawProduct;
     }
   }
 
@@ -1067,6 +1132,16 @@ bridgeApp.openapi(
     // 5. Attach (and auto-create if missing) the profile default tag
     const tagToApply = (body.defaultTag || profile?.default_tag || "").trim();
     const tagApplied = tagToApply ? await ensureAndAttachDefaultTag(jobId, tagToApply) : null;
+
+    // 6. Auto-geocode the newly imported job address in the background so imports stay instant
+    if (fullAddress) {
+      void geocodeAndPersistJobAddress({
+        jobId,
+        address: fullAddress,
+        customerId,
+        assetId,
+      });
+    }
 
     return c.json(
       {

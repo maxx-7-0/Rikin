@@ -521,9 +521,9 @@ fsmIntakeAuditApp.openapi(
       return c.json(
         {
           ...result,
-          // Keep legacy `extracted` field populated when parsed so existing consumers keep working
-          extracted: result.legacy_extracted,
-          structured: result.extracted,
+          // Keep `extracted` guaranteed nested and `structured` flat for all consumers
+          extracted: result.extracted ?? result.legacy_extracted,
+          structured: result.structured ?? null,
         },
         200,
       );

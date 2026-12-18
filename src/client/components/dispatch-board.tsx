@@ -113,6 +113,13 @@ export function DispatchBoard() {
   const [date, setDate] = useState(() => calendarDate(new Date()));
   const [jobs, setJobs] = useState<Job[]>([]);
   const [technicians, setTechnicians] = useState<Technician[]>([]);
+  const [mapScope, setMapScope] = useState<"day" | "all_open">("day");
+  const [openMapJobs, setOpenMapJobs] = useState<Job[]>([]);
+  const [loadingOpenMap, setLoadingOpenMap] = useState(false);
+  const [includeUnassigned, setIncludeUnassigned] = useState(false);
+  const [selectedAssigneeTechIds, setSelectedAssigneeTechIds] = useState<string[]>([]);
+  const mapScopeRef = useRef<"day" | "all_open">("day");
+  mapScopeRef.current = mapScope;
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [tagFilterIds, setTagFilterIds] = useState<string[]>([]);
   const [tagMatchMode, setTagMatchMode] = useState<TagMatchMode>("any");
@@ -260,6 +267,36 @@ export function DispatchBoard() {
   // Deduplicate lazy geocoding so existing addresses are geocoded at most once per session
   const lazyGeocodedIdsRef = useRef<Set<string>>(new Set());
 
+  const loadOpenMapJobs = useCallback(
+    async (tags: string[] = tagFilterIds, match: TagMatchMode = tagMatchMode) => {
+      setLoadingOpenMap(true);
+      try {
+        const params = new URLSearchParams({ scope: "all_open" });
+        if (tags.length > 0) {
+          params.set("tag_ids", tags.join(","));
+          params.set("tag_match", match);
+        }
+        const data = await api<{
+          jobs: Job[];
+          technicians: Technician[];
+          can_view_live_location?: boolean;
+        }>("GET", `/api/dispatch?${params}`);
+        setOpenMapJobs(data.jobs || []);
+        if (data.technicians?.length) {
+          setTechnicians(data.technicians);
+        }
+        if (typeof data.can_view_live_location === "boolean") {
+          setCanViewLiveLocationServer(data.can_view_live_location);
+        }
+      } catch (err) {
+        setError((err as Error).message);
+      } finally {
+        setLoadingOpenMap(false);
+      }
+    },
+    [setError, tagFilterIds, tagMatchMode],
+  );
+
   const loadDispatch = useCallback(async (targetDate: string, tags: string[] = tagFilterIds, match: TagMatchMode = tagMatchMode) => {
     setLoading(true);
     try {
@@ -277,12 +314,15 @@ export function DispatchBoard() {
       setJobs(data.jobs || []);
       setTechnicians(data.technicians || []);
       setCanViewLiveLocationServer(Boolean(data.can_view_live_location));
+      if (mapScopeRef.current === "all_open") {
+        await loadOpenMapJobs(tags, match);
+      }
     } catch (err) {
       setError((err as Error).message);
     } finally {
       setLoading(false);
     }
-  }, [setError, tagFilterIds, tagMatchMode]);
+  }, [loadOpenMapJobs, setError, tagFilterIds, tagMatchMode]);
 
   const loadTechTrail = useCallback(
     async (tech: Technician, forceRefresh = false) => {
@@ -335,10 +375,18 @@ export function DispatchBoard() {
     return () => window.removeEventListener(TECHNICIANS_REFRESH_EVENT, onTechniciansUpdated);
   }, [date, tagFilterIds, tagMatchMode, loadDispatch]);
 
-  // Lazily geocode up to 5 ungeocoded jobs with text addresses when a day is opened
   useEffect(() => {
-    if (loading || !navigator.onLine) return;
-    const candidates = jobs
+    if (mapScope === "all_open") {
+      void loadOpenMapJobs(tagFilterIds, tagMatchMode);
+    }
+  }, [mapScope, tagFilterIds, tagMatchMode, loadOpenMapJobs]);
+
+  // Lazily geocode up to 5 ungeocoded jobs with text addresses in the active map scope
+  const activeMapSourceJobs = mapScope === "all_open" ? openMapJobs : jobs;
+
+  useEffect(() => {
+    if (loading || loadingOpenMap || !navigator.onLine) return;
+    const candidates = activeMapSourceJobs
       .filter((j) => (j.lat == null || j.lng == null) && j.address?.trim() && !lazyGeocodedIdsRef.current.has(j.id))
       .slice(0, 5);
     if (candidates.length === 0) return;
@@ -371,17 +419,52 @@ export function DispatchBoard() {
     return () => {
       cancelled = true;
     };
-  }, [jobs, loading, date, loadDispatch]);
+  }, [activeMapSourceJobs, loading, loadingOpenMap, date, loadDispatch]);
 
-  const filteredJobs = useMemo(() => {
-    if (statusFilter === "all") return jobs;
-    if (statusFilter === "unassigned") return jobs.filter((j) => !j.technician_id);
-    if (statusFilter === "sla_overdue") return jobs.filter((j) => j.sla_warning?.level === "overdue");
-    if (statusFilter === "sla_attention") {
-      return jobs.filter((j) => j.sla_warning?.level === "overdue" || j.sla_warning?.level === "due_soon");
-    }
-    return jobs.filter((j) => j.status === statusFilter);
-  }, [jobs, statusFilter]);
+  const applyStatusFilter = useCallback(
+    (list: Job[]) => {
+      if (statusFilter === "all") return list;
+      if (statusFilter === "unassigned") return list.filter((j) => !j.technician_id);
+      if (statusFilter === "sla_overdue") return list.filter((j) => j.sla_warning?.level === "overdue");
+      if (statusFilter === "sla_attention") {
+        return list.filter((j) => j.sla_warning?.level === "overdue" || j.sla_warning?.level === "due_soon");
+      }
+      return list.filter((j) => j.status === statusFilter);
+    },
+    [statusFilter],
+  );
+
+  const filteredJobs = useMemo(() => applyStatusFilter(jobs), [jobs, applyStatusFilter]);
+
+  const hasAssigneeMapFilter = includeUnassigned || selectedAssigneeTechIds.length > 0;
+
+  const mapFilteredJobs = useMemo(() => {
+    const base = applyStatusFilter(activeMapSourceJobs);
+    if (!hasAssigneeMapFilter) return base;
+    const techIdSet = new Set(selectedAssigneeTechIds);
+    return base.filter((j) => {
+      if (includeUnassigned && !j.technician_id) return true;
+      if (j.technician_id && techIdSet.has(j.technician_id)) return true;
+      if (j.helper_technicians?.some((h) => techIdSet.has(h.id))) return true;
+      return false;
+    });
+  }, [activeMapSourceJobs, applyStatusFilter, hasAssigneeMapFilter, includeUnassigned, selectedAssigneeTechIds]);
+
+  const mapPinnedCount = useMemo(
+    () => mapFilteredJobs.filter((j) => j.lat != null && j.lng != null).length,
+    [mapFilteredJobs],
+  );
+
+  const toggleAssigneeTech = (techId: string) => {
+    setSelectedAssigneeTechIds((prev) =>
+      prev.includes(techId) ? prev.filter((id) => id !== techId) : [...prev, techId],
+    );
+  };
+
+  const clearAssigneeMapFilters = () => {
+    setIncludeUnassigned(false);
+    setSelectedAssigneeTechIds([]);
+  };
 
   const unassignedJobs = useMemo(
     () => filteredJobs.filter((j) => !j.technician_id),
@@ -476,12 +559,12 @@ export function DispatchBoard() {
   }, [jobsByTech, technicians]);
 
   const selectedJob = useMemo(
-    () => jobs.find((j) => j.id === selectedJobId) || null,
-    [jobs, selectedJobId],
+    () => jobs.find((j) => j.id === selectedJobId) || openMapJobs.find((j) => j.id === selectedJobId) || null,
+    [jobs, openMapJobs, selectedJobId],
   );
 
   const handleGeocodeAllMissing = async () => {
-    const missing = jobs.filter((j) => (j.lat == null || j.lng == null) && j.address?.trim());
+    const missing = activeMapSourceJobs.filter((j) => (j.lat == null || j.lng == null) && j.address?.trim());
     if (missing.length === 0) return;
     setGeocodingMissing(true);
     try {
@@ -668,7 +751,7 @@ export function DispatchBoard() {
     }
   };
 
-  const unpinnedCount = jobs.filter((j) => (j.lat == null || j.lng == null) && j.address?.trim()).length;
+  const unpinnedCount = activeMapSourceJobs.filter((j) => (j.lat == null || j.lng == null) && j.address?.trim()).length;
 
   return (
     <div class="dispatch-page">
@@ -1139,24 +1222,85 @@ export function DispatchBoard() {
           </div>
         </div>
 
-        {/* RIGHT: Live Interactive Map + Quick-Action Popover */}
+        {/* RIGHT: Live Interactive Map + Filter Bar + Quick-Action Popover */}
         <div class="dispatch-map-pane">
-          <DispatchMap
-            jobs={filteredJobs}
-            selectedJobId={selectedJobId}
-            routeOverlays={routeOverlays}
-            onSelectJob={(job) => setSelectedJobId(job.id)}
-            technicians={technicians}
-            canViewLiveLocation={canViewLiveLocation}
-            selectedTechId={selectedTechId}
-            techTrailPoints={techTrailPoints}
-            onSelectTechnician={(tech) => {
-              setSelectedJobId(null);
-              void loadTechTrail(tech);
-            }}
-          />
+          <div class="dispatch-map-filter-bar" role="region" aria-label="Map ticket filters">
+            <div class="dispatch-map-filter-primary">
+              <button
+                type="button"
+                class={`btn btn-sm dispatch-map-scope-btn${mapScope === "all_open" ? " is-active" : ""}`}
+                aria-pressed={mapScope === "all_open"}
+                onClick={() => setMapScope((prev) => (prev === "all_open" ? "day" : "all_open"))}
+                title="Show all non-completed, non-cancelled tickets across all dates on the map"
+              >
+                {loadingOpenMap && mapScope === "all_open" ? (
+                  <Loader2 size={13} class="spin" />
+                ) : (
+                  <MapPin size={13} />
+                )}
+                <span>All Open</span>
+              </button>
+              <span class="dispatch-map-pin-summary tabular-nums">
+                {mapPinnedCount} pin{mapPinnedCount === 1 ? "" : "s"}
+                {mapFilteredJobs.length !== mapPinnedCount ? ` / ${mapFilteredJobs.length} open` : ""}
+              </span>
+            </div>
 
-          {canViewLiveLocation && selectedTechId && !selectedJob && (() => {
+            <div class="dispatch-map-assignee-checks">
+              <label class={`dispatch-map-check${includeUnassigned ? " is-checked" : ""}`}>
+                <input
+                  type="checkbox"
+                  checked={includeUnassigned}
+                  onChange={(e) => setIncludeUnassigned((e.target as HTMLInputElement).checked)}
+                />
+                <span class="dispatch-map-check-dot" style={{ background: "#64748b" }} />
+                <span>Unassigned</span>
+              </label>
+
+              {technicians.map((tech) => {
+                const checked = selectedAssigneeTechIds.includes(tech.id);
+                return (
+                  <label key={tech.id} class={`dispatch-map-check${checked ? " is-checked" : ""}`}>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleAssigneeTech(tech.id)}
+                    />
+                    <span class="dispatch-map-check-dot" style={{ background: tech.color || "#2563eb" }} />
+                    <span>{tech.name}</span>
+                  </label>
+                );
+              })}
+
+              {hasAssigneeMapFilter && (
+                <button
+                  type="button"
+                  class="btn-link dispatch-map-clear-btn"
+                  onClick={clearAssigneeMapFilters}
+                >
+                  Show All
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div class="dispatch-map-stage">
+            <DispatchMap
+              jobs={mapFilteredJobs}
+              selectedJobId={selectedJobId}
+              routeOverlays={mapScope === "day" ? routeOverlays : []}
+              onSelectJob={(job) => setSelectedJobId(job.id)}
+              technicians={technicians}
+              canViewLiveLocation={canViewLiveLocation}
+              selectedTechId={selectedTechId}
+              techTrailPoints={techTrailPoints}
+              onSelectTechnician={(tech) => {
+                setSelectedJobId(null);
+                void loadTechTrail(tech);
+              }}
+            />
+
+            {canViewLiveLocation && selectedTechId && !selectedJob && (() => {
             const activeTech = technicians.find((t) => t.id === selectedTechId);
             if (!activeTech) return null;
             const freshness = formatGpsFreshness(activeTech.location_updated_at, nowTickMs);
@@ -1400,6 +1544,7 @@ export function DispatchBoard() {
               </div>
             </div>
           )}
+          </div>
         </div>
       </div>
 

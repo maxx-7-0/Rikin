@@ -779,24 +779,33 @@ fsmExtensionsApp.openapi(
     request: {
       query: z.object({
         date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+        scope: z.enum(["day", "all_open"]).optional(),
         tag_ids: z.string().optional(),
         tag_match: z.enum(["any", "all"]).optional(),
       }),
     },
     responses: {
-      200: { description: "Dispatch day jobs and technicians", content: json(z.any()) },
+      200: { description: "Dispatch day or all-open jobs and technicians", content: json(z.any()) },
     },
   }),
   async (c) => {
     const { errorResponse } = await checkPermission(c, ["tab.dispatch", "tab.jobs"]);
     if (errorResponse) return errorResponse as never;
     const q = c.req.valid("query");
+    const scope = q.scope || "day";
     const date = q.date || new Date().toISOString().split("T")[0];
     const session = await resolveAuthSession(c);
     const techFilterId = isFieldScopedSession(session) ? session!.technicianId : null;
     const settings = await getMapSettings();
     const tagFilter = buildEntityTagFilterSql("job", "j.id", q.tag_ids, q.tag_match);
-    const params: unknown[] = [date];
+    const params: unknown[] = [];
+    let baseWhere = "";
+    if (scope === "all_open") {
+      baseWhere = "j.status NOT IN ('completed', 'cancelled')";
+    } else {
+      baseWhere = "j.scheduled_date = ?";
+      params.push(date);
+    }
     let extraWhere = "";
     if (techFilterId) {
       extraWhere +=
@@ -807,6 +816,10 @@ fsmExtensionsApp.openapi(
       extraWhere += tagFilter.clause;
       params.push(...tagFilter.params);
     }
+    const orderClause =
+      scope === "all_open"
+        ? "ORDER BY j.technician_id IS NULL DESC, j.scheduled_date ASC, j.route_order ASC, j.scheduled_time ASC"
+        : "ORDER BY j.technician_id IS NULL DESC, j.route_order ASC, j.scheduled_time ASC";
     const rawJobs = await query<Record<string, unknown>>(
       `SELECT j.*,
          COALESCE(j.lat, s.lat, c.lat) as lat,
@@ -823,8 +836,8 @@ fsmExtensionsApp.openapi(
        LEFT JOIN service_types st ON j.service_type_id = st.id
        LEFT JOIN assets a ON j.asset_id = a.id
        LEFT JOIN sites s ON a.site_id = s.id
-       WHERE j.scheduled_date = ? ${extraWhere}
-       ORDER BY j.technician_id IS NULL DESC, j.route_order ASC, j.scheduled_time ASC`,
+       WHERE ${baseWhere} ${extraWhere}
+       ${orderClause}`,
       params,
     );
     const [tagMap, enrichedRaw] = await Promise.all([
@@ -863,6 +876,7 @@ fsmExtensionsApp.openapi(
     return c.json(
       {
         date,
+        scope,
         jobs,
         technicians,
         can_view_live_location: canViewLiveLocation,

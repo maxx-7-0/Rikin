@@ -39,7 +39,7 @@ import { calendarDate } from "../calendar";
 import { useApp } from "../context";
 import { useConnectivity } from "../hooks/use-connectivity";
 import { useBackHandler } from "../hooks/use-back-layer";
-import { useTechLocationTracker } from "../hooks/use-tech-location-tracker";
+import { useSharedTechLocation, useTechLocationTracker } from "../hooks/use-tech-location-tracker";
 import { applyOutboxToQuotes, enqueueOfflineMutation, isOfflineOutboxSupported } from "../offline";
 import { isFieldScopedSession } from "../../shared/permissions";
 import type {
@@ -158,16 +158,20 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
     }
   });
   const effectiveTechId = lockedTechId || selectedTechId;
+  const sharedGps = useSharedTechLocation();
   const trackTechId = authStatus.rbacEnabled
     ? authStatus.authenticated
       ? authStatus.user?.technicianId || null
       : null
     : effectiveTechId || null;
-  const gpsTracker = useTechLocationTracker({
-    enabled: Boolean(trackTechId),
-    technicianId: trackTechId,
+  const useAppWideGps = Boolean(sharedGps?.trackedTechnicianId && sharedGps.trackedTechnicianId === trackTechId);
+  const localGpsTracker = useTechLocationTracker({
+    enabled: Boolean(!useAppWideGps && trackTechId),
+    technicianId: !useAppWideGps ? trackTechId : null,
     isOnline: !isOffline,
   });
+  const gpsTracker = useAppWideGps && sharedGps ? sharedGps : localGpsTracker;
+  const [showGpsPermissionHint, setShowGpsPermissionHint] = useState(false);
 
   const [date, setDate] = useState(() => calendarDate(new Date()));
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -923,35 +927,40 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
           )}
         </div>
         <div class="field-hud-topbar-right">
-          {trackTechId && (
-            <button
-              type="button"
-              class={`btn btn-sm field-gps-btn is-${gpsTracker.status}`}
-              onClick={() => {
-                if (gpsTracker.status === "denied" || gpsTracker.status === "unavailable") {
-                  gpsTracker.retry();
-                } else {
-                  gpsTracker.setPaused(!gpsTracker.paused);
-                }
-              }}
-              title={gpsTracker.errorMessage || "Live GPS location status"}
-            >
-              <Navigation size={14} />
-              <span>
-                {gpsTracker.status === "active"
-                  ? "GPS Live"
-                  : gpsTracker.status === "requesting"
-                    ? "Locating..."
-                    : gpsTracker.status === "paused"
-                      ? "GPS Paused"
-                      : gpsTracker.status === "offline"
-                        ? "GPS Queued"
-                        : gpsTracker.status === "denied"
-                          ? "GPS Blocked"
-                          : "GPS Retry"}
+          {trackTechId && (() => {
+            const isGpsActive = gpsTracker.status === "active";
+            const isGpsRequesting = gpsTracker.status === "requesting";
+            const isGpsOff = !isGpsActive && !isGpsRequesting;
+            const tooltipText = isGpsActive
+              ? "GPS active — live location reporting"
+              : isGpsRequesting
+                ? "Acquiring GPS signal..."
+                : gpsTracker.errorMessage || "GPS not tracking — enable Location permissions in your device settings";
+
+            return isGpsOff ? (
+              <button
+                type="button"
+                class="field-gps-indicator is-error is-interactive"
+                aria-label="GPS not tracking — view location permission instructions"
+                aria-expanded={showGpsPermissionHint}
+                title={tooltipText}
+                onClick={() => setShowGpsPermissionHint((prev) => !prev)}
+              >
+                <span class="field-gps-dot" aria-hidden="true" />
+                <Navigation size={15} />
+              </button>
+            ) : (
+              <span
+                class={`field-gps-indicator ${isGpsActive ? "is-active" : "is-requesting"}`}
+                role="status"
+                aria-label={isGpsActive ? "GPS active" : "Acquiring GPS signal"}
+                title={tooltipText}
+              >
+                <span class="field-gps-dot" aria-hidden="true" />
+                <Navigation size={15} />
               </span>
-            </button>
-          )}
+            );
+          })()}
           <PWAInstallButton compact />
           <button
             type="button"
@@ -965,15 +974,18 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
         </div>
       </div>
 
-      {trackTechId && (gpsTracker.status === "denied" || gpsTracker.status === "unavailable") && gpsTracker.errorMessage && (
-        <div class="field-gps-banner" role="status">
-          <AlertTriangle size={15} />
-          <span>{gpsTracker.errorMessage}</span>
-          <button type="button" class="btn btn-sm" onClick={gpsTracker.retry}>
-            Retry GPS
-          </button>
-        </div>
-      )}
+      {trackTechId &&
+        (gpsTracker.status === "denied" || gpsTracker.status === "unavailable" || gpsTracker.status === "offline") &&
+        (showGpsPermissionHint || gpsTracker.status === "denied") && (
+          <div class="field-gps-banner is-error" role="status">
+            <AlertTriangle size={15} />
+            <span>
+              {gpsTracker.status === "offline"
+                ? "Device is offline — GPS updates will resume automatically when connection returns."
+                : "Location permission is turned off or unavailable. Enable Location access for Rikin in your phone or browser settings."}
+            </span>
+          </div>
+        )}
 
       {/* ROUTE PACKET LIST VIEW (/field) */}
       {!jobId && (

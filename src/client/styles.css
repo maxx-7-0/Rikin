@@ -1071,8 +1071,29 @@ code {
   text-align: center;
 }
 
-.schedule-toolbar .page-header-right { flex-wrap: wrap; }
-.schedule-range { font-size: 14px; font-weight: 600; text-align: center; }
+.schedule-toolbar .page-header-right { flex-wrap: wrap; align-items: center; gap: 8px; }
+.schedule-nav-group { display: flex; align-items: center; gap: 8px; }
+.schedule-nav-btn {
+  min-width: 36px;
+  min-height: 36px;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  color: var(--text);
+  border: 1px solid var(--border);
+  background: var(--card-bg);
+  box-shadow: var(--shadow);
+}
+.schedule-nav-btn:hover:not(:disabled) {
+  background: var(--row-hover);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.schedule-nav-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.schedule-range { font-size: 14px; font-weight: 600; text-align: center; min-width: 170px; }
 .schedule-add-job { margin: 4px; align-self: stretch; }
 
 /* ── Checklist ───────────────────────────────────────────────────────── */
@@ -1617,17 +1638,114 @@ button.stat-card:hover { background: var(--surface-sunken); box-shadow: var(--sh
 .dispatch-block-title { font-size: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .dispatch-block-sub { font-size: 10px; opacity: 0.92; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-/* Map Pane & Quick-Action Popover */
+/* Map Pane, Compact Filter Bar & Quick-Action Popover */
 .dispatch-map-pane {
   position: relative;
-  min-height: 460px;
+  display: flex;
+  flex-direction: column;
+  min-height: 500px;
   border: 1px solid var(--border);
   border-radius: var(--radius);
   overflow: hidden;
   background: var(--surface-sunken);
 }
-.dispatch-map-wrap { position: relative; width: 100%; height: 100%; min-height: 460px; }
-.dispatch-map-canvas { width: 100%; height: 100%; min-height: 460px; }
+.dispatch-map-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 8px 10px;
+  background: var(--card-bg);
+  border-bottom: 1px solid var(--border);
+  z-index: 2;
+}
+.dispatch-map-filter-primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.dispatch-map-scope-btn {
+  min-height: 30px;
+  padding: 4px 10px;
+  font-weight: 600;
+  gap: 5px;
+}
+.dispatch-map-scope-btn.is-active {
+  background: var(--accent);
+  color: var(--on-accent);
+  border-color: var(--accent);
+}
+.dispatch-map-scope-btn.is-active:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+.dispatch-map-pin-summary {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.dispatch-map-assignee-checks {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 200px;
+}
+.dispatch-map-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.14s, border-color 0.14s, color 0.14s;
+}
+.dispatch-map-check:hover {
+  background: var(--row-hover);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.dispatch-map-check.is-checked {
+  background: var(--accent-tint, var(--info-tint));
+  border-color: var(--accent);
+  color: var(--text);
+  font-weight: 600;
+}
+.dispatch-map-check input[type="checkbox"] {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.dispatch-map-check-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.dispatch-map-clear-btn {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 2px 6px;
+  white-space: nowrap;
+}
+.dispatch-map-stage {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 440px;
+  width: 100%;
+}
+.dispatch-map-wrap { position: relative; width: 100%; height: 100%; min-height: 440px; }
+.dispatch-map-canvas { width: 100%; height: 100%; min-height: 440px; }
 
 .dispatch-map-overlay-bar {
   position: absolute;
@@ -10383,26 +10501,47 @@ tr.is-selected-row,
 
 /* ── Live Technician GPS Tracking (Field HUD & Dispatch Map) ───────────── */
 
-.field-gps-btn {
-  min-height: 36px;
-  font-weight: 600;
+.field-gps-indicator {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 36px;
+  height: 36px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--card-bg);
+  color: var(--text-secondary);
+  cursor: default;
+  user-select: none;
+  flex-shrink: 0;
 }
-.field-gps-btn.is-active {
+.field-gps-indicator.is-interactive {
+  cursor: pointer;
+}
+.field-gps-indicator.is-active {
   border-color: rgba(22, 163, 74, 0.45);
   background: var(--success-tint);
   color: var(--success);
 }
-.field-gps-btn.is-paused,
-.field-gps-btn.is-offline {
-  border-color: rgba(217, 119, 6, 0.45);
-  background: var(--warning-tint);
-  color: var(--warning);
+.field-gps-indicator.is-requesting {
+  border-color: rgba(22, 163, 74, 0.28);
+  background: var(--success-tint);
+  color: var(--success);
+  opacity: 0.78;
 }
-.field-gps-btn.is-denied,
-.field-gps-btn.is-unavailable {
+.field-gps-indicator.is-error {
   border-color: rgba(220, 38, 38, 0.45);
   background: var(--danger-tint);
   color: var(--danger);
+}
+.field-gps-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
 }
 
 .field-gps-banner {
@@ -10418,8 +10557,14 @@ tr.is-selected-row,
   color: var(--text);
   font-size: 13px;
 }
+.field-gps-banner.is-error {
+  border-color: rgba(220, 38, 38, 0.4);
+  background: var(--danger-tint);
+  color: var(--danger);
+}
 .field-gps-banner > span {
   flex: 1 1 220px;
+  color: var(--text);
 }
 
 .dispatch-optimize-btn.is-active {

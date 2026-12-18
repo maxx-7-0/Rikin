@@ -108,6 +108,7 @@ export function RapidIntakeDrawer({
     getCoreFieldMeta,
     getAllowedTags,
     hasPermission,
+    refreshCustomization,
   } = useApp();
   const [lookupQuery, setLookupQuery] = useState("");
   const [matches, setMatches] = useState<IntakeMatch[]>([]);
@@ -142,9 +143,11 @@ export function RapidIntakeDrawer({
   const [unitManufacturer, setUnitManufacturer] = useState("");
   const [unitModel, setUnitModel] = useState("");
   const [unitSerial, setUnitSerial] = useState("");
+  const [unitInstallDate, setUnitInstallDate] = useState("");
   const [unitSiteName, setUnitSiteName] = useState("");
   const [unitAccess, setUnitAccess] = useState("");
   const [unitWarrantyEnd, setUnitWarrantyEnd] = useState("");
+  const [extractedDispatchRef, setExtractedDispatchRef] = useState("");
 
   // Dispatch fields
   const [serviceTypeId, setServiceTypeId] = useState("");
@@ -252,14 +255,14 @@ export function RapidIntakeDrawer({
 
   const applyMatch = (m: IntakeMatch) => {
     setSelectedMatch(m);
-    setCustomerName(m.name);
-    setPhone(m.phone || "");
-    setEmail(m.email || "");
-    setAddress([m.address, m.city, m.state, m.zip].filter(Boolean).join(", "));
-    setCity(m.city || "");
-    setState(m.state || "");
-    setZip(m.zip || "");
-    setAssetId(m.assets[0]?.id || "");
+    setCustomerName(m?.name ?? "");
+    setPhone(m?.phone ?? "");
+    setEmail(m?.email ?? "");
+    setAddress([m?.address, m?.city, m?.state, m?.zip].filter(Boolean).join(", "));
+    setCity(m?.city ?? "");
+    setState(m?.state ?? "");
+    setZip(m?.zip ?? "");
+    setAssetId(m?.assets?.[0]?.id ?? "");
   };
 
   const clearMatch = () => {
@@ -295,62 +298,130 @@ export function RapidIntakeDrawer({
         setAttachment(res.attachment);
       }
 
-      if (res.ai_status !== "parsed" || !res.extracted) {
+      const ext = res?.extracted ?? res?.legacy_extracted ?? null;
+      const structured = res?.structured ?? null;
+
+      if (res?.ai_status !== "parsed" || (!ext && !structured)) {
         setExtractNotice(
-          res.ai_status === "disabled"
+          res?.ai_status === "disabled"
             ? `Saved ${file.name} as a dispatch attachment. AI parsing is disabled — complete the ticket fields manually below.`
-            : res.ai_status === "unconfigured"
+            : res?.ai_status === "unconfigured"
               ? `Saved ${file.name} as a dispatch attachment. Configure an AI provider in Settings to enable auto-fill, or fill the form manually below.`
-              : `Saved ${file.name} as a dispatch attachment. Auto-fill failed (${res.error || "parse error"}) — complete fields manually below.`,
+              : `Saved ${file.name} as a dispatch attachment. Auto-fill failed (${res?.error || "parse error"}) — complete fields manually below.`,
         );
         return;
       }
 
-      const ext = res.extracted;
-      const matched = res.matched_customer as IntakeMatch | null;
+      // Safely read every nested object & property with optional chaining + string fallbacks
+      const cust = ext?.customer;
+      const unit = ext?.unit ?? ext?.equipment;
+      const equip = ext?.equipment;
+      const disp = ext?.dispatch;
+
+      const custName = (cust?.name ?? structured?.customer_name ?? "").trim();
+      const custPhone = (cust?.phone ?? structured?.phone ?? "").trim();
+      const custEmail = (cust?.email ?? structured?.email ?? "").trim();
+      const custStreet = (cust?.address ?? "").trim();
+      const custCity = (cust?.city ?? "").trim();
+      const custState = (cust?.state ?? "").trim();
+      const custZip = (cust?.zip ?? "").trim();
+      const fullAddr =
+        [custStreet, custCity, custState, custZip].filter(Boolean).join(", ") ||
+        (structured?.service_address ?? "").trim();
+
+      const extractedBrand = (unit?.manufacturer ?? equip?.brand ?? structured?.brand ?? "").trim();
+      const extractedProduct = (unit?.product ?? equip?.product ?? structured?.product ?? structured?.equipment_type ?? "").trim();
+      const extractedUnitName =
+        (unit?.name ?? equip?.name ?? "").trim() ||
+        [extractedBrand, extractedProduct].filter(Boolean).join(" ").trim();
+      const extractedModel = (unit?.model ?? equip?.model ?? structured?.model_number ?? "").trim();
+      const extractedSerial = (unit?.serial_number ?? equip?.serial_number ?? structured?.serial_number ?? "").trim();
+      const extractedInstallDate = (unit?.install_date ?? equip?.install_date ?? structured?.install_date ?? "").trim();
+      const extractedSiteName = (unit?.site_name ?? equip?.site_name ?? "").trim();
+      const extractedAccess = (unit?.access_instructions ?? equip?.access_instructions ?? "").trim();
+      const extractedWarrantyEnd = (unit?.warranty_end ?? equip?.warranty_end ?? "").trim();
+
+      const extractedWarrantyNum = (
+        disp?.warranty_number ??
+        structured?.dispatch_warranty_number ??
+        structured?.external_reference_id ??
+        ""
+      ).trim();
+      setExtractedDispatchRef(extractedWarrantyNum);
+
+      const hasUnitInfo = Boolean(
+        extractedUnitName ||
+          extractedBrand ||
+          extractedModel ||
+          extractedSerial ||
+          extractedInstallDate ||
+          extractedSiteName,
+      );
+
+      const matched = (res?.matched_customer as IntakeMatch | null) ?? null;
       if (matched) {
         applyMatch(matched);
-        if (ext.unit.serial_number) {
-          const matchingAsset = matched.assets?.find(
-            (a) => a.serial_number.toLowerCase() === ext.unit.serial_number.toLowerCase(),
-          );
-          if (matchingAsset) setAssetId(matchingAsset.id);
+        if (hasUnitInfo) {
+          const savedAssets = Array.isArray(matched.assets) ? matched.assets : [];
+          const serialLower = extractedSerial.toLowerCase();
+          const brandLower = extractedBrand.toLowerCase();
+          const modelLower = extractedModel.toLowerCase();
+
+          const matchingAsset =
+            (serialLower
+              ? savedAssets.find((a) => (a?.serial_number ?? "").trim().toLowerCase() === serialLower)
+              : undefined) ||
+            (brandLower && modelLower
+              ? savedAssets.find(
+                  (a) =>
+                    (a?.manufacturer ?? "").trim().toLowerCase() === brandLower &&
+                    (a?.model ?? "").trim().toLowerCase() === modelLower,
+                )
+              : undefined);
+
+          if (matchingAsset?.id) {
+            setAssetId(matchingAsset.id);
+          } else {
+            // Repeat customer calling about a different appliance: default to registering the new extracted unit
+            setAssetId("");
+            setShowUnitFields(true);
+          }
         }
       } else {
         setSelectedMatch(null);
         setAssetId("");
-        if (ext.customer.name) setCustomerName(ext.customer.name);
-        if (ext.customer.phone) setPhone(ext.customer.phone);
-        if (ext.customer.email) setEmail(ext.customer.email);
-        const fullAddr = [ext.customer.address, ext.customer.city, ext.customer.state, ext.customer.zip]
-          .filter(Boolean)
-          .join(", ");
+        if (custName) setCustomerName(custName);
+        if (custPhone) setPhone(custPhone);
+        if (custEmail) setEmail(custEmail);
         if (fullAddr) setAddress(fullAddr);
-        if (ext.customer.city) setCity(ext.customer.city);
-        if (ext.customer.state) setState(ext.customer.state);
-        if (ext.customer.zip) setZip(ext.customer.zip);
+        if (custCity) setCity(custCity);
+        if (custState) setState(custState);
+        if (custZip) setZip(custZip);
       }
 
-      const hasUnitInfo = Boolean(
-        ext.unit.name || ext.unit.manufacturer || ext.unit.model || ext.unit.serial_number || ext.unit.site_name,
-      );
       if (hasUnitInfo) {
         setShowUnitFields(true);
-        if (ext.unit.name) setUnitName(ext.unit.name);
-        if (ext.unit.manufacturer) setUnitManufacturer(ext.unit.manufacturer);
-        if (ext.unit.model) setUnitModel(ext.unit.model);
-        if (ext.unit.serial_number) setUnitSerial(ext.unit.serial_number);
-        if (ext.unit.site_name) setUnitSiteName(ext.unit.site_name);
-        if (ext.unit.access_instructions) setUnitAccess(ext.unit.access_instructions);
-        if (ext.unit.warranty_end) setUnitWarrantyEnd(ext.unit.warranty_end);
+        setUnitName(extractedUnitName);
+        setUnitManufacturer(extractedBrand);
+        setUnitModel(extractedModel);
+        setUnitSerial(extractedSerial);
+        setUnitInstallDate(extractedInstallDate);
+        setUnitSiteName(extractedSiteName);
+        setUnitAccess(extractedAccess);
+        setUnitWarrantyEnd(extractedWarrantyEnd);
       }
 
-      if (ext.dispatch.complaint_or_notes) setNotes(ext.dispatch.complaint_or_notes);
-      if (ext.dispatch.priority) setPriority(ext.dispatch.priority);
-      if (ext.dispatch.preferred_date) setScheduledDate(ext.dispatch.preferred_date);
-      if (ext.dispatch.preferred_time) setScheduledTime(ext.dispatch.preferred_time);
+      const extractedNotes = (disp?.complaint_or_notes ?? disp?.issue_description ?? structured?.problem_description ?? "").trim();
+      if (extractedNotes) setNotes(extractedNotes);
+      if (disp?.priority === "high" || disp?.priority === "normal" || disp?.priority === "low" || disp?.priority === "urgent") {
+        setPriority(disp.priority);
+      }
+      const extractedDate = (disp?.preferred_date ?? structured?.scheduled_date ?? "").trim();
+      if (extractedDate) setScheduledDate(extractedDate);
+      const extractedTime = (disp?.preferred_time ?? "").trim();
+      if (extractedTime) setScheduledTime(extractedTime);
 
-      if (res.matched_service_type_id) {
+      if (res?.matched_service_type_id) {
         const st = serviceTypes.find((s) => s.id === res.matched_service_type_id);
         setServiceTypeId(res.matched_service_type_id);
         if (st) {
@@ -360,20 +431,22 @@ export function RapidIntakeDrawer({
       }
 
       let suggestedTotal = 0;
-      if (res.suggested_custom_fields && Object.keys(res.suggested_custom_fields).length > 0) {
+      if (res?.suggested_custom_fields && Object.keys(res.suggested_custom_fields).length > 0) {
+        // Refresh customization definitions in case Dispatch Source or Product auto-appended a new dropdown option
+        void refreshCustomization();
         setJobCustomFields((prev) => ({ ...prev, ...res.suggested_custom_fields }));
         suggestedTotal += Object.keys(res.suggested_custom_fields).length;
       }
-      if (res.suggested_tags && res.suggested_tags.length > 0 && hasPermission("action.tags.assign")) {
-        const nextTagIds = res.suggested_tags.map((t) => t.id);
+      if (Array.isArray(res?.suggested_tags) && res.suggested_tags.length > 0 && hasPermission("action.tags.assign")) {
+        const nextTagIds = res.suggested_tags.map((t) => t.id).filter(Boolean);
         setSelectedTagIds((prev) => Array.from(new Set([...prev, ...nextTagIds])));
-        suggestedTotal += res.suggested_tags.length;
+        suggestedTotal += nextTagIds.length;
       }
       setAiSuggestedCount(suggestedTotal);
 
-      setExtractedSource(`${file.name} (${res.provider_mode})`);
+      setExtractedSource(`${file.name} (${res?.provider_mode || "ai"})`);
     } catch (err) {
-      setExtractError((err as Error).message);
+      setExtractError((err as Error)?.message || "Failed to parse uploaded document.");
     } finally {
       setExtracting(false);
     }
@@ -388,7 +461,7 @@ export function RapidIntakeDrawer({
       "GET",
       `/api/customers/${customerId}/sites`,
     );
-    let siteId = sitesRes.sites[0]?.id || "";
+    let siteId = sitesRes.sites?.[0]?.id || "";
     if (!siteId) {
       const createdSite = await api<{ id: string }>("POST", `/api/customers/${customerId}/sites`, {
         name: unitSiteName.trim() || "Primary Service Site",
@@ -399,13 +472,16 @@ export function RapidIntakeDrawer({
     }
 
     const fallbackName = [unitManufacturer.trim(), unitModel.trim()].filter(Boolean).join(" ") || "Equipment Unit";
-    const fallbackSerial = `SN-${Date.now().toString().slice(-6)}`;
+    const fallbackSerial = extractedDispatchRef
+      ? `PENDING-${extractedDispatchRef}`
+      : `SN-${Date.now().toString().slice(-6)}`;
     const createdAsset = await api<{ id: string }>("POST", `/api/customers/${customerId}/assets`, {
       site_id: siteId,
       name: unitName.trim() || fallbackName,
       serial_number: unitSerial.trim() || fallbackSerial,
       manufacturer: unitManufacturer.trim(),
       model: unitModel.trim(),
+      installation_date: unitInstallDate.trim(),
       warranty_end: unitWarrantyEnd.trim(),
       notes: unitAccess.trim(),
     });
@@ -812,12 +888,11 @@ export function RapidIntakeDrawer({
                   />
                 </div>
                 <div class="form-group">
-                  <label>Site / Area</label>
+                  <label>Install Date</label>
                   <input
-                    type="text"
-                    value={unitSiteName}
-                    onInput={(e) => setUnitSiteName((e.target as HTMLInputElement).value)}
-                    placeholder="Building B / Roof"
+                    type="date"
+                    value={unitInstallDate}
+                    onChange={(e) => setUnitInstallDate((e.target as HTMLInputElement).value)}
                   />
                 </div>
                 <div class="form-group">
@@ -826,6 +901,15 @@ export function RapidIntakeDrawer({
                     type="date"
                     value={unitWarrantyEnd}
                     onChange={(e) => setUnitWarrantyEnd((e.target as HTMLInputElement).value)}
+                  />
+                </div>
+                <div class="form-group full-width">
+                  <label>Site / Area</label>
+                  <input
+                    type="text"
+                    value={unitSiteName}
+                    onInput={(e) => setUnitSiteName((e.target as HTMLInputElement).value)}
+                    placeholder="Building B / Laundry Room / Kitchen"
                   />
                 </div>
                 <div class="form-group full-width">

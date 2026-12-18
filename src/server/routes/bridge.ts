@@ -541,7 +541,7 @@ function isEmptyCustomFieldValue(val: unknown): boolean {
   return false;
 }
 
-async function resolveBridgeCustomFields(params: {
+export async function resolveBridgeCustomFields(params: {
   dispatchNumber: string;
   brand?: string;
   profileName?: string;

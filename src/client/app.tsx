@@ -5,6 +5,7 @@ import { useConnectivity } from "./hooks/use-connectivity";
 import { useRouter } from "./hooks/use-router";
 import { useBackLayer } from "./hooks/use-back-layer";
 import { useRealtimeSync } from "./hooks/use-realtime-sync";
+import { TechLocationContext, useTechLocationTracker } from "./hooks/use-tech-location-tracker";
 import {
   clearOfflineOutbox,
   getPendingOutboxCount,
@@ -88,7 +89,7 @@ export function App() {
     userNavigatedRef.current = true;
     rawNavigate(to);
   }, [rawNavigate]);
-  const { readOnly } = useConnectivity();
+  const { readOnly, isOffline } = useConnectivity();
   const [detailError, setDetailError] = useState<string | null>(null);
   const [showGlobalScanner, setShowGlobalScanner] = useState(false);
   const [showGlobalSearch, setShowGlobalSearch] = useState(false);
@@ -129,6 +130,17 @@ export function App() {
     onRefreshTechnicians: appState.refreshTechnicians,
     onFullResync: () => appState.refreshAll().then(() => undefined),
     onTriggerOutboxFlush: appState.flushOutbox,
+  });
+
+  // Always-on app-wide GPS tracking for authenticated technicians across all tabs
+  const appTrackedTechId =
+    authStatus.authenticated && view !== "portal" && view !== "rate" && view !== "login"
+      ? authStatus.user?.technicianId || null
+      : null;
+  const globalGpsTracker = useTechLocationTracker({
+    enabled: Boolean(appTrackedTechId),
+    technicianId: appTrackedTechId,
+    isOnline: !isOffline,
   });
 
   // Safe cost read-cache purge on user switch or action.view_part_cost permission downgrade
@@ -682,6 +694,7 @@ export function App() {
   };
 
   return (
+    <TechLocationContext.Provider value={globalGpsTracker}>
     <AppContext.Provider value={appState}>
       <div class="layout">
         <header class="mobile-topbar">
@@ -853,5 +866,6 @@ export function App() {
       </PortalModal>
       <ErrorBanner />
     </AppContext.Provider>
+    </TechLocationContext.Provider>
   );
 }

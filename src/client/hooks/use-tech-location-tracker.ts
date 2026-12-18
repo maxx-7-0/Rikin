@@ -1,14 +1,29 @@
-import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+import { createContext } from "preact";
+import { useCallback, useContext, useEffect, useRef, useState } from "preact/hooks";
 import { api } from "../api";
 
 export type TechLocationStatus =
   | "idle"
   | "requesting"
   | "active"
-  | "paused"
   | "denied"
   | "unavailable"
   | "offline";
+
+export interface TechLocationTrackerState {
+  trackedTechnicianId: string | null;
+  status: TechLocationStatus;
+  accuracyMeters: number | null;
+  lastSentAt: string | null;
+  errorMessage: string | null;
+  retry: () => void;
+}
+
+export const TechLocationContext = createContext<TechLocationTrackerState | null>(null);
+
+export function useSharedTechLocation(): TechLocationTrackerState | null {
+  return useContext(TechLocationContext);
+}
 
 interface BufferedFix {
   technician_id: string;
@@ -42,8 +57,7 @@ export function useTechLocationTracker({
   enabled: boolean;
   technicianId: string | null;
   isOnline: boolean;
-}) {
-  const [paused, setPaused] = useState(false);
+}): TechLocationTrackerState {
   const [status, setStatus] = useState<TechLocationStatus>("idle");
   const [accuracyMeters, setAccuracyMeters] = useState<number | null>(null);
   const [lastSentAt, setLastSentAt] = useState<string | null>(null);
@@ -104,13 +118,9 @@ export function useTechLocationTracker({
       setErrorMessage(null);
       return;
     }
-    if (paused) {
-      setStatus("paused");
-      return;
-    }
     if (typeof navigator === "undefined" || !("geolocation" in navigator)) {
       setStatus("unavailable");
-      setErrorMessage("Geolocation is unavailable on this browser.");
+      setErrorMessage("Location services are unavailable on this device or browser.");
       return;
     }
 
@@ -125,14 +135,14 @@ export function useTechLocationTracker({
           permissionStatus = perm;
           if (perm.state === "denied") {
             setStatus("denied");
-            setErrorMessage("Location permission blocked. Allow browser GPS access to share route position.");
+            setErrorMessage("Location permission is off. Enable Location access in your phone or browser settings.");
           }
           perm.onchange = () => {
             if (perm.state === "granted") {
               setRetrySeq((n) => n + 1);
             } else if (perm.state === "denied") {
               setStatus("denied");
-              setErrorMessage("Location permission blocked. Allow browser GPS access to share route position.");
+              setErrorMessage("Location permission is off. Enable Location access in your phone or browser settings.");
             }
           };
         })
@@ -171,13 +181,13 @@ export function useTechLocationTracker({
       (geoErr) => {
         if (geoErr.code === geoErr.PERMISSION_DENIED) {
           setStatus("denied");
-          setErrorMessage("Location permission blocked. Allow browser GPS access to share route position.");
+          setErrorMessage("Location permission is off. Enable Location access in your phone or browser settings.");
         } else if (geoErr.code === geoErr.POSITION_UNAVAILABLE) {
           setStatus("unavailable");
-          setErrorMessage("GPS signal unavailable.");
+          setErrorMessage("GPS signal is unavailable. Check that Location Services are enabled on your device.");
         } else {
           setStatus("unavailable");
-          setErrorMessage("Timed out waiting for GPS fix.");
+          setErrorMessage("Timed out waiting for GPS signal. Check that Location Services are enabled on your device.");
         }
       },
       {
@@ -193,27 +203,25 @@ export function useTechLocationTracker({
         permissionStatus.onchange = null;
       }
     };
-  }, [enabled, technicianId, paused, isOnline, retrySeq, flushFix]);
+  }, [enabled, technicianId, isOnline, retrySeq, flushFix]);
 
   // Auto-flush latest buffered offline fix once connectivity returns
   useEffect(() => {
-    if (isOnline && enabled && technicianId && !paused && pendingOfflineFixRef.current) {
+    if (isOnline && enabled && technicianId && pendingOfflineFixRef.current) {
       void flushFix(pendingOfflineFixRef.current, true);
     }
-  }, [isOnline, enabled, technicianId, paused, flushFix]);
+  }, [isOnline, enabled, technicianId, flushFix]);
 
   const retry = useCallback(() => {
-    setPaused(false);
     setRetrySeq((n) => n + 1);
   }, []);
 
   return {
+    trackedTechnicianId: enabled ? technicianId : null,
     status,
     accuracyMeters,
     lastSentAt,
     errorMessage,
-    paused,
-    setPaused,
     retry,
   };
 }

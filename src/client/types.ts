@@ -583,30 +583,50 @@ export interface JobEditHistoryEntry {
 }
 
 export interface IntakeExtractedDocument {
-  customer: {
-    name: string;
-    phone: string;
-    email: string;
-    address: string;
-    city: string;
-    state: string;
-    zip: string;
+  customer?: {
+    name?: string;
+    phone?: string;
+    email?: string;
+    address?: string;
+    city?: string;
+    state?: string;
+    zip?: string;
   };
-  unit: {
-    name: string;
-    manufacturer: string;
-    model: string;
-    serial_number: string;
-    site_name: string;
-    access_instructions: string;
-    warranty_end: string;
+  unit?: {
+    name?: string;
+    product?: string;
+    manufacturer?: string;
+    model?: string;
+    serial_number?: string;
+    install_date?: string;
+    site_name?: string;
+    access_instructions?: string;
+    warranty_end?: string;
   };
-  dispatch: {
-    complaint_or_notes: string;
-    service_type_hint: string;
-    priority: Priority;
-    preferred_date: string;
-    preferred_time: string;
+  equipment?: {
+    name?: string;
+    product?: string;
+    manufacturer?: string;
+    brand?: string;
+    model?: string;
+    serial_number?: string;
+    install_date?: string;
+    site_name?: string;
+    access_instructions?: string;
+    warranty_end?: string;
+  };
+  dispatch?: {
+    warranty_number?: string;
+    dispatch_source?: string;
+    service_type?: string;
+    complaint_or_notes?: string;
+    issue_description?: string;
+    notes?: string;
+    service_type_hint?: string;
+    priority?: Priority;
+    preferred_date?: string;
+    preferred_time?: string;
+    scheduled_time_window?: string;
   };
 }
 
@@ -1260,14 +1280,22 @@ export interface ParsedDispatchResponse {
     email: string | null;
     service_address: string | null;
     dispatch_source: string | null;
+    work_order_source?: string | null;
     external_reference_id: string | null;
+    dispatch_warranty_number?: string | null;
     scheduled_date: string | null;
     arrival_window: string | null;
+    scheduled_time_window?: string | null;
+    service_type?: string | null;
     equipment_type: string | null;
+    product?: string | null;
     brand: string | null;
     model_number: string | null;
     serial_number: string | null;
+    install_date?: string | null;
     problem_description: string | null;
+    issue_description?: string | null;
+    notes?: string | null;
   } | null;
   matched_customer: Record<string, unknown> | null;
   matched_service_type_id: string | null;

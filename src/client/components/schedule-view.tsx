@@ -37,15 +37,33 @@ export function ScheduleView() {
         </button>
       </div>
       <div class="toolbar schedule-toolbar">
-        <div class="page-header-right">
-          <button class="btn" disabled={readOnly} onClick={goToday}>Today</button>
-          <button class="btn btn-icon" disabled={readOnly} aria-label="Previous week" onClick={() => shiftWeek(-1)}><ChevronLeft size={16} /></button>
+        <div class="page-header-right schedule-nav-group">
+          <button type="button" class="btn" disabled={readOnly} onClick={goToday}>Today</button>
+          <button
+            type="button"
+            class="btn schedule-nav-btn"
+            disabled={readOnly}
+            aria-label="Previous week"
+            title="Previous week"
+            onClick={() => shiftWeek(-1)}
+          >
+            <ChevronLeft size={18} strokeWidth={2.25} />
+          </button>
           <span class="schedule-range" aria-live="polite">
             {new Date(scheduleStart + "T00:00:00").toLocaleDateString("en-US", { month: "short", day: "numeric" })}
             {" — "}
             {new Date(scheduleEnd + "T00:00:00").toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}
           </span>
-          <button class="btn btn-icon" disabled={readOnly} aria-label="Next week" onClick={() => shiftWeek(1)}><ChevronRight size={16} /></button>
+          <button
+            type="button"
+            class="btn schedule-nav-btn"
+            disabled={readOnly}
+            aria-label="Next week"
+            title="Next week"
+            onClick={() => shiftWeek(1)}
+          >
+            <ChevronRight size={18} strokeWidth={2.25} />
+          </button>
         </div>
       </div>
 

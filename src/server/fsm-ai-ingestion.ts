@@ -29,15 +29,14 @@ import {
   testAiProviderConnection,
 } from "./lib/ai-provider.js";
 import {
-  DISPATCH_JSON_SCHEMA,
-  DISPATCH_ZOD_SCHEMA,
   INVOICE_JSON_SCHEMA,
   INVOICE_ZOD_SCHEMA,
   decodeValidatedDocument,
   prepareDocumentForExtraction,
-  type ParsedDispatchPayload,
   type ParsedInvoicePayload,
 } from "./lib/doc-reader.js";
+import { extractRapidIntakeDocument } from "./lib/rapid-intake-extractor.js";
+import { resolveBridgeCustomFields } from "./routes/bridge.js";
 
 export function resolveAttachmentsDir(): string {
   const uploadsEnv = (process.env.UPLOADS_DIR || "").trim();
@@ -202,45 +201,6 @@ export async function findBestCustomerMatchByContact(params: {
   return { ...matched, assets, recent_jobs: recentJobs };
 }
 
-function splitServiceAddressParts(fullAddress: string | null): {
-  address: string;
-  city: string;
-  state: string;
-  zip: string;
-} {
-  const raw = (fullAddress || "").trim();
-  if (!raw) return { address: "", city: "", state: "", zip: "" };
-  const parts = raw.split(",").map((s) => s.trim()).filter(Boolean);
-  if (parts.length === 1) return { address: parts[0], city: "", state: "", zip: "" };
-  const street = parts[0];
-  const city = parts.length >= 3 ? parts[1] : "";
-  const stateZipRaw = parts[parts.length - 1] || "";
-  const stateZipMatch = /^([A-Za-z]{2})\s+(\d{5}(?:-\d{4})?)$/.exec(stateZipRaw);
-  if (stateZipMatch) {
-    return { address: street, city, state: stateZipMatch[1].toUpperCase(), zip: stateZipMatch[2] };
-  }
-  return {
-    address: street,
-    city: parts.length === 2 ? parts[1] : city,
-    state: parts.length >= 3 ? stateZipRaw : "",
-    zip: "",
-  };
-}
-
-function parseArrivalTime(windowStr: string | null): string {
-  const raw = (windowStr || "").trim();
-  if (!raw) return "";
-  const match = /(\d{1,2})(?::(\d{2}))?\s*(am|pm)?/i.exec(raw);
-  if (!match) return "";
-  let hour = parseInt(match[1], 10);
-  const min = parseInt(match[2] || "0", 10);
-  const meridiem = (match[3] || "").toLowerCase();
-  if (meridiem === "pm" && hour < 12) hour += 12;
-  if (meridiem === "am" && hour === 12) hour = 0;
-  if (hour < 0 || hour > 23 || min < 0 || min > 59) return "";
-  return `${String(hour).padStart(2, "0")}:${String(min).padStart(2, "0")}`;
-}
-
 export async function parseAndAttachDispatchDocument(params: {
   fileName?: string;
   mimeType: string;
@@ -271,8 +231,8 @@ export async function parseAndAttachDispatchDocument(params: {
 
   const userPrompt = prepared.kind === "text"
     ? [
-        "Extract dispatch & work-order fields from this dispatch sheet text.",
-        "Return ONLY JSON matching the schema. Use null for any field not explicitly stated.",
+        "Extract Rapid Call Intake dispatch, customer, and equipment fields from this document text.",
+        "Return ONLY JSON matching the strict schema. Include every object and field, using null or \"\" for any field not explicitly stated.",
         customBlock,
         "",
         "DOCUMENT TEXT:",
@@ -280,17 +240,11 @@ export async function parseAndAttachDispatchDocument(params: {
       ]
         .filter(Boolean)
         .join("\n")
-    : `Extract dispatch & work-order fields (customer contact, service address, dispatch source/reference, scheduled date YYYY-MM-DD, arrival window, equipment type/brand/model/serial, and problem description) from this attached dispatch image/PDF. Use null for any missing field.${customBlock}`;
+    : `Extract Rapid Call Intake dispatch, customer, and equipment fields (customer name/phone/email/service address, dispatch/warranty number, work order source, brand, product/appliance type, model, serial number, install date, scheduled date YYYY-MM-DD, scheduled time window, service type, issue description, and notes) from this attached PDF or screenshot. Include every object and field, using null or "" for missing values.${customBlock}`;
 
-  const aiResult = await runStructuredExtraction<ParsedDispatchPayload>({
-    docType: "dispatch",
+  const aiResult = await extractRapidIntakeDocument({
     filename,
-    systemPrompt:
-      "You are a field service dispatch intake parser. Extract only facts explicitly present in the document. Never invent phone numbers, serial numbers, addresses, or tags not in the allowed list. Format scheduled_date as YYYY-MM-DD when clearly stated.",
     userPrompt,
-    schemaName: "dispatch_sheet_extraction",
-    jsonSchema: DISPATCH_JSON_SCHEMA,
-    zodSchema: DISPATCH_ZOD_SCHEMA,
     imagePayload: prepared.kind === "vision" ? prepared.imagePayload : undefined,
     hasVisionOnlyDocument: prepared.kind === "vision",
     attachmentId: attachment.id,
@@ -307,12 +261,13 @@ export async function parseAndAttachDispatchDocument(params: {
       attachment,
       extracted: null,
       legacy_extracted: null,
+      structured: null,
       matched_customer: null,
       matched_service_type_id: null,
     };
   }
 
-  const ext = aiResult.data;
+  const { structured: ext, nested } = aiResult.data;
   const matchedCustomer = await findBestCustomerMatchByContact({
     name: ext.customer_name,
     phone: ext.phone,
@@ -322,63 +277,58 @@ export async function parseAndAttachDispatchDocument(params: {
 
   let matchedServiceTypeId: string | null = null;
   const serviceTypes = await query<{ id: string; name: string }>("SELECT id, name FROM service_types");
-  const hintCorpus = `${ext.equipment_type || ""} ${ext.problem_description || ""}`.toLowerCase();
+  const hintCorpus = `${ext.service_type || ""} ${ext.product || ""} ${ext.issue_description || ""}`.toLowerCase();
   if (hintCorpus.trim()) {
+    const exactNameMatch = ext.service_type
+      ? serviceTypes.find((st) => st.name.trim().toLowerCase() === ext.service_type.trim().toLowerCase())
+      : undefined;
     const emergencyHit = /no heat|no cool|flood|leak|spark|smoke|urgent|emergency/i.test(hintCorpus);
     const maintHit = /tune[- ]?up|maintenance|pm|filter|annual/i.test(hintCorpus);
     const installHit = /install|replace|new unit/i.test(hintCorpus);
     const inspectHit = /inspect|diagnostic|estimate|quote/i.test(hintCorpus);
+    const repairHit = /repair|service call|not working|broken|won'?t|no power|error code/i.test(hintCorpus);
     const matchByKeyword =
+      exactNameMatch ||
       serviceTypes.find((st) => emergencyHit && /emergency/i.test(st.name)) ||
       serviceTypes.find((st) => maintHit && /maint/i.test(st.name)) ||
       serviceTypes.find((st) => installHit && /install/i.test(st.name)) ||
-      serviceTypes.find((st) => inspectHit && /inspect/i.test(st.name));
+      serviceTypes.find((st) => inspectHit && /inspect|diag/i.test(st.name)) ||
+      serviceTypes.find((st) => repairHit && /repair|service/i.test(st.name));
     matchedServiceTypeId = matchByKeyword?.id ?? null;
   }
 
-  const addrParts = splitServiceAddressParts(ext.service_address);
-  const parsedTime = parseArrivalTime(ext.arrival_window);
-  const refPrefix = [
-    ext.dispatch_source ? `Source: ${ext.dispatch_source}` : "",
-    ext.external_reference_id ? `Ref: ${ext.external_reference_id}` : "",
-    ext.arrival_window ? `Window: ${ext.arrival_window}` : "",
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  // Auto-map Warranty #, Brand / Manufacturer, Dispatch Source, and Product into active Job Custom Fields
+  const mappedCustom = await resolveBridgeCustomFields({
+    dispatchNumber: ext.dispatch_warranty_number || "",
+    brand: ext.brand || undefined,
+    profileName: ext.work_order_source || undefined,
+    product: ext.product || undefined,
+  });
 
-  const complaintSummary = [refPrefix, ext.problem_description || ""].filter(Boolean).join("\n");
+  // Sync normalized Brand & Product back into structured + nested payloads for clean UI pre-fill
+  if (mappedCustom.normalizedBrand) {
+    ext.brand = mappedCustom.normalizedBrand;
+    nested.unit.manufacturer = mappedCustom.normalizedBrand;
+    nested.equipment.manufacturer = mappedCustom.normalizedBrand;
+    nested.equipment.brand = mappedCustom.normalizedBrand;
+  }
+  if (mappedCustom.normalizedApplianceType) {
+    ext.product = mappedCustom.normalizedApplianceType;
+    ext.equipment_type = mappedCustom.normalizedApplianceType;
+    nested.unit.product = mappedCustom.normalizedApplianceType;
+    nested.equipment.product = mappedCustom.normalizedApplianceType;
+    nested.dispatch.service_type_hint = nested.dispatch.service_type_hint || mappedCustom.normalizedApplianceType;
+  }
+  if (mappedCustom.normalizedBrand || mappedCustom.normalizedApplianceType) {
+    const derivedUnitName = [nested.unit.manufacturer, nested.unit.product].filter(Boolean).join(" ").trim();
+    if (derivedUnitName) {
+      nested.unit.name = derivedUnitName;
+      nested.equipment.name = derivedUnitName;
+    }
+  }
 
-  const legacyExtracted = {
-    customer: {
-      name: ext.customer_name || "",
-      phone: ext.phone || "",
-      email: ext.email || "",
-      address: addrParts.address,
-      city: addrParts.city,
-      state: addrParts.state,
-      zip: addrParts.zip,
-    },
-    unit: {
-      name: [ext.brand, ext.equipment_type].filter(Boolean).join(" ") || ext.equipment_type || "",
-      manufacturer: ext.brand || "",
-      model: ext.model_number || "",
-      serial_number: ext.serial_number || "",
-      site_name: "",
-      access_instructions: "",
-      warranty_end: "",
-    },
-    dispatch: {
-      complaint_or_notes: complaintSummary,
-      service_type_hint: ext.equipment_type || "",
-      priority: /urgent|emergency|no heat|no cooling|leak/i.test(ext.problem_description || "")
-        ? ("high" as const)
-        : ("normal" as const),
-      preferred_date: ext.scheduled_date && /^\d{4}-\d{2}-\d{2}$/.test(ext.scheduled_date) ? ext.scheduled_date : "",
-      preferred_time: parsedTime,
-    },
-  };
-
-  // Strictly filter AI-suggested custom fields and Admin tags against active definitions
+  // Strictly filter AI-suggested custom fields and Admin tags against active definitions,
+  // with explicit Warranty #, Brand, Dispatch Source, and Product mappings taking precedence.
   const validFieldKeys = new Set(customPromptCtx.customFields.map((f) => f.field_key));
   const suggestedCustomFields: Record<string, unknown> = {};
   if (ext.suggested_custom_fields && typeof ext.suggested_custom_fields === "object") {
@@ -388,6 +338,12 @@ export async function parseAndAttachDispatchDocument(params: {
       }
     }
   }
+  for (const [k, v] of Object.entries(mappedCustom.values)) {
+    if (v !== null && v !== undefined && v !== "") {
+      suggestedCustomFields[k] = v;
+    }
+  }
+
   const activeTagByLower = new Map(customPromptCtx.tags.map((t) => [t.name.toLowerCase(), t]));
   const matchedTags = (ext.suggested_tags || [])
     .map((name) => activeTagByLower.get(String(name || "").trim().toLowerCase()))
@@ -400,8 +356,10 @@ export async function parseAndAttachDispatchDocument(params: {
     model_used: aiResult.modelUsed,
     duration_ms: aiResult.durationMs,
     attachment,
-    extracted: ext,
-    legacy_extracted: legacyExtracted,
+    // Always return the guaranteed nested object (customer, unit, equipment, dispatch) as `extracted`
+    extracted: nested,
+    legacy_extracted: nested,
+    structured: ext,
     suggested_custom_fields: suggestedCustomFields,
     suggested_tags: uniqueMatchedTags.map((t) => ({ id: t.id, name: t.name, color: t.color })),
     matched_customer: matchedCustomer,

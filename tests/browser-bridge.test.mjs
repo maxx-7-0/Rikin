@@ -250,6 +250,195 @@ test("Browser Bridge schema, PIN-gated admin settings, constant-time Bearer auth
       assert.deepEqual(closeoutRes.json.oemPartNumbers, ["W10876600", "WPW10384183"]);
     }
 
+    // 8b. Structured Custom Fields, Equipment Upsert/Linking, Clean Notes, Arrival Window & Dedupe Backfill
+    // Create an Admin "Warranty #" custom field (matching tenant setup)
+    const warrantyFieldRes = await req("/api/admin/fields/custom", {
+      method: "POST",
+      token: adminSess.rawToken,
+      body: {
+        entity_type: "job",
+        display_label: "Warranty #",
+        field_type: "text",
+        placeholder: "Enter warranty or dispatch number",
+      },
+    });
+    assert.equal(warrantyFieldRes.status, 201);
+    const warrantyFieldKey = warrantyFieldRes.json.field.field_key;
+
+    // Import ServicePower LG Dryer dispatch with arrival window 08:00-17:00
+    const spImport = await req("/api/bridge/import-dispatch", {
+      method: "POST",
+      token: bridgeToken,
+      body: {
+        dispatchNumber: "RNN261216055699",
+        profileName: "ServicePower",
+        defaultTag: "ServicePower",
+        customerName: "Marcus Sterling",
+        phone: "512-555-0144",
+        address: "801 Brazos St",
+        city: "Austin",
+        state: "TX",
+        zip: "78701",
+        scheduledDate: "2026-12-21",
+        scheduledTime: "08:00-17:00",
+        brand: "Lg",
+        model: "DLE8400BE.AEBEUUS",
+        serial: "608TNFA4R043",
+        product: "Dryer",
+        issueDescription: "Dryer tumbles but produces no heat",
+      },
+    });
+    assert.equal(spImport.status, 200);
+    assert.equal(spImport.json.ok, true);
+    assert.equal(spImport.json.deduplicated, false);
+
+    const spJob = await get(
+      `SELECT id, customer_id, asset_id, scheduled_date, scheduled_time, notes, custom_fields
+       FROM jobs WHERE id = ?`,
+      [spImport.json.jobId],
+    );
+    assert.ok(spJob);
+    assert.equal(spJob.scheduled_date, "2026-12-21");
+    assert.equal(spJob.scheduled_time, "08:00");
+    assert.ok(spJob.asset_id, "Equipment should be created and linked to job.asset_id");
+
+    // Verify clean notes (no repeated Dispatch # / Portal / Brand / Model / Serial headers)
+    assert.ok(spJob.notes.includes("Dryer tumbles but produces no heat"));
+    assert.ok(spJob.notes.includes("Arrival window: 08:00-17:00"));
+    assert.equal(spJob.notes.includes("Dispatch #:"), false);
+    assert.equal(spJob.notes.includes("Portal:"), false);
+    assert.equal(spJob.notes.includes("Brand:"), false);
+    assert.equal(spJob.notes.includes("Model:"), false);
+    assert.equal(spJob.notes.includes("Serial:"), false);
+
+    // Verify structured Custom Fields populated cleanly
+    const spCf = JSON.parse(spJob.custom_fields || "{}");
+    assert.equal(spCf[warrantyFieldKey], "RNN261216055699");
+    assert.equal(spCf.cf_brand, "LG");
+    assert.equal(spCf.cf_dispatch_source, "ServicePower");
+    assert.equal(spCf.cf_appliance_type, "Dryer");
+
+    // Verify "ServicePower" was auto-added to cf_dispatch_source dropdown options
+    const sourceDefRow = await get(
+      "SELECT options_json FROM custom_field_definitions WHERE entity_type = 'job' AND field_key = 'cf_dispatch_source'",
+    );
+    const sourceOptions = JSON.parse(sourceDefRow.options_json || "[]");
+    assert.ok(sourceOptions.includes("ServicePower"), "ServicePower should be auto-added to Dispatch Source options");
+
+    // Verify linked Equipment record has normalized brand, model, serial, and auto-created site
+    const linkedAsset = await get(
+      "SELECT id, customer_id, site_id, name, manufacturer, model, serial_number FROM assets WHERE id = ?",
+      [spJob.asset_id],
+    );
+    assert.ok(linkedAsset);
+    assert.equal(linkedAsset.customer_id, spJob.customer_id);
+    assert.ok(linkedAsset.site_id);
+    assert.equal(linkedAsset.manufacturer, "LG");
+    assert.equal(linkedAsset.model, "DLE8400BE.AEBEUUS");
+    assert.equal(linkedAsset.serial_number, "608TNFA4R043");
+
+    // Verify invalid appliance type is NOT forced into dropdown; missing serial creates PENDING-<dispatchNumber>
+    const noSerialImport = await req("/api/bridge/import-dispatch", {
+      method: "POST",
+      token: bridgeToken,
+      body: {
+        dispatchNumber: "RNN261216000001",
+        profileName: "ServicePower",
+        customerName: "Nadia Brooks",
+        phone: "512-555-0177",
+        address: "1200 Lamar Blvd",
+        brand: "samsung",
+        model: "RF28R7351SG",
+        product: "NotARealApplianceType",
+        issueDescription: "Fresh food compartment warm",
+      },
+    });
+    assert.equal(noSerialImport.status, 200);
+    const noSerialJob = await get("SELECT customer_id, asset_id, custom_fields FROM jobs WHERE id = ?", [
+      noSerialImport.json.jobId,
+    ]);
+    const noSerialCf = JSON.parse(noSerialJob.custom_fields || "{}");
+    assert.equal(noSerialCf.cf_brand, "Samsung");
+    assert.equal(noSerialCf.cf_appliance_type, undefined, "Invalid appliance type must not overwrite dropdown");
+    const pendingAsset = await get("SELECT id, serial_number, manufacturer, model FROM assets WHERE id = ?", [
+      noSerialJob.asset_id,
+    ]);
+    assert.equal(pendingAsset.serial_number, "PENDING-RNN261216000001");
+    assert.equal(pendingAsset.manufacturer, "Samsung");
+    assert.equal(pendingAsset.model, "RF28R7351SG");
+
+    // Follow-up dispatch for same customer + brand + model without serial reuses existing equipment
+    const repeatUnitImport = await req("/api/bridge/import-dispatch", {
+      method: "POST",
+      token: bridgeToken,
+      body: {
+        dispatchNumber: "RNN261216000002",
+        profileName: "ServicePower",
+        customerName: "Nadia Brooks",
+        phone: "512-555-0177",
+        brand: "SAMSUNG",
+        model: "RF28R7351SG",
+        issueDescription: "Follow-up damper check",
+      },
+    });
+    assert.equal(repeatUnitImport.status, 200);
+    const repeatJob = await get("SELECT asset_id FROM jobs WHERE id = ?", [repeatUnitImport.json.jobId]);
+    assert.equal(repeatJob.asset_id, pendingAsset.id, "Should reuse existing customer equipment by brand + model");
+
+    // Deduplicated re-import backfills missing custom fields & equipment without touching existing notes or populated fields
+    const partialImport = await req("/api/bridge/import-dispatch", {
+      method: "POST",
+      token: bridgeToken,
+      body: {
+        dispatchNumber: "RNN261216000099",
+        profileName: "ServicePower",
+        customerName: "Owen Patel",
+        phone: "512-555-0188",
+        issueDescription: "Original dispatcher issue note",
+      },
+    });
+    assert.equal(partialImport.status, 200);
+    const partialBefore = await get("SELECT asset_id, notes, custom_fields FROM jobs WHERE id = ?", [
+      partialImport.json.jobId,
+    ]);
+    assert.equal(partialBefore.asset_id, null);
+    assert.equal(partialBefore.notes, "Original dispatcher issue note");
+
+    const backfillImport = await req("/api/bridge/import-dispatch", {
+      method: "POST",
+      token: bridgeToken,
+      body: {
+        dispatchNumber: "RNN261216000099",
+        profileName: "OtherPortalShouldNotOverwrite",
+        brand: "bosch",
+        model: "SHPM88Z75N",
+        serial: "FD0102030405",
+        product: "Dishwasher",
+        issueDescription: "SHOULD NOT OVERWRITE NOTES",
+      },
+    });
+    assert.equal(backfillImport.status, 200);
+    assert.equal(backfillImport.json.deduplicated, true);
+    const partialAfter = await get("SELECT asset_id, notes, custom_fields FROM jobs WHERE id = ?", [
+      partialImport.json.jobId,
+    ]);
+    assert.equal(partialAfter.notes, "Original dispatcher issue note", "Dedupe backfill must leave notes intact");
+    assert.ok(partialAfter.asset_id, "Dedupe backfill should link missing equipment");
+    const backfilledCf = JSON.parse(partialAfter.custom_fields || "{}");
+    assert.equal(backfilledCf.cf_dispatch_source, "ServicePower", "Already-populated custom fields must not be overwritten");
+    assert.equal(backfilledCf.cf_brand, "Bosch");
+    assert.equal(backfilledCf.cf_appliance_type, "Dishwasher");
+    assert.equal(backfilledCf[warrantyFieldKey], "RNN261216000099");
+    const sourceDefAfterBackfill = await get(
+      "SELECT options_json FROM custom_field_definitions WHERE entity_type = 'job' AND field_key = 'cf_dispatch_source'",
+    );
+    const sourceOptionsAfterBackfill = JSON.parse(sourceDefAfterBackfill.options_json || "[]");
+    assert.equal(
+      sourceOptionsAfterBackfill.includes("OtherPortalShouldNotOverwrite"),
+      false,
+      "Dedupe backfill must not add unused Dispatch Source options",
+    );
+
     // 9. Download Extension ZIP — valid PK zip header, contains all 4 files, pre-filled server URL, NO Bridge Token
     const zipRes = await req("/api/settings/bridge/extension.zip", {
       token: adminSess.rawToken,

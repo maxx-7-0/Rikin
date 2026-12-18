@@ -12,6 +12,8 @@ import {
 } from "../fsm-auth-webhooks.js";
 import { checkPermission } from "../middleware/permissions.js";
 import { buildZipArchive } from "../lib/zip-packager.js";
+import { ensureCustomizationSchema, getActiveCustomFieldDefinitions } from "../fsm-customization.js";
+import { parseCustomFieldsJson, type CustomFieldDefinition } from "../../shared/field-rules.js";
 
 const ErrorSchema = z.object({ error: z.string(), code: z.string().optional() });
 const IdParam = z.object({ id: z.string().uuid() });
@@ -314,6 +316,394 @@ async function ensureAndAttachDefaultTag(jobId: string, tagNameRaw: string): Pro
   return null;
 }
 
+function normalizeFieldToken(raw: string): string {
+  return String(raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9#]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function normalizeCompactAlnum(raw: string): string {
+  return String(raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "");
+}
+
+function stripTrailingPluralS(token: string): string {
+  return token.length > 3 && token.endsWith("s") && !token.endsWith("ss") ? token.slice(0, -1) : token;
+}
+
+function matchDropdownOption(
+  options: readonly string[],
+  rawValue: string,
+  allowSegmentMatch = false,
+): string | null {
+  const clean = rawValue.trim();
+  if (!clean || options.length === 0) return null;
+
+  const targetLower = clean.toLowerCase();
+  for (const opt of options) {
+    if (opt.trim().toLowerCase() === targetLower) return opt;
+  }
+
+  const targetCompact = normalizeCompactAlnum(clean);
+  if (targetCompact) {
+    for (const opt of options) {
+      if (normalizeCompactAlnum(opt) === targetCompact) return opt;
+    }
+  }
+
+  if (allowSegmentMatch) {
+    const targetSingular = stripTrailingPluralS(targetLower);
+    const targetCompactSingular = stripTrailingPluralS(targetCompact);
+    for (const opt of options) {
+      const optLower = opt.trim().toLowerCase();
+      if (stripTrailingPluralS(optLower) === targetSingular) return opt;
+
+      const segments = opt
+        .split("/")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      for (const seg of segments) {
+        const segLower = seg.toLowerCase();
+        const segCompact = normalizeCompactAlnum(seg);
+        if (
+          segLower === targetLower ||
+          stripTrailingPluralS(segLower) === targetSingular ||
+          (targetCompact && (segCompact === targetCompact || stripTrailingPluralS(segCompact) === targetCompactSingular))
+        ) {
+          return opt;
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+type BridgeMappedFieldKind = "warranty" | "brand" | "dispatch_source" | "appliance_type";
+
+function findJobCustomFieldDef(
+  defs: readonly CustomFieldDefinition[],
+  kind: BridgeMappedFieldKind,
+): CustomFieldDefinition | undefined {
+  const keySets: Record<BridgeMappedFieldKind, ReadonlySet<string>> = {
+    warranty: new Set([
+      "cf_warranty_number",
+      "cf_warranty",
+      "warranty_number",
+      "warranty_num",
+      "warranty_id",
+      "warranty",
+      "cf_dispatch_number",
+      "dispatch_number",
+    ]),
+    brand: new Set(["cf_brand", "brand", "cf_manufacturer", "manufacturer"]),
+    dispatch_source: new Set(["cf_dispatch_source", "dispatch_source", "cf_lead_source", "lead_source", "source"]),
+    appliance_type: new Set(["cf_appliance_type", "appliance_type", "cf_equipment_type", "equipment_type", "product_type"]),
+  };
+
+  const exactByKey = defs.find((d) => keySets[kind].has(d.field_key.toLowerCase()));
+  if (exactByKey) return exactByKey;
+
+  if (kind === "warranty") {
+    const warrantyLabels = new Set(["warranty #", "warranty number", "warranty no", "warranty id", "warranty", "dispatch #"]);
+    return defs.find(
+      (d) =>
+        (d.field_type === "text" || d.field_type === "textarea" || d.field_type === "number") &&
+        (warrantyLabels.has(normalizeFieldToken(d.display_label)) ||
+          normalizeFieldToken(d.display_label).includes("warranty #") ||
+          normalizeFieldToken(d.display_label).includes("warranty number")),
+    );
+  }
+
+  if (kind === "brand") {
+    return defs.find((d) => {
+      const label = normalizeFieldToken(d.display_label);
+      return label === "brand" || label === "brand manufacturer" || label.includes("brand") || label === "manufacturer";
+    });
+  }
+
+  if (kind === "dispatch_source") {
+    return defs.find((d) => {
+      const label = normalizeFieldToken(d.display_label);
+      return label === "dispatch source" || label.includes("dispatch source");
+    });
+  }
+
+  return defs.find((d) => {
+    const label = normalizeFieldToken(d.display_label);
+    return label === "appliance type" || label === "equipment type" || label === "product type";
+  });
+}
+
+async function ensureDispatchSourceOption(
+  def: CustomFieldDefinition,
+  rawPortalName: string,
+): Promise<string | null> {
+  const cleanName = rawPortalName.trim().slice(0, 80);
+  if (!cleanName) return null;
+
+  if (def.field_type !== "select" && def.field_type !== "multiselect") {
+    return cleanName;
+  }
+
+  const matched = matchDropdownOption(def.options, cleanName, false);
+  if (matched) return matched;
+
+  // Auto-add the portal name to the active dropdown options (before trailing "Other" if present)
+  const nextOptions = [...def.options];
+  const lastIdx = nextOptions.length - 1;
+  if (lastIdx >= 0 && nextOptions[lastIdx].trim().toLowerCase() === "other") {
+    nextOptions.splice(lastIdx, 0, cleanName);
+  } else {
+    nextOptions.push(cleanName);
+  }
+
+  await run(
+    "UPDATE custom_field_definitions SET options_json = ? WHERE id = ?",
+    [JSON.stringify(nextOptions), def.id],
+  );
+  def.options = nextOptions;
+  return cleanName;
+}
+
+function isEmptyCustomFieldValue(val: unknown): boolean {
+  if (val === null || val === undefined) return true;
+  if (typeof val === "string") return val.trim() === "";
+  if (Array.isArray(val)) return val.length === 0;
+  return false;
+}
+
+async function resolveBridgeCustomFields(params: {
+  dispatchNumber: string;
+  brand?: string;
+  profileName?: string;
+  product?: string;
+  applianceType?: string;
+  existingValues?: Record<string, unknown>;
+}): Promise<{
+  values: Record<string, unknown>;
+  normalizedBrand: string | null;
+  normalizedApplianceType: string | null;
+}> {
+  await ensureCustomizationSchema();
+  const defs = await getActiveCustomFieldDefinitions("job");
+  const values: Record<string, unknown> = {};
+  let normalizedBrand: string | null = null;
+  let normalizedApplianceType: string | null = null;
+
+  const warrantyDef = findJobCustomFieldDef(defs, "warranty");
+  if (warrantyDef && params.dispatchNumber.trim()) {
+    values[warrantyDef.field_key] = params.dispatchNumber.trim();
+  }
+
+  const rawBrand = (params.brand || "").trim();
+  const brandDef = findJobCustomFieldDef(defs, "brand");
+  if (rawBrand && brandDef) {
+    if (brandDef.field_type === "select" || brandDef.field_type === "multiselect") {
+      const matchedBrand = matchDropdownOption(brandDef.options, rawBrand, false);
+      if (matchedBrand) {
+        normalizedBrand = matchedBrand;
+        values[brandDef.field_key] = brandDef.field_type === "multiselect" ? [matchedBrand] : matchedBrand;
+      }
+    } else if (brandDef.field_type === "text" || brandDef.field_type === "textarea") {
+      normalizedBrand = rawBrand;
+      values[brandDef.field_key] = rawBrand;
+    }
+  }
+
+  const rawSource = (params.profileName || "").trim();
+  const sourceDef = findJobCustomFieldDef(defs, "dispatch_source");
+  if (rawSource && sourceDef) {
+    const alreadyPopulated = params.existingValues && !isEmptyCustomFieldValue(params.existingValues[sourceDef.field_key]);
+    if (!alreadyPopulated) {
+      const resolvedSource = await ensureDispatchSourceOption(sourceDef, rawSource);
+      if (resolvedSource) {
+        values[sourceDef.field_key] = sourceDef.field_type === "multiselect" ? [resolvedSource] : resolvedSource;
+      }
+    }
+  }
+
+  const rawProduct = (params.product || params.applianceType || "").trim();
+  const applianceDef = findJobCustomFieldDef(defs, "appliance_type");
+  if (rawProduct && applianceDef) {
+    if (applianceDef.field_type === "select" || applianceDef.field_type === "multiselect") {
+      const matchedType = matchDropdownOption(applianceDef.options, rawProduct, true);
+      if (matchedType) {
+        normalizedApplianceType = matchedType;
+        values[applianceDef.field_key] = applianceDef.field_type === "multiselect" ? [matchedType] : matchedType;
+      }
+    } else if (applianceDef.field_type === "text" || applianceDef.field_type === "textarea") {
+      normalizedApplianceType = rawProduct;
+      values[applianceDef.field_key] = rawProduct;
+    }
+  }
+
+  return { values, normalizedBrand, normalizedApplianceType };
+}
+
+function parseScheduledTimeAndWindow(raw?: string): { scheduledTime: string; arrivalWindow: string | null } {
+  const clean = (raw || "").trim();
+  if (!clean) return { scheduledTime: "09:00", arrivalWindow: null };
+
+  const formatHm = (hStr: string, mStr: string): string | null => {
+    const h = Number(hStr);
+    const m = Number(mStr);
+    if (!Number.isInteger(h) || !Number.isInteger(m) || h < 0 || h > 23 || m < 0 || m > 59) return null;
+    return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+  };
+
+  const rangeMatch = clean.match(/^(\d{1,2}):(\d{2})\s*[-–]\s*(\d{1,2}):(\d{2})$/);
+  if (rangeMatch) {
+    const start = formatHm(rangeMatch[1], rangeMatch[2]);
+    const end = formatHm(rangeMatch[3], rangeMatch[4]);
+    if (start && end) {
+      return { scheduledTime: start, arrivalWindow: `${start}-${end}` };
+    }
+  }
+
+  const singleMatch = clean.match(/^(\d{1,2}):(\d{2})$/);
+  if (singleMatch) {
+    const single = formatHm(singleMatch[1], singleMatch[2]);
+    if (single) {
+      return { scheduledTime: single, arrivalWindow: null };
+    }
+  }
+
+  return { scheduledTime: "09:00", arrivalWindow: null };
+}
+
+async function ensureCustomerDefaultSite(
+  customerId: string,
+  fallback: { address?: string; contactName?: string; contactPhone?: string; contactEmail?: string },
+): Promise<string> {
+  const existingSite = await get<{ id: string }>(
+    "SELECT id FROM sites WHERE customer_id = ? ORDER BY created_at ASC LIMIT 1",
+    [customerId],
+  );
+  if (existingSite) return existingSite.id;
+
+  const cust = await get<{
+    name: string;
+    phone: string;
+    email: string;
+    address: string;
+    city: string;
+    state: string;
+    zip: string;
+  }>("SELECT name, phone, email, address, city, state, zip FROM customers WHERE id = ?", [customerId]);
+
+  const custAddr = cust
+    ? [cust.address, [cust.city, cust.state, cust.zip].filter(Boolean).join(" ")].filter(Boolean).join(", ")
+    : "";
+  const siteAddress = (fallback.address || custAddr || "").trim();
+  const contactName = (fallback.contactName || cust?.name || "").trim();
+  const contactPhone = (fallback.contactPhone || cust?.phone || "").trim();
+  const contactEmail = (fallback.contactEmail || cust?.email || "").trim();
+
+  const created = await get<{ id: string }>(
+    `INSERT INTO sites (customer_id, name, address, contact_name, contact_phone, contact_email)
+     VALUES (?, 'Primary Service Site', ?, ?, ?, ?)
+     RETURNING id`,
+    [customerId, siteAddress, contactName, contactPhone, contactEmail],
+  );
+  return created!.id;
+}
+
+async function resolveOrCreateBridgeAsset(params: {
+  customerId: string;
+  dispatchNumber: string;
+  brand?: string;
+  normalizedBrand?: string | null;
+  model?: string;
+  serial?: string;
+  product?: string;
+  normalizedApplianceType?: string | null;
+  fullAddress?: string;
+  customerName?: string;
+  phone?: string;
+  email?: string;
+}): Promise<string | null> {
+  const rawSerial = (params.serial || "").trim();
+  const rawModel = (params.model || "").trim();
+  const rawBrand = (params.brand || "").trim();
+  const displayBrand = (params.normalizedBrand || rawBrand).trim();
+  const displayProduct = (params.normalizedApplianceType || params.product || "").trim();
+
+  if (!rawSerial && !displayBrand && !rawModel) {
+    return null;
+  }
+
+  // 1. Match existing equipment for this customer by serial (case-insensitive)
+  if (rawSerial) {
+    const bySerial = await get<{ id: string }>(
+      "SELECT id FROM assets WHERE customer_id = ? AND lower(serial_number) = lower(?) LIMIT 1",
+      [params.customerId, rawSerial],
+    );
+    if (bySerial) return bySerial.id;
+  } else {
+    // 2. When serial is missing, try matching existing customer equipment by brand + model
+    if (displayBrand && rawModel) {
+      const byBrandModel = await get<{ id: string }>(
+        `SELECT id FROM assets
+         WHERE customer_id = ?
+           AND (lower(manufacturer) = lower(?) OR lower(manufacturer) = lower(?))
+           AND lower(model) = lower(?)
+         ORDER BY created_at ASC LIMIT 1`,
+        [params.customerId, displayBrand, rawBrand || displayBrand, rawModel],
+      );
+      if (byBrandModel) return byBrandModel.id;
+    } else if (rawModel) {
+      const byModel = await get<{ id: string }>(
+        "SELECT id FROM assets WHERE customer_id = ? AND lower(model) = lower(?) ORDER BY created_at ASC LIMIT 1",
+        [params.customerId, rawModel],
+      );
+      if (byModel) return byModel.id;
+    } else if (displayBrand) {
+      const byBrand = await get<{ id: string }>(
+        `SELECT id FROM assets
+         WHERE customer_id = ?
+           AND (lower(manufacturer) = lower(?) OR lower(manufacturer) = lower(?))
+           AND model = ''
+         ORDER BY created_at ASC LIMIT 1`,
+        [params.customerId, displayBrand, rawBrand || displayBrand],
+      );
+      if (byBrand) return byBrand.id;
+    }
+  }
+
+  // 3. Create new customer equipment record (using "PENDING-" + dispatchNumber when serial is absent)
+  const serialNumber = rawSerial || `PENDING-${params.dispatchNumber.trim()}`;
+  const existingPending = await get<{ id: string }>(
+    "SELECT id FROM assets WHERE customer_id = ? AND lower(serial_number) = lower(?) LIMIT 1",
+    [params.customerId, serialNumber],
+  );
+  if (existingPending) return existingPending.id;
+
+  const siteId = await ensureCustomerDefaultSite(params.customerId, {
+    address: params.fullAddress,
+    contactName: params.customerName,
+    contactPhone: params.phone,
+    contactEmail: params.email,
+  });
+
+  const assetName =
+    [displayBrand, displayProduct, rawModel].filter(Boolean).join(" ").trim().slice(0, 160) ||
+    "Customer Equipment";
+
+  const createdAsset = await get<{ id: string }>(
+    `INSERT INTO assets (customer_id, site_id, name, serial_number, manufacturer, model, status, notes)
+     VALUES (?, ?, ?, ?, ?, ?, 'in_service', '')
+     RETURNING id`,
+    [params.customerId, siteId, assetName, serialNumber, displayBrand, rawModel],
+  );
+  return createdAsset!.id;
+}
+
 function parseSafeHttpOrigin(candidate: string): string | null {
   try {
     const parsed = new URL(candidate);
@@ -417,10 +807,12 @@ bridgeApp.openapi(
             state: z.string().trim().max(64).optional(),
             zip: z.string().trim().max(32).optional(),
             scheduledDate: z.string().trim().max(32).optional(),
-            scheduledTime: z.string().trim().max(16).optional(),
+            scheduledTime: z.string().trim().max(32).optional(),
             brand: z.string().trim().max(120).optional(),
             model: z.string().trim().max(120).optional(),
             serial: z.string().trim().max(120).optional(),
+            product: z.string().trim().max(120).optional(),
+            applianceType: z.string().trim().max(120).optional(),
             issueDescription: z.string().trim().max(4000).optional(),
             notes: z.string().trim().max(4000).optional(),
           }),
@@ -441,15 +833,87 @@ bridgeApp.openapi(
     const body = c.req.valid("json");
     const dispatchNumber = body.dispatchNumber.trim();
 
-    // 1. Deduplicate by dispatchNumber — return existing job without overwriting
-    const existingDispatch = await get<{ job_id: string; identifier: string }>(
-      `SELECT bd.job_id, j.identifier
+    // Resolve profile for profileName and default_tag if provided
+    let profile: BridgeProfileRow | undefined;
+    if (body.profileId) {
+      profile = await get<BridgeProfileRow>("SELECT * FROM bridge_profiles WHERE id = ?", [body.profileId]);
+    } else if (body.profileName) {
+      profile = await get<BridgeProfileRow>("SELECT * FROM bridge_profiles WHERE lower(name) = lower(?)", [
+        body.profileName,
+      ]);
+    }
+    const effectiveProfileName = (body.profileName || profile?.name || "").trim();
+    const rawProduct = (body.product || body.applianceType || "").trim();
+
+    // 1. Deduplicate by dispatchNumber — keep existing notes & populated values intact,
+    //    backfilling only missing structured Custom Fields and an unlinked Equipment record.
+    await ensureCustomizationSchema();
+    const existingDispatch = await get<{
+      job_id: string;
+      identifier: string;
+      customer_id: string | null;
+      asset_id: string | null;
+      custom_fields: string;
+    }>(
+      `SELECT bd.job_id, j.identifier, j.customer_id, j.asset_id, COALESCE(j.custom_fields, '{}') AS custom_fields
        FROM bridge_dispatches bd
        JOIN jobs j ON j.id = bd.job_id
        WHERE lower(bd.dispatch_number) = lower(?)`,
       [dispatchNumber],
     );
     if (existingDispatch) {
+      const currentCf = parseCustomFieldsJson(existingDispatch.custom_fields);
+      const mapped = await resolveBridgeCustomFields({
+        dispatchNumber,
+        brand: body.brand,
+        profileName: effectiveProfileName,
+        product: body.product,
+        applianceType: body.applianceType,
+        existingValues: currentCf,
+      });
+
+      let cfUpdated = false;
+      for (const [key, val] of Object.entries(mapped.values)) {
+        if (isEmptyCustomFieldValue(currentCf[key]) && !isEmptyCustomFieldValue(val)) {
+          currentCf[key] = val;
+          cfUpdated = true;
+        }
+      }
+
+      let nextAssetId = existingDispatch.asset_id;
+      let assetUpdated = false;
+      if (!nextAssetId && existingDispatch.customer_id) {
+        const backfilledAssetId = await resolveOrCreateBridgeAsset({
+          customerId: existingDispatch.customer_id,
+          dispatchNumber,
+          brand: body.brand,
+          normalizedBrand: mapped.normalizedBrand,
+          model: body.model,
+          serial: body.serial,
+          product: rawProduct,
+          normalizedApplianceType: mapped.normalizedApplianceType,
+          fullAddress: [body.address, [body.city, body.state, body.zip].filter(Boolean).join(" ")]
+            .filter(Boolean)
+            .join(", "),
+          customerName: body.customerName,
+          phone: body.phone,
+          email: body.email,
+        });
+        if (backfilledAssetId) {
+          nextAssetId = backfilledAssetId;
+          assetUpdated = true;
+        }
+      }
+
+      if (cfUpdated || assetUpdated) {
+        await run(
+          `UPDATE jobs
+           SET custom_fields = ?, asset_id = ?, updated_at = datetime('now')
+           WHERE id = ?`,
+          [JSON.stringify(currentCf), nextAssetId, existingDispatch.job_id],
+        );
+      }
+
       return c.json(
         {
           ok: true,
@@ -459,16 +923,6 @@ bridgeApp.openapi(
         },
         200,
       );
-    }
-
-    // Resolve profile for default_tag if provided
-    let profile: BridgeProfileRow | undefined;
-    if (body.profileId) {
-      profile = await get<BridgeProfileRow>("SELECT * FROM bridge_profiles WHERE id = ?", [body.profileId]);
-    } else if (body.profileName) {
-      profile = await get<BridgeProfileRow>("SELECT * FROM bridge_profiles WHERE lower(name) = lower(?)", [
-        body.profileName,
-      ]);
     }
 
     // 2. Match or create customer
@@ -526,58 +980,72 @@ bridgeApp.openapi(
           city,
           state,
           zip,
-          `Created via Browser Bridge (${profile?.name || body.profileName || "Portal"} · Dispatch ${dispatchNumber})`,
+          `Created via Browser Bridge (${effectiveProfileName || "Portal"} · Dispatch ${dispatchNumber})`,
         ],
       );
       customerId = createdCustomer!.id;
     }
 
-    // Optional asset match if serial already belongs to this customer
-    let assetId: string | null = null;
-    if (body.serial) {
-      const asset = await get<{ id: string }>(
-        "SELECT id FROM assets WHERE customer_id = ? AND lower(serial_number) = lower(?) LIMIT 1",
-        [customerId, body.serial],
-      );
-      if (asset) assetId = asset.id;
-    }
-
-    // 3. Create ticket in existing jobs table
-    const identifier = await nextJobIdentifier();
+    // 3. Map incoming dispatch fields to structured Custom Fields & upsert/link Equipment
     const fullAddress = [address, [city, state, zip].filter(Boolean).join(" ")].filter(Boolean).join(", ");
+    const mappedCustomFields = await resolveBridgeCustomFields({
+      dispatchNumber,
+      brand: body.brand,
+      profileName: effectiveProfileName,
+      product: body.product,
+      applianceType: body.applianceType,
+    });
+
+    const assetId = await resolveOrCreateBridgeAsset({
+      customerId,
+      dispatchNumber,
+      brand: body.brand,
+      normalizedBrand: mappedCustomFields.normalizedBrand,
+      model: body.model,
+      serial: body.serial,
+      product: rawProduct,
+      normalizedApplianceType: mappedCustomFields.normalizedApplianceType,
+      fullAddress,
+      customerName,
+      phone,
+      email,
+    });
+
+    // 4. Create ticket in existing jobs table with clean Notes & structured Custom Fields
+    const identifier = await nextJobIdentifier();
     const scheduledDate =
       body.scheduledDate && /^\d{4}-\d{2}-\d{2}$/.test(body.scheduledDate)
         ? body.scheduledDate
         : new Date().toISOString().split("T")[0];
-    const scheduledTime =
-      body.scheduledTime && /^\d{2}:\d{2}$/.test(body.scheduledTime) ? body.scheduledTime : "09:00";
+    const { scheduledTime, arrivalWindow } = parseScheduledTimeAndWindow(body.scheduledTime);
 
-    const noteLines: string[] = [`Dispatch #: ${dispatchNumber}`];
-    if (profile?.name || body.profileName) {
-      noteLines.push(`Portal: ${profile?.name || body.profileName}`);
-    }
-    const unitParts = [
-      body.brand ? `Brand: ${body.brand}` : "",
-      body.model ? `Model: ${body.model}` : "",
-      body.serial ? `Serial: ${body.serial}` : "",
-    ].filter(Boolean);
-    if (unitParts.length > 0) {
-      noteLines.push(unitParts.join(" · "));
-    }
+    const noteLines: string[] = [];
     if (body.issueDescription) {
-      noteLines.push(`Issue: ${body.issueDescription}`);
+      noteLines.push(body.issueDescription);
     }
     if (body.notes) {
       noteLines.push(body.notes);
+    }
+    if (arrivalWindow) {
+      noteLines.push(`Arrival window: ${arrivalWindow}`);
     }
 
     const createdJob = await get<{ id: string }>(
       `INSERT INTO jobs (
          identifier, customer_id, asset_id, status, priority,
-         scheduled_date, scheduled_time, duration, price, address, notes
-       ) VALUES (?, ?, ?, 'scheduled', 'normal', ?, ?, 60, 0, ?, ?)
+         scheduled_date, scheduled_time, duration, price, address, notes, custom_fields
+       ) VALUES (?, ?, ?, 'scheduled', 'normal', ?, ?, 60, 0, ?, ?, ?)
        RETURNING id`,
-      [identifier, customerId, assetId, scheduledDate, scheduledTime, fullAddress, noteLines.join("\n")],
+      [
+        identifier,
+        customerId,
+        assetId,
+        scheduledDate,
+        scheduledTime,
+        fullAddress,
+        noteLines.join("\n"),
+        JSON.stringify(mappedCustomFields.values),
+      ],
     );
     const jobId = createdJob!.id;
 
@@ -589,14 +1057,14 @@ bridgeApp.openapi(
         dispatchNumber,
         profile?.id || null,
         jobId,
-        body.brand || "",
+        mappedCustomFields.normalizedBrand || body.brand || "",
         body.model || "",
         body.serial || "",
         JSON.stringify(body),
       ],
     );
 
-    // 4. Attach (and auto-create if missing) the profile default tag
+    // 5. Attach (and auto-create if missing) the profile default tag
     const tagToApply = (body.defaultTag || profile?.default_tag || "").trim();
     const tagApplied = tagToApply ? await ensureAndAttachDefaultTag(jobId, tagToApply) : null;
 

@@ -158,7 +158,7 @@ export async function ensureCustomizationSchema(): Promise<void> {
     await ensureColumn("assets", "custom_fields", "TEXT NOT NULL DEFAULT '{}'");
     await ensureColumn("materials", "custom_fields", "TEXT NOT NULL DEFAULT '{}'");
 
-    // 2. Core field label / visibility / required / role edit permissions overrides
+    // 2. Core field label / visibility / required / HUD card / role edit permissions overrides
     await run(`
       CREATE TABLE IF NOT EXISTS core_field_overrides (
         id TEXT PRIMARY KEY NOT NULL DEFAULT ${UUID_DEFAULT_EXPR},
@@ -168,15 +168,17 @@ export async function ensureCustomizationSchema(): Promise<void> {
         placeholder TEXT,
         is_required INTEGER NOT NULL DEFAULT 0,
         is_hidden INTEGER NOT NULL DEFAULT 0,
+        show_on_hud_card INTEGER NOT NULL DEFAULT 0,
         editable_role_ids_json TEXT NOT NULL DEFAULT '[]',
         updated_at TEXT NOT NULL DEFAULT (datetime('now')),
         UNIQUE(entity_type, field_key)
       )
     `);
     await ensureColumn("core_field_overrides", "editable_role_ids_json", "TEXT NOT NULL DEFAULT '[]'");
+    await ensureColumn("core_field_overrides", "show_on_hud_card", "INTEGER NOT NULL DEFAULT 0");
     await run("CREATE INDEX IF NOT EXISTS idx_core_field_overrides_entity ON core_field_overrides(entity_type)");
 
-    // 3. Dynamic custom field definitions with conditional visibility rules & role permissions
+    // 3. Dynamic custom field definitions with conditional visibility rules, HUD card flag & role permissions
     await run(`
       CREATE TABLE IF NOT EXISTS custom_field_definitions (
         id TEXT PRIMARY KEY NOT NULL DEFAULT ${UUID_DEFAULT_EXPR},
@@ -188,6 +190,7 @@ export async function ensureCustomizationSchema(): Promise<void> {
         default_value TEXT,
         placeholder TEXT,
         is_required INTEGER NOT NULL DEFAULT 0,
+        show_on_hud_card INTEGER NOT NULL DEFAULT 0,
         sort_order INTEGER NOT NULL DEFAULT 0,
         visibility_rules_json TEXT NOT NULL DEFAULT 'null',
         editable_role_ids_json TEXT NOT NULL DEFAULT '[]',
@@ -197,6 +200,7 @@ export async function ensureCustomizationSchema(): Promise<void> {
       )
     `);
     await ensureColumn("custom_field_definitions", "editable_role_ids_json", "TEXT NOT NULL DEFAULT '[]'");
+    await ensureColumn("custom_field_definitions", "show_on_hud_card", "INTEGER NOT NULL DEFAULT 0");
     await run(
       "CREATE INDEX IF NOT EXISTS idx_custom_fields_entity_sort ON custom_field_definitions(entity_type, is_active, sort_order)",
     );
@@ -288,6 +292,7 @@ function mapCoreOverrideRow(row: {
   placeholder: string | null;
   is_required: number;
   is_hidden: number;
+  show_on_hud_card?: number;
   editable_role_ids_json?: string;
   updated_at: string;
 }): CoreFieldOverride {
@@ -301,6 +306,7 @@ function mapCoreOverrideRow(row: {
     placeholder: row.placeholder,
     is_required: locked ? true : Number(row.is_required) === 1,
     is_hidden: locked ? false : Number(row.is_hidden) === 1,
+    show_on_hud_card: Number(row.show_on_hud_card || 0) === 1,
     editable_role_ids: normalizeEditableRoleIds(row.editable_role_ids_json),
     updated_at: row.updated_at,
   };
@@ -316,6 +322,7 @@ function mapCustomFieldRow(row: {
   default_value: string | null;
   placeholder: string | null;
   is_required: number;
+  show_on_hud_card?: number;
   sort_order: number;
   visibility_rules_json: string;
   editable_role_ids_json?: string;
@@ -341,6 +348,7 @@ function mapCustomFieldRow(row: {
     default_value: row.default_value,
     placeholder: row.placeholder,
     is_required: Number(row.is_required) === 1,
+    show_on_hud_card: Number(row.show_on_hud_card || 0) === 1,
     sort_order: Number(row.sort_order || 0),
     visibility_rules: normalizeVisibilityRules(row.visibility_rules_json),
     editable_role_ids: normalizeEditableRoleIds(row.editable_role_ids_json),
@@ -392,6 +400,7 @@ export async function getCustomizationBootstrap(includeInactive = false): Promis
       placeholder: string | null;
       is_required: number;
       is_hidden: number;
+      show_on_hud_card?: number;
       editable_role_ids_json?: string;
       updated_at: string;
     }>("SELECT * FROM core_field_overrides ORDER BY entity_type ASC, field_key ASC"),
@@ -405,6 +414,7 @@ export async function getCustomizationBootstrap(includeInactive = false): Promis
       default_value: string | null;
       placeholder: string | null;
       is_required: number;
+      show_on_hud_card?: number;
       sort_order: number;
       visibility_rules_json: string;
       editable_role_ids_json?: string;
@@ -466,6 +476,7 @@ export async function getActiveCustomFieldDefinitions(entityType: EntityType): P
     default_value: string | null;
     placeholder: string | null;
     is_required: number;
+    show_on_hud_card?: number;
     sort_order: number;
     visibility_rules_json: string;
     editable_role_ids_json?: string;
@@ -939,6 +950,7 @@ fsmCustomizationApp.openapi(
             placeholder: z.string().trim().max(160).nullable().optional(),
             is_required: z.boolean().optional(),
             is_hidden: z.boolean().optional(),
+            show_on_hud_card: z.boolean().optional(),
             editable_role_ids: z.array(z.string().uuid()).max(50).optional(),
           }),
         ),
@@ -975,6 +987,8 @@ fsmCustomizationApp.openapi(
     const placeholder = b.placeholder !== undefined ? (b.placeholder === null ? null : b.placeholder.trim()) : null;
     const isRequired = spec.system_locked ? 1 : b.is_required ? 1 : 0;
     const isHidden = spec.system_locked ? 0 : b.is_hidden ? 1 : 0;
+    const showOnHudCard =
+      b.show_on_hud_card !== undefined ? (b.show_on_hud_card ? 1 : 0) : null;
     const editableRoleIdsJson =
       b.editable_role_ids !== undefined
         ? JSON.stringify(normalizeEditableRoleIds(b.editable_role_ids))
@@ -982,17 +996,29 @@ fsmCustomizationApp.openapi(
 
     await run(
       `INSERT INTO core_field_overrides (
-         entity_type, field_key, custom_label, placeholder, is_required, is_hidden, editable_role_ids_json, updated_at
+         entity_type, field_key, custom_label, placeholder, is_required, is_hidden, show_on_hud_card, editable_role_ids_json, updated_at
        )
-       VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, '[]'), datetime('now'))
+       VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, 0), COALESCE(?, '[]'), datetime('now'))
        ON CONFLICT(entity_type, field_key) DO UPDATE SET
          custom_label = excluded.custom_label,
          placeholder = excluded.placeholder,
          is_required = excluded.is_required,
          is_hidden = excluded.is_hidden,
+         show_on_hud_card = COALESCE(?, core_field_overrides.show_on_hud_card),
          editable_role_ids_json = COALESCE(?, core_field_overrides.editable_role_ids_json),
          updated_at = datetime('now')`,
-      [b.entity_type, b.field_key, customLabel, placeholder, isRequired, isHidden, editableRoleIdsJson, editableRoleIdsJson],
+      [
+        b.entity_type,
+        b.field_key,
+        customLabel,
+        placeholder,
+        isRequired,
+        isHidden,
+        showOnHudCard,
+        editableRoleIdsJson,
+        showOnHudCard,
+        editableRoleIdsJson,
+      ],
     );
 
     const row = await get<{
@@ -1003,6 +1029,7 @@ fsmCustomizationApp.openapi(
       placeholder: string | null;
       is_required: number;
       is_hidden: number;
+      show_on_hud_card?: number;
       editable_role_ids_json?: string;
       updated_at: string;
     }>("SELECT * FROM core_field_overrides WHERE entity_type = ? AND field_key = ?", [b.entity_type, b.field_key]);
@@ -1058,6 +1085,7 @@ fsmCustomizationApp.openapi(
             default_value: z.string().max(500).nullable().optional(),
             placeholder: z.string().max(160).nullable().optional(),
             is_required: z.boolean().optional().default(false),
+            show_on_hud_card: z.boolean().optional().default(false),
             sort_order: z.number().int().min(0).max(9999).optional(),
             visibility_rules: VisibilityRulesSchema,
             editable_role_ids: z.array(z.string().uuid()).max(50).optional().default([]),
@@ -1115,6 +1143,7 @@ fsmCustomizationApp.openapi(
       default_value: string | null;
       placeholder: string | null;
       is_required: number;
+      show_on_hud_card?: number;
       sort_order: number;
       visibility_rules_json: string;
       editable_role_ids_json?: string;
@@ -1123,8 +1152,8 @@ fsmCustomizationApp.openapi(
     }>(
       `INSERT INTO custom_field_definitions (
         entity_type, field_key, display_label, field_type, options_json,
-        default_value, placeholder, is_required, sort_order, visibility_rules_json, editable_role_ids_json, is_active
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1) RETURNING *`,
+        default_value, placeholder, is_required, show_on_hud_card, sort_order, visibility_rules_json, editable_role_ids_json, is_active
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1) RETURNING *`,
       [
         b.entity_type,
         fieldKey,
@@ -1134,6 +1163,7 @@ fsmCustomizationApp.openapi(
         b.default_value ?? null,
         b.placeholder ?? null,
         b.is_required ? 1 : 0,
+        b.show_on_hud_card ? 1 : 0,
         sortOrder,
         JSON.stringify(normalizedRules),
         JSON.stringify(editableRoleIds),
@@ -1160,6 +1190,7 @@ fsmCustomizationApp.openapi(
             default_value: z.string().max(500).nullable().optional(),
             placeholder: z.string().max(160).nullable().optional(),
             is_required: z.boolean().optional(),
+            show_on_hud_card: z.boolean().optional(),
             sort_order: z.number().int().min(0).max(9999).optional(),
             visibility_rules: VisibilityRulesSchema,
             editable_role_ids: z.array(z.string().uuid()).max(50).optional(),
@@ -1194,6 +1225,7 @@ fsmCustomizationApp.openapi(
       default_value: string | null;
       placeholder: string | null;
       is_required: number;
+      show_on_hud_card?: number;
       sort_order: number;
       visibility_rules_json: string;
       editable_role_ids_json?: string;
@@ -1238,6 +1270,7 @@ fsmCustomizationApp.openapi(
       default_value: string | null;
       placeholder: string | null;
       is_required: number;
+      show_on_hud_card?: number;
       sort_order: number;
       visibility_rules_json: string;
       editable_role_ids_json?: string;
@@ -1246,7 +1279,7 @@ fsmCustomizationApp.openapi(
     }>(
       `UPDATE custom_field_definitions
        SET display_label = ?, field_type = ?, options_json = ?, default_value = ?,
-           placeholder = ?, is_required = ?, sort_order = ?, visibility_rules_json = ?, editable_role_ids_json = ?, is_active = ?
+           placeholder = ?, is_required = ?, show_on_hud_card = ?, sort_order = ?, visibility_rules_json = ?, editable_role_ids_json = ?, is_active = ?
        WHERE id = ? RETURNING *`,
       [
         b.display_label !== undefined ? b.display_label.trim() : existing.display_label,
@@ -1255,6 +1288,7 @@ fsmCustomizationApp.openapi(
         b.default_value !== undefined ? b.default_value : existing.default_value,
         b.placeholder !== undefined ? b.placeholder : existing.placeholder,
         b.is_required !== undefined ? (b.is_required ? 1 : 0) : existing.is_required,
+        b.show_on_hud_card !== undefined ? (b.show_on_hud_card ? 1 : 0) : Number(existing.show_on_hud_card || 0),
         b.sort_order !== undefined ? b.sort_order : existing.sort_order,
         JSON.stringify(nextRules),
         nextEditableRoleIdsJson,

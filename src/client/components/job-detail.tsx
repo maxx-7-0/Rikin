@@ -9,6 +9,7 @@ import { SignaturePad } from "./signature-pad";
 import { EditJobModal } from "./edit-job-modal";
 import { EditCustomerModal } from "./edit-customer-modal";
 import { buildNativeNavigationUrl } from "../maps/google-loader";
+import { formatJobNavigationAddress } from "../lib/field-hud-format";
 import { api } from "../api";
 import {
   AlertTriangle,
@@ -288,7 +289,7 @@ export function JobDetail() {
     setShowAddMaterial(false);
   };
 
-  const navUrl = buildNativeNavigationUrl(job.lat, job.lng, job.address);
+  const navUrl = buildNativeNavigationUrl(job.lat, job.lng, formatJobNavigationAddress(job));
 
   return (
     <div class="page">

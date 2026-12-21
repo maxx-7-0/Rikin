@@ -826,6 +826,7 @@ fsmExtensionsApp.openapi(
          COALESCE(j.lng, s.lng, c.lng) as lng,
          COALESCE(NULLIF(j.place_id, ''), NULLIF(s.place_id, ''), c.place_id, '') as place_id,
          c.name as customer_name, c.phone as customer_phone,
+         c.address as customer_address, c.city as customer_city, c.state as customer_state, c.zip as customer_zip,
          t.name as technician_name, t.color as technician_color,
          st.name as service_type_name, st.color as service_type_color,
          a.name as asset_name, a.serial_number as asset_serial_number,

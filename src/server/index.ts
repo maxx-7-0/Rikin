@@ -373,6 +373,10 @@ const JobSchema = z.object({
   next_recurrence_date: z.string(),
   customer_name: z.string().optional(),
   customer_phone: z.string().optional(),
+  customer_address: z.string().optional(),
+  customer_city: z.string().optional(),
+  customer_state: z.string().optional(),
+  customer_zip: z.string().optional(),
   technician_name: z.string().nullable().optional(),
   technician_color: z.string().nullable().optional(),
   helper_technician_ids: z.array(z.string().uuid()).optional(),
@@ -550,6 +554,7 @@ app.openapi(listJobs, async (c) => {
   }
 
   const baseSelect = `SELECT j.*, c.name as customer_name, c.phone as customer_phone,
+       c.address as customer_address, c.city as customer_city, c.state as customer_state, c.zip as customer_zip,
        t.name as technician_name, t.color as technician_color,
        st.name as service_type_name, st.color as service_type_color
      FROM jobs j
@@ -624,6 +629,7 @@ app.openapi(getJob, async (c) => {
        COALESCE(j.lng, s.lng, c.lng) as lng,
        COALESCE(NULLIF(j.place_id, ''), NULLIF(s.place_id, ''), c.place_id, '') as place_id,
        c.name as customer_name, c.phone as customer_phone,
+       c.address as customer_address, c.city as customer_city, c.state as customer_state, c.zip as customer_zip,
        t.name as technician_name, t.color as technician_color,
        st.name as service_type_name, st.color as service_type_color,
        a.name as asset_name, a.serial_number as asset_serial_number,
@@ -1949,6 +1955,7 @@ app.openapi(getSchedule, async (c) => {
   }
   const rawJobs = await query<Record<string, unknown>>(
     `SELECT j.*, c.name as customer_name, c.phone as customer_phone,
+       c.address as customer_address, c.city as customer_city, c.state as customer_state, c.zip as customer_zip,
        t.name as technician_name, t.color as technician_color,
        st.name as service_type_name, st.color as service_type_color
      FROM jobs j
@@ -1959,7 +1966,15 @@ app.openapi(getSchedule, async (c) => {
      ORDER BY j.scheduled_date ASC, j.scheduled_time ASC`,
     params
   );
-  const jobs = (await attachHelpersToJobs(rawJobs)) as z.infer<typeof JobSchema>[];
+  const [tagMap, withHelpers] = await Promise.all([
+    getEntityTagsMap("job", rawJobs.map((j) => String(j.id))),
+    attachHelpersToJobs(rawJobs),
+  ]);
+  const jobs = withHelpers.map((j) => ({
+    ...j,
+    custom_fields: parseCustomFieldsJson(j.custom_fields),
+    tags: tagMap.get(String(j.id)) || [],
+  })) as z.infer<typeof JobSchema>[];
   return c.json({ jobs }, 200);
 });
 

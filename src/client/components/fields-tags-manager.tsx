@@ -52,6 +52,7 @@ interface CoreDraft {
   placeholder: string;
   is_required: boolean;
   is_hidden: boolean;
+  show_on_hud_card: boolean;
   editable_role_ids: string[];
   dirty: boolean;
 }
@@ -67,6 +68,7 @@ interface CustomFieldFormState {
   default_value: string;
   placeholder: string;
   is_required: boolean;
+  show_on_hud_card: boolean;
   editable_role_ids: string[];
   conditionalEnabled: boolean;
   match: "ALL" | "ANY";
@@ -85,6 +87,7 @@ function emptyCustomFieldForm(entityType: EntityType): CustomFieldFormState {
     default_value: "",
     placeholder: "",
     is_required: false,
+    show_on_hud_card: false,
     editable_role_ids: [],
     conditionalEnabled: false,
     match: "ALL",
@@ -226,6 +229,7 @@ export function FieldsTagsManager({
         placeholder: ov?.placeholder ?? "",
         is_required: spec.system_locked ? true : ov ? Boolean(ov.is_required) : spec.default_required,
         is_hidden: spec.system_locked ? false : Boolean(ov?.is_hidden),
+        show_on_hud_card: Boolean(ov?.show_on_hud_card),
         editable_role_ids: Array.isArray(ov?.editable_role_ids) ? [...ov.editable_role_ids] : [],
         dirty: false,
       };
@@ -260,6 +264,7 @@ export function FieldsTagsManager({
           placeholder: "",
           is_required: false,
           is_hidden: false,
+          show_on_hud_card: false,
           editable_role_ids: [],
           dirty: false,
         }),
@@ -282,6 +287,7 @@ export function FieldsTagsManager({
         placeholder: draft.placeholder.trim() || null,
         is_required: draft.is_required,
         is_hidden: draft.is_hidden,
+        show_on_hud_card: entityType === "job" ? draft.show_on_hud_card : false,
         editable_role_ids: draft.editable_role_ids,
       });
       setOpenCoreRoleKey(null);
@@ -327,6 +333,7 @@ export function FieldsTagsManager({
       default_value: field.default_value ?? "",
       placeholder: field.placeholder ?? "",
       is_required: field.is_required,
+      show_on_hud_card: Boolean(field.show_on_hud_card),
       editable_role_ids: Array.isArray(field.editable_role_ids) ? [...field.editable_role_ids] : [],
       conditionalEnabled: Boolean(rules && rules.conditions.length > 0),
       match: rules?.match || "ALL",
@@ -399,6 +406,7 @@ export function FieldsTagsManager({
         default_value: fieldForm.default_value.trim() || null,
         placeholder: fieldForm.placeholder.trim() || null,
         is_required: fieldForm.is_required,
+        show_on_hud_card: fieldForm.entity_type === "job" ? fieldForm.show_on_hud_card : false,
         editable_role_ids: fieldForm.editable_role_ids,
         visibility_rules,
       };
@@ -424,6 +432,23 @@ export function FieldsTagsManager({
       await api("PUT", `/api/admin/fields/custom/${field.id}`, { is_active: !field.is_active });
       await Promise.all([loadAdminCustomization(), refreshCustomization()]);
       notify(field.is_active ? `Archived "${field.display_label}" (existing saved values preserved).` : `Restored "${field.display_label}".`);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  const handleToggleFieldHudCard = async (field: CustomFieldDefinition, checked: boolean) => {
+    setSavingKey(`hud:${field.id}`);
+    try {
+      await api("PUT", `/api/admin/fields/custom/${field.id}`, { show_on_hud_card: checked });
+      await Promise.all([loadAdminCustomization(), refreshCustomization()]);
+      notify(
+        checked
+          ? `"${field.display_label}" will now show on Field HUD cards when populated.`
+          : `Removed "${field.display_label}" from Field HUD cards.`,
+      );
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -616,6 +641,14 @@ export function FieldsTagsManager({
                     <th>Placeholder</th>
                     <th style={{ width: "80px", textAlign: "center" }}>Required</th>
                     <th style={{ width: "92px", textAlign: "center" }}>Hidden</th>
+                    {entityType === "job" && (
+                      <th
+                        style={{ width: "108px", textAlign: "center" }}
+                        title="Show this field on collapsed Field HUD job cards when populated"
+                      >
+                        HUD Card
+                      </th>
+                    )}
                     <th style={{ width: "178px" }}>Editable By</th>
                     <th style={{ width: "136px", textAlign: "right" }}>Actions</th>
                   </tr>
@@ -627,6 +660,7 @@ export function FieldsTagsManager({
                       placeholder: "",
                       is_required: spec.default_required,
                       is_hidden: false,
+                      show_on_hud_card: false,
                       editable_role_ids: [],
                       dirty: false,
                     };
@@ -693,6 +727,21 @@ export function FieldsTagsManager({
                             />
                           )}
                         </td>
+                        {entityType === "job" && (
+                          <td style={{ textAlign: "center" }}>
+                            <input
+                              type="checkbox"
+                              checked={draft.show_on_hud_card}
+                              aria-label={`Show ${spec.default_label} on Field HUD Card`}
+                              title="Show on Field HUD Card"
+                              onChange={(e) =>
+                                updateCoreDraft(spec.field_key, {
+                                  show_on_hud_card: (e.target as HTMLInputElement).checked,
+                                })
+                              }
+                            />
+                          </td>
+                        )}
                         <td>
                           <div class="role-perm-cell">
                             <button
@@ -839,6 +888,9 @@ export function FieldsTagsManager({
                         <span class="mono-num text-muted">{field.field_key}</span>
                         <span class="field-meta-chip">{field.field_type}</span>
                         {field.is_required && <span class="field-meta-chip chip-required">Required</span>}
+                        {entityType === "job" && field.show_on_hud_card && (
+                          <span class="field-meta-chip chip-hud-card">HUD Card</span>
+                        )}
                         {restrictedRoles.length > 0 && (
                           <span class="field-meta-chip chip-role-lock">
                             <Lock size={11} /> Editable: {summarizeRoleScope(restrictedRoles, availableRoles)}
@@ -852,6 +904,23 @@ export function FieldsTagsManager({
                       </div>
                     </div>
                     <div class="action-btns">
+                      {entityType === "job" && field.is_active && (
+                        <label
+                          class="hud-card-inline-toggle"
+                          title="Show on Field HUD Card"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={Boolean(field.show_on_hud_card)}
+                            disabled={savingKey === `hud:${field.id}`}
+                            aria-label={`Show ${field.display_label} on Field HUD Card`}
+                            onChange={(e) =>
+                              void handleToggleFieldHudCard(field, (e.target as HTMLInputElement).checked)
+                            }
+                          />
+                          <span>HUD Card</span>
+                        </label>
+                      )}
                       <button
                         type="button"
                         class="btn btn-sm"
@@ -1203,6 +1272,19 @@ export function FieldsTagsManager({
                 />
                 <span>Required when visible (skipped automatically if hidden by a conditional rule)</span>
               </label>
+
+              {fieldForm.entity_type === "job" && (
+                <label class="checkbox-inline-row">
+                  <input
+                    type="checkbox"
+                    checked={fieldForm.show_on_hud_card}
+                    onChange={(e) =>
+                      setFieldForm((f) => ({ ...f, show_on_hud_card: (e.target as HTMLInputElement).checked }))
+                    }
+                  />
+                  <span>Show on Field HUD Card (display non-empty value on collapsed mobile job cards)</span>
+                </label>
+              )}
 
               {/* ── Who Can Edit This Field (Role Permissions) ── */}
               <div class="role-perm-modal-box">

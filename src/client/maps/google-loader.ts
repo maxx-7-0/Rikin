@@ -182,10 +182,14 @@ export function decodeEncodedPolyline(encoded: string): Array<{ lat: number; lng
   return points;
 }
 
-/** Build a safe native turn-by-turn navigation deep link (Apple Maps on iOS, Google Maps elsewhere). */
+/** Build a safe native turn-by-turn navigation deep link (Apple Maps on iOS, Google Maps elsewhere).
+ * Always prefers a formatted street address over raw lat/lng coordinates so native maps apps display
+ * the real destination address; falls back to lat/lng only when no street address is available.
+ */
 export function buildNativeNavigationUrl(lat?: number | null, lng?: number | null, address?: string): string | null {
+  const cleanAddress = (address || "").trim();
   const hasCoords = lat != null && lng != null && Number.isFinite(lat) && Number.isFinite(lng);
-  const destination = hasCoords ? `${lat},${lng}` : (address || "").trim();
+  const destination = cleanAddress || (hasCoords ? `${lat},${lng}` : "");
   if (!destination) return null;
 
   const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";

@@ -68,6 +68,11 @@ import { DynamicCustomFields } from "./dynamic-custom-fields";
 import { JobCommsPanel } from "./job-comms-panel";
 import { JobOperationalAlerts } from "./job-operational-alerts";
 import { buildNativeNavigationUrl } from "../maps/google-loader";
+import {
+  formatJobNavigationAddress,
+  formatScheduledTimeDisplay,
+  getHudCardFieldChips,
+} from "../lib/field-hud-format";
 
 const STORAGE_TECH_KEY = "rikin:field-tech-id";
 export const OPEN_NEEDS_REVIEW_EVENT = "rikin:open-needs-review";
@@ -137,6 +142,7 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
     createInvoiceFromJob,
     refreshAll,
     workspace,
+    customization,
     hasPermission,
     canEditCoreField,
     setError,
@@ -908,7 +914,9 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
     return { driveMins, wrenchMins, driveLive, wrenchLive };
   }, [activeJob, nowMs]);
 
-  const navUrl = activeJob ? buildNativeNavigationUrl(activeJob.lat, activeJob.lng, activeJob.address) : null;
+  const navUrl = activeJob
+    ? buildNativeNavigationUrl(activeJob.lat, activeJob.lng, formatJobNavigationAddress(activeJob))
+    : null;
   const lockedTechName =
     lockedTechId
       ? technicianLookup.find((t) => t.id === lockedTechId)?.name || authStatus.user?.name || "My Route"
@@ -1029,7 +1037,14 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
           ) : (
             <div class="field-job-cards">
               {dayJobs.map((job, index) => {
-                const cardNav = buildNativeNavigationUrl(job.lat, job.lng, job.address);
+                const cardNav = buildNativeNavigationUrl(job.lat, job.lng, formatJobNavigationAddress(job));
+                const scheduledDisplay = formatScheduledTimeDisplay(job.scheduled_time, job.notes);
+                const hudChips = getHudCardFieldChips({
+                  job,
+                  coreOverrides: customization.coreOverrides,
+                  customFields: customization.customFields,
+                  currencySymbol: workspace.currency_symbol || "$",
+                });
                 return (
                   <div key={job.id} class="field-route-card">
                     <button
@@ -1039,7 +1054,6 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                     >
                       <div class="field-route-card-top">
                         <span class="field-stop-num tabular-nums">Stop {job.route_order || index + 1}</span>
-                        <span class="field-route-time tabular-nums">{job.scheduled_time} · {job.duration}m</span>
                         <StatusBadge
                           status={job.status}
                           unassigned={!job.technician_id}
@@ -1047,10 +1061,31 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                           customColor={job.status_color}
                         />
                       </div>
+                      <div class="field-route-time-row tabular-nums">
+                        <span class="field-route-time-badge">
+                          <Clock size={14} />
+                          <span>{scheduledDisplay || "Time TBD"}</span>
+                        </span>
+                        <span class="field-route-duration">{job.duration}m</span>
+                      </div>
                       <div class="field-route-customer">{job.customer_name || job.identifier}</div>
                       <div class="field-route-addr">
-                        <MapPin size={14} /> {job.address || "No address on file"}
+                        <MapPin size={14} /> {formatJobNavigationAddress(job) || "No address on file"}
                       </div>
+                      {hudChips.length > 0 && (
+                        <div class="field-route-hud-fields">
+                          {hudChips.map((chip) => (
+                            <span
+                              key={chip.key}
+                              class={`field-route-hud-chip${chip.isLong ? " is-long" : ""}`}
+                              title={`${chip.label}: ${chip.value}`}
+                            >
+                              <span class="field-route-hud-label">{chip.label}:</span>{" "}
+                              <span class="field-route-hud-val">{chip.value}</span>
+                            </span>
+                          ))}
+                        </div>
+                      )}
                       <div class="field-route-foot">
                         <span>
                           {job.service_type_name || "Standard Service"}
@@ -1163,8 +1198,14 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                   <div>
                     <MapPin size={15} /> {activeJob.address || "No service address"}
                   </div>
-                  <div class="tabular-nums">
-                    <Clock size={15} /> {activeJob.scheduled_date} at {activeJob.scheduled_time} ({activeJob.duration}m)
+                  <div class="field-hero-schedule-row tabular-nums">
+                    <Clock size={16} />
+                    <span class="field-hero-time">
+                      {formatScheduledTimeDisplay(activeJob.scheduled_time, activeJob.notes) || "Time TBD"}
+                    </span>
+                    <span class="field-hero-schedule-sep" aria-hidden="true">·</span>
+                    <span class="field-hero-date">{activeJob.scheduled_date}</span>
+                    <span class="field-hero-duration">{activeJob.duration}m</span>
                   </div>
                   {activeJob.customer_phone && (
                     <div style={{ display: "flex", alignItems: "center", gap: "12px", flexWrap: "wrap" }}>

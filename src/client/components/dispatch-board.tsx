@@ -43,6 +43,7 @@ import { TagFilterBar } from "./tag-filter-bar";
 import { EntityTagBadges, EntityTagsPicker } from "./entity-tags-picker";
 import { JobCommsPanel } from "./job-comms-panel";
 import { JobOperationalAlerts } from "./job-operational-alerts";
+import { formatJobNavigationAddress } from "../lib/field-hud-format";
 import { CustomerFeedbackDrawer, type LowRatingFeedbackItem } from "./customer-feedback-drawer";
 import { buildNativeNavigationUrl, notifyGmpQuotaExceeded } from "../maps/google-loader";
 
@@ -1507,7 +1508,11 @@ export function DispatchBoard() {
 
               <div class="dispatch-popover-footer">
                 {(() => {
-                  const navUrl = buildNativeNavigationUrl(selectedJob.lat, selectedJob.lng, selectedJob.address);
+                  const navUrl = buildNativeNavigationUrl(
+                    selectedJob.lat,
+                    selectedJob.lng,
+                    formatJobNavigationAddress(selectedJob),
+                  );
                   return navUrl ? (
                     <a
                       href={navUrl}

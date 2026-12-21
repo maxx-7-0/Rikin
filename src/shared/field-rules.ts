@@ -82,6 +82,7 @@ export interface CoreFieldOverride {
   placeholder: string | null;
   is_required: boolean;
   is_hidden: boolean;
+  show_on_hud_card?: boolean;
   editable_role_ids?: string[];
   updated_at?: string;
 }
@@ -92,6 +93,7 @@ export interface ResolvedCoreFieldMeta {
   placeholder: string;
   is_required: boolean;
   is_hidden: boolean;
+  show_on_hud_card: boolean;
   system_locked: boolean;
   editable_role_ids: string[];
   editable_role_names: string[];
@@ -108,6 +110,7 @@ export interface CustomFieldDefinition {
   default_value: string | null;
   placeholder: string | null;
   is_required: boolean;
+  show_on_hud_card?: boolean;
   sort_order: number;
   visibility_rules: VisibilityRulesConfig | null;
   editable_role_ids?: string[];
@@ -325,6 +328,7 @@ export function resolveCoreFieldMeta(
     placeholder: (ov?.placeholder !== null && ov?.placeholder !== undefined ? ov.placeholder : spec?.default_placeholder) || "",
     is_required: systemLocked ? true : ov ? Boolean(ov.is_required) : Boolean(spec?.default_required),
     is_hidden: systemLocked ? false : Boolean(ov?.is_hidden),
+    show_on_hud_card: Boolean(ov?.show_on_hud_card),
     system_locked: systemLocked,
     editable_role_ids: editableRoleIds,
     editable_role_names: resolveEditableRoleNames(editableRoleIds, roleCtx?.roles),

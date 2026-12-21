@@ -498,6 +498,10 @@ export interface Job {
   next_recurrence_date: string;
   customer_name?: string;
   customer_phone?: string;
+  customer_address?: string;
+  customer_city?: string;
+  customer_state?: string;
+  customer_zip?: string;
   technician_name?: string | null;
   technician_color?: string | null;
   helper_technician_ids?: string[];

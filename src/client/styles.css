@@ -1895,8 +1895,74 @@ button.stat-card:hover { background: var(--surface-sunken); box-shadow: var(--sh
 .field-route-card-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 12px; }
 .field-stop-num { font-weight: 700; color: var(--info); }
 .field-route-time { color: var(--text-muted); }
+.field-route-time-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-sunken);
+  border: 1px solid var(--border-subtle);
+}
+.field-route-time-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text);
+  letter-spacing: -0.01em;
+}
+.field-route-time-badge svg { color: var(--accent); flex-shrink: 0; }
+.field-route-duration {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: var(--card-bg);
+  border: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
 .field-route-customer { font-size: 16px; font-weight: 600; }
 .field-route-addr { display: flex; align-items: center; gap: 5px; font-size: 13px; color: var(--text-muted); }
+.field-route-hud-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+.field-route-hud-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  max-width: 100%;
+  padding: 3px 8px;
+  border-radius: 4px;
+  background: var(--surface-sunken);
+  border: 1px solid var(--border-subtle);
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--text);
+}
+.field-route-hud-chip.is-long {
+  flex: 1 1 100%;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.field-route-hud-label {
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.field-route-hud-val {
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .field-route-foot { display: flex; justify-content: space-between; font-size: 12px; color: var(--text-muted); }
 .field-route-card-actions {
   display: grid;
@@ -1927,8 +1993,56 @@ button.stat-card:hover { background: var(--surface-sunken); box-shadow: var(--sh
 }
 .field-job-hero-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .field-hero-customer { font-size: 20px; font-weight: 700; margin: 0; }
-.field-hero-meta { display: flex; flex-direction: column; gap: 5px; font-size: 14px; color: var(--text-secondary); }
+.field-hero-meta { display: flex; flex-direction: column; gap: 6px; font-size: 14px; color: var(--text-secondary); }
 .field-hero-meta > div { display: flex; align-items: center; gap: 7px; }
+.field-hero-schedule-row {
+  flex-wrap: wrap;
+  gap: 8px !important;
+  padding: 8px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-sunken);
+  border: 1px solid var(--border-subtle);
+  margin: 2px 0;
+}
+.field-hero-schedule-row svg { color: var(--accent); flex-shrink: 0; }
+.field-hero-time {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text);
+  letter-spacing: -0.01em;
+}
+.field-hero-schedule-sep { color: var(--text-muted); }
+.field-hero-date { font-size: 13px; font-weight: 600; color: var(--text-secondary); }
+.field-hero-duration {
+  margin-left: auto;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: var(--card-bg);
+  border: 1px solid var(--border-subtle);
+}
+.field-meta-chip.chip-hud-card {
+  background: color-mix(in srgb, var(--info) 12%, transparent);
+  color: var(--info);
+  border-color: color-mix(in srgb, var(--info) 30%, transparent);
+}
+.hud-card-inline-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-sunken);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.hud-card-inline-toggle input { margin: 0; cursor: pointer; }
 .field-phone-link { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: var(--info); text-decoration: none; }
 .field-site-alerts { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
 .field-site-alert {

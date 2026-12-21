@@ -1270,7 +1270,7 @@ export function UsersRolesView({
               <p class="role-ceiling-note">
                 Toggle permissions per user relative to the <strong>{overrideTarget.role_name}</strong> role. Most
                 permissions cannot exceed the role ceiling, while{" "}
-                <strong>Assignable to jobs (Technicians tab)</strong> can be opted in per user even when disabled on
+                <strong>Assignable to jobs (Team & Fleet → Technicians)</strong> can be opted in per user even when disabled on
                 their role.
               </p>
 

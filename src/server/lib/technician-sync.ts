@@ -106,11 +106,24 @@ async function ensureTechnicianVanLocation(techId: string, techName: string): Pr
     return false;
   }
   const vanName = `${techName.trim() || "Tech"} Van`.slice(0, 80);
-  await run(
-    `INSERT INTO locations (name, type, technician_id, notes, active)
-     VALUES (?, 'van', ?, 'Auto-created van stock location', 1)`,
-    [vanName, techId],
-  );
+  const cols = await query<{ name: string }>("PRAGMA table_info(locations)");
+  const hasWarehouseCol = cols.some((c) => c.name === "warehouse_id");
+  if (hasWarehouseCol) {
+    const defaultWh = await get<{ id: string }>(
+      "SELECT id FROM locations WHERE type = 'warehouse' AND active = 1 ORDER BY created_at ASC, name ASC LIMIT 1",
+    );
+    await run(
+      `INSERT INTO locations (name, type, technician_id, warehouse_id, notes, active)
+       VALUES (?, 'van', ?, ?, 'Auto-created van stock location', 1)`,
+      [vanName, techId, defaultWh?.id ?? null],
+    );
+  } else {
+    await run(
+      `INSERT INTO locations (name, type, technician_id, notes, active)
+       VALUES (?, 'van', ?, 'Auto-created van stock location', 1)`,
+      [vanName, techId],
+    );
+  }
   return true;
 }
 

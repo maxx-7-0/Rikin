@@ -18,6 +18,9 @@ export type PermissionKey =
   | "action.jobs.create_edit"
   | "action.jobs.assign_dispatch"
   | "action.field_assignable"
+  | "action.fleet.manage_technicians"
+  | "action.fleet.manage_vans"
+  | "action.fleet.manage_warehouses"
   | "action.dispatch.view_live_location"
   | "action.jobs.delete"
   | "action.inventory.receive_mint"
@@ -135,8 +138,26 @@ export const PERMISSIONS_CATALOG: readonly PermissionDefinition[] = [
   {
     key: "action.field_assignable",
     group: "action",
-    label: "Assignable to jobs (Technicians tab)",
-    description: "Sync user to the Technicians tab and ticket assignee dropdowns. Can be opted in per user even if off for the role.",
+    label: "Assignable to jobs (Team & Fleet → Technicians)",
+    description: "Sync user to the Team & Fleet → Technicians tab and ticket assignee dropdowns. Can be opted in per user even if off for the role.",
+  },
+  {
+    key: "action.fleet.manage_technicians",
+    group: "action",
+    label: "Manage Technicians (Add, Edit & Remove)",
+    description: "Add, edit, activate/deactivate, assign vans or home warehouses for, and remove technicians in Team & Fleet.",
+  },
+  {
+    key: "action.fleet.manage_vans",
+    group: "action",
+    label: "Manage Vans (Add, Edit & Remove)",
+    description: "Add, edit, assign technicians or warehouses to, archive/restore, and remove service vans in Team & Fleet and Materials & Vans.",
+  },
+  {
+    key: "action.fleet.manage_warehouses",
+    group: "action",
+    label: "Manage Warehouses (Add, Edit & Remove)",
+    description: "Add, edit, archive/restore, and remove warehouse locations in Team & Fleet and Materials & Vans.",
   },
   {
     key: "action.dispatch.view_live_location",

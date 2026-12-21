@@ -306,13 +306,60 @@ export interface QuoteRecord {
   options: QuoteOption[];
 }
 
+export interface LocationDependencies {
+  stock_sku_count: number;
+  stock_total_qty: number;
+  active_unit_count: number;
+  open_parts_orders: number;
+  open_parts_boxes: number;
+  open_purchase_orders: number;
+  open_jobs: number;
+  linked_van_count: number;
+  linked_technician_count: number;
+  assigned_technician_id: string | null;
+  assigned_technician_name: string | null;
+  can_hard_delete: boolean;
+}
+
+export interface LinkedVanSummary {
+  id: string;
+  name: string;
+  technician_id: string | null;
+  technician_name: string | null;
+}
+
+export interface LinkedTechnicianSummary {
+  id: string;
+  name: string;
+  color: string;
+  van_id: string | null;
+  van_name: string | null;
+  source: "van" | "direct";
+}
+
 export interface StockLocation {
   id: string;
   name: string;
   type: "warehouse" | "van";
   technician_id: string | null;
+  assigned_technician_id?: string | null;
   technician_name?: string | null;
+  technician_color?: string | null;
+  warehouse_id?: string | null;
+  warehouse_name?: string | null;
+  warehouse_address?: string | null;
+  address?: string;
   notes?: string;
+  active?: number;
+  created_at?: string;
+  stock_sku_count?: number;
+  stock_total_qty?: number;
+  active_unit_count?: number;
+  van_count?: number;
+  linked_vans?: LinkedVanSummary[];
+  technician_count?: number;
+  linked_technicians?: LinkedTechnicianSummary[];
+  dependencies?: LocationDependencies | null;
 }
 
 export type TicketStatusSystemEffect =
@@ -679,6 +726,13 @@ export interface Technician {
   user_display_name?: string | null;
   user_role_name?: string | null;
   user_is_active?: number | null;
+  warehouse_id?: string | null;
+  assigned_van_id?: string | null;
+  assigned_van_name?: string | null;
+  home_warehouse_id?: string | null;
+  home_warehouse_name?: string | null;
+  home_warehouse_address?: string | null;
+  home_warehouse_source?: "van" | "direct" | null;
   job_count?: number;
   last_lat?: number | null;
   last_lng?: number | null;

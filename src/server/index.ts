@@ -321,6 +321,13 @@ const TechnicianSchema = z.object({
   user_display_name: z.string().nullable().optional(),
   user_role_name: z.string().nullable().optional(),
   user_is_active: z.number().int().nullable().optional(),
+  warehouse_id: z.string().uuid().nullable().optional(),
+  assigned_van_id: z.string().uuid().nullable().optional(),
+  assigned_van_name: z.string().nullable().optional(),
+  home_warehouse_id: z.string().uuid().nullable().optional(),
+  home_warehouse_name: z.string().nullable().optional(),
+  home_warehouse_address: z.string().nullable().optional(),
+  home_warehouse_source: z.enum(["van", "direct"]).nullable().optional(),
   job_count: z.number().int().optional(),
   created_at: z.string(),
 }).openapi("Technician");
@@ -1649,10 +1656,28 @@ app.openapi(listTechnicians, async (c) => {
        u.username AS username,
        u.display_name AS user_display_name,
        u.is_active AS user_is_active,
-       r.name AS user_role_name
+       r.name AS user_role_name,
+       v.id AS assigned_van_id,
+       v.name AS assigned_van_name,
+       COALESCE(wh_van.id, wh_direct.id) AS home_warehouse_id,
+       COALESCE(wh_van.name, wh_direct.name) AS home_warehouse_name,
+       COALESCE(wh_van.address, wh_direct.address, '') AS home_warehouse_address,
+       CASE
+         WHEN wh_van.id IS NOT NULL THEN 'van'
+         WHEN wh_direct.id IS NOT NULL THEN 'direct'
+         ELSE NULL
+       END AS home_warehouse_source
      FROM technicians t
      LEFT JOIN users u ON u.id = t.user_id
      LEFT JOIN roles r ON r.id = u.role_id
+     LEFT JOIN locations v ON v.id = (
+       SELECT l.id FROM locations l
+       WHERE l.technician_id = t.id AND l.type = 'van' AND l.active = 1
+       ORDER BY l.created_at ASC, l.name ASC
+       LIMIT 1
+     )
+     LEFT JOIN locations wh_van ON wh_van.id = v.warehouse_id
+     LEFT JOIN locations wh_direct ON wh_direct.id = t.warehouse_id
      LEFT JOIN (
        SELECT technician_id, COUNT(*) as cnt
        FROM jobs
@@ -1692,31 +1717,55 @@ const createTechnician = createRoute({
         email: z.string().optional(),
         phone: z.string().optional(),
         color: z.string().optional(),
+        warehouse_id: z.string().uuid().nullable().optional(),
+        assigned_van_id: z.string().uuid().nullable().optional(),
       }) } },
     },
   },
   responses: {
     201: { description: "Created", content: { "application/json": { schema: TechnicianSchema } } },
+    400: { description: "Validation error", content: { "application/json": { schema: ErrorSchema } } },
   },
 });
 
 app.openapi(createTechnician, async (c) => {
-  const { errorResponse } = await checkPermission(c, "tab.settings", {
-    requireAdminRole: true,
-    requireAdminStepUp: true,
-  });
+  const { errorResponse } = await checkPermission(c, "action.fleet.manage_technicians");
   if (errorResponse) return errorResponse as never;
   const data = c.req.valid("json");
+  if (data.warehouse_id) {
+    const wh = await get<{ id: string; type: string }>("SELECT id, type FROM locations WHERE id = ?", [data.warehouse_id]);
+    if (!wh || wh.type !== "warehouse") {
+      return c.json({ error: "Selected home warehouse was not found." }, 400);
+    }
+  }
+  if (data.assigned_van_id) {
+    const van = await get<{ id: string; type: string }>("SELECT id, type FROM locations WHERE id = ?", [data.assigned_van_id]);
+    if (!van || van.type !== "van") {
+      return c.json({ error: "Selected van was not found." }, 400);
+    }
+  }
   const tech = await get<z.infer<typeof TechnicianSchema>>(
-    "INSERT INTO technicians (name, email, phone, color) VALUES (?, ?, ?, ?) RETURNING *",
-    [data.name, data.email || "", data.phone || "", data.color || "#16a34a"]
+    "INSERT INTO technicians (name, email, phone, color, warehouse_id) VALUES (?, ?, ?, ?, ?) RETURNING *",
+    [data.name, data.email || "", data.phone || "", data.color || "#16a34a", data.warehouse_id ?? null]
   );
+  if (tech?.id && data.assigned_van_id) {
+    await run("UPDATE locations SET technician_id = NULL WHERE type = 'van' AND active = 1 AND technician_id = ?", [tech.id]);
+    await run("UPDATE locations SET technician_id = ?, active = 1 WHERE id = ? AND type = 'van'", [tech.id, data.assigned_van_id]);
+  }
   if (tech?.id) {
+    const mutationId = c.req.header("X-Mutation-Id") || null;
     void emitRealtimeEvent({
       type: "technician.updated",
       id: tech.id,
-      actor_mutation_id: c.req.header("X-Mutation-Id") || null,
+      actor_mutation_id: mutationId,
     });
+    if (data.assigned_van_id || data.warehouse_id) {
+      void emitRealtimeEvent({
+        type: "inventory.updated",
+        id: data.assigned_van_id || tech.id,
+        actor_mutation_id: mutationId,
+      });
+    }
   }
   return c.json(tech!, 201);
 });
@@ -1733,37 +1782,76 @@ const updateTechnician = createRoute({
         phone: z.string().optional(),
         color: z.string().optional(),
         active: z.number().int().optional(),
+        warehouse_id: z.string().uuid().nullable().optional(),
+        assigned_van_id: z.string().uuid().nullable().optional(),
       }) } },
     },
   },
   responses: {
     200: { description: "Updated", content: { "application/json": { schema: OkSchema } } },
+    400: { description: "Validation error", content: { "application/json": { schema: ErrorSchema } } },
   },
 });
 
 app.openapi(updateTechnician, async (c) => {
-  const { errorResponse } = await checkPermission(c, "tab.settings", {
-    requireAdminRole: true,
-    requireAdminStepUp: true,
-  });
+  const { errorResponse } = await checkPermission(c, "action.fleet.manage_technicians");
   if (errorResponse) return errorResponse as never;
   const { id } = c.req.valid("param");
   const data = c.req.valid("json");
+
+  if (data.warehouse_id) {
+    const wh = await get<{ id: string; type: string }>("SELECT id, type FROM locations WHERE id = ?", [data.warehouse_id]);
+    if (!wh || wh.type !== "warehouse") {
+      return c.json({ error: "Selected home warehouse was not found." }, 400);
+    }
+  }
+  if (data.assigned_van_id) {
+    const van = await get<{ id: string; type: string }>("SELECT id, type FROM locations WHERE id = ?", [data.assigned_van_id]);
+    if (!van || van.type !== "van") {
+      return c.json({ error: "Selected van was not found." }, 400);
+    }
+  }
+
   const fields: string[] = [];
   const vals: unknown[] = [];
   for (const [k, v] of Object.entries(data)) {
+    if (k === "assigned_van_id") continue;
     if (v !== undefined) {
       fields.push(`${k} = ?`);
       vals.push(v);
     }
   }
+  let changed = false;
   if (fields.length > 0) {
     await run(`UPDATE technicians SET ${fields.join(", ")} WHERE id = ?`, [...vals, id]);
+    changed = true;
+  }
+
+  let fleetChanged = data.warehouse_id !== undefined;
+  if (data.assigned_van_id !== undefined) {
+    // 1-to-1 active van per technician (unassign any previous active van first)
+    await run("UPDATE locations SET technician_id = NULL WHERE type = 'van' AND active = 1 AND technician_id = ?", [id]);
+    if (data.assigned_van_id) {
+      await run("UPDATE locations SET technician_id = ?, active = 1 WHERE id = ? AND type = 'van'", [id, data.assigned_van_id]);
+    }
+    changed = true;
+    fleetChanged = true;
+  }
+
+  if (changed) {
+    const mutationId = c.req.header("X-Mutation-Id") || null;
     void emitRealtimeEvent({
       type: "technician.updated",
       id,
-      actor_mutation_id: c.req.header("X-Mutation-Id") || null,
+      actor_mutation_id: mutationId,
     });
+    if (fleetChanged) {
+      void emitRealtimeEvent({
+        type: "inventory.updated",
+        id: data.assigned_van_id || id,
+        actor_mutation_id: mutationId,
+      });
+    }
   }
   return c.json({ ok: true }, 200);
 });
@@ -1778,10 +1866,7 @@ const deleteTechnician = createRoute({
 });
 
 app.openapi(deleteTechnician, async (c) => {
-  const { errorResponse } = await checkPermission(c, "tab.settings", {
-    requireAdminRole: true,
-    requireAdminStepUp: true,
-  });
+  const { errorResponse } = await checkPermission(c, "action.fleet.manage_technicians");
   if (errorResponse) return errorResponse as never;
   const { id } = c.req.valid("param");
   await run("DELETE FROM technicians WHERE id = ?", [id]);

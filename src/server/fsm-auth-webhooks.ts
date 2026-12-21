@@ -206,12 +206,19 @@ export async function ensureSuiteMigrations(): Promise<void> {
         name TEXT NOT NULL,
         type TEXT NOT NULL DEFAULT 'warehouse' CHECK(type IN ('warehouse','van')),
         technician_id TEXT REFERENCES technicians(id) ON DELETE SET NULL,
+        warehouse_id TEXT REFERENCES locations(id) ON DELETE SET NULL,
+        address TEXT NOT NULL DEFAULT '',
         notes TEXT NOT NULL DEFAULT '',
         active INTEGER NOT NULL DEFAULT 1,
         created_at TEXT NOT NULL DEFAULT (datetime('now'))
       )
     `);
+    await ensureColumn("locations", "warehouse_id", "TEXT REFERENCES locations(id) ON DELETE SET NULL");
+    await ensureColumn("locations", "address", "TEXT NOT NULL DEFAULT ''");
     await run("CREATE INDEX IF NOT EXISTS idx_locations_tech ON locations(technician_id)");
+    await run("CREATE INDEX IF NOT EXISTS idx_locations_warehouse ON locations(warehouse_id)");
+    await ensureColumn("technicians", "warehouse_id", "TEXT REFERENCES locations(id) ON DELETE SET NULL");
+    await run("CREATE INDEX IF NOT EXISTS idx_technicians_warehouse ON technicians(warehouse_id)");
 
     await run(`
       CREATE TABLE IF NOT EXISTS location_stock (
@@ -463,8 +470,8 @@ export async function ensureSuiteMigrations(): Promise<void> {
       const vans: Array<{ id: string; technician_id: string }> = [];
       for (let i = 0; i < techs.length; i++) {
         const van = await get<{ id: string }>(
-          "INSERT INTO locations (name, type, technician_id, notes) VALUES (?, 'van', ?, ?) RETURNING id",
-          [`Van ${i + 1} (${techs[i].name.split(" ")[0]})`, techs[i].id, `Assigned to ${techs[i].name}`],
+          "INSERT INTO locations (name, type, technician_id, warehouse_id, notes) VALUES (?, 'van', ?, ?, ?) RETURNING id",
+          [`Van ${i + 1} (${techs[i].name.split(" ")[0]})`, techs[i].id, warehouse?.id ?? null, `Assigned to ${techs[i].name}`],
         );
         if (van) vans.push({ id: van.id, technician_id: techs[i].id });
       }

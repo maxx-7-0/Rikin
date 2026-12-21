@@ -13,7 +13,7 @@ export const VIEW_PAGE_TITLES: Record<string, string> = {
   pricebook: "Pricebook",
   "parts-queue": "Parts & POs",
   materials: "Inventory",
-  technicians: "Technicians",
+  technicians: "Team & Fleet",
   timesheets: "Timesheets",
   messages: "Messages",
   analytics: "Executive KPIs",

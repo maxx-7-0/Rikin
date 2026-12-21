@@ -12439,3 +12439,337 @@ body.rikin-scroll-locked {
     display: none !important;
   }
 }
+
+/* ── Team & Fleet (Technicians | Vans | Warehouses) ────────────────────── */
+.fleet-page-subtitle {
+  margin-top: 3px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.fleet-subtabs {
+  margin-bottom: 16px;
+}
+
+.fleet-subtabs .suite-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 36px;
+}
+
+.fleet-tab-count {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.fleet-subtabs .suite-tab.active .fleet-tab-count {
+  color: inherit;
+  opacity: 0.85;
+}
+
+.fleet-tab-section {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.fleet-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.fleet-toolbar-filters {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  flex: 1;
+  min-width: 240px;
+}
+
+.fleet-search-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  min-height: 36px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--card-bg);
+  color: var(--text-muted);
+  flex: 1;
+  max-width: 320px;
+  min-width: 190px;
+}
+
+.fleet-search-box input {
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  width: 100%;
+  outline: none;
+}
+
+.fleet-filter-select {
+  min-height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--card-bg);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.fleet-archived-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-sunken);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.fleet-primary-cell {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+}
+
+.fleet-entity-icon {
+  color: var(--text-muted);
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.fleet-meta-line,
+.fleet-sub-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.fleet-address-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  margin-top: 3px;
+}
+
+.fleet-archived-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.fleet-link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0;
+  border: none;
+  background: transparent;
+  color: var(--info);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+  text-decoration: none;
+}
+
+.fleet-link-btn:hover {
+  text-decoration: underline;
+}
+
+.fleet-swatch-sm {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.fleet-warehouse-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+}
+
+.fleet-source-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.fleet-stock-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-sunken);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.14s ease, color 0.14s ease;
+}
+
+.fleet-stock-link:hover {
+  border-color: var(--info);
+  color: var(--info);
+}
+
+.fleet-linked-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.fleet-linked-count {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.fleet-linked-items {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.fleet-linked-entry {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.fleet-row-archived {
+  opacity: 0.68;
+}
+
+.fleet-row-focused {
+  background: var(--accent-tint) !important;
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.fleet-mobile-links {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.fleet-mobile-kv {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12.5px;
+}
+
+.fleet-inline-hint {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
+.fleet-inherited-box {
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-sunken);
+  font-size: 13px;
+  color: var(--text);
+}
+
+.fleet-delete-body {
+  padding: 4px 20px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.fleet-delete-prompt {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--text);
+}
+
+.fleet-dependency-warning {
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(217, 119, 6, 0.35);
+  background: rgba(217, 119, 6, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.fleet-dependency-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--warning, #b45309);
+  font-size: 13.5px;
+}
+
+.fleet-dependency-warning p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text);
+}
+
+.fleet-dependency-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text);
+}
+
+.fleet-error-inline {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(220, 38, 38, 0.32);
+  background: rgba(220, 38, 38, 0.08);
+  color: var(--danger);
+  font-size: 12.5px;
+}
+
+@media (max-width: 768px) {
+  .fleet-subtabs .suite-tab {
+    min-height: 44px;
+  }
+
+  .fleet-toolbar .btn-primary {
+    width: 100%;
+    justify-content: center;
+  }
+
+  .fleet-search-box {
+    max-width: none;
+  }
+}

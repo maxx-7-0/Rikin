@@ -29,6 +29,7 @@ import { isFieldScopedSession } from "../shared/permissions.js";
 import { computeEnhancedAnalytics, getKpiTargets, saveKpiTargets } from "./fsm-analytics.js";
 import { resolveRequestPublicOrigin, scheduleReviewRequestForInvoice } from "./routes/reviews.js";
 import { triggerPaidInvoiceSync, triggerVendorBillSync } from "./services/bigcapitalSync.js";
+import { emitRealtimeEvent } from "./lib/realtime-bus.js";
 
 export const fsmSuiteApp = new OpenAPIHono({
   defaultHook: (result, c) => {
@@ -1810,20 +1811,366 @@ fsmSuiteApp.openapi(
 // 5. MULTI-LOCATION INVENTORY & PARTS ORDER QUEUE
 // ════════════════════════════════════════════════════════════════════
 
+interface LocationDependencies {
+  stock_sku_count: number;
+  stock_total_qty: number;
+  active_unit_count: number;
+  open_parts_orders: number;
+  open_parts_boxes: number;
+  open_purchase_orders: number;
+  open_jobs: number;
+  linked_van_count: number;
+  linked_technician_count: number;
+  assigned_technician_id: string | null;
+  assigned_technician_name: string | null;
+  can_hard_delete: boolean;
+}
+
+async function tableExistsInSqlite(tableName: string): Promise<boolean> {
+  const row = await get<{ name: string }>(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+    [tableName],
+  );
+  return Boolean(row?.name);
+}
+
+async function computeLocationDependencies(locationId: string): Promise<LocationDependencies | null> {
+  const loc = await get<{
+    id: string;
+    name: string;
+    type: string;
+    technician_id: string | null;
+    technician_name: string | null;
+  }>(
+    `SELECT l.id, l.name, l.type, l.technician_id, t.name AS technician_name
+     FROM locations l
+     LEFT JOIN technicians t ON t.id = l.technician_id
+     WHERE l.id = ?`,
+    [locationId],
+  );
+  if (!loc) return null;
+
+  const stockAgg = await get<{ sku_cnt: number; total_qty: number }>(
+    "SELECT COUNT(*) AS sku_cnt, COALESCE(SUM(quantity), 0) AS total_qty FROM location_stock WHERE location_id = ? AND quantity > 0",
+    [locationId],
+  );
+
+  const hasPartUnits = await tableExistsInSqlite("part_units");
+  const activeUnits = hasPartUnits
+    ? await get<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM part_units
+         WHERE location_id = ?
+           AND status IN ('in_stock','with_tech','awaiting_return','rma_pending','rma_returned')`,
+        [locationId],
+      )
+    : { cnt: 0 };
+
+  const openPartsOrders = await get<{ cnt: number }>(
+    "SELECT COUNT(*) AS cnt FROM parts_orders WHERE destination_location_id = ? AND status IN ('requested','ordered')",
+    [locationId],
+  );
+
+  const hasPartsBoxes = await tableExistsInSqlite("parts_boxes");
+  const openPartsBoxes = hasPartsBoxes
+    ? await get<{ cnt: number }>(
+        "SELECT COUNT(*) AS cnt FROM parts_boxes WHERE source_location_id = ? AND status NOT IN ('returned','closed')",
+        [locationId],
+      )
+    : { cnt: 0 };
+
+  const openPurchaseOrders = await get<{ cnt: number }>(
+    "SELECT COUNT(*) AS cnt FROM purchase_orders WHERE destination_location_id = ? AND status NOT IN ('received','cancelled')",
+    [locationId],
+  );
+
+  let linkedVanCount = 0;
+  let linkedTechCount = 0;
+  let openJobsCount = 0;
+
+  if (loc.type === "warehouse") {
+    const vansAgg = await get<{ cnt: number }>(
+      "SELECT COUNT(*) AS cnt FROM locations WHERE type = 'van' AND active = 1 AND warehouse_id = ?",
+      [locationId],
+    );
+    linkedVanCount = Number(vansAgg?.cnt || 0);
+
+    const techsAgg = await get<{ cnt: number }>(
+      `SELECT COUNT(DISTINCT tech_id) AS cnt FROM (
+         SELECT id AS tech_id FROM technicians WHERE active = 1 AND warehouse_id = ?
+         UNION
+         SELECT l.technician_id AS tech_id
+         FROM locations l
+         JOIN technicians t ON t.id = l.technician_id
+         WHERE l.type = 'van' AND l.active = 1 AND l.warehouse_id = ? AND l.technician_id IS NOT NULL AND t.active = 1
+       )`,
+      [locationId, locationId],
+    );
+    linkedTechCount = Number(techsAgg?.cnt || 0);
+
+    if (hasPartsBoxes) {
+      const boxJobs = await get<{ cnt: number }>(
+        `SELECT COUNT(DISTINCT b.job_id) AS cnt
+         FROM parts_boxes b
+         JOIN jobs j ON j.id = b.job_id
+         WHERE b.source_location_id = ?
+           AND b.status NOT IN ('returned','closed')
+           AND j.status IN ('scheduled','confirmed','en_route','in_progress')`,
+        [locationId],
+      );
+      openJobsCount = Number(boxJobs?.cnt || 0);
+    }
+  } else {
+    if (loc.technician_id) {
+      linkedTechCount = 1;
+      const techJobs = await get<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM jobs
+         WHERE technician_id = ?
+           AND status IN ('scheduled','confirmed','en_route','in_progress')`,
+        [loc.technician_id],
+      );
+      openJobsCount = Number(techJobs?.cnt || 0);
+    }
+    if (hasPartsBoxes) {
+      const boxJobs = await get<{ cnt: number }>(
+        `SELECT COUNT(DISTINCT b.job_id) AS cnt
+         FROM parts_boxes b
+         JOIN jobs j ON j.id = b.job_id
+         WHERE b.source_location_id = ?
+           AND b.status NOT IN ('returned','closed')
+           AND j.status IN ('scheduled','confirmed','en_route','in_progress')`,
+        [locationId],
+      );
+      openJobsCount += Number(boxJobs?.cnt || 0);
+    }
+  }
+
+  const stockSkuCount = Number(stockAgg?.sku_cnt || 0);
+  const stockTotalQty = Number(stockAgg?.total_qty || 0);
+  const activeUnitCount = Number(activeUnits?.cnt || 0);
+  const openOrdersCount = Number(openPartsOrders?.cnt || 0);
+  const openBoxesCount = Number(openPartsBoxes?.cnt || 0);
+  const openPoCount = Number(openPurchaseOrders?.cnt || 0);
+
+  const canHardDelete =
+    stockSkuCount === 0 &&
+    stockTotalQty <= 0 &&
+    activeUnitCount === 0 &&
+    openOrdersCount === 0 &&
+    openBoxesCount === 0 &&
+    openPoCount === 0 &&
+    openJobsCount === 0 &&
+    linkedVanCount === 0 &&
+    linkedTechCount === 0 &&
+    !loc.technician_id;
+
+  return {
+    stock_sku_count: stockSkuCount,
+    stock_total_qty: stockTotalQty,
+    active_unit_count: activeUnitCount,
+    open_parts_orders: openOrdersCount,
+    open_parts_boxes: openBoxesCount,
+    open_purchase_orders: openPoCount,
+    open_jobs: openJobsCount,
+    linked_van_count: linkedVanCount,
+    linked_technician_count: linkedTechCount,
+    assigned_technician_id: loc.technician_id,
+    assigned_technician_name: loc.technician_name || null,
+    can_hard_delete: canHardDelete,
+  };
+}
+
+function buildDependencyBlockMessage(name: string, type: string, deps: LocationDependencies): string {
+  const reasons: string[] = [];
+  if (deps.stock_total_qty > 0) {
+    reasons.push(`${deps.stock_total_qty} part${deps.stock_total_qty === 1 ? "" : "s"} in stock across ${deps.stock_sku_count} SKU${deps.stock_sku_count === 1 ? "" : "s"}`);
+  }
+  if (deps.active_unit_count > 0) {
+    reasons.push(`${deps.active_unit_count} active serialized unit${deps.active_unit_count === 1 ? "" : "s"}`);
+  }
+  if (deps.linked_van_count > 0) {
+    reasons.push(`${deps.linked_van_count} active linked van${deps.linked_van_count === 1 ? "" : "s"}`);
+  }
+  if (type === "van" && deps.assigned_technician_name) {
+    reasons.push(`assigned technician ${deps.assigned_technician_name}`);
+  } else if (deps.linked_technician_count > 0) {
+    reasons.push(`${deps.linked_technician_count} linked technician${deps.linked_technician_count === 1 ? "" : "s"}`);
+  }
+  if (deps.open_jobs > 0) {
+    reasons.push(`${deps.open_jobs} open job${deps.open_jobs === 1 ? "" : "s"}`);
+  }
+  if (deps.open_parts_boxes > 0) {
+    reasons.push(`${deps.open_parts_boxes} active parts box${deps.open_parts_boxes === 1 ? "" : "es"}`);
+  }
+  if (deps.open_parts_orders > 0) {
+    reasons.push(`${deps.open_parts_orders} open parts order${deps.open_parts_orders === 1 ? "" : "s"}`);
+  }
+  if (deps.open_purchase_orders > 0) {
+    reasons.push(`${deps.open_purchase_orders} open purchase order${deps.open_purchase_orders === 1 ? "" : "s"}`);
+  }
+  const detail = reasons.length > 0 ? reasons.join(", ") : "linked operational records";
+  return `Cannot permanently delete ${name} because it still has ${detail}. Reassign or clear those items first, or archive it instead.`;
+}
+
+async function listEnrichedLocations(includeInactive: boolean): Promise<Array<Record<string, unknown>>> {
+  const rows = await query<{
+    id: string;
+    name: string;
+    type: string;
+    technician_id: string | null;
+    warehouse_id: string | null;
+    address: string;
+    notes: string;
+    active: number;
+    created_at: string;
+    technician_name: string | null;
+    technician_color: string | null;
+    warehouse_name: string | null;
+    warehouse_address: string | null;
+  }>(
+    `SELECT l.id, l.name, l.type, l.technician_id, l.warehouse_id,
+       COALESCE(l.address, '') AS address, COALESCE(l.notes, '') AS notes,
+       l.active, l.created_at,
+       t.name AS technician_name, t.color AS technician_color,
+       wh.name AS warehouse_name, COALESCE(wh.address, '') AS warehouse_address
+     FROM locations l
+     LEFT JOIN technicians t ON t.id = l.technician_id
+     LEFT JOIN locations wh ON wh.id = l.warehouse_id
+     ${includeInactive ? "" : "WHERE l.active = 1"}
+     ORDER BY CASE WHEN l.type = 'warehouse' THEN 0 ELSE 1 END, l.active DESC, l.name ASC`,
+  );
+
+  // Stock aggregates by location
+  const stockAggRows = await query<{ location_id: string; sku_cnt: number; total_qty: number }>(
+    `SELECT location_id, COUNT(*) AS sku_cnt, COALESCE(SUM(quantity), 0) AS total_qty
+     FROM location_stock
+     WHERE quantity > 0
+     GROUP BY location_id`,
+  );
+  const stockMap = new Map(
+    stockAggRows.map((r) => [r.location_id, { sku_cnt: Number(r.sku_cnt || 0), total_qty: Number(r.total_qty || 0) }]),
+  );
+
+  const hasPartUnits = await tableExistsInSqlite("part_units");
+  const unitAggRows = hasPartUnits
+    ? await query<{ location_id: string; cnt: number }>(
+        `SELECT location_id, COUNT(*) AS cnt
+         FROM part_units
+         WHERE location_id IS NOT NULL
+           AND status IN ('in_stock','with_tech','awaiting_return','rma_pending','rma_returned')
+         GROUP BY location_id`,
+      )
+    : [];
+  const unitMap = new Map(unitAggRows.map((r) => [r.location_id, Number(r.cnt || 0)]));
+
+  // Active vans grouped by warehouse_id
+  const activeVans = await query<{
+    id: string;
+    name: string;
+    warehouse_id: string | null;
+    technician_id: string | null;
+    technician_name: string | null;
+    technician_color: string | null;
+  }>(
+    `SELECT l.id, l.name, l.warehouse_id, l.technician_id, t.name AS technician_name, t.color AS technician_color
+     FROM locations l
+     LEFT JOIN technicians t ON t.id = l.technician_id
+     WHERE l.type = 'van' AND l.active = 1
+     ORDER BY l.name ASC`,
+  );
+  const vansByWarehouse = new Map<string, Array<{ id: string; name: string; technician_id: string | null; technician_name: string | null }>>();
+  for (const v of activeVans) {
+    if (!v.warehouse_id) continue;
+    const list = vansByWarehouse.get(v.warehouse_id) || [];
+    list.push({
+      id: v.id,
+      name: v.name,
+      technician_id: v.technician_id,
+      technician_name: v.technician_name || null,
+    });
+    vansByWarehouse.set(v.warehouse_id, list);
+  }
+
+  // Technicians grouped by resolved home warehouse (van's warehouse_id OR direct technicians.warehouse_id)
+  const techsForWarehouses = await query<{
+    id: string;
+    name: string;
+    color: string;
+    active: number;
+    direct_wh_id: string | null;
+    van_id: string | null;
+    van_name: string | null;
+    van_wh_id: string | null;
+  }>(
+    `SELECT t.id, t.name, t.color, t.active, t.warehouse_id AS direct_wh_id,
+       v.id AS van_id, v.name AS van_name, v.warehouse_id AS van_wh_id
+     FROM technicians t
+     LEFT JOIN locations v ON v.technician_id = t.id AND v.type = 'van' AND v.active = 1
+     WHERE t.active = 1
+     ORDER BY t.name ASC`,
+  );
+  const techsByWarehouse = new Map<
+    string,
+    Array<{ id: string; name: string; color: string; van_id: string | null; van_name: string | null; source: "van" | "direct" }>
+  >();
+  for (const tech of techsForWarehouses) {
+    const resolvedWhId = tech.van_wh_id || tech.direct_wh_id;
+    if (!resolvedWhId) continue;
+    const list = techsByWarehouse.get(resolvedWhId) || [];
+    if (!list.some((item) => item.id === tech.id)) {
+      list.push({
+        id: tech.id,
+        name: tech.name,
+        color: tech.color,
+        van_id: tech.van_id,
+        van_name: tech.van_name,
+        source: tech.van_wh_id ? "van" : "direct",
+      });
+      techsByWarehouse.set(resolvedWhId, list);
+    }
+  }
+
+  const enriched: Array<Record<string, unknown>> = [];
+  for (const r of rows) {
+    const st = stockMap.get(r.id) || { sku_cnt: 0, total_qty: 0 };
+    const linkedVans = r.type === "warehouse" ? vansByWarehouse.get(r.id) || [] : [];
+    const linkedTechs = r.type === "warehouse" ? techsByWarehouse.get(r.id) || [] : [];
+    const deps = await computeLocationDependencies(r.id);
+    enriched.push({
+      ...r,
+      assigned_technician_id: r.technician_id,
+      stock_sku_count: st.sku_cnt,
+      stock_total_qty: st.total_qty,
+      active_unit_count: unitMap.get(r.id) || 0,
+      linked_vans: linkedVans,
+      van_count: linkedVans.length,
+      linked_technicians: linkedTechs,
+      technician_count: linkedTechs.length,
+      dependencies: deps,
+    });
+  }
+  return enriched;
+}
+
+async function getEnrichedLocationById(id: string): Promise<Record<string, unknown> | null> {
+  const all = await listEnrichedLocations(true);
+  return all.find((l) => l.id === id) || null;
+}
+
 fsmSuiteApp.openapi(
   createRoute({
     method: "get",
     path: "/api/inventory/locations",
+    request: {
+      query: z.object({
+        include_inactive: z.string().optional(),
+      }),
+    },
     responses: { 200: { description: "Warehouses and technician vans", content: json(z.any()) } },
   }),
   async (c) => {
-    const locations = await query<Record<string, unknown>>(
-      `SELECT l.*, t.name AS technician_name, t.color AS technician_color
-       FROM locations l
-       LEFT JOIN technicians t ON t.id = l.technician_id
-       WHERE l.active = 1
-       ORDER BY CASE WHEN l.type = 'warehouse' THEN 0 ELSE 1 END, l.name ASC`,
-    );
+    const q = c.req.valid("query");
+    const includeInactive = q.include_inactive === "1" || q.include_inactive === "true";
+    const locations = await listEnrichedLocations(includeInactive);
     return c.json({ locations }, 200);
   },
 );
@@ -1839,22 +2186,230 @@ fsmSuiteApp.openapi(
             name: z.string().trim().min(1).max(80),
             type: z.enum(["warehouse", "van"]),
             technician_id: z.string().uuid().nullable().optional(),
+            assigned_technician_id: z.string().uuid().nullable().optional(),
+            warehouse_id: z.string().uuid().nullable().optional(),
+            address: z.string().trim().max(240).optional(),
             notes: z.string().trim().max(240).optional(),
           }),
         ),
       },
     },
-    responses: { 201: { description: "Location created", content: json(z.any()) } },
+    responses: {
+      201: { description: "Location created", content: json(z.any()) },
+      400: { description: "Validation error", content: json(ErrorSchema) },
+    },
   }),
   async (c) => {
-    const { errorResponse } = await checkPermission(c, "action.inventory.receive_mint");
-    if (errorResponse) return errorResponse as never;
     const b = c.req.valid("json");
-    const created = await get<Record<string, unknown>>(
-      "INSERT INTO locations (name, type, technician_id, notes) VALUES (?, ?, ?, ?) RETURNING *",
-      [b.name, b.type, b.technician_id ?? null, b.notes || ""],
+    const requiredPerm = b.type === "van" ? "action.fleet.manage_vans" : "action.fleet.manage_warehouses";
+    const { errorResponse } = await checkPermission(c, requiredPerm);
+    if (errorResponse) return errorResponse as never;
+
+    const techId = b.type === "van" ? (b.technician_id ?? b.assigned_technician_id ?? null) : null;
+    const warehouseId = b.type === "van" ? (b.warehouse_id ?? null) : null;
+    const address = b.type === "warehouse" ? (b.address ?? "").trim() : "";
+
+    if (warehouseId) {
+      const wh = await get<{ id: string; type: string }>(
+        "SELECT id, type FROM locations WHERE id = ?",
+        [warehouseId],
+      );
+      if (!wh || wh.type !== "warehouse") {
+        return c.json({ error: "Selected home warehouse was not found." }, 400);
+      }
+    }
+
+    if (techId) {
+      const tech = await get<{ id: string }>("SELECT id FROM technicians WHERE id = ?", [techId]);
+      if (!tech) {
+        return c.json({ error: "Selected technician was not found." }, 400);
+      }
+      // Enforce 1 active van per technician (auto-reassign on swap)
+      await run(
+        "UPDATE locations SET technician_id = NULL WHERE type = 'van' AND active = 1 AND technician_id = ?",
+        [techId],
+      );
+    }
+
+    const created = await get<{ id: string }>(
+      `INSERT INTO locations (name, type, technician_id, warehouse_id, address, notes, active)
+       VALUES (?, ?, ?, ?, ?, ?, 1) RETURNING id`,
+      [b.name, b.type, techId, warehouseId, address, b.notes || ""],
     );
-    return c.json(created!, 201);
+
+    const mutationId = c.req.header("X-Mutation-Id") || null;
+    if (created?.id) {
+      void emitRealtimeEvent({ type: "inventory.updated", id: created.id, actor_mutation_id: mutationId });
+      void emitRealtimeEvent({ type: "technician.updated", id: techId || created.id, actor_mutation_id: mutationId });
+    }
+    const enriched = created?.id ? await getEnrichedLocationById(created.id) : null;
+    return c.json(enriched || created!, 201);
+  },
+);
+
+fsmSuiteApp.openapi(
+  createRoute({
+    method: "put",
+    path: "/api/inventory/locations/{id}",
+    request: {
+      params: IdParam,
+      body: {
+        content: json(
+          z.object({
+            name: z.string().trim().min(1).max(80).optional(),
+            technician_id: z.string().uuid().nullable().optional(),
+            assigned_technician_id: z.string().uuid().nullable().optional(),
+            warehouse_id: z.string().uuid().nullable().optional(),
+            address: z.string().trim().max(240).optional(),
+            notes: z.string().trim().max(240).optional(),
+            active: z.union([z.number().int().min(0).max(1), z.boolean()]).optional(),
+          }),
+        ),
+      },
+    },
+    responses: {
+      200: { description: "Location updated", content: json(z.any()) },
+      400: { description: "Validation error", content: json(ErrorSchema) },
+      404: { description: "Location not found", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const preCheck = await checkPermission(c, [
+      "action.fleet.manage_vans",
+      "action.fleet.manage_warehouses",
+    ]);
+    if (preCheck.errorResponse) return preCheck.errorResponse as never;
+    const { id } = c.req.valid("param");
+    const b = c.req.valid("json");
+
+    const existing = await get<{
+      id: string;
+      name: string;
+      type: string;
+      technician_id: string | null;
+      warehouse_id: string | null;
+      address: string;
+      notes: string;
+      active: number;
+    }>("SELECT * FROM locations WHERE id = ?", [id]);
+    if (!existing) return c.json({ error: "Location not found" }, 404);
+
+    const exactPerm = existing.type === "van" ? "action.fleet.manage_vans" : "action.fleet.manage_warehouses";
+    const exactCheck = await checkPermission(c, exactPerm);
+    if (exactCheck.errorResponse) return exactCheck.errorResponse as never;
+
+    const nextActive =
+      b.active === undefined ? Number(existing.active) : typeof b.active === "boolean" ? (b.active ? 1 : 0) : b.active;
+
+    let nextTechId = existing.technician_id;
+    const techFieldProvided = b.technician_id !== undefined || b.assigned_technician_id !== undefined;
+    if (existing.type === "van" && techFieldProvided) {
+      nextTechId = b.technician_id !== undefined ? b.technician_id : (b.assigned_technician_id ?? null);
+    }
+    // Archiving a van clears its active technician link so the technician can be assigned a replacement van cleanly
+    if (existing.type === "van" && nextActive === 0) {
+      nextTechId = null;
+    }
+
+    let nextWarehouseId = existing.warehouse_id;
+    if (existing.type === "van" && b.warehouse_id !== undefined) {
+      nextWarehouseId = b.warehouse_id;
+    }
+
+    if (nextWarehouseId) {
+      if (nextWarehouseId === id) {
+        return c.json({ error: "A location cannot reference itself as its home warehouse." }, 400);
+      }
+      const wh = await get<{ id: string; type: string }>("SELECT id, type FROM locations WHERE id = ?", [nextWarehouseId]);
+      if (!wh || wh.type !== "warehouse") {
+        return c.json({ error: "Selected home warehouse was not found." }, 400);
+      }
+    }
+
+    if (nextTechId) {
+      const tech = await get<{ id: string }>("SELECT id FROM technicians WHERE id = ?", [nextTechId]);
+      if (!tech) {
+        return c.json({ error: "Selected technician was not found." }, 400);
+      }
+      if (existing.type === "van" && nextActive === 1) {
+        // Enforce 1 active van per technician (auto-reassign on swap)
+        await run(
+          "UPDATE locations SET technician_id = NULL WHERE type = 'van' AND active = 1 AND technician_id = ? AND id != ?",
+          [nextTechId, id],
+        );
+      }
+    }
+
+    const nextName = b.name !== undefined ? b.name : existing.name;
+    const nextNotes = b.notes !== undefined ? b.notes : existing.notes;
+    const nextAddress =
+      existing.type === "warehouse" ? (b.address !== undefined ? b.address : existing.address || "") : "";
+
+    await run(
+      `UPDATE locations
+       SET name = ?, technician_id = ?, warehouse_id = ?, address = ?, notes = ?, active = ?
+       WHERE id = ?`,
+      [nextName, existing.type === "van" ? nextTechId : null, existing.type === "van" ? nextWarehouseId : null, nextAddress, nextNotes, nextActive, id],
+    );
+
+    const mutationId = c.req.header("X-Mutation-Id") || null;
+    void emitRealtimeEvent({ type: "inventory.updated", id, actor_mutation_id: mutationId });
+    void emitRealtimeEvent({ type: "technician.updated", id: nextTechId || id, actor_mutation_id: mutationId });
+
+    const enriched = await getEnrichedLocationById(id);
+    return c.json(enriched || { id }, 200);
+  },
+);
+
+fsmSuiteApp.openapi(
+  createRoute({
+    method: "delete",
+    path: "/api/inventory/locations/{id}",
+    request: { params: IdParam },
+    responses: {
+      200: { description: "Location permanently deleted", content: json(OkSchema) },
+      404: { description: "Location not found", content: json(ErrorSchema) },
+      409: { description: "Location has active stock or linked records", content: json(z.any()) },
+    },
+  }),
+  async (c) => {
+    const preCheck = await checkPermission(c, [
+      "action.fleet.manage_vans",
+      "action.fleet.manage_warehouses",
+    ]);
+    if (preCheck.errorResponse) return preCheck.errorResponse as never;
+    const { id } = c.req.valid("param");
+
+    const loc = await get<{ id: string; name: string; type: string }>(
+      "SELECT id, name, type FROM locations WHERE id = ?",
+      [id],
+    );
+    if (!loc) return c.json({ error: "Location not found" }, 404);
+
+    const exactPerm = loc.type === "van" ? "action.fleet.manage_vans" : "action.fleet.manage_warehouses";
+    const exactCheck = await checkPermission(c, exactPerm);
+    if (exactCheck.errorResponse) return exactCheck.errorResponse as never;
+
+    const deps = await computeLocationDependencies(id);
+    if (deps && !deps.can_hard_delete) {
+      return c.json(
+        {
+          error: buildDependencyBlockMessage(loc.name, loc.type, deps),
+          code: "LOCATION_HAS_DEPENDENCIES",
+          dependencies: deps,
+        },
+        409,
+      );
+    }
+
+    await run("DELETE FROM location_stock WHERE location_id = ? AND quantity <= 0", [id]);
+    await run("DELETE FROM locations WHERE id = ?", [id]);
+
+    const mutationId = c.req.header("X-Mutation-Id") || null;
+    void emitRealtimeEvent({ type: "inventory.updated", id, actor_mutation_id: mutationId });
+    void emitRealtimeEvent({ type: "technician.updated", id, actor_mutation_id: mutationId });
+
+    return c.json({ ok: true }, 200);
   },
 );
 
@@ -1871,9 +2426,21 @@ fsmSuiteApp.openapi(
   }),
   async (c) => {
     const session = await resolveAuthSession(c);
-    const locations = await query<{ id: string; name: string; type: string; technician_id: string | null; technician_name: string | null }>(
-      `SELECT l.id, l.name, l.type, l.technician_id, t.name AS technician_name
-       FROM locations l LEFT JOIN technicians t ON t.id = l.technician_id
+    const locations = await query<{
+      id: string;
+      name: string;
+      type: string;
+      technician_id: string | null;
+      technician_name: string | null;
+      warehouse_id: string | null;
+      warehouse_name: string | null;
+      address: string;
+    }>(
+      `SELECT l.id, l.name, l.type, l.technician_id, t.name AS technician_name,
+         l.warehouse_id, wh.name AS warehouse_name, COALESCE(l.address, '') AS address
+       FROM locations l
+       LEFT JOIN technicians t ON t.id = l.technician_id
+       LEFT JOIN locations wh ON wh.id = l.warehouse_id
        WHERE l.active = 1
        ORDER BY CASE WHEN l.type = 'warehouse' THEN 0 ELSE 1 END, l.name ASC`,
     );

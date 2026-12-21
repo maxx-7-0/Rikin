@@ -91,6 +91,7 @@ export function MaterialList() {
     liveDataLoaded,
     navigate,
     refresh,
+    refreshTechnicians,
     getCoreFieldMeta,
     getAllowedTags,
     getCustomFields,
@@ -102,14 +103,26 @@ export function MaterialList() {
   const canViewBoxes = hasPermission("tab.boxes");
   const canViewRmas = hasPermission("tab.rmas");
   const canManageRmas = hasPermission("action.inventory.manage_rmas");
+  const canManageVans = hasPermission("action.fleet.manage_vans");
+  const canManageWarehouses = hasPermission("action.fleet.manage_warehouses");
+  const canAddAnyLocation = canManageVans || canManageWarehouses;
+
+  const initialQueryLocationId =
+    typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("location") : null;
 
   const [activeView, setActiveView] = useState<"stock" | "boxes" | "rmas">(
-    hasPermission("tab.inventory") ? "stock" : canViewBoxes ? "boxes" : "rmas",
+    initialQueryLocationId && hasPermission("tab.inventory")
+      ? "stock"
+      : hasPermission("tab.inventory")
+        ? "stock"
+        : canViewBoxes
+          ? "boxes"
+          : "rmas",
   );
   const [locations, setLocations] = useState<StockLocation[]>([]);
   const [stockItems, setStockItems] = useState<StockMatrixItem[]>([]);
   const [assignedLocId, setAssignedLocId] = useState<string | null>(null);
-  const [selectedLocId, setSelectedLocId] = useState<string>("all");
+  const [selectedLocId, setSelectedLocId] = useState<string>(initialQueryLocationId || "all");
   const [searchQuery, setSearchQuery] = useState("");
   const [inventoryTagFilter, setInventoryTagFilter] = useState<string[]>([]);
   const [inventoryTagMatch, setInventoryTagMatch] = useState<TagMatchMode>("any");
@@ -189,6 +202,8 @@ export function MaterialList() {
     name: "",
     type: "van" as "warehouse" | "van",
     technician_id: "",
+    warehouse_id: "",
+    address: "",
     notes: "",
   });
 
@@ -205,11 +220,20 @@ export function MaterialList() {
         items: StockMatrixItem[];
         assigned_location_id: string | null;
       }>("GET", "/api/inventory/stock");
-      setLocations(res.locations || []);
+      const nextLocations = res.locations || [];
+      setLocations(nextLocations);
       setStockItems(res.items || []);
       setAssignedLocId(res.assigned_location_id || null);
-      if (res.assigned_location_id && selectedLocId === "all") {
+
+      const urlLocId =
+        typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("location") : null;
+      if (urlLocId && nextLocations.some((l) => l.id === urlLocId)) {
+        setSelectedLocId(urlLocId);
+        if (hasPermission("tab.inventory")) setActiveView("stock");
+      } else if (res.assigned_location_id && selectedLocId === "all") {
         setSelectedLocId(res.assigned_location_id);
+      } else if (selectedLocId !== "all" && !nextLocations.some((l) => l.id === selectedLocId)) {
+        setSelectedLocId("all");
       }
     } catch {
       // Fallback gracefully if offline
@@ -401,11 +425,13 @@ export function MaterialList() {
         name: locForm.name.trim(),
         type: locForm.type,
         technician_id: locForm.type === "van" ? locForm.technician_id || null : null,
+        warehouse_id: locForm.type === "van" ? locForm.warehouse_id || null : null,
+        address: locForm.type === "warehouse" ? locForm.address.trim() : undefined,
         notes: locForm.notes.trim() || undefined,
       });
-      setLocForm({ name: "", type: "van", technician_id: "", notes: "" });
+      setLocForm({ name: "", type: "van", technician_id: "", warehouse_id: "", address: "", notes: "" });
       setShowNewLoc(false);
-      await loadStockMatrix();
+      await Promise.all([loadStockMatrix(), refreshTechnicians()]);
     } catch (err) {
       setError((err as Error).message);
     }
@@ -570,9 +596,25 @@ export function MaterialList() {
           <button type="button" class="btn" disabled={readOnly} onClick={() => setShowScanner(true)}>
             <QrCode size={15} /> Scan Unit / Box
           </button>
-          {!assignedLocId && activeView === "stock" && (
-            <button type="button" class="btn" disabled={readOnly} onClick={() => setShowNewLoc(true)}>
-              <Truck size={15} /> Add Van / Warehouse
+          {!assignedLocId && activeView === "stock" && canAddAnyLocation && (
+            <button
+              type="button"
+              class="btn"
+              disabled={readOnly}
+              onClick={() => {
+                setLocForm((prev) => ({
+                  ...prev,
+                  type: canManageVans ? "van" : "warehouse",
+                }));
+                setShowNewLoc(true);
+              }}
+            >
+              <Truck size={15} />{" "}
+              {canManageVans && canManageWarehouses
+                ? "Add Van / Warehouse"
+                : canManageVans
+                  ? "Add Van"
+                  : "Add Warehouse"}
             </button>
           )}
           {canAiImport && (
@@ -1856,11 +1898,17 @@ export function MaterialList() {
       )}
 
       {/* Add Location Modal */}
-      {showNewLoc && (
+      {showNewLoc && canAddAnyLocation && (
         <div class="modal-overlay" onClick={() => setShowNewLoc(false)}>
           <div class="modal" onClick={(e) => e.stopPropagation()}>
             <div class="modal-header">
-              <h2>Add Warehouse or Service Van</h2>
+              <h2>
+                {canManageVans && canManageWarehouses
+                  ? "Add Warehouse or Service Van"
+                  : canManageVans
+                    ? "Add Service Van"
+                    : "Add Warehouse"}
+              </h2>
               <button type="button" class="btn-icon" onClick={() => setShowNewLoc(false)} aria-label="Close">
                 <X size={16} />
               </button>
@@ -1885,22 +1933,48 @@ export function MaterialList() {
                       setLocForm({ ...locForm, type: (e.target as HTMLSelectElement).value as "warehouse" | "van" })
                     }
                   >
-                    <option value="van">Technician Service Van</option>
-                    <option value="warehouse">Warehouse / Shop</option>
+                    {canManageVans && <option value="van">Technician Service Van</option>}
+                    {canManageWarehouses && <option value="warehouse">Warehouse / Shop</option>}
                   </select>
                 </div>
-                {locForm.type === "van" && (
-                  <div class="form-group">
-                    <label>Assigned Technician</label>
-                    <select
-                      value={locForm.technician_id}
-                      onChange={(e) => setLocForm({ ...locForm, technician_id: (e.target as HTMLSelectElement).value })}
-                    >
-                      <option value="">Unassigned van</option>
-                      {technicianLookup.map((t) => (
-                        <option key={t.id} value={t.id}>{t.name}</option>
-                      ))}
-                    </select>
+                {locForm.type === "van" ? (
+                  <>
+                    <div class="form-group">
+                      <label>Assigned Technician</label>
+                      <select
+                        value={locForm.technician_id}
+                        onChange={(e) => setLocForm({ ...locForm, technician_id: (e.target as HTMLSelectElement).value })}
+                      >
+                        <option value="">Unassigned van</option>
+                        {technicianLookup.map((t) => (
+                          <option key={t.id} value={t.id}>{t.name}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div class="form-group full-width">
+                      <label>Home Warehouse</label>
+                      <select
+                        value={locForm.warehouse_id}
+                        onChange={(e) => setLocForm({ ...locForm, warehouse_id: (e.target as HTMLSelectElement).value })}
+                      >
+                        <option value="">No home warehouse</option>
+                        {locations
+                          .filter((l) => l.type === "warehouse")
+                          .map((w) => (
+                            <option key={w.id} value={w.id}>{w.name}</option>
+                          ))}
+                      </select>
+                    </div>
+                  </>
+                ) : (
+                  <div class="form-group full-width">
+                    <label>Address / Location</label>
+                    <input
+                      type="text"
+                      placeholder="e.g., 420 Industrial Pkwy, Austin, TX 78701"
+                      value={locForm.address}
+                      onInput={(e) => setLocForm({ ...locForm, address: (e.target as HTMLInputElement).value })}
+                    />
                   </div>
                 )}
               </div>

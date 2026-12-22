@@ -55,13 +55,15 @@ export type View =
   | "settings"
   | "users"
   | "accounting"
-  | "login";
+  | "login"
+  | "reset-password";
 
 export type StaffRole = "admin" | "dispatcher" | "technician";
 
 export interface StaffSessionUser {
   userId: string;
   username: string;
+  email?: string | null;
   displayName: string;
   name: string;
   roleId: string;
@@ -105,6 +107,7 @@ export interface AdminRoleRecord {
 export interface AdminUserRecord {
   id: string;
   username: string;
+  email?: string | null;
   display_name: string;
   role_id: string;
   role_name: string;

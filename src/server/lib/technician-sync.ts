@@ -143,12 +143,13 @@ export async function syncUserTechnicianProfile(
   const user = await get<{
     id: string;
     username: string;
+    email: string | null;
     display_name: string;
     role_id: string;
     technician_id: string | null;
     is_active: number;
   }>(
-    "SELECT id, username, display_name, role_id, technician_id, is_active FROM users WHERE id = ?",
+    "SELECT id, username, email, display_name, role_id, technician_id, is_active FROM users WHERE id = ?",
     [userId],
   );
   if (!user) {
@@ -200,7 +201,10 @@ export async function syncUserTechnicianProfile(
   if (shouldBeActiveTech) {
     if (byUserId) {
       const nextName = user.display_name.trim() || user.username;
-      const nextEmail = options.email !== undefined ? options.email.trim() : byUserId.email;
+      const nextEmail =
+        options.email !== undefined
+          ? options.email.trim()
+          : (user.email || "").trim() || byUserId.email;
       const nextPhone = options.phone !== undefined ? options.phone.trim() : byUserId.phone;
       const nextColor =
         options.color && options.color.trim() ? options.color.trim() : byUserId.color || pickTechColor(user.id);
@@ -226,7 +230,7 @@ export async function syncUserTechnicianProfile(
 
     const techName = user.display_name.trim() || user.username;
     const techColor = options.color && options.color.trim() ? options.color.trim() : pickTechColor(user.id);
-    const techEmail = options.email !== undefined ? options.email.trim() : "";
+    const techEmail = options.email !== undefined ? options.email.trim() : (user.email || "").trim();
     const techPhone = options.phone !== undefined ? options.phone.trim() : "";
 
     const inserted = await get<{ id: string }>(

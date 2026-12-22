@@ -8,6 +8,7 @@ const RECORD_KEY = "current";
 export interface OfflineAuthSnapshot {
   userId: string;
   username: string;
+  email?: string | null;
   displayName: string;
   roleId: string;
   roleName: string;
@@ -47,6 +48,7 @@ export async function saveCachedSession(user: StaffSessionUser): Promise<void> {
   const snapshot: OfflineAuthSnapshot = {
     userId: user.userId,
     username: user.username,
+    email: user.email ?? null,
     displayName: user.displayName || user.name,
     roleId: user.roleId,
     roleName: user.roleName,
@@ -131,6 +133,7 @@ export async function loadCachedSession(): Promise<StaffSessionUser | null> {
   return {
     userId: record.userId,
     username: record.username,
+    email: record.email ?? null,
     displayName: record.displayName,
     name: record.displayName,
     roleId: record.roleId,

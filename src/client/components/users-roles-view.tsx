@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
 import {
+  Check,
   CheckCircle2,
   Copy,
   KeyRound,
@@ -159,6 +160,14 @@ export function UsersRolesView({
   const [sessionsList, setSessionsList] = useState<AdminUserSessionRecord[]>([]);
   const [sessionsLoading, setSessionsLoading] = useState(false);
 
+  // One-click Admin Password Reset (PIN confirmation + one-time temp password display)
+  const [resetFlowTarget, setResetFlowTarget] = useState<AdminUserRecord | null>(null);
+  const [resetPinInput, setResetPinInput] = useState("");
+  const [resetBusy, setResetBusy] = useState(false);
+  const [resetError, setResetError] = useState<string | null>(null);
+  const [generatedTempPassword, setGeneratedTempPassword] = useState<string | null>(null);
+  const [copiedTempPassword, setCopiedTempPassword] = useState(false);
+
   // Delete confirmation modal
   const [pendingDelete, setPendingDelete] = useState<
     | { kind: "role"; id: string; label: string }
@@ -192,6 +201,19 @@ export function UsersRolesView({
     open: Boolean(sessionsTarget),
     id: "admin-user-sessions-modal",
     onClose: () => setSessionsTarget(null),
+  });
+
+  useBackLayer({
+    open: Boolean(resetFlowTarget),
+    id: "admin-user-reset-password-modal",
+    disabled: resetBusy,
+    onClose: () => {
+      setResetFlowTarget(null);
+      setResetPinInput("");
+      setResetError(null);
+      setGeneratedTempPassword(null);
+      setCopiedTempPassword(false);
+    },
   });
 
   const isAdmin = Boolean(authStatus.user?.isSystemAdmin) && hasPermission("action.users.manage");
@@ -341,7 +363,7 @@ export function UsersRolesView({
       admin_pin: "",
       technician_id: user.technician_id || "",
       assigned_box_id: user.assigned_box_id || "",
-      email: user.technician_email || "",
+      email: user.email || user.technician_email || "",
       phone: user.technician_phone || "",
       color: user.technician_color || "#16a34a",
       is_active: user.is_active,
@@ -351,23 +373,100 @@ export function UsersRolesView({
   };
 
   const selectedModalRole = roles.find((r) => r.id === userForm.role_id) || null;
-  const selectedModalRoleIsAdmin = selectedModalRole?.name.trim().toLowerCase() === "admin";
+  const selectedModalRoleLower = (selectedModalRole?.name || "").trim().toLowerCase();
+  const selectedModalRoleIsAdmin = selectedModalRoleLower === "admin";
+  const selectedModalRoleRequiresEmail =
+    selectedModalRoleLower === "admin" ||
+    selectedModalRoleLower === "owner" ||
+    selectedModalRoleLower === "administrator";
   const showFieldProfileFields = Boolean(
     selectedModalRole?.permissions["action.field_assignable"] ||
       editingUser?.is_field_assignable ||
       userForm.technician_id,
   );
 
+  const openResetPasswordPrompt = (target: AdminUserRecord) => {
+    setResetFlowTarget(target);
+    setResetPinInput("");
+    setResetError(null);
+    setGeneratedTempPassword(null);
+    setCopiedTempPassword(false);
+  };
+
+  const closeResetPasswordPrompt = () => {
+    if (resetBusy) return;
+    setResetFlowTarget(null);
+    setResetPinInput("");
+    setResetError(null);
+    setGeneratedTempPassword(null);
+    setCopiedTempPassword(false);
+  };
+
+  const handleConfirmAdminPasswordReset = async (e: Event) => {
+    e.preventDefault();
+    if (!resetFlowTarget || resetBusy) return;
+    const cleanedPin = resetPinInput.trim();
+    if (cleanedPin.length < 4) {
+      setResetError("Enter your Admin PIN (at least 4 characters) to authorize this password reset.");
+      return;
+    }
+    setResetBusy(true);
+    setResetError(null);
+    try {
+      await api("POST", "/api/auth/verify-admin-pin", { pin: cleanedPin });
+      const res = await api<{ ok: boolean; tempPassword: string }>(
+        "POST",
+        `/api/admin/users/${resetFlowTarget.id}/reset-password`,
+        {},
+      );
+      setGeneratedTempPassword(res.tempPassword);
+      setResetPinInput("");
+      await loadAdminData();
+      await onRefreshAuth();
+      setStatusMessage(
+        `Reset password for @${resetFlowTarget.username}. Active sessions were revoked and a password change is required on next login.`,
+      );
+    } catch (err) {
+      setResetError((err as Error).message || "Unable to reset password.");
+    } finally {
+      setResetBusy(false);
+    }
+  };
+
+  const handleCopyTempPassword = async () => {
+    if (!generatedTempPassword) return;
+    try {
+      await navigator.clipboard.writeText(generatedTempPassword);
+      setCopiedTempPassword(true);
+      setTimeout(() => setCopiedTempPassword(false), 2500);
+    } catch {
+      const textarea = document.createElement("textarea");
+      textarea.value = generatedTempPassword;
+      textarea.style.position = "fixed";
+      textarea.style.opacity = "0";
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand("copy");
+      document.body.removeChild(textarea);
+      setCopiedTempPassword(true);
+      setTimeout(() => setCopiedTempPassword(false), 2500);
+    }
+  };
+
   const handleSaveUser = async (e: Event) => {
     e.preventDefault();
     if (savingUser) return;
+    const trimmedEmail = userForm.email.trim();
+    if (selectedModalRoleRequiresEmail && !trimmedEmail) {
+      setLocalError(`A valid email address is required for ${selectedModalRole?.name || "Admin"} accounts.`);
+      return;
+    }
     setSavingUser(true);
     setLocalError(null);
     setStatusMessage(null);
     try {
       const contactFields = showFieldProfileFields
         ? {
-            email: userForm.email.trim(),
             phone: userForm.phone.trim(),
             color: userForm.color || "#16a34a",
           }
@@ -375,6 +474,7 @@ export function UsersRolesView({
       if (editingUser) {
         await api("PUT", `/api/admin/users/${editingUser.id}`, {
           display_name: userForm.display_name.trim(),
+          email: trimmedEmail,
           role_id: userForm.role_id,
           ...(userForm.password.trim() ? { password: userForm.password } : {}),
           ...(selectedModalRoleIsAdmin && userForm.admin_pin.trim()
@@ -390,6 +490,7 @@ export function UsersRolesView({
         await api("POST", "/api/admin/users", {
           username: userForm.username.trim().toLowerCase(),
           display_name: userForm.display_name.trim(),
+          email: trimmedEmail,
           role_id: userForm.role_id,
           password: userForm.password,
           ...(selectedModalRoleIsAdmin && userForm.admin_pin.trim()
@@ -703,9 +804,15 @@ export function UsersRolesView({
                       <div class="user-cell-name">
                         <strong>{u.display_name}</strong>
                         {isSelf && <span class="badge badge-info">You</span>}
+                        {u.must_change_password && (
+                          <span class="badge badge-warning" title="User must change password on next sign-in">
+                            Password Reset Pending
+                          </span>
+                        )}
                       </div>
                       <div class="mono-num text-muted" style={{ fontSize: "12px" }}>
                         @{u.username}
+                        {u.email ? ` · ${u.email}` : ""}
                       </div>
                     </td>
                     <td>
@@ -1090,6 +1197,27 @@ export function UsersRolesView({
                 </div>
               </div>
 
+              <div class="form-group">
+                <label htmlFor="u-email">
+                  Email Address{" "}
+                  {selectedModalRoleRequiresEmail ? (
+                    <span style={{ color: "var(--danger)" }}>* (Required for {selectedModalRole?.name || "Admin"})</span>
+                  ) : (
+                    <span class="text-muted">(Optional — enables self-service password reset)</span>
+                  )}
+                </label>
+                <input
+                  id="u-email"
+                  type="email"
+                  required={selectedModalRoleRequiresEmail}
+                  maxLength={160}
+                  autoComplete="email"
+                  placeholder={selectedModalRoleRequiresEmail ? "admin@company.com" : "tech@company.com (optional)"}
+                  value={userForm.email}
+                  onInput={(e) => setUserForm({ ...userForm, email: (e.target as HTMLInputElement).value })}
+                />
+              </div>
+
               <div class="settings-form-grid">
                 <div class="form-group">
                   <label htmlFor="u-role">Role</label>
@@ -1108,7 +1236,7 @@ export function UsersRolesView({
                 </div>
                 <div class="form-group">
                   <label htmlFor="u-password">
-                    {editingUser ? "Reset Password (Optional)" : "Password"}
+                    {editingUser ? "Set Specific Password (Optional)" : "Password"}
                   </label>
                   <input
                     id="u-password"
@@ -1193,16 +1321,6 @@ export function UsersRolesView({
               {showFieldProfileFields && (
                 <div class="settings-form-grid">
                   <div class="form-group">
-                    <label htmlFor="u-tech-email">Field Email (Optional)</label>
-                    <input
-                      id="u-tech-email"
-                      type="email"
-                      placeholder="tech@company.com"
-                      value={userForm.email}
-                      onInput={(e) => setUserForm({ ...userForm, email: (e.target as HTMLInputElement).value })}
-                    />
-                  </div>
-                  <div class="form-group">
                     <label htmlFor="u-tech-phone">Field Phone (Optional)</label>
                     <input
                       id="u-tech-phone"
@@ -1234,6 +1352,36 @@ export function UsersRolesView({
                 <span>Account is active (unchecking immediately revokes active sessions)</span>
               </label>
 
+              {editingUser && (
+                <div
+                  style={{
+                    marginTop: "14px",
+                    paddingTop: "12px",
+                    borderTop: "1px solid var(--border)",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: "12px",
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div style={{ fontSize: "12.5px" }} class="text-muted">
+                    {editingUser.id === authStatus.user?.userId
+                      ? "To change your own password, use Account & Security in Settings."
+                      : "Generate a one-time 12-character temporary password, sign out all devices, and require a password change on next login."}
+                  </div>
+                  {editingUser.id !== authStatus.user?.userId && (
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      onClick={() => openResetPasswordPrompt(editingUser)}
+                    >
+                      <KeyRound size={13} /> Reset Password
+                    </button>
+                  )}
+                </div>
+              )}
+
               <div class="modal-footer">
                 <button type="button" class="btn" onClick={() => setUserModalOpen(false)}>
                   Cancel
@@ -1243,6 +1391,122 @@ export function UsersRolesView({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* PIN-Gated Admin Password Reset & One-Time Temporary Password Modal */}
+      {resetFlowTarget && (
+        <div class="modal-backdrop" onClick={closeResetPasswordPrompt}>
+          <div
+            class="modal"
+            onClick={(e) => e.stopPropagation()}
+            style={{ maxWidth: "460px" }}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="reset-pw-modal-title"
+          >
+            <div class="modal-header">
+              <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                <KeyRound size={17} style={{ color: "var(--warning)" }} />
+                <h3 id="reset-pw-modal-title">
+                  {generatedTempPassword
+                    ? `Temporary Password for @${resetFlowTarget.username}`
+                    : `Reset Password for @${resetFlowTarget.username}`}
+                </h3>
+              </div>
+              <button
+                type="button"
+                class="btn-icon"
+                aria-label="Close"
+                disabled={resetBusy}
+                onClick={closeResetPasswordPrompt}
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            {generatedTempPassword ? (
+              <div class="modal-body">
+                <p class="form-hint" style={{ marginTop: 0 }}>
+                  Share this temporary password securely with <strong>{resetFlowTarget.display_name}</strong>. It will{" "}
+                  <strong>only be shown once</strong>. All of their active sessions were signed out, and they will be
+                  required to choose a new password immediately after signing in.
+                </p>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: "10px",
+                    padding: "12px 14px",
+                    borderRadius: "var(--radius-sm)",
+                    border: "1px solid var(--border)",
+                    background: "var(--surface-sunken)",
+                    marginBottom: "14px",
+                  }}
+                >
+                  <code
+                    class="mono-num"
+                    style={{ fontSize: "18px", fontWeight: 700, letterSpacing: "0.08em", userSelect: "all" }}
+                  >
+                    {generatedTempPassword}
+                  </code>
+                  <button type="button" class="btn btn-sm btn-primary" onClick={() => void handleCopyTempPassword()}>
+                    {copiedTempPassword ? <Check size={14} /> : <Copy size={14} />}
+                    {copiedTempPassword ? "Copied" : "Copy"}
+                  </button>
+                </div>
+                <div class="modal-footer">
+                  <button type="button" class="btn btn-primary" onClick={closeResetPasswordPrompt}>
+                    Done
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <form onSubmit={(e) => void handleConfirmAdminPasswordReset(e)} class="modal-body">
+                <p class="form-hint" style={{ marginTop: 0 }}>
+                  This will replace <strong>{resetFlowTarget.display_name}</strong>&apos;s password with a random
+                  12-character temporary password, revoke all active device sessions, and require them to set a new
+                  password on next login.
+                </p>
+                {resetError && (
+                  <div class="login-error" role="alert" style={{ marginBottom: "12px" }}>
+                    <ShieldAlert size={15} />
+                    <span>{resetError}</span>
+                  </div>
+                )}
+                <div class="form-group">
+                  <label htmlFor="reset-confirm-admin-pin">Confirm Admin PIN</label>
+                  <input
+                    id="reset-confirm-admin-pin"
+                    type="password"
+                    inputMode="numeric"
+                    autoComplete="off"
+                    autoFocus
+                    required
+                    minLength={4}
+                    maxLength={16}
+                    disabled={resetBusy}
+                    placeholder="Enter your Admin PIN"
+                    value={resetPinInput}
+                    onInput={(e) => setResetPinInput((e.target as HTMLInputElement).value)}
+                  />
+                </div>
+                <div class="modal-footer">
+                  <button type="button" class="btn" disabled={resetBusy} onClick={closeResetPasswordPrompt}>
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    class="btn btn-primary"
+                    disabled={resetBusy || resetPinInput.trim().length < 4}
+                  >
+                    <RotateCcw size={14} /> {resetBusy ? "Resetting..." : "Generate Temporary Password"}
+                  </button>
+                </div>
+              </form>
+            )}
           </div>
         </div>
       )}

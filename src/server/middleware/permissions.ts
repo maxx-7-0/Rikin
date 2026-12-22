@@ -13,9 +13,18 @@ const PUBLIC_EXACT_PATHS = new Set<string>([
   "/api/auth/login",
   "/api/auth/me",
   "/api/auth/logout",
+  "/api/auth/forgot-password",
+  "/api/auth/reset-password",
   "/api/stripe/webhook",
   "/api/webhooks/stripe",
   "/api/health",
+]);
+
+const MUST_CHANGE_PASSWORD_ALLOWED_PATHS = new Set<string>([
+  "/api/auth/me",
+  "/api/auth/logout",
+  "/api/auth/password",
+  "/api/auth/change-password",
 ]);
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -96,6 +105,16 @@ export const globalApiAuthMiddleware: MiddlewareHandler = async (c, next) => {
 
   if (!isCookieCsrfSafe(c, session)) {
     return c.json({ error: "Cross-site request rejected. Refresh and try again.", code: "CSRF_REJECTED" }, 403);
+  }
+
+  if (session.mustChangePassword && !MUST_CHANGE_PASSWORD_ALLOWED_PATHS.has(pathname)) {
+    return c.json(
+      {
+        error: "Password change required before accessing the workspace.",
+        code: "PASSWORD_CHANGE_REQUIRED",
+      },
+      403,
+    );
   }
 
   await next();

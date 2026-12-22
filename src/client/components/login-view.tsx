@@ -1,9 +1,9 @@
-import { useState } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
 import { api, ApiError, setAuthToken } from "../api";
-import { saveCachedSession } from "../offline-auth";
+import { clearCachedSession, saveCachedSession } from "../offline-auth";
 import type { StaffSessionUser, WorkspaceSettings } from "../types";
 import { BrandLogo } from "./brand-logo";
-import { AlertCircle, Eye, EyeOff, Lock, WifiOff } from "lucide-preact";
+import { AlertCircle, ArrowLeft, CheckCircle2, Eye, EyeOff, KeyRound, Lock, Mail, WifiOff } from "lucide-preact";
 
 export interface LoginSuccessPayload {
   token?: string;
@@ -12,25 +12,64 @@ export interface LoginSuccessPayload {
   sessionExpiresAt?: string;
 }
 
+type AuthScreenMode = "login" | "forgot" | "reset";
+
 export function LoginView({
   companyName,
   branding,
   notice,
+  initialMode = "login",
+  initialResetToken = "",
+  onClearResetRoute,
   onSuccess,
 }: {
   companyName?: string;
   branding?: Partial<WorkspaceSettings> | null;
   notice?: string | null;
+  initialMode?: AuthScreenMode;
+  initialResetToken?: string;
+  onClearResetRoute?: () => void;
   onSuccess: (payload: LoginSuccessPayload) => void | Promise<void>;
 }) {
+  const [mode, setMode] = useState<AuthScreenMode>(initialResetToken ? "reset" : initialMode);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
+
+  // Forgot password state
+  const [forgotIdentifier, setForgotIdentifier] = useState("");
+  const [forgotSuccessMessage, setForgotSuccessMessage] = useState<string | null>(null);
+
+  // Reset password state
+  const [resetToken, setResetToken] = useState(initialResetToken);
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [showNewPassword, setShowNewPassword] = useState(false);
+
+  const [localNotice, setLocalNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const isOffline = typeof navigator !== "undefined" && !navigator.onLine;
 
-  const submit = async (e: Event) => {
+  useEffect(() => {
+    if (initialResetToken) {
+      setResetToken(initialResetToken);
+      setMode("reset");
+      setErr(null);
+    } else if (initialMode === "reset") {
+      setMode("reset");
+    }
+  }, [initialResetToken, initialMode]);
+
+  const switchToLogin = (successBanner?: string) => {
+    setMode("login");
+    setErr(null);
+    setForgotSuccessMessage(null);
+    if (successBanner) setLocalNotice(successBanner);
+    onClearResetRoute?.();
+  };
+
+  const submitLogin = async (e: Event) => {
     e.preventDefault();
     if (isOffline) {
       setErr("An internet connection is required to sign in for the first time.");
@@ -50,7 +89,11 @@ export function LoginView({
       });
       if (res.token) setAuthToken(res.token);
       if (res.user) {
-        await saveCachedSession(res.user);
+        if (res.user.mustChangePassword) {
+          await clearCachedSession();
+        } else {
+          await saveCachedSession(res.user);
+        }
       }
       await onSuccess(res);
     } catch (error) {
@@ -64,21 +107,98 @@ export function LoginView({
     }
   };
 
+  const submitForgot = async (e: Event) => {
+    e.preventDefault();
+    if (isOffline) {
+      setErr("An internet connection is required to request a password reset.");
+      return;
+    }
+    const cleaned = forgotIdentifier.trim();
+    if (!cleaned) {
+      setErr("Enter your username or email address.");
+      return;
+    }
+    setBusy(true);
+    setErr(null);
+    setForgotSuccessMessage(null);
+    try {
+      const res = await api<{ ok: boolean; message: string }>("POST", "/api/auth/forgot-password", {
+        identifier: cleaned,
+      });
+      setForgotSuccessMessage(
+        res.message ||
+          "If an active account with an email address matches what you entered, a password reset link has been sent.",
+      );
+    } catch (error) {
+      setErr((error as Error).message || "Unable to process your request right now.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitReset = async (e: Event) => {
+    e.preventDefault();
+    if (isOffline) {
+      setErr("An internet connection is required to reset your password.");
+      return;
+    }
+    if (!resetToken.trim()) {
+      setErr("Reset token is missing. Please open the full link from your email or request a new one.");
+      return;
+    }
+    if (newPassword.length < 6) {
+      setErr("New password must be at least 6 characters.");
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setErr("New password and confirmation do not match.");
+      return;
+    }
+    setBusy(true);
+    setErr(null);
+    try {
+      const res = await api<{ ok: boolean; message: string }>("POST", "/api/auth/reset-password", {
+        token: resetToken.trim(),
+        new_password: newPassword,
+      });
+      setNewPassword("");
+      setConfirmPassword("");
+      setResetToken("");
+      switchToLogin(res.message || "Your password has been updated. Please sign in with your new password.");
+    } catch (error) {
+      setErr((error as Error).message || "Invalid or expired reset link. Please request a new one.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const activeNotice = localNotice || notice;
+
   return (
     <div class="login-screen">
       <div class="login-card">
         <div class="login-header">
           <BrandLogo branding={branding} variant="login" />
-          <h1>{companyName || branding?.company_name || "Rikin"}</h1>
+          <h1>
+            {mode === "forgot"
+              ? "Forgot Password"
+              : mode === "reset"
+                ? "Set New Password"
+                : companyName || branding?.company_name || "Rikin"}
+          </h1>
           <p class="login-subtitle">
-            {branding?.company_tagline || "Sign in to access your dispatch and field workspace."}
+            {mode === "forgot"
+              ? "Enter your username or email to receive a 30-minute one-time reset link."
+              : mode === "reset"
+                ? "Choose a new password for your account."
+                : branding?.company_tagline || "Sign in to access your dispatch and field workspace."}
           </p>
         </div>
 
-        {notice && (
+        {mode === "login" && activeNotice && (
           <div class="login-notice" role="status">
-            <AlertCircle size={15} />
-            <span>{notice}</span>
+            <CheckCircle2 size={15} />
+            <span>{activeNotice}</span>
           </div>
         )}
 
@@ -96,57 +216,206 @@ export function LoginView({
           </div>
         )}
 
-        <form class="login-form" onSubmit={submit} autocomplete="on">
-          <div class="form-group">
-            <label for="login-username">Username</label>
-            <input
-              id="login-username"
-              type="text"
-              autoComplete="username"
-              autoCapitalize="none"
-              autoCorrect="off"
-              spellcheck={false}
-              required
-              autoFocus
-              disabled={busy || isOffline}
-              value={username}
-              onInput={(e) => setUsername((e.target as HTMLInputElement).value)}
-              placeholder="Enter username"
-            />
-          </div>
-
-          <div class="form-group">
-            <label for="login-password">Password</label>
-            <div class="login-password-wrap">
+        {mode === "login" && (
+          <form class="login-form" onSubmit={submitLogin} autocomplete="on">
+            <div class="form-group">
+              <label for="login-username">Username</label>
               <input
-                id="login-password"
-                type={showPassword ? "text" : "password"}
-                autoComplete="current-password"
+                id="login-username"
+                type="text"
+                autoComplete="username"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellcheck={false}
                 required
+                autoFocus
                 disabled={busy || isOffline}
-                value={password}
-                onInput={(e) => setPassword((e.target as HTMLInputElement).value)}
-                placeholder="Enter password"
+                value={username}
+                onInput={(e) => setUsername((e.target as HTMLInputElement).value)}
+                placeholder="Enter username"
               />
-              <button
-                type="button"
-                class="login-password-toggle"
-                aria-label={showPassword ? "Hide password" : "Show password"}
-                onClick={() => setShowPassword((prev) => !prev)}
-                tabIndex={-1}
-              >
-                {showPassword ? <EyeOff size={15} /> : <Eye size={15} />}
-              </button>
             </div>
+
+            <div class="form-group">
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
+                <label for="login-password" style={{ marginBottom: 0 }}>
+                  Password
+                </label>
+                <button
+                  type="button"
+                  class="btn-link-inline"
+                  style={{ fontSize: "12.5px" }}
+                  disabled={busy}
+                  onClick={() => {
+                    setMode("forgot");
+                    setErr(null);
+                    setLocalNotice(null);
+                    setForgotSuccessMessage(null);
+                    setForgotIdentifier(username.trim());
+                  }}
+                >
+                  Forgot Password?
+                </button>
+              </div>
+              <div class="login-password-wrap" style={{ marginTop: "6px" }}>
+                <input
+                  id="login-password"
+                  type={showPassword ? "text" : "password"}
+                  autoComplete="current-password"
+                  required
+                  disabled={busy || isOffline}
+                  value={password}
+                  onInput={(e) => setPassword((e.target as HTMLInputElement).value)}
+                  placeholder="Enter password"
+                />
+                <button
+                  type="button"
+                  class="login-password-toggle"
+                  aria-label={showPassword ? "Hide password" : "Show password"}
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  tabIndex={-1}
+                >
+                  {showPassword ? <EyeOff size={15} /> : <Eye size={15} />}
+                </button>
+              </div>
+            </div>
+
+            <button type="submit" class="btn btn-primary login-submit-btn" disabled={busy || isOffline}>
+              <Lock size={15} />
+              <span>{busy ? "Signing in..." : "Sign In"}</span>
+            </button>
+          </form>
+        )}
+
+        {mode === "forgot" && (
+          <div class="login-form">
+            {forgotSuccessMessage ? (
+              <div class="login-notice" role="status">
+                <CheckCircle2 size={15} />
+                <span>{forgotSuccessMessage}</span>
+              </div>
+            ) : (
+              <form class="login-form" onSubmit={submitForgot}>
+                <div class="form-group">
+                  <label for="forgot-identifier">Username or Email Address</label>
+                  <input
+                    id="forgot-identifier"
+                    type="text"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellcheck={false}
+                    required
+                    autoFocus
+                    disabled={busy || isOffline}
+                    value={forgotIdentifier}
+                    onInput={(e) => setForgotIdentifier((e.target as HTMLInputElement).value)}
+                    placeholder="name@company.com or username"
+                  />
+                </div>
+                <button type="submit" class="btn btn-primary login-submit-btn" disabled={busy || isOffline}>
+                  <Mail size={15} />
+                  <span>{busy ? "Sending Reset Link..." : "Send Reset Link"}</span>
+                </button>
+              </form>
+            )}
+
+            <div class="login-notice" style={{ fontSize: "12.5px" }}>
+              <AlertCircle size={15} />
+              <span>
+                <strong>No email on your account?</strong> Field technicians without an email address on file should
+                contact dispatch or an administrator for a one-time temporary password reset.
+              </span>
+            </div>
+
+            <button
+              type="button"
+              class="btn login-submit-btn"
+              disabled={busy}
+              onClick={() => switchToLogin()}
+            >
+              <ArrowLeft size={15} />
+              <span>Back to Sign In</span>
+            </button>
           </div>
+        )}
 
-          <button type="submit" class="btn btn-primary login-submit-btn" disabled={busy || isOffline}>
-            <Lock size={15} />
-            <span>{busy ? "Signing in..." : "Sign In"}</span>
-          </button>
-        </form>
+        {mode === "reset" && (
+          <form class="login-form" onSubmit={submitReset} autocomplete="off">
+            {!initialResetToken && (
+              <div class="form-group">
+                <label for="reset-token-input">Reset Token</label>
+                <input
+                  id="reset-token-input"
+                  type="text"
+                  required
+                  disabled={busy || isOffline}
+                  value={resetToken}
+                  onInput={(e) => setResetToken((e.target as HTMLInputElement).value)}
+                  placeholder="Paste reset token from your email"
+                />
+              </div>
+            )}
 
-        <div class="login-footer">
+            <div class="form-group">
+              <label for="reset-new-password">New Password</label>
+              <div class="login-password-wrap">
+                <input
+                  id="reset-new-password"
+                  type={showNewPassword ? "text" : "password"}
+                  autoComplete="new-password"
+                  required
+                  minLength={6}
+                  autoFocus={Boolean(initialResetToken)}
+                  disabled={busy || isOffline}
+                  value={newPassword}
+                  onInput={(e) => setNewPassword((e.target as HTMLInputElement).value)}
+                  placeholder="At least 6 characters"
+                />
+                <button
+                  type="button"
+                  class="login-password-toggle"
+                  aria-label={showNewPassword ? "Hide password" : "Show password"}
+                  onClick={() => setShowNewPassword((prev) => !prev)}
+                  tabIndex={-1}
+                >
+                  {showNewPassword ? <EyeOff size={15} /> : <Eye size={15} />}
+                </button>
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label for="reset-confirm-password">Confirm New Password</label>
+              <input
+                id="reset-confirm-password"
+                type={showNewPassword ? "text" : "password"}
+                autoComplete="new-password"
+                required
+                minLength={6}
+                disabled={busy || isOffline}
+                value={confirmPassword}
+                onInput={(e) => setConfirmPassword((e.target as HTMLInputElement).value)}
+                placeholder="Re-enter new password"
+              />
+            </div>
+
+            <button type="submit" class="btn btn-primary login-submit-btn" disabled={busy || isOffline}>
+              <KeyRound size={15} />
+              <span>{busy ? "Resetting Password..." : "Reset Password"}</span>
+            </button>
+
+            <button
+              type="button"
+              class="btn login-submit-btn"
+              disabled={busy}
+              onClick={() => switchToLogin()}
+            >
+              <ArrowLeft size={15} />
+              <span>Back to Sign In</span>
+            </button>
+          </form>
+        )}
+
+        <div class="login-footer-hint">
           <span>Sessions stay signed in for 30 days and support offline field access.</span>
         </div>
       </div>

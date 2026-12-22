@@ -8,27 +8,36 @@ import {
   isValidPermissionKey,
   type PermissionKey,
 } from "../shared/permissions.js";
-import { hashSecret, verifySecret } from "./lib/crypto.js";
+import { generateTemporaryPassword, hashSecret, verifySecret } from "./lib/crypto.js";
 import {
   buildSessionCookieHeader,
+  checkAndRecordPasswordResetRateLimit,
   checkAuthLockout,
+  consumePasswordResetToken,
   countActiveAdminUsers,
+  createPasswordResetToken,
   createUserSession,
   ensureAuthRbacSchema,
   extractRequestIp,
   extractSessionTokenFromContext,
   getRolePermissionsMap,
   getUserEffectivePermissions,
+  invalidateUserPasswordResetTokens,
+  isEmailRequiredRoleName,
   isRequestSecure,
+  isValidEmail,
   lockAdminSudoWindow,
+  normalizeEmail,
   normalizeUsername,
   recordAuthAttempt,
+  recordAuthAuditLog,
   revokeAllUserSessions,
   revokeSessionByToken,
   unlockAdminSudoWindow,
   verifyAdminPinForUser,
   type AuthenticatedSession,
 } from "./lib/auth-store.js";
+import { deliverEmailWithFallback } from "./lib/notifications.js";
 import {
   deactivateTechnicianForDeletedUser,
   syncUserTechnicianProfile,
@@ -54,6 +63,7 @@ function formatClientSessionUser(session: AuthenticatedSession) {
   return {
     userId: session.userId,
     username: session.username,
+    email: session.email,
     displayName: session.displayName,
     name: session.displayName,
     roleId: session.roleId,
@@ -69,6 +79,25 @@ function formatClientSessionUser(session: AuthenticatedSession) {
     sessionExpiresAt: session.sessionExpiresAt,
   };
 }
+
+function resolvePublicBaseUrl(c: { req: { url: string; header: (name: string) => string | undefined } }): string {
+  const configured = (process.env.APP_URL || "").trim().replace(/\/+$/, "");
+  if (configured && /^https?:\/\//i.test(configured)) {
+    return configured;
+  }
+  const forwardedProto = (c.req.header("x-forwarded-proto") || "").split(",")[0]?.trim();
+  const forwardedHost = (c.req.header("x-forwarded-host") || c.req.header("host") || "")
+    .split(",")[0]
+    ?.trim();
+  if (forwardedHost) {
+    const proto = forwardedProto || (new URL(c.req.url).protocol.replace(":", "") || "http");
+    return `${proto}://${forwardedHost}`;
+  }
+  return new URL(c.req.url).origin;
+}
+
+const GENERIC_FORGOT_PASSWORD_MESSAGE =
+  "If an active account with an email address matches what you entered, a password reset link has been sent. If you are a technician without an email on file, ask dispatch or an administrator for a temporary password reset.";
 
 // ════════════════════════════════════════════════════════════════════
 // 1. AUTHENTICATION, 30-DAY SESSIONS & ADMIN STEP-UP PIN ("SUDO MODE")
@@ -154,6 +183,7 @@ fsmAdminUsersApp.openapi(
     const userRow = await get<{
       id: string;
       username: string;
+      email: string | null;
       display_name: string;
       role_id: string;
       role_name: string;
@@ -163,7 +193,7 @@ fsmAdminUsersApp.openapi(
       is_active: number;
       must_change_password: number;
     }>(
-      `SELECT u.id, u.username, u.display_name, u.role_id, r.name AS role_name,
+      `SELECT u.id, u.username, u.email, u.display_name, u.role_id, r.name AS role_name,
               u.technician_id, u.assigned_box_id, u.password_hash, u.is_active, u.must_change_password
        FROM users u
        JOIN roles r ON r.id = u.role_id
@@ -207,6 +237,7 @@ fsmAdminUsersApp.openapi(
       sessionId: created.sessionId,
       userId: userRow.id,
       username: userRow.username,
+      email: normalizeEmail(userRow.email),
       displayName: userRow.display_name,
       name: userRow.display_name,
       roleId: userRow.role_id,
@@ -346,18 +377,55 @@ fsmAdminUsersApp.openapi(
   },
 );
 
+const ChangeOwnPasswordSchema = z.object({
+  current_password: z.string().min(1, "Current password is required").max(128),
+  new_password: z.string().min(6, "New password must be at least 6 characters").max(128),
+});
+
+async function handleChangeOwnPassword(
+  c: Parameters<Parameters<typeof fsmAdminUsersApp.openapi>[1]>[0],
+  body: { current_password: string; new_password: string },
+) {
+  const session = await getSessionFromContext(c);
+  if (!session) return c.json({ error: "Authentication required" }, 401);
+  const { current_password, new_password } = body;
+
+  const row = await get<{ password_hash: string; must_change_password: number }>(
+    "SELECT password_hash, must_change_password FROM users WHERE id = ?",
+    [session.userId],
+  );
+  if (!row || !(await verifySecret(current_password, row.password_hash))) {
+    return c.json({ error: "Current password is incorrect." }, 400);
+  }
+  if (Number(row.must_change_password) === 1 && current_password === new_password) {
+    return c.json({ error: "New password must be different from your temporary password." }, 400);
+  }
+
+  const nextHash = await hashSecret(new_password);
+  await run("UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?", [
+    nextHash,
+    session.userId,
+  ]);
+  // Revoke other active sessions for this user, keep current session alive
+  await run("DELETE FROM user_sessions WHERE user_id = ? AND id != ?", [session.userId, session.sessionId]);
+  await invalidateUserPasswordResetTokens(session.userId);
+  await recordAuthAuditLog({
+    actorUserId: session.userId,
+    actorUsername: session.username,
+    targetUserId: session.userId,
+    action: "self_password_change",
+    metadata: { forced: Number(row.must_change_password) === 1 },
+  });
+  return c.json({ ok: true }, 200);
+}
+
 fsmAdminUsersApp.openapi(
   createRoute({
     method: "put",
     path: "/api/auth/password",
     request: {
       body: {
-        content: json(
-          z.object({
-            current_password: z.string().min(1).max(128),
-            new_password: z.string().min(6, "New password must be at least 6 characters").max(128),
-          }),
-        ),
+        content: json(ChangeOwnPasswordSchema),
       },
     },
     responses: {
@@ -367,23 +435,244 @@ fsmAdminUsersApp.openapi(
     },
   }),
   async (c) => {
-    const session = await getSessionFromContext(c);
-    if (!session) return c.json({ error: "Authentication required" }, 401);
-    const { current_password, new_password } = c.req.valid("json");
+    const body = c.req.valid("json");
+    return (await handleChangeOwnPassword(c, body)) as never;
+  },
+);
 
-    const row = await get<{ password_hash: string }>("SELECT password_hash FROM users WHERE id = ?", [session.userId]);
-    if (!row || !(await verifySecret(current_password, row.password_hash))) {
-      return c.json({ error: "Current password is incorrect." }, 400);
+fsmAdminUsersApp.openapi(
+  createRoute({
+    method: "post",
+    path: "/api/auth/change-password",
+    request: {
+      body: {
+        content: json(ChangeOwnPasswordSchema),
+      },
+    },
+    responses: {
+      200: { description: "Password updated", content: json(OkSchema) },
+      400: { description: "Invalid current password", content: json(ErrorSchema) },
+      401: { description: "Authentication required", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const body = c.req.valid("json");
+    return (await handleChangeOwnPassword(c, body)) as never;
+  },
+);
+
+fsmAdminUsersApp.openapi(
+  createRoute({
+    method: "post",
+    path: "/api/auth/forgot-password",
+    request: {
+      body: {
+        content: json(
+          z
+            .object({
+              identifier: z.string().trim().min(1).max(160).optional(),
+              email: z.string().trim().min(1).max(160).optional(),
+            })
+            .refine((d) => Boolean(d.identifier || d.email), {
+              message: "Username or email is required.",
+            }),
+        ),
+      },
+    },
+    responses: {
+      200: {
+        description: "Generic password reset acknowledgement (prevents account enumeration)",
+        content: json(z.object({ ok: z.boolean(), message: z.string() })),
+      },
+      400: { description: "Invalid input", content: json(ErrorSchema) },
+      429: { description: "Too many reset requests", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    await ensureAuthRbacSchema();
+    const body = c.req.valid("json");
+    const rawIdentifier = (body.identifier || body.email || "").trim();
+    const ip = extractRequestIp(c);
+
+    const rate = checkAndRecordPasswordResetRateLimit({
+      scope: "forgot",
+      identifier: rawIdentifier,
+      ipAddress: ip,
+    });
+    if (rate.limited) {
+      const mins = Math.max(1, Math.ceil(rate.retryAfterSec / 60));
+      c.header("Retry-After", String(rate.retryAfterSec));
+      return c.json(
+        {
+          error: `Too many password reset requests. Please try again in ${mins} minute${mins === 1 ? "" : "s"}.`,
+          code: "RATE_LIMITED",
+        },
+        429,
+      );
+    }
+
+    let matchedUser: { id: string; username: string; display_name: string; email: string } | null = null;
+
+    if (rawIdentifier.includes("@")) {
+      const normalized = normalizeEmail(rawIdentifier);
+      if (normalized && isValidEmail(normalized)) {
+        const matches = await query<{ id: string; username: string; display_name: string; email: string }>(
+          `SELECT id, username, display_name, email
+           FROM users
+           WHERE is_active = 1 AND lower(trim(email)) = lower(?)
+           LIMIT 2`,
+          [normalized],
+        );
+        // Only issue a reset token when the email resolves unambiguously to a single user
+        if (matches.length === 1 && matches[0].email && isValidEmail(matches[0].email)) {
+          matchedUser = matches[0];
+        }
+      }
+    } else {
+      const cleanUsername = normalizeUsername(rawIdentifier);
+      if (cleanUsername) {
+        const candidate = await get<{ id: string; username: string; display_name: string; email: string | null }>(
+          `SELECT id, username, display_name, email
+           FROM users
+           WHERE is_active = 1 AND lower(username) = lower(?)`,
+          [cleanUsername],
+        );
+        if (candidate?.email && isValidEmail(candidate.email)) {
+          matchedUser = {
+            id: candidate.id,
+            username: candidate.username,
+            display_name: candidate.display_name,
+            email: candidate.email.trim().toLowerCase(),
+          };
+        }
+      }
+    }
+
+    if (matchedUser) {
+      const { rawToken } = await createPasswordResetToken(matchedUser.id, 30);
+      const baseUrl = resolvePublicBaseUrl(c);
+      const resetUrl = `${baseUrl}/reset-password?token=${encodeURIComponent(rawToken)}`;
+
+      const subject = "Password Reset Request";
+      const text = [
+        `Hi ${matchedUser.display_name || matchedUser.username},`,
+        "",
+        "We received a request to reset your password.",
+        `Use this link within 30 minutes to choose a new password:`,
+        resetUrl,
+        "",
+        "This link can only be used once. If you did not request a password reset, you can safely ignore this email.",
+      ].join("\n");
+
+      let deliveryStatus = "skipped";
+      let deliveryProvider = "none";
+      try {
+        const result = await deliverEmailWithFallback({
+          to: matchedUser.email,
+          subject,
+          text,
+          templateKey: "password_reset",
+        });
+        deliveryStatus = result.status;
+        deliveryProvider = result.provider;
+      } catch {
+        deliveryStatus = "failed";
+      }
+
+      await recordAuthAuditLog({
+        actorUserId: null,
+        actorUsername: "self_service",
+        targetUserId: matchedUser.id,
+        action: "password_reset_requested",
+        metadata: {
+          target_username: matchedUser.username,
+          delivery_status: deliveryStatus,
+          delivery_provider: deliveryProvider,
+          ip_address: ip,
+        },
+      });
+    }
+
+    return c.json({ ok: true, message: GENERIC_FORGOT_PASSWORD_MESSAGE }, 200);
+  },
+);
+
+fsmAdminUsersApp.openapi(
+  createRoute({
+    method: "post",
+    path: "/api/auth/reset-password",
+    request: {
+      body: {
+        content: json(
+          z.object({
+            token: z.string().trim().min(10, "Reset token is required").max(200),
+            new_password: z.string().min(6, "New password must be at least 6 characters").max(128),
+          }),
+        ),
+      },
+    },
+    responses: {
+      200: {
+        description: "Password reset succeeded",
+        content: json(z.object({ ok: z.boolean(), message: z.string() })),
+      },
+      400: { description: "Invalid or expired reset token", content: json(ErrorSchema) },
+      429: { description: "Too many attempts", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    await ensureAuthRbacSchema();
+    const { token, new_password } = c.req.valid("json");
+    const ip = extractRequestIp(c);
+
+    const rate = checkAndRecordPasswordResetRateLimit({
+      scope: "reset",
+      identifier: ip || "reset",
+      ipAddress: ip,
+    });
+    if (rate.limited) {
+      const mins = Math.max(1, Math.ceil(rate.retryAfterSec / 60));
+      c.header("Retry-After", String(rate.retryAfterSec));
+      return c.json(
+        {
+          error: `Too many password reset attempts. Please try again in ${mins} minute${mins === 1 ? "" : "s"}.`,
+          code: "RATE_LIMITED",
+        },
+        429,
+      );
+    }
+
+    const consumed = await consumePasswordResetToken(token);
+    if (!consumed.ok) {
+      return c.json(
+        {
+          error: "This password reset link is invalid or has expired. Please request a new reset link.",
+          code: "INVALID_RESET_TOKEN",
+        },
+        400,
+      );
     }
 
     const nextHash = await hashSecret(new_password);
     await run("UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?", [
       nextHash,
-      session.userId,
+      consumed.userId,
     ]);
-    // Revoke other active sessions for this user, keep current session alive
-    await run("DELETE FROM user_sessions WHERE user_id = ? AND id != ?", [session.userId, session.sessionId]);
-    return c.json({ ok: true }, 200);
+    await revokeAllUserSessions(consumed.userId);
+    await invalidateUserPasswordResetTokens(consumed.userId);
+
+    await recordAuthAuditLog({
+      actorUserId: consumed.userId,
+      actorUsername: consumed.username,
+      targetUserId: consumed.userId,
+      action: "self_password_reset_completed",
+      metadata: { sessions_revoked: true, ip_address: ip },
+    });
+
+    return c.json(
+      { ok: true, message: "Your password has been updated. Please sign in with your new password." },
+      200,
+    );
   },
 );
 
@@ -676,6 +965,7 @@ async function loadAllUsersSummary() {
   const rows = await query<{
     id: string;
     username: string;
+    email: string | null;
     display_name: string;
     role_id: string;
     role_name: string;
@@ -698,7 +988,7 @@ async function loadAllUsersSummary() {
     is_field_assignable: number;
   }>(
     `SELECT
-       u.id, u.username, u.display_name, u.role_id,
+       u.id, u.username, u.email, u.display_name, u.role_id,
        r.name AS role_name, r.is_system AS is_system_role,
        u.technician_id, t.name AS technician_name,
        t.email AS technician_email, t.phone AS technician_phone,
@@ -724,6 +1014,8 @@ async function loadAllUsersSummary() {
 
   return rows.map((u) => ({
     ...u,
+    email: normalizeEmail(u.email),
+    is_system_admin: u.role_name.trim().toLowerCase() === "admin",
     is_active: Number(u.is_active) === 1,
     has_admin_pin: Number(u.has_admin_pin) === 1,
     must_change_password: Number(u.must_change_password) === 1,
@@ -802,6 +1094,23 @@ fsmAdminUsersApp.openapi(
     const role = await get<{ id: string; name: string }>("SELECT id, name FROM roles WHERE id = ?", [b.role_id]);
     if (!role) return c.json({ error: "Selected role does not exist." }, 400);
 
+    const normalizedEmail = normalizeEmail(b.email);
+    if (normalizedEmail && !isValidEmail(normalizedEmail)) {
+      return c.json({ error: "Please enter a valid email address." }, 400);
+    }
+    if (isEmailRequiredRoleName(role.name) && !normalizedEmail) {
+      return c.json({ error: `A valid email address is required for ${role.name} accounts.` }, 400);
+    }
+    if (normalizedEmail) {
+      const emailDup = await get<{ id: string }>(
+        "SELECT id FROM users WHERE lower(trim(email)) = lower(?)",
+        [normalizedEmail],
+      );
+      if (emailDup) {
+        return c.json({ error: `Email "${normalizedEmail}" is already assigned to another user.` }, 409);
+      }
+    }
+
     const passwordHash = await hashSecret(b.password);
     let adminPinHash: string | null = null;
     if (b.admin_pin && b.admin_pin.trim().length >= 4) {
@@ -811,10 +1120,11 @@ fsmAdminUsersApp.openapi(
     }
 
     const created = await get<{ id: string }>(
-      `INSERT INTO users (username, display_name, role_id, technician_id, assigned_box_id, password_hash, admin_pin_hash, is_active, must_change_password)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0) RETURNING id`,
+      `INSERT INTO users (username, email, display_name, role_id, technician_id, assigned_box_id, password_hash, admin_pin_hash, is_active, must_change_password)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0) RETURNING id`,
       [
         cleanUsername,
+        normalizedEmail,
         b.display_name,
         b.role_id,
         b.technician_id ?? null,
@@ -826,7 +1136,7 @@ fsmAdminUsersApp.openapi(
     );
 
     await syncUserTechnicianProfile(created!.id, {
-      email: b.email,
+      email: normalizedEmail ?? "",
       phone: b.phone,
       color: b.color,
       preferredTechnicianId: b.technician_id,
@@ -855,7 +1165,7 @@ fsmAdminUsersApp.openapi(
             admin_pin: z.string().trim().min(4).max(32).nullable().optional(),
             technician_id: z.string().uuid().nullable().optional(),
             assigned_box_id: z.string().uuid().nullable().optional(),
-            email: z.string().trim().max(160).optional(),
+            email: z.string().trim().max(160).nullable().optional(),
             phone: z.string().trim().max(64).optional(),
             color: z.string().trim().max(32).optional(),
             is_active: z.boolean().optional(),
@@ -867,10 +1177,11 @@ fsmAdminUsersApp.openapi(
       200: { description: "User updated", content: json(z.any()) },
       400: { description: "Validation or last-admin protection error", content: json(ErrorSchema) },
       404: { description: "User not found", content: json(ErrorSchema) },
+      409: { description: "Duplicate email address", content: json(ErrorSchema) },
     },
   }),
   async (c) => {
-    const { errorResponse } = await checkPermission(c, "action.users.manage", {
+    const { session, errorResponse } = await checkPermission(c, "action.users.manage", {
       requireAdminRole: true,
       requireAdminStepUp: true,
     });
@@ -882,12 +1193,13 @@ fsmAdminUsersApp.openapi(
     const existing = await get<{
       id: string;
       username: string;
+      email: string | null;
       role_id: string;
       role_name: string;
       is_active: number;
       admin_pin_hash: string | null;
     }>(
-      `SELECT u.id, u.username, u.role_id, r.name AS role_name, u.is_active, u.admin_pin_hash
+      `SELECT u.id, u.username, u.email, u.role_id, r.name AS role_name, u.is_active, u.admin_pin_hash
        FROM users u
        JOIN roles r ON r.id = u.role_id
        WHERE u.id = ?`,
@@ -919,12 +1231,37 @@ fsmAdminUsersApp.openapi(
       }
     }
 
+    const nextEmail = b.email !== undefined ? normalizeEmail(b.email) : normalizeEmail(existing.email);
+    if (b.email !== undefined && nextEmail && !isValidEmail(nextEmail)) {
+      return c.json({ error: "Please enter a valid email address." }, 400);
+    }
+
+    const isProfileEdit =
+      b.email !== undefined || b.display_name !== undefined || b.role_id !== undefined;
+    if (isProfileEdit && isEmailRequiredRoleName(nextRoleName) && (!nextEmail || !isValidEmail(nextEmail))) {
+      return c.json({ error: `A valid email address is required for ${nextRoleName} accounts.` }, 400);
+    }
+
+    if (b.email !== undefined && nextEmail) {
+      const emailDup = await get<{ id: string }>(
+        "SELECT id FROM users WHERE lower(trim(email)) = lower(?) AND id != ?",
+        [nextEmail, id],
+      );
+      if (emailDup) {
+        return c.json({ error: `Email "${nextEmail}" is already assigned to another user.` }, 409);
+      }
+    }
+
     const updates: string[] = [];
     const params: unknown[] = [];
 
     if (b.display_name !== undefined) {
       updates.push("display_name = ?");
       params.push(b.display_name);
+    }
+    if (b.email !== undefined) {
+      updates.push("email = ?");
+      params.push(nextEmail);
     }
     if (b.role_id !== undefined) {
       updates.push("role_id = ?");
@@ -965,8 +1302,22 @@ fsmAdminUsersApp.openapi(
       await revokeAllUserSessions(id);
     }
 
+    if (b.password) {
+      await invalidateUserPasswordResetTokens(id);
+      await recordAuthAuditLog({
+        actorUserId: session?.userId ?? null,
+        actorUsername: session?.username || "admin",
+        targetUserId: id,
+        action: "admin_password_set",
+        metadata: {
+          target_username: existing.username,
+          sessions_revoked: true,
+        },
+      });
+    }
+
     await syncUserTechnicianProfile(id, {
-      email: b.email,
+      email: b.email !== undefined ? (nextEmail ?? "") : undefined,
       phone: b.phone,
       color: b.color,
       preferredTechnicianId: b.technician_id,
@@ -977,6 +1328,75 @@ fsmAdminUsersApp.openapi(
     const allUsers = await loadAllUsersSummary();
     const user = allUsers.find((u) => u.id === id);
     return c.json({ user }, 200);
+  },
+);
+
+fsmAdminUsersApp.openapi(
+  createRoute({
+    method: "post",
+    path: "/api/admin/users/{id}/reset-password",
+    request: { params: IdParam },
+    responses: {
+      200: {
+        description: "Temporary password generated and user sessions revoked",
+        content: json(z.object({ ok: z.boolean(), tempPassword: z.string() })),
+      },
+      400: { description: "Self-reset disallowed", content: json(ErrorSchema) },
+      403: { description: "Admin role, permission, and Admin PIN required", content: json(ErrorSchema) },
+      404: { description: "User not found", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const { session, errorResponse } = await checkPermission(c, "action.users.manage", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
+    if (errorResponse) return errorResponse as never;
+
+    const { id } = c.req.valid("param");
+    if (session && session.userId === id) {
+      return c.json(
+        {
+          error:
+            "You cannot reset your own currently logged-in account here. Use Change Password in Account Settings instead.",
+          code: "SELF_RESET_FORBIDDEN",
+        },
+        400,
+      );
+    }
+
+    const target = await get<{ id: string; username: string; display_name: string }>(
+      "SELECT id, username, display_name FROM users WHERE id = ?",
+      [id],
+    );
+    if (!target) {
+      return c.json({ error: "User not found." }, 404);
+    }
+
+    const tempPassword = generateTemporaryPassword(12);
+    const passwordHash = await hashSecret(tempPassword);
+
+    await run("UPDATE users SET password_hash = ?, must_change_password = 1 WHERE id = ?", [
+      passwordHash,
+      id,
+    ]);
+    await revokeAllUserSessions(id);
+    await invalidateUserPasswordResetTokens(id);
+
+    await recordAuthAuditLog({
+      actorUserId: session?.userId ?? null,
+      actorUsername: session?.username || "admin",
+      targetUserId: id,
+      action: "admin_password_reset",
+      metadata: {
+        target_username: target.username,
+        sessions_revoked: true,
+        must_change_password: true,
+      },
+    });
+
+    void emitRealtimeEvent({ type: "user.updated", id });
+    return c.json({ ok: true, tempPassword }, 200);
   },
 );
 

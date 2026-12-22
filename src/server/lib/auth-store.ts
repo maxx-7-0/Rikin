@@ -11,6 +11,7 @@ import {
 } from "../../shared/permissions.js";
 import {
   constantTimeStringEqual,
+  generatePasswordResetToken,
   generateSessionToken,
   hashSecret,
   sha256Hex,
@@ -33,6 +34,7 @@ export interface AuthenticatedSession {
   sessionId: string;
   userId: string;
   username: string;
+  email: string | null;
   displayName: string;
   /** Legacy compatibility field mirroring displayName */
   name: string;
@@ -64,6 +66,7 @@ export interface RoleRecord {
 export interface UserSummaryRecord {
   id: string;
   username: string;
+  email: string | null;
   display_name: string;
   role_id: string;
   role_name: string;
@@ -98,6 +101,23 @@ export function normalizeUsername(raw: string): string {
     .slice(0, 64);
 }
 
+const SIMPLE_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+export function normalizeEmail(raw: string | null | undefined): string | null {
+  const cleaned = (raw || "").trim().toLowerCase();
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+export function isValidEmail(raw: string): boolean {
+  const cleaned = raw.trim();
+  return cleaned.length >= 5 && cleaned.length <= 160 && SIMPLE_EMAIL_RE.test(cleaned);
+}
+
+export function isEmailRequiredRoleName(roleName: string): boolean {
+  const lower = (roleName || "").trim().toLowerCase();
+  return lower === "admin" || lower === "owner" || lower === "administrator";
+}
+
 export function mapRoleNameToLegacyRole(roleName: string): LegacyStaffRole {
   const lower = (roleName || "").trim().toLowerCase();
   if (lower === "admin" || lower === "administrator") return "admin";
@@ -125,6 +145,7 @@ export async function ensureAuthRbacSchema(): Promise<void> {
       CREATE TABLE IF NOT EXISTS users (
         id TEXT PRIMARY KEY NOT NULL DEFAULT ${UUID_DEFAULT_EXPR},
         username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        email TEXT,
         display_name TEXT NOT NULL,
         role_id TEXT NOT NULL REFERENCES roles(id),
         technician_id TEXT REFERENCES technicians(id) ON DELETE SET NULL,
@@ -201,7 +222,41 @@ export async function ensureAuthRbacSchema(): Promise<void> {
       )
     `);
 
+    await run(`
+      CREATE TABLE IF NOT EXISTS password_reset_tokens (
+        id TEXT PRIMARY KEY NOT NULL DEFAULT ${UUID_DEFAULT_EXPR},
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        token_hash TEXT NOT NULL UNIQUE,
+        expires_at TEXT NOT NULL,
+        used_at TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )
+    `);
+    await run(
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_password_reset_tokens_hash ON password_reset_tokens(token_hash)",
+    );
+    await run(
+      "CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_user ON password_reset_tokens(user_id, created_at DESC)",
+    );
+
+    await run(`
+      CREATE TABLE IF NOT EXISTS auth_audit_log (
+        id TEXT PRIMARY KEY NOT NULL DEFAULT ${UUID_DEFAULT_EXPR},
+        actor_user_id TEXT,
+        actor_username TEXT NOT NULL DEFAULT '',
+        target_user_id TEXT,
+        action TEXT NOT NULL,
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )
+    `);
+    await run(
+      "CREATE INDEX IF NOT EXISTS idx_auth_audit_log_target ON auth_audit_log(target_user_id, created_at DESC)",
+    );
+    await run("CREATE INDEX IF NOT EXISTS idx_auth_audit_log_created ON auth_audit_log(created_at DESC)");
+
     // Additive columns if tables already existed from earlier builds
+    await ensureColumn("users", "email", "TEXT");
     await ensureColumn("users", "technician_id", "TEXT");
     await ensureColumn("users", "assigned_box_id", "TEXT");
     await ensureColumn("users", "admin_pin_hash", "TEXT");
@@ -309,27 +364,69 @@ export async function ensureAuthRbacSchema(): Promise<void> {
       const envPin = (process.env.ADMIN_PIN || "").trim();
       const initialPassword = envPassword.length >= 4 ? envPassword : "admin1234";
       const initialPin = envPin.length >= 4 ? envPin : "1234";
-      const usingDefaultCreds = !envPassword && !envPin;
       const [pwHash, pinHash] = await Promise.all([hashSecret(initialPassword), hashSecret(initialPin)]);
 
       if (existingAdminUsername) {
         await run(
           `UPDATE users
-           SET role_id = ?, password_hash = ?, admin_pin_hash = ?, is_active = 1, must_change_password = ?
+           SET role_id = ?, password_hash = ?, admin_pin_hash = ?, is_active = 1, must_change_password = 0
            WHERE id = ?`,
-          [adminRoleId, pwHash, pinHash, usingDefaultCreds ? 1 : 0, existingAdminUsername.id],
+          [adminRoleId, pwHash, pinHash, existingAdminUsername.id],
         );
       } else {
         await run(
           `INSERT INTO users (username, display_name, role_id, password_hash, admin_pin_hash, is_active, must_change_password)
-           VALUES ('admin', 'System Admin', ?, ?, ?, 1, ?)`,
-          [adminRoleId, pwHash, pinHash, usingDefaultCreds ? 1 : 0],
+           VALUES ('admin', 'System Admin', ?, ?, ?, 1, 0)`,
+          [adminRoleId, pwHash, pinHash],
         );
       }
     }
 
     // 4. Idempotent backfill & sync of assignable users <-> technicians (+ default van locations)
     await backfillUsersAndTechnicians();
+
+    // 5. Idempotently backfill users.email from linked technicians.email (skipping duplicates)
+    const techTable = await get<{ name: string }>(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'technicians'",
+    );
+    if (techTable) {
+      const candidates = await query<{ user_id: string; tech_email: string }>(
+        `SELECT u.id AS user_id, t.email AS tech_email
+         FROM users u
+         JOIN technicians t ON (u.technician_id = t.id OR t.user_id = u.id)
+         WHERE (u.email IS NULL OR trim(u.email) = '')
+           AND t.email IS NOT NULL AND trim(t.email) != ''
+         ORDER BY u.created_at ASC`,
+      );
+      for (const row of candidates) {
+        const normalized = normalizeEmail(row.tech_email);
+        if (!normalized || !isValidEmail(normalized)) continue;
+        const collision = await get<{ id: string }>(
+          "SELECT id FROM users WHERE lower(trim(email)) = lower(?) AND id != ?",
+          [normalized, row.user_id],
+        );
+        if (!collision) {
+          await run("UPDATE users SET email = ? WHERE id = ?", [normalized, row.user_id]);
+        }
+      }
+    }
+
+    // Enforce case-insensitive uniqueness on non-empty users.email when no legacy collisions exist
+    const emailDup = await get<{ e: string }>(
+      `SELECT lower(trim(email)) AS e
+       FROM users
+       WHERE email IS NOT NULL AND trim(email) != ''
+       GROUP BY lower(trim(email))
+       HAVING COUNT(*) > 1
+       LIMIT 1`,
+    );
+    if (!emailDup) {
+      await run(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique ON users(lower(trim(email))) WHERE email IS NOT NULL AND trim(email) != ''",
+      );
+    } else {
+      await run("CREATE INDEX IF NOT EXISTS idx_users_email_lookup ON users(lower(trim(email)))");
+    }
 
     authSchemaDbRef = currentDb;
     authSchemaPromise = null;
@@ -492,6 +589,7 @@ export async function resolveUserSessionByRawToken(
     session_id: string;
     user_id: string;
     username: string;
+    email: string | null;
     display_name: string;
     role_id: string;
     role_name: string;
@@ -507,6 +605,7 @@ export async function resolveUserSessionByRawToken(
        s.id AS session_id,
        s.user_id,
        u.username,
+       u.email,
        u.display_name,
        u.role_id,
        r.name AS role_name,
@@ -543,6 +642,7 @@ export async function resolveUserSessionByRawToken(
     sessionId: row.session_id,
     userId: row.user_id,
     username: row.username,
+    email: normalizeEmail(row.email),
     displayName: row.display_name,
     name: row.display_name,
     roleId: row.role_id,
@@ -692,3 +792,170 @@ export async function countActiveAdminUsers(excludeUserId?: string): Promise<num
   );
   return Number(row?.n ?? 0);
 }
+
+// ── Auth Audit Logging (Never records plaintext secrets or raw tokens) ──
+
+const REDACTED_AUDIT_KEY_RE = /password|passphrase|secret|token|pin/i;
+
+function sanitizeAuditMetadata(meta: Record<string, unknown> | undefined): string {
+  if (!meta) return "{}";
+  const clean: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(meta)) {
+    if (REDACTED_AUDIT_KEY_RE.test(k)) continue;
+    clean[k] = v;
+  }
+  return JSON.stringify(clean);
+}
+
+export async function recordAuthAuditLog(params: {
+  actorUserId?: string | null;
+  actorUsername?: string;
+  targetUserId?: string | null;
+  action: string;
+  metadata?: Record<string, unknown>;
+}): Promise<void> {
+  await ensureAuthRbacSchema();
+  await run(
+    `INSERT INTO auth_audit_log (actor_user_id, actor_username, target_user_id, action, metadata_json)
+     VALUES (?, ?, ?, ?, ?)`,
+    [
+      params.actorUserId ?? null,
+      (params.actorUsername || "").trim(),
+      params.targetUserId ?? null,
+      params.action,
+      sanitizeAuditMetadata(params.metadata),
+    ],
+  );
+}
+
+// ── Self-Service Password Reset Tokens (SHA-256 hashed, 30-min single-use) ──
+
+export const PASSWORD_RESET_TTL_MINUTES = 30;
+
+export async function invalidateUserPasswordResetTokens(userId: string): Promise<void> {
+  await ensureAuthRbacSchema();
+  await run(
+    `UPDATE password_reset_tokens
+     SET used_at = datetime('now')
+     WHERE user_id = ? AND used_at IS NULL`,
+    [userId],
+  );
+}
+
+export async function createPasswordResetToken(
+  userId: string,
+  ttlMinutes = PASSWORD_RESET_TTL_MINUTES,
+): Promise<{ id: string; rawToken: string; expiresAt: string }> {
+  await ensureAuthRbacSchema();
+  await invalidateUserPasswordResetTokens(userId);
+  const { rawToken, tokenHash } = generatePasswordResetToken();
+  const expiresAt = new Date(Date.now() + ttlMinutes * 60 * 1000).toISOString();
+  const inserted = await get<{ id: string }>(
+    `INSERT INTO password_reset_tokens (user_id, token_hash, expires_at)
+     VALUES (?, ?, ?)
+     RETURNING id`,
+    [userId, tokenHash, expiresAt],
+  );
+  return { id: inserted!.id, rawToken, expiresAt };
+}
+
+export async function consumePasswordResetToken(
+  rawToken: string,
+): Promise<
+  | { ok: true; userId: string; username: string; tokenId: string }
+  | { ok: false; reason: "invalid" | "expired" | "used" | "inactive" }
+> {
+  await ensureAuthRbacSchema();
+  const trimmed = (rawToken || "").trim();
+  if (!trimmed || !/^[A-Za-z0-9_-]{20,160}$/.test(trimmed)) {
+    return { ok: false, reason: "invalid" };
+  }
+  const tokenHash = sha256Hex(trimmed);
+  const row = await get<{
+    id: string;
+    user_id: string;
+    expires_at: string;
+    used_at: string | null;
+    username: string;
+    is_active: number;
+  }>(
+    `SELECT t.id, t.user_id, t.expires_at, t.used_at, u.username, u.is_active
+     FROM password_reset_tokens t
+     JOIN users u ON u.id = t.user_id
+     WHERE t.token_hash = ?`,
+    [tokenHash],
+  );
+  if (!row) return { ok: false, reason: "invalid" };
+  if (row.used_at) return { ok: false, reason: "used" };
+  if (Date.parse(row.expires_at) <= Date.now()) return { ok: false, reason: "expired" };
+  if (Number(row.is_active) !== 1) return { ok: false, reason: "inactive" };
+
+  const usedAtIso = new Date().toISOString();
+  const res = await run(
+    `UPDATE password_reset_tokens
+     SET used_at = ?
+     WHERE id = ? AND used_at IS NULL`,
+    [usedAtIso, row.id],
+  );
+  if (Number(res.changes ?? 0) !== 1) {
+    return { ok: false, reason: "used" };
+  }
+  return { ok: true, userId: row.user_id, username: row.username, tokenId: row.id };
+}
+
+// ── Sliding-Window Rate Limiter for Password Reset Public Routes ──
+
+const RESET_RATE_WINDOW_MS = 15 * 60 * 1000;
+const RESET_RATE_LIMIT_PER_KEY = 6;
+const RESET_RATE_LIMIT_PER_IP = 25;
+const resetRateBuckets = new Map<string, number[]>();
+
+function pruneBucket(key: string, now: number): number[] {
+  const existing = resetRateBuckets.get(key) || [];
+  const fresh = existing.filter((ts) => now - ts < RESET_RATE_WINDOW_MS);
+  if (fresh.length === 0) {
+    resetRateBuckets.delete(key);
+  } else {
+    resetRateBuckets.set(key, fresh);
+  }
+  return fresh;
+}
+
+export function checkAndRecordPasswordResetRateLimit(params: {
+  scope: "forgot" | "reset";
+  identifier: string;
+  ipAddress: string;
+}): { limited: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  const idKey = `${params.scope}:id:${params.identifier.trim().toLowerCase()}`;
+  const ipKey = `${params.scope}:ip:${(params.ipAddress || "unknown").trim()}`;
+
+  const idHits = pruneBucket(idKey, now);
+  if (idHits.length >= RESET_RATE_LIMIT_PER_KEY) {
+    const retryAfterSec = Math.max(1, Math.ceil((idHits[0] + RESET_RATE_WINDOW_MS - now) / 1000));
+    return { limited: true, retryAfterSec };
+  }
+
+  const ipHits = pruneBucket(ipKey, now);
+  if (ipHits.length >= RESET_RATE_LIMIT_PER_IP) {
+    const retryAfterSec = Math.max(1, Math.ceil((ipHits[0] + RESET_RATE_WINDOW_MS - now) / 1000));
+    return { limited: true, retryAfterSec };
+  }
+
+  idHits.push(now);
+  ipHits.push(now);
+  resetRateBuckets.set(idKey, idHits);
+  resetRateBuckets.set(ipKey, ipHits);
+
+  if (resetRateBuckets.size > 5000) {
+    for (const key of resetRateBuckets.keys()) {
+      pruneBucket(key, now);
+    }
+  }
+  return { limited: false, retryAfterSec: 0 };
+}
+
+export function clearPasswordResetRateLimitForTests(): void {
+  resetRateBuckets.clear();
+}
+

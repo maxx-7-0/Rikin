@@ -81,7 +81,7 @@ export function useAppState(
   openAuthModal: () => void = () => {},
   openAdminPinModal: () => void = () => {},
 ): AppContextValue {
-  const canAccessApi = isAgent || authStatus.authenticated;
+  const canAccessApi = isAgent || (authStatus.authenticated && !authStatus.user?.mustChangePassword);
   const [stats, setStats] = useState<Stats>({ jobs: 0, customers: 0, technicians: 0, service_types: 0, today_jobs: 0, upcoming_jobs: 0, completed_jobs: 0, revenue: 0, invoices_outstanding: 0, invoices_overdue: 0 });
   const [workspace, setWorkspace] = useState<WorkspaceSettings>(DEFAULT_WORKSPACE);
   const [error, setError] = useState<string | null>(null);

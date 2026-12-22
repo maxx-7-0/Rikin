@@ -45,6 +45,8 @@ export function getAuthToken(): string | null {
 function shouldBroadcastAuthExpired(path: string): boolean {
   if (path.startsWith("/api/auth/login")) return false;
   if (path.startsWith("/api/auth/verify-admin-pin")) return false;
+  if (path.startsWith("/api/auth/forgot-password")) return false;
+  if (path.startsWith("/api/auth/reset-password")) return false;
   if (path.startsWith("/api/auth/me")) return false;
   if (path.startsWith("/api/portal/")) return false;
   return true;

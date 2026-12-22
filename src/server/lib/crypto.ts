@@ -1,4 +1,4 @@
-import { createHash, randomBytes, scrypt as scryptCb, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomInt, scrypt as scryptCb, timingSafeEqual } from "node:crypto";
 
 const SCRYPT_N = 131072;
 const SCRYPT_R = 8;
@@ -105,3 +105,42 @@ export function constantTimeStringEqual(a: string, b: string): boolean {
   if (bufA.length !== bufB.length) return false;
   return timingSafeEqual(bufA, bufB);
 }
+
+const TEMP_PW_UPPER = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+const TEMP_PW_LOWER = "abcdefghijkmnpqrstuvwxyz";
+const TEMP_PW_DIGITS = "23456789";
+const TEMP_PW_ALL = `${TEMP_PW_UPPER}${TEMP_PW_LOWER}${TEMP_PW_DIGITS}`;
+
+/**
+ * Generates a cryptographically random temporary password (default 12 chars)
+ * using an unambiguous alphabet (excludes 0/O/o and 1/l/I) and guarantees
+ * at least one uppercase letter, lowercase letter, and digit.
+ */
+export function generateTemporaryPassword(length = 12): string {
+  const size = Math.max(8, Math.floor(length));
+  const chars: string[] = [
+    TEMP_PW_UPPER[randomInt(TEMP_PW_UPPER.length)],
+    TEMP_PW_LOWER[randomInt(TEMP_PW_LOWER.length)],
+    TEMP_PW_DIGITS[randomInt(TEMP_PW_DIGITS.length)],
+  ];
+  while (chars.length < size) {
+    chars.push(TEMP_PW_ALL[randomInt(TEMP_PW_ALL.length)]);
+  }
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = randomInt(i + 1);
+    const tmp = chars[i];
+    chars[i] = chars[j];
+    chars[j] = tmp;
+  }
+  return chars.join("");
+}
+
+/**
+ * Generates a 256-bit cryptographically random password reset token (base64url)
+ * alongside its SHA-256 hex digest for storage.
+ */
+export function generatePasswordResetToken(): { rawToken: string; tokenHash: string } {
+  const rawToken = randomBytes(32).toString("base64url");
+  return { rawToken, tokenHash: sha256Hex(rawToken) };
+}
+

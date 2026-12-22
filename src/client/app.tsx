@@ -47,6 +47,7 @@ import { RapidIntakeDrawer } from "./components/rapid-intake-drawer";
 import { AnalyticsView } from "./components/analytics-view";
 import { AccountingView } from "./components/accounting-view";
 import { LoginView } from "./components/login-view";
+import { ForcePasswordChangeView } from "./components/force-password-change-view";
 import { AdminPinModal } from "./components/admin-pin-modal";
 import { GlobalSearchModal } from "./components/global-search-modal";
 import { MessagesInboxView } from "./components/messages-inbox-view";
@@ -120,10 +121,16 @@ export function App() {
 
   const appState = useAppState(isAgent, navigate, authStatus, openAuthModal, openAdminPinModal);
 
+  const mustChangePassword = Boolean(!isAgent && authStatus.authenticated && authStatus.user?.mustChangePassword);
+  const isPublicAuthRoute = view === "login" || view === "reset-password";
+
   // Real-time SSE sync + catch-up + 60s disconnected fallback poll
   useRealtimeSync({
     enabled: Boolean(
-      (isAgent || authStatus.authenticated) && view !== "portal" && view !== "rate" && view !== "login",
+      (isAgent || (authStatus.authenticated && !mustChangePassword)) &&
+        view !== "portal" &&
+        view !== "rate" &&
+        !isPublicAuthRoute,
     ),
     onRefreshTickets: appState.refreshJobs,
     onRefreshInventory: appState.refreshMaterials,
@@ -134,7 +141,7 @@ export function App() {
 
   // Always-on app-wide GPS tracking for authenticated technicians across all tabs
   const appTrackedTechId =
-    authStatus.authenticated && view !== "portal" && view !== "rate" && view !== "login"
+    authStatus.authenticated && !mustChangePassword && view !== "portal" && view !== "rate" && !isPublicAuthRoute
       ? authStatus.user?.technicianId || null
       : null;
   const globalGpsTracker = useTechLocationTracker({
@@ -186,7 +193,11 @@ export function App() {
       try {
         const res = await api<AuthStatusState>("GET", "/api/auth/me");
         if (res.authenticated && res.user) {
-          await saveCachedSession(res.user);
+          if (res.user.mustChangePassword) {
+            await clearCachedSession();
+          } else {
+            await saveCachedSession(res.user);
+          }
           setAuthStatus({
             ...res,
             offlineCached: false,
@@ -206,7 +217,13 @@ export function App() {
         await clearCachedSession();
         setAuthToken(null);
         setAuthStatus({ ...INITIAL_AUTH, envAdminConfigured: res.envAdminConfigured });
-        if (opts?.redirectIfUnauth && !isAgent && view !== "portal" && view !== "rate") {
+        if (
+          opts?.redirectIfUnauth &&
+          !isAgent &&
+          view !== "portal" &&
+          view !== "rate" &&
+          view !== "reset-password"
+        ) {
           if (window.location.pathname !== "/login") {
             replace("/login");
           }
@@ -231,7 +248,13 @@ export function App() {
             return true;
           }
         }
-        if (opts?.redirectIfUnauth && !isAgent && view !== "portal" && view !== "rate") {
+        if (
+          opts?.redirectIfUnauth &&
+          !isAgent &&
+          view !== "portal" &&
+          view !== "rate" &&
+          view !== "reset-password"
+        ) {
           setAuthStatus(INITIAL_AUTH);
           if (window.location.pathname !== "/login") {
             replace("/login");
@@ -265,7 +288,11 @@ export function App() {
       try {
         const res = await api<AuthStatusState>("GET", "/api/auth/me");
         if (res.authenticated && res.user) {
-          await saveCachedSession(res.user);
+          if (res.user.mustChangePassword) {
+            await clearCachedSession();
+          } else {
+            await saveCachedSession(res.user);
+          }
           setAuthStatus({
             ...res,
             offlineCached: false,
@@ -416,7 +443,7 @@ export function App() {
 
   // Load detail when URL has an ID
   useEffect(() => {
-    if (!isAgent && !authStatus.authenticated) return;
+    if (!isAgent && (!authStatus.authenticated || mustChangePassword)) return;
     setDetailError(null);
     if (view === "jobs" && id) {
       appState.selectJob(id).catch((err) => setDetailError((err as Error).message));
@@ -425,7 +452,7 @@ export function App() {
     } else if (view === "invoices" && id) {
       appState.selectInvoice(id).catch((err) => setDetailError((err as Error).message));
     }
-  }, [view, id, isAgent, authStatus.authenticated]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [view, id, isAgent, authStatus.authenticated, mustChangePassword]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleLoginSuccess = async (payload: {
     user: StaffSessionUser;
@@ -494,8 +521,25 @@ export function App() {
     return <PublicRateView token={id} />;
   }
 
-  // Full-screen company Login View (unless in ?agent mode)
+  // Full-screen company Login / Password Reset / Forced Password Change Views (unless in ?agent mode)
   if (!isAgent) {
+    if (view === "reset-password") {
+      const resetToken =
+        typeof window !== "undefined"
+          ? new URLSearchParams(window.location.search).get("token") || ""
+          : "";
+      return (
+        <LoginView
+          companyName={appState.workspace.company_name || "Rikin"}
+          branding={appState.workspace}
+          notice={loginNotice}
+          initialMode="reset"
+          initialResetToken={resetToken}
+          onClearResetRoute={() => replace("/login")}
+          onSuccess={(payload) => void handleLoginSuccess(payload)}
+        />
+      );
+    }
     if (!authReady) {
       return (
         <div class="login-screen">
@@ -510,6 +554,24 @@ export function App() {
           branding={appState.workspace}
           notice={loginNotice}
           onSuccess={(payload) => void handleLoginSuccess(payload)}
+        />
+      );
+    }
+    if (authStatus.user?.mustChangePassword) {
+      return (
+        <ForcePasswordChangeView
+          companyName={appState.workspace.company_name || "Rikin"}
+          branding={appState.workspace}
+          user={authStatus.user}
+          onSuccess={async () => {
+            await refreshAuthStatus();
+            const target = getDefaultLandingRoute(
+              authStatus.user!.effectivePermissions,
+              authStatus.user!.roleName,
+            );
+            replace(target || "/");
+          }}
+          onLogout={() => void executeLogout(false)}
         />
       );
     }

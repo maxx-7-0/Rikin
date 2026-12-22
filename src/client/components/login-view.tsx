@@ -3,7 +3,18 @@ import { api, ApiError, setAuthToken } from "../api";
 import { clearCachedSession, saveCachedSession } from "../offline-auth";
 import type { StaffSessionUser, WorkspaceSettings } from "../types";
 import { BrandLogo } from "./brand-logo";
-import { AlertCircle, ArrowLeft, CheckCircle2, Eye, EyeOff, KeyRound, Lock, Mail, WifiOff } from "lucide-preact";
+import {
+  AlertCircle,
+  ArrowLeft,
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Lock,
+  Mail,
+  ShieldCheck,
+  WifiOff,
+} from "lucide-preact";
 
 export interface LoginSuccessPayload {
   token?: string;
@@ -12,7 +23,19 @@ export interface LoginSuccessPayload {
   sessionExpiresAt?: string;
 }
 
-type AuthScreenMode = "login" | "forgot" | "reset";
+interface LoginChallengeResponse {
+  requiresTwoFactor?: boolean;
+  challengeToken?: string;
+  challengeExpiresAt?: string;
+  username?: string;
+  displayName?: string;
+  token?: string;
+  user?: StaffSessionUser;
+  landingRoute?: string;
+  sessionExpiresAt?: string;
+}
+
+type AuthScreenMode = "login" | "2fa" | "forgot" | "reset";
 
 export function LoginView({
   companyName,
@@ -35,6 +58,12 @@ export function LoginView({
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
+
+  // 2FA challenge state
+  const [challengeToken, setChallengeToken] = useState("");
+  const [challengeDisplayName, setChallengeDisplayName] = useState("");
+  const [twoFactorCode, setTwoFactorCode] = useState("");
+  const [useBackupCode, setUseBackupCode] = useState(false);
 
   // Forgot password state
   const [forgotIdentifier, setForgotIdentifier] = useState("");
@@ -65,8 +94,24 @@ export function LoginView({
     setMode("login");
     setErr(null);
     setForgotSuccessMessage(null);
+    setChallengeToken("");
+    setChallengeDisplayName("");
+    setTwoFactorCode("");
+    setUseBackupCode(false);
     if (successBanner) setLocalNotice(successBanner);
     onClearResetRoute?.();
+  };
+
+  const completeAuthenticatedLogin = async (res: LoginSuccessPayload) => {
+    if (res.token) setAuthToken(res.token);
+    if (res.user) {
+      if (res.user.mustChangePassword) {
+        await clearCachedSession();
+      } else {
+        await saveCachedSession(res.user);
+      }
+    }
+    await onSuccess(res);
   };
 
   const submitLogin = async (e: Event) => {
@@ -83,24 +128,61 @@ export function LoginView({
     setBusy(true);
     setErr(null);
     try {
-      const res = await api<LoginSuccessPayload>("POST", "/api/auth/login", {
+      const res = await api<LoginChallengeResponse>("POST", "/api/auth/login", {
         username: cleanUsername,
         password,
       });
-      if (res.token) setAuthToken(res.token);
-      if (res.user) {
-        if (res.user.mustChangePassword) {
-          await clearCachedSession();
-        } else {
-          await saveCachedSession(res.user);
-        }
+      if (res.requiresTwoFactor && res.challengeToken) {
+        setChallengeToken(res.challengeToken);
+        setChallengeDisplayName(res.displayName || res.username || cleanUsername);
+        setTwoFactorCode("");
+        setUseBackupCode(false);
+        setPassword("");
+        setMode("2fa");
+        return;
       }
-      await onSuccess(res);
+      if (res.user) {
+        await completeAuthenticatedLogin(res as LoginSuccessPayload);
+      }
     } catch (error) {
       if (error instanceof ApiError && error.status === 429) {
         setErr(error.message || "Too many failed attempts. Please wait 15 minutes and try again.");
       } else {
         setErr((error as Error).message || "Invalid username or password.");
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitTwoFactor = async (e: Event) => {
+    e.preventDefault();
+    if (isOffline) {
+      setErr("An internet connection is required to verify two-factor authentication.");
+      return;
+    }
+    const cleaned = twoFactorCode.trim();
+    if (!cleaned) {
+      setErr(useBackupCode ? "Enter one of your single-use backup codes." : "Enter the 6-digit code from your authenticator app.");
+      return;
+    }
+    setBusy(true);
+    setErr(null);
+    try {
+      const res = await api<LoginSuccessPayload>("POST", "/api/auth/login/verify-2fa", {
+        challenge_token: challengeToken,
+        code: cleaned,
+        use_backup_code: useBackupCode,
+      });
+      await completeAuthenticatedLogin(res);
+    } catch (error) {
+      if (error instanceof ApiError && error.code === "TWO_FACTOR_CHALLENGE_EXPIRED") {
+        switchToLogin();
+        setErr(error.message || "Your verification session expired. Please sign in again.");
+      } else if (error instanceof ApiError && error.status === 429) {
+        setErr(error.message || "Too many failed attempts. Please wait 15 minutes and try again.");
+      } else {
+        setErr((error as Error).message || "Invalid verification code.");
       }
     } finally {
       setBusy(false);
@@ -180,18 +262,24 @@ export function LoginView({
         <div class="login-header">
           <BrandLogo branding={branding} variant="login" />
           <h1>
-            {mode === "forgot"
-              ? "Forgot Password"
-              : mode === "reset"
-                ? "Set New Password"
-                : companyName || branding?.company_name || "Rikin"}
+            {mode === "2fa"
+              ? "Two-Factor Verification"
+              : mode === "forgot"
+                ? "Forgot Password"
+                : mode === "reset"
+                  ? "Set New Password"
+                  : companyName || branding?.company_name || "Rikin"}
           </h1>
           <p class="login-subtitle">
-            {mode === "forgot"
-              ? "Enter your username or email to receive a 30-minute one-time reset link."
-              : mode === "reset"
-                ? "Choose a new password for your account."
-                : branding?.company_tagline || "Sign in to access your dispatch and field workspace."}
+            {mode === "2fa"
+              ? useBackupCode
+                ? `Enter one of your single-use backup recovery codes for ${challengeDisplayName || username}.`
+                : `Enter the 6-digit code from your authenticator app for ${challengeDisplayName || username}.`
+              : mode === "forgot"
+                ? "Enter your username or email to receive a 30-minute one-time reset link."
+                : mode === "reset"
+                  ? "Choose a new password for your account."
+                  : branding?.company_tagline || "Sign in to access your dispatch and field workspace."}
           </p>
         </div>
 
@@ -283,6 +371,62 @@ export function LoginView({
             <button type="submit" class="btn btn-primary login-submit-btn" disabled={busy || isOffline}>
               <Lock size={15} />
               <span>{busy ? "Signing in..." : "Sign In"}</span>
+            </button>
+          </form>
+        )}
+
+        {mode === "2fa" && (
+          <form class="login-form" onSubmit={submitTwoFactor} autocomplete="off">
+            <div class="form-group">
+              <label for="login-2fa-code">
+                {useBackupCode ? "Backup Recovery Code" : "6-Digit Authenticator Code"}
+              </label>
+              <input
+                id="login-2fa-code"
+                type="text"
+                inputMode={useBackupCode ? "text" : "numeric"}
+                autoComplete="one-time-code"
+                autoCapitalize="characters"
+                autoCorrect="off"
+                spellcheck={false}
+                required
+                autoFocus
+                disabled={busy || isOffline}
+                value={twoFactorCode}
+                onInput={(e) => setTwoFactorCode((e.target as HTMLInputElement).value)}
+                placeholder={useBackupCode ? "XXXXX-XXXXX" : "000000"}
+                class="mono-num"
+                style={{ letterSpacing: useBackupCode ? "0.08em" : "0.2em", textAlign: "center", fontSize: "1.05rem" }}
+              />
+            </div>
+
+            <button type="submit" class="btn btn-primary login-submit-btn" disabled={busy || isOffline}>
+              <ShieldCheck size={15} />
+              <span>{busy ? "Verifying..." : "Verify & Sign In"}</span>
+            </button>
+
+            <button
+              type="button"
+              class="btn-link-inline"
+              style={{ fontSize: "12.5px", alignSelf: "center" }}
+              disabled={busy}
+              onClick={() => {
+                setUseBackupCode((prev) => !prev);
+                setTwoFactorCode("");
+                setErr(null);
+              }}
+            >
+              {useBackupCode ? "Use 6-digit authenticator app code instead" : "Lost your phone? Use a backup recovery code"}
+            </button>
+
+            <button
+              type="button"
+              class="btn login-submit-btn"
+              disabled={busy}
+              onClick={() => switchToLogin()}
+            >
+              <ArrowLeft size={15} />
+              <span>Back to Sign In</span>
             </button>
           </form>
         )}

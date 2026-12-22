@@ -11,6 +11,7 @@ const SESSION_CTX_KEY = "__rikin_auth_session";
 
 const PUBLIC_EXACT_PATHS = new Set<string>([
   "/api/auth/login",
+  "/api/auth/login/verify-2fa",
   "/api/auth/me",
   "/api/auth/logout",
   "/api/auth/forgot-password",

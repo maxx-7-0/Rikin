@@ -3,16 +3,21 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  Download,
+  FileText,
   KeyRound,
   Lock,
   MonitorSmartphone,
   Pencil,
   Plus,
+  RefreshCw,
   RotateCcw,
   Save,
+  Search,
   Shield,
   ShieldAlert,
   ShieldCheck,
+  ShieldOff,
   Sliders,
   Trash2,
   Unlock,
@@ -21,7 +26,7 @@ import {
   Users,
   X,
 } from "lucide-preact";
-import { api } from "../api";
+import { api, getAuthToken } from "../api";
 import { useApp } from "../context";
 import { useBackLayer } from "../hooks/use-back-layer";
 import { TECHNICIANS_REFRESH_EVENT } from "../hooks/use-realtime-sync";
@@ -35,6 +40,7 @@ import type {
   AdminRoleRecord,
   AdminUserRecord,
   AdminUserSessionRecord,
+  AuthAuditLogEntry,
   AuthStatusState,
   PartsBox,
 } from "../types";
@@ -101,6 +107,29 @@ function summarizeUserAgent(ua: string): string {
   return `${browser} on ${os}${isMobile ? " (Mobile)" : ""}`;
 }
 
+const AUDIT_ACTION_LABELS: Record<string, { label: string; badgeClass: string }> = {
+  admin_password_reset: { label: "Admin Password Reset", badgeClass: "badge-warning" },
+  admin_password_set: { label: "Admin Set Password", badgeClass: "badge-warning" },
+  self_password_change: { label: "Password Changed", badgeClass: "badge-info" },
+  password_reset_requested: { label: "Reset Link Requested", badgeClass: "badge-info" },
+  self_password_reset_completed: { label: "Reset Link Completed", badgeClass: "badge-success" },
+  totp_enabled: { label: "2FA Enabled", badgeClass: "badge-success" },
+  totp_disabled: { label: "2FA Disabled", badgeClass: "badge-warning" },
+  totp_backup_codes_regenerated: { label: "Backup Codes Regenerated", badgeClass: "badge-info" },
+  totp_backup_code_used: { label: "Backup Code Used", badgeClass: "badge-warning" },
+  admin_totp_reset: { label: "Admin Reset 2FA", badgeClass: "badge-warning" },
+  self_email_updated: { label: "Recovery Email Updated", badgeClass: "badge-info" },
+  self_session_revoked: { label: "Device Session Revoked", badgeClass: "badge-info" },
+};
+
+function formatAuditDetails(meta: Record<string, unknown>): string {
+  const entries = Object.entries(meta || {});
+  if (entries.length === 0) return "—";
+  return entries
+    .map(([k, v]) => `${k.replace(/_/g, " ")}: ${String(v)}`)
+    .join(" · ");
+}
+
 export function UsersRolesView({
   embedded = false,
   authStatus,
@@ -108,7 +137,7 @@ export function UsersRolesView({
   onRefreshAuth,
 }: UsersRolesViewProps) {
   const { technicianLookup, refreshTechnicians, hasPermission, setError } = useApp();
-  const [subTab, setSubTab] = useState<"users" | "roles">("users");
+  const [subTab, setSubTab] = useState<"users" | "roles" | "audit">("users");
   const [loading, setLoading] = useState(false);
   const [roles, setRoles] = useState<AdminRoleRecord[]>([]);
   const [users, setUsers] = useState<AdminUserRecord[]>([]);
@@ -168,6 +197,21 @@ export function UsersRolesView({
   const [generatedTempPassword, setGeneratedTempPassword] = useState<string | null>(null);
   const [copiedTempPassword, setCopiedTempPassword] = useState(false);
 
+  // PIN-gated Admin Reset 2FA
+  const [reset2faTarget, setReset2faTarget] = useState<AdminUserRecord | null>(null);
+  const [reset2faPinInput, setReset2faPinInput] = useState("");
+  const [reset2faBusy, setReset2faBusy] = useState(false);
+  const [reset2faError, setReset2faError] = useState<string | null>(null);
+
+  // Security Audit Log sub-tab
+  const [auditEntries, setAuditEntries] = useState<AuthAuditLogEntry[]>([]);
+  const [auditActions, setAuditActions] = useState<string[]>([]);
+  const [auditTotal, setAuditTotal] = useState(0);
+  const [auditLoading, setAuditLoading] = useState(false);
+  const [auditActionFilter, setAuditActionFilter] = useState("all");
+  const [auditQuery, setAuditQuery] = useState("");
+  const [exportingAuditCsv, setExportingAuditCsv] = useState(false);
+
   // Delete confirmation modal
   const [pendingDelete, setPendingDelete] = useState<
     | { kind: "role"; id: string; label: string }
@@ -216,6 +260,17 @@ export function UsersRolesView({
     },
   });
 
+  useBackLayer({
+    open: Boolean(reset2faTarget),
+    id: "admin-user-reset-2fa-modal",
+    disabled: reset2faBusy,
+    onClose: () => {
+      setReset2faTarget(null);
+      setReset2faPinInput("");
+      setReset2faError(null);
+    },
+  });
+
   const isAdmin = Boolean(authStatus.user?.isSystemAdmin) && hasPermission("action.users.manage");
   const isUnlocked = Boolean(authStatus.adminUnlocked);
 
@@ -261,6 +316,77 @@ export function UsersRolesView({
   useEffect(() => {
     void loadAdminData();
   }, [loadAdminData]);
+
+  const loadAuditLog = useCallback(async () => {
+    if (!isAdmin || !isUnlocked) return;
+    setAuditLoading(true);
+    setLocalError(null);
+    try {
+      const params = new URLSearchParams({ limit: "150" });
+      if (auditActionFilter && auditActionFilter !== "all") {
+        params.set("action", auditActionFilter);
+      }
+      if (auditQuery.trim()) {
+        params.set("q", auditQuery.trim());
+      }
+      const res = await api<{
+        entries: AuthAuditLogEntry[];
+        total: number;
+        actions: string[];
+      }>("GET", `/api/admin/audit-log?${params.toString()}`);
+      setAuditEntries(res.entries || []);
+      setAuditTotal(Number(res.total || 0));
+      setAuditActions(res.actions || []);
+    } catch (err) {
+      setLocalError((err as Error).message || "Unable to load security audit log.");
+    } finally {
+      setAuditLoading(false);
+    }
+  }, [isAdmin, isUnlocked, auditActionFilter, auditQuery]);
+
+  useEffect(() => {
+    if (subTab === "audit") {
+      void loadAuditLog();
+    }
+  }, [subTab, loadAuditLog]);
+
+  const handleExportAuditCsv = async () => {
+    if (exportingAuditCsv) return;
+    setExportingAuditCsv(true);
+    setLocalError(null);
+    try {
+      const params = new URLSearchParams({ format: "csv", limit: "500" });
+      if (auditActionFilter && auditActionFilter !== "all") {
+        params.set("action", auditActionFilter);
+      }
+      if (auditQuery.trim()) {
+        params.set("q", auditQuery.trim());
+      }
+      const headers: Record<string, string> = { "X-Requested-With": "Rikin" };
+      const token = getAuthToken();
+      if (token) headers["Authorization"] = `Bearer ${token}`;
+      const res = await fetch(`/api/admin/audit-log?${params.toString()}`, {
+        headers,
+        credentials: "include",
+      });
+      if (!res.ok) {
+        throw new Error("Unable to export security audit log CSV.");
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `rikin-security-audit-log-${new Date().toISOString().slice(0, 10)}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setLocalError((err as Error).message || "Unable to export audit log CSV.");
+    } finally {
+      setExportingAuditCsv(false);
+    }
+  };
 
   const handleSelectRole = (role: AdminRoleRecord) => {
     setSelectedRoleId(role.id);
@@ -450,6 +576,50 @@ export function UsersRolesView({
       document.body.removeChild(textarea);
       setCopiedTempPassword(true);
       setTimeout(() => setCopiedTempPassword(false), 2500);
+    }
+  };
+
+  const openReset2faPrompt = (target: AdminUserRecord) => {
+    setReset2faTarget(target);
+    setReset2faPinInput("");
+    setReset2faError(null);
+  };
+
+  const closeReset2faPrompt = () => {
+    if (reset2faBusy) return;
+    setReset2faTarget(null);
+    setReset2faPinInput("");
+    setReset2faError(null);
+  };
+
+  const handleConfirmAdminReset2fa = async (e: Event) => {
+    e.preventDefault();
+    if (!reset2faTarget || reset2faBusy) return;
+    const cleanedPin = reset2faPinInput.trim();
+    if (cleanedPin.length < 4) {
+      setReset2faError("Enter your Admin PIN (at least 4 characters) to disable 2FA for this user.");
+      return;
+    }
+    setReset2faBusy(true);
+    setReset2faError(null);
+    try {
+      await api("POST", "/api/auth/verify-admin-pin", { pin: cleanedPin });
+      await api("POST", `/api/admin/users/${reset2faTarget.id}/reset-2fa`, {});
+      const targetName = reset2faTarget.username;
+      setReset2faTarget(null);
+      setReset2faPinInput("");
+      setEditingUser((prev) =>
+        prev && prev.id === reset2faTarget.id ? { ...prev, totp_enabled: false, totp_enabled_at: null } : prev,
+      );
+      await loadAdminData();
+      await onRefreshAuth();
+      setStatusMessage(
+        `Disabled Two-Factor Authentication for @${targetName} and revoked all active sessions.`,
+      );
+    } catch (err) {
+      setReset2faError((err as Error).message || "Unable to reset 2FA.");
+    } finally {
+      setReset2faBusy(false);
     }
   };
 
@@ -749,6 +919,15 @@ export function UsersRolesView({
           >
             <ShieldCheck size={15} /> Roles &amp; Permission Matrix ({roles.length})
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab === "audit"}
+            class={`segmented-tab${subTab === "audit" ? " active" : ""}`}
+            onClick={() => setSubTab("audit")}
+          >
+            <FileText size={15} /> Security Audit Log
+          </button>
         </div>
 
         <div class="action-btns">
@@ -756,10 +935,29 @@ export function UsersRolesView({
             <button type="button" class="btn btn-primary btn-sm" onClick={openNewUserModal}>
               <UserPlus size={14} /> Add User
             </button>
-          ) : (
+          ) : subTab === "roles" ? (
             <button type="button" class="btn btn-primary btn-sm" onClick={() => openCreateRoleModal()}>
               <Plus size={14} /> New Role
             </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                class="btn btn-sm"
+                disabled={auditLoading}
+                onClick={() => void loadAuditLog()}
+              >
+                <RefreshCw size={13} /> Refresh
+              </button>
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                disabled={exportingAuditCsv}
+                onClick={() => void handleExportAuditCsv()}
+              >
+                <Download size={13} /> {exportingAuditCsv ? "Exporting..." : "Export CSV"}
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -804,6 +1002,11 @@ export function UsersRolesView({
                       <div class="user-cell-name">
                         <strong>{u.display_name}</strong>
                         {isSelf && <span class="badge badge-info">You</span>}
+                        {u.totp_enabled && (
+                          <span class="badge badge-success" title="Two-Factor Authentication (TOTP) enabled">
+                            2FA
+                          </span>
+                        )}
                         {u.must_change_password && (
                           <span class="badge badge-warning" title="User must change password on next sign-in">
                             Password Reset Pending
@@ -923,6 +1126,117 @@ export function UsersRolesView({
               })}
             </tbody>
           </table>
+        </div>
+      ) : subTab === "audit" ? (
+        <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: "10px",
+              flexWrap: "wrap",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap", flex: 1 }}>
+              <div style={{ position: "relative", minWidth: "220px", flex: "1 1 240px", maxWidth: "340px" }}>
+                <Search
+                  size={14}
+                  style={{
+                    position: "absolute",
+                    left: "10px",
+                    top: "50%",
+                    transform: "translateY(-50%)",
+                    opacity: 0.6,
+                    pointerEvents: "none",
+                  }}
+                />
+                <input
+                  type="search"
+                  placeholder="Filter by actor, target user, or action..."
+                  value={auditQuery}
+                  onInput={(e) => setAuditQuery((e.target as HTMLInputElement).value)}
+                  style={{ paddingLeft: "30px", width: "100%" }}
+                />
+              </div>
+              <select
+                aria-label="Filter by security event type"
+                value={auditActionFilter}
+                onChange={(e) => setAuditActionFilter((e.target as HTMLSelectElement).value)}
+                style={{ minWidth: "210px" }}
+              >
+                <option value="all">All Security Events</option>
+                {auditActions.map((act) => (
+                  <option key={act} value={act}>
+                    {AUDIT_ACTION_LABELS[act]?.label || act}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <span class="text-muted mono-num" style={{ fontSize: "12px" }}>
+              Showing {auditEntries.length} of {auditTotal} events
+            </span>
+          </div>
+
+          {auditLoading && auditEntries.length === 0 ? (
+            <div class="loading-text">Loading security audit log...</div>
+          ) : auditEntries.length === 0 ? (
+            <div class="empty-state" style={{ padding: "32px 16px" }}>
+              <ShieldCheck size={30} />
+              <h3>No security events match your filter</h3>
+              <p class="text-muted">
+                Password resets, 2FA changes, backup code redemptions, recovery email updates, and session revocations
+                are recorded here automatically.
+              </p>
+            </div>
+          ) : (
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Timestamp</th>
+                    <th>Event</th>
+                    <th>Actor</th>
+                    <th>Target Account</th>
+                    <th>Details</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {auditEntries.map((entry) => {
+                    const meta = AUDIT_ACTION_LABELS[entry.action];
+                    return (
+                      <tr key={entry.id}>
+                        <td class="mono-num text-muted" style={{ fontSize: "12px", whiteSpace: "nowrap" }}>
+                          {formatRelativeDate(entry.created_at)}
+                        </td>
+                        <td>
+                          <span class={`badge ${meta?.badgeClass || "badge-info"}`}>
+                            {meta?.label || entry.action}
+                          </span>
+                        </td>
+                        <td class="mono-num" style={{ fontSize: "12.5px" }}>
+                          {entry.actor_username ? `@${entry.actor_username}` : "system"}
+                        </td>
+                        <td style={{ fontSize: "12.5px" }}>
+                          {entry.target_username ? (
+                            <span>
+                              <strong>{entry.target_display_name || entry.target_username}</strong>{" "}
+                              <span class="mono-num text-muted">@{entry.target_username}</span>
+                            </span>
+                          ) : (
+                            <span class="text-muted">—</span>
+                          )}
+                        </td>
+                        <td class="text-muted" style={{ fontSize: "12px" }}>
+                          {formatAuditDetails(entry.metadata)}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       ) : (
         <div class="users-roles-grid">
@@ -1367,17 +1681,28 @@ export function UsersRolesView({
                 >
                   <div style={{ fontSize: "12.5px" }} class="text-muted">
                     {editingUser.id === authStatus.user?.userId
-                      ? "To change your own password, use Account & Security in Settings."
-                      : "Generate a one-time 12-character temporary password, sign out all devices, and require a password change on next login."}
+                      ? "To manage your own password or 2FA, use Account & Security in Settings."
+                      : "Generate a one-time temporary password or rescue a locked-out user's Two-Factor Authentication."}
                   </div>
                   {editingUser.id !== authStatus.user?.userId && (
-                    <button
-                      type="button"
-                      class="btn btn-sm"
-                      onClick={() => openResetPasswordPrompt(editingUser)}
-                    >
-                      <KeyRound size={13} /> Reset Password
-                    </button>
+                    <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        onClick={() => openResetPasswordPrompt(editingUser)}
+                      >
+                        <KeyRound size={13} /> Reset Password
+                      </button>
+                      {editingUser.totp_enabled && (
+                        <button
+                          type="button"
+                          class="btn btn-sm btn-danger"
+                          onClick={() => openReset2faPrompt(editingUser)}
+                        >
+                          <ShieldOff size={13} /> Reset 2FA
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
               )}
@@ -1507,6 +1832,78 @@ export function UsersRolesView({
                 </div>
               </form>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* PIN-Gated Admin Reset 2FA Modal */}
+      {reset2faTarget && (
+        <div class="modal-backdrop" onClick={closeReset2faPrompt}>
+          <div
+            class="modal"
+            onClick={(e) => e.stopPropagation()}
+            style={{ maxWidth: "460px" }}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="reset-2fa-modal-title"
+          >
+            <div class="modal-header">
+              <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                <ShieldOff size={17} style={{ color: "var(--danger)" }} />
+                <h3 id="reset-2fa-modal-title">Reset 2FA for @{reset2faTarget.username}</h3>
+              </div>
+              <button
+                type="button"
+                class="btn-icon"
+                aria-label="Close"
+                disabled={reset2faBusy}
+                onClick={closeReset2faPrompt}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <form onSubmit={(e) => void handleConfirmAdminReset2fa(e)} class="modal-body">
+              <p class="form-hint" style={{ marginTop: 0 }}>
+                This will disable Two-Factor Authentication for <strong>{reset2faTarget.display_name}</strong>, delete
+                all of their backup recovery codes, revoke every active device session, and log the rescue in the
+                Security Audit Log.
+              </p>
+              {reset2faError && (
+                <div class="login-error" role="alert" style={{ marginBottom: "12px" }}>
+                  <ShieldAlert size={15} />
+                  <span>{reset2faError}</span>
+                </div>
+              )}
+              <div class="form-group">
+                <label htmlFor="reset-2fa-confirm-admin-pin">Confirm Admin PIN</label>
+                <input
+                  id="reset-2fa-confirm-admin-pin"
+                  type="password"
+                  inputMode="numeric"
+                  autoComplete="off"
+                  autoFocus
+                  required
+                  minLength={4}
+                  maxLength={16}
+                  disabled={reset2faBusy}
+                  placeholder="Enter your Admin PIN"
+                  value={reset2faPinInput}
+                  onInput={(e) => setReset2faPinInput((e.target as HTMLInputElement).value)}
+                />
+              </div>
+              <div class="modal-footer">
+                <button type="button" class="btn" disabled={reset2faBusy} onClick={closeReset2faPrompt}>
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  class="btn btn-danger"
+                  disabled={reset2faBusy || reset2faPinInput.trim().length < 4}
+                >
+                  <ShieldOff size={14} /> {reset2faBusy ? "Disabling 2FA..." : "Disable 2FA & Sign Out User"}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

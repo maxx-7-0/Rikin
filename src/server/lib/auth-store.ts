@@ -11,10 +11,12 @@ import {
 } from "../../shared/permissions.js";
 import {
   constantTimeStringEqual,
+  generateBackupCodes,
   generatePasswordResetToken,
   generateSessionToken,
   hashSecret,
   sha256Hex,
+  verifyBackupCodeHash,
   verifySecret,
 } from "./crypto.js";
 import { backfillUsersAndTechnicians } from "./technician-sync.js";
@@ -46,6 +48,7 @@ export interface AuthenticatedSession {
   technicianId: string | null;
   assignedBoxId: string | null;
   mustChangePassword: boolean;
+  totpEnabled: boolean;
   effectivePermissions: EffectivePermissionsMap;
   adminUnlocked: boolean;
   adminUnlockedUntil: string | null;
@@ -255,12 +258,47 @@ export async function ensureAuthRbacSchema(): Promise<void> {
     );
     await run("CREATE INDEX IF NOT EXISTS idx_auth_audit_log_created ON auth_audit_log(created_at DESC)");
 
+    await run(`
+      CREATE TABLE IF NOT EXISTS user_backup_codes (
+        id TEXT PRIMARY KEY NOT NULL DEFAULT ${UUID_DEFAULT_EXPR},
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        code_salt TEXT NOT NULL,
+        code_hash TEXT NOT NULL,
+        used_at TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )
+    `);
+    await run("CREATE INDEX IF NOT EXISTS idx_user_backup_codes_user ON user_backup_codes(user_id, used_at)");
+
+    await run(`
+      CREATE TABLE IF NOT EXISTS auth_2fa_challenges (
+        id TEXT PRIMARY KEY NOT NULL DEFAULT ${UUID_DEFAULT_EXPR},
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        token_hash TEXT NOT NULL UNIQUE,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        expires_at TEXT NOT NULL,
+        used_at TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )
+    `);
+    await run(
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_auth_2fa_challenges_hash ON auth_2fa_challenges(token_hash)",
+    );
+    await run(
+      "CREATE INDEX IF NOT EXISTS idx_auth_2fa_challenges_user ON auth_2fa_challenges(user_id, created_at DESC)",
+    );
+
     // Additive columns if tables already existed from earlier builds
     await ensureColumn("users", "email", "TEXT");
     await ensureColumn("users", "technician_id", "TEXT");
     await ensureColumn("users", "assigned_box_id", "TEXT");
     await ensureColumn("users", "admin_pin_hash", "TEXT");
     await ensureColumn("users", "must_change_password", "INTEGER NOT NULL DEFAULT 0");
+    await ensureColumn("users", "totp_secret_enc", "TEXT");
+    await ensureColumn("users", "totp_pending_secret_enc", "TEXT");
+    await ensureColumn("users", "totp_enabled", "INTEGER NOT NULL DEFAULT 0");
+    await ensureColumn("users", "totp_enabled_at", "TEXT");
+    await ensureColumn("users", "totp_last_step", "INTEGER");
 
     // Optional additive attribution column on ai_ingestion_logs if present
     const aiLogTable = await get<{ name: string }>(
@@ -598,6 +636,7 @@ export async function resolveUserSessionByRawToken(
     assigned_box_id: string | null;
     is_active: number;
     must_change_password: number;
+    totp_enabled: number;
     admin_unlocked_until: string | null;
     expires_at: string;
   }>(
@@ -614,6 +653,7 @@ export async function resolveUserSessionByRawToken(
        u.assigned_box_id,
        u.is_active,
        u.must_change_password,
+       u.totp_enabled,
        s.admin_unlocked_until,
        s.expires_at
      FROM user_sessions s
@@ -652,6 +692,7 @@ export async function resolveUserSessionByRawToken(
     technicianId: row.technician_id || null,
     assignedBoxId: row.assigned_box_id || null,
     mustChangePassword: Number(row.must_change_password) === 1,
+    totpEnabled: Number(row.totp_enabled) === 1,
     effectivePermissions,
     adminUnlocked,
     adminUnlockedUntil: adminUnlocked ? row.admin_unlocked_until : null,
@@ -795,7 +836,7 @@ export async function countActiveAdminUsers(excludeUserId?: string): Promise<num
 
 // ── Auth Audit Logging (Never records plaintext secrets or raw tokens) ──
 
-const REDACTED_AUDIT_KEY_RE = /password|passphrase|secret|token|pin/i;
+const REDACTED_AUDIT_KEY_RE = /password|passphrase|secret|token|pin|totp|backup_code|recovery_code|otp/i;
 
 function sanitizeAuditMetadata(meta: Record<string, unknown> | undefined): string {
   if (!meta) return "{}";
@@ -958,4 +999,142 @@ export function checkAndRecordPasswordResetRateLimit(params: {
 export function clearPasswordResetRateLimitForTests(): void {
   resetRateBuckets.clear();
 }
+
+// ── TOTP Backup Codes & 2FA Login Challenges ──
+
+export const TWO_FACTOR_CHALLENGE_TTL_MINUTES = 5;
+export const TWO_FACTOR_CHALLENGE_MAX_ATTEMPTS = 5;
+
+export async function replaceUserBackupCodes(userId: string, count = 8): Promise<string[]> {
+  await ensureAuthRbacSchema();
+  const generated = generateBackupCodes(count);
+  await run("DELETE FROM user_backup_codes WHERE user_id = ?", [userId]);
+  for (const item of generated) {
+    await run(
+      `INSERT INTO user_backup_codes (user_id, code_salt, code_hash)
+       VALUES (?, ?, ?)`,
+      [userId, item.salt, item.hash],
+    );
+  }
+  return generated.map((g) => g.plaintext);
+}
+
+export async function countRemainingBackupCodes(userId: string): Promise<number> {
+  await ensureAuthRbacSchema();
+  const row = await get<{ n: number }>(
+    "SELECT COUNT(*) AS n FROM user_backup_codes WHERE user_id = ? AND used_at IS NULL",
+    [userId],
+  );
+  return Number(row?.n ?? 0);
+}
+
+export async function consumeUserBackupCode(
+  userId: string,
+  rawCode: string,
+): Promise<{ ok: boolean; remainingCount: number }> {
+  await ensureAuthRbacSchema();
+  const unused = await query<{ id: string; code_salt: string; code_hash: string }>(
+    "SELECT id, code_salt, code_hash FROM user_backup_codes WHERE user_id = ? AND used_at IS NULL",
+    [userId],
+  );
+  for (const row of unused) {
+    if (verifyBackupCodeHash(rawCode, row.code_salt, row.code_hash)) {
+      const res = await run(
+        "UPDATE user_backup_codes SET used_at = ? WHERE id = ? AND used_at IS NULL",
+        [new Date().toISOString(), row.id],
+      );
+      if (Number(res.changes ?? 0) === 1) {
+        const remainingCount = await countRemainingBackupCodes(userId);
+        return { ok: true, remainingCount };
+      }
+      return { ok: false, remainingCount: unused.length };
+    }
+  }
+  return { ok: false, remainingCount: unused.length };
+}
+
+export async function createTwoFactorChallenge(
+  userId: string,
+  ttlMinutes = TWO_FACTOR_CHALLENGE_TTL_MINUTES,
+): Promise<{ id: string; rawToken: string; expiresAt: string }> {
+  await ensureAuthRbacSchema();
+  // Clean up expired challenges
+  await run("DELETE FROM auth_2fa_challenges WHERE expires_at <= ? OR used_at IS NOT NULL", [
+    new Date().toISOString(),
+  ]);
+  const { rawToken, tokenHash } = generatePasswordResetToken();
+  const expiresAt = new Date(Date.now() + ttlMinutes * 60 * 1000).toISOString();
+  const inserted = await get<{ id: string }>(
+    `INSERT INTO auth_2fa_challenges (user_id, token_hash, expires_at)
+     VALUES (?, ?, ?)
+     RETURNING id`,
+    [userId, tokenHash, expiresAt],
+  );
+  return { id: inserted!.id, rawToken, expiresAt };
+}
+
+export async function lookupTwoFactorChallenge(rawToken: string): Promise<{
+  id: string;
+  userId: string;
+  attempts: number;
+  expiresAt: string;
+  usedAt: string | null;
+} | null> {
+  await ensureAuthRbacSchema();
+  const trimmed = (rawToken || "").trim();
+  if (!trimmed || !/^[A-Za-z0-9_-]{20,160}$/.test(trimmed)) return null;
+  const row = await get<{
+    id: string;
+    user_id: string;
+    attempts: number;
+    expires_at: string;
+    used_at: string | null;
+  }>(
+    `SELECT id, user_id, attempts, expires_at, used_at
+     FROM auth_2fa_challenges
+     WHERE token_hash = ?`,
+    [sha256Hex(trimmed)],
+  );
+  if (!row) return null;
+  return {
+    id: row.id,
+    userId: row.user_id,
+    attempts: Number(row.attempts || 0),
+    expiresAt: row.expires_at,
+    usedAt: row.used_at,
+  };
+}
+
+export async function incrementTwoFactorChallengeAttempts(challengeId: string): Promise<number> {
+  await run("UPDATE auth_2fa_challenges SET attempts = attempts + 1 WHERE id = ?", [challengeId]);
+  const row = await get<{ attempts: number }>("SELECT attempts FROM auth_2fa_challenges WHERE id = ?", [
+    challengeId,
+  ]);
+  return Number(row?.attempts ?? 0);
+}
+
+export async function consumeTwoFactorChallenge(challengeId: string): Promise<boolean> {
+  const res = await run(
+    "UPDATE auth_2fa_challenges SET used_at = ? WHERE id = ? AND used_at IS NULL",
+    [new Date().toISOString(), challengeId],
+  );
+  return Number(res.changes ?? 0) === 1;
+}
+
+export async function disableUserTotp(userId: string): Promise<void> {
+  await ensureAuthRbacSchema();
+  await run(
+    `UPDATE users
+     SET totp_secret_enc = NULL,
+         totp_pending_secret_enc = NULL,
+         totp_enabled = 0,
+         totp_enabled_at = NULL,
+         totp_last_step = NULL
+     WHERE id = ?`,
+    [userId],
+  );
+  await run("DELETE FROM user_backup_codes WHERE user_id = ?", [userId]);
+  await run("DELETE FROM auth_2fa_challenges WHERE user_id = ?", [userId]);
+}
+
 

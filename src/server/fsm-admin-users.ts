@@ -8,35 +8,52 @@ import {
   isValidPermissionKey,
   type PermissionKey,
 } from "../shared/permissions.js";
-import { generateTemporaryPassword, hashSecret, verifySecret } from "./lib/crypto.js";
 import {
+  buildTotpOtpAuthUri,
+  generateTemporaryPassword,
+  generateTotpSecret,
+  hashSecret,
+  verifySecret,
+  verifyTotpCode,
+} from "./lib/crypto.js";
+import {
+  TWO_FACTOR_CHALLENGE_MAX_ATTEMPTS,
   buildSessionCookieHeader,
   checkAndRecordPasswordResetRateLimit,
   checkAuthLockout,
   consumePasswordResetToken,
+  consumeTwoFactorChallenge,
+  consumeUserBackupCode,
   countActiveAdminUsers,
+  countRemainingBackupCodes,
   createPasswordResetToken,
+  createTwoFactorChallenge,
   createUserSession,
+  disableUserTotp,
   ensureAuthRbacSchema,
   extractRequestIp,
   extractSessionTokenFromContext,
   getRolePermissionsMap,
   getUserEffectivePermissions,
+  incrementTwoFactorChallengeAttempts,
   invalidateUserPasswordResetTokens,
   isEmailRequiredRoleName,
   isRequestSecure,
   isValidEmail,
   lockAdminSudoWindow,
+  lookupTwoFactorChallenge,
   normalizeEmail,
   normalizeUsername,
   recordAuthAttempt,
   recordAuthAuditLog,
+  replaceUserBackupCodes,
   revokeAllUserSessions,
   revokeSessionByToken,
   unlockAdminSudoWindow,
   verifyAdminPinForUser,
   type AuthenticatedSession,
 } from "./lib/auth-store.js";
+import { decryptSecretValue, encryptSecretValue } from "./fsm-auth-webhooks.js";
 import { deliverEmailWithFallback } from "./lib/notifications.js";
 import {
   deactivateTechnicianForDeletedUser,
@@ -73,11 +90,20 @@ function formatClientSessionUser(session: AuthenticatedSession) {
     technicianId: session.technicianId,
     assignedBoxId: session.assignedBoxId,
     mustChangePassword: session.mustChangePassword,
+    totpEnabled: session.totpEnabled,
     effectivePermissions: session.effectivePermissions,
     adminUnlocked: session.adminUnlocked,
     adminUnlockedUntil: session.adminUnlockedUntil,
     sessionExpiresAt: session.sessionExpiresAt,
   };
+}
+
+function csvSafeCell(value: unknown): string {
+  let str = value == null ? "" : String(value);
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
+  return `"${str.replace(/"/g, '""')}"`;
 }
 
 function resolvePublicBaseUrl(c: { req: { url: string; header: (name: string) => string | undefined } }): string {
@@ -192,9 +218,12 @@ fsmAdminUsersApp.openapi(
       password_hash: string;
       is_active: number;
       must_change_password: number;
+      totp_enabled: number;
+      totp_secret_enc: string | null;
     }>(
       `SELECT u.id, u.username, u.email, u.display_name, u.role_id, r.name AS role_name,
-              u.technician_id, u.assigned_box_id, u.password_hash, u.is_active, u.must_change_password
+              u.technician_id, u.assigned_box_id, u.password_hash, u.is_active,
+              u.must_change_password, u.totp_enabled, u.totp_secret_enc
        FROM users u
        JOIN roles r ON r.id = u.role_id
        WHERE lower(u.username) = lower(?)`,
@@ -214,6 +243,21 @@ fsmAdminUsersApp.openapi(
         success: false,
       });
       return c.json({ error: "Invalid username or password." }, 401);
+    }
+
+    // Two-Factor Authentication step: never mint a session cookie before TOTP/backup verification
+    if (Number(userRow.totp_enabled) === 1 && userRow.totp_secret_enc) {
+      const challenge = await createTwoFactorChallenge(userRow.id);
+      return c.json(
+        {
+          requiresTwoFactor: true,
+          challengeToken: challenge.rawToken,
+          challengeExpiresAt: challenge.expiresAt,
+          username: userRow.username,
+          displayName: userRow.display_name,
+        },
+        200,
+      );
     }
 
     await recordAuthAttempt({
@@ -251,6 +295,7 @@ fsmAdminUsersApp.openapi(
       technicianId: userRow.technician_id || null,
       assignedBoxId: userRow.assigned_box_id || null,
       mustChangePassword: Number(userRow.must_change_password) === 1,
+      totpEnabled: false,
       effectivePermissions,
       adminUnlocked: false,
       adminUnlockedUntil: null,
@@ -270,6 +315,219 @@ fsmAdminUsersApp.openapi(
         effectivePermissions,
         sessionExpiresAt: created.expiresAt,
         landingRoute,
+      },
+      200,
+    );
+  },
+);
+
+fsmAdminUsersApp.openapi(
+  createRoute({
+    method: "post",
+    path: "/api/auth/login/verify-2fa",
+    request: {
+      body: {
+        content: json(
+          z.object({
+            challenge_token: z.string().trim().min(10, "Challenge token is required").max(200),
+            code: z.string().trim().min(4, "Verification code is required").max(32),
+            use_backup_code: z.boolean().optional(),
+          }),
+        ),
+      },
+    },
+    responses: {
+      200: { description: "2FA verified and 30-day session cookie issued", content: json(z.any()) },
+      401: { description: "Invalid or expired verification code/challenge", content: json(ErrorSchema) },
+      429: { description: "Too many failed attempts", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    await ensureAuthRbacSchema();
+    const { challenge_token, code, use_backup_code } = c.req.valid("json");
+    const ip = extractRequestIp(c);
+
+    const challenge = await lookupTwoFactorChallenge(challenge_token);
+    if (
+      !challenge ||
+      challenge.usedAt ||
+      Date.parse(challenge.expiresAt) <= Date.now() ||
+      challenge.attempts >= TWO_FACTOR_CHALLENGE_MAX_ATTEMPTS
+    ) {
+      return c.json(
+        {
+          error: "Your verification session expired or exceeded the attempt limit. Please sign in again.",
+          code: "TWO_FACTOR_CHALLENGE_EXPIRED",
+        },
+        401,
+      );
+    }
+
+    const userRow = await get<{
+      id: string;
+      username: string;
+      email: string | null;
+      display_name: string;
+      role_id: string;
+      role_name: string;
+      technician_id: string | null;
+      assigned_box_id: string | null;
+      is_active: number;
+      must_change_password: number;
+      totp_enabled: number;
+      totp_secret_enc: string | null;
+      totp_last_step: number | null;
+    }>(
+      `SELECT u.id, u.username, u.email, u.display_name, u.role_id, r.name AS role_name,
+              u.technician_id, u.assigned_box_id, u.is_active, u.must_change_password,
+              u.totp_enabled, u.totp_secret_enc, u.totp_last_step
+       FROM users u
+       JOIN roles r ON r.id = u.role_id
+       WHERE u.id = ?`,
+      [challenge.userId],
+    );
+
+    if (!userRow || Number(userRow.is_active) !== 1 || Number(userRow.totp_enabled) !== 1 || !userRow.totp_secret_enc) {
+      return c.json({ error: "Two-factor verification is no longer valid. Please sign in again." }, 401);
+    }
+
+    const lockout = await checkAuthLockout({
+      attemptType: "login",
+      identifier: userRow.username,
+      ipAddress: ip,
+    });
+    if (lockout.locked) {
+      const mins = Math.max(1, Math.ceil(lockout.retryAfterSec / 60));
+      c.header("Retry-After", String(lockout.retryAfterSec));
+      return c.json(
+        {
+          error: `Too many failed sign-in attempts. Account temporarily locked for ${mins} minute${mins === 1 ? "" : "s"}.`,
+          code: "RATE_LIMITED",
+        },
+        429,
+      );
+    }
+
+    const cleanedCode = code.trim();
+    const treatAsBackup = Boolean(use_backup_code) || !/^\d{6}$/.test(cleanedCode.replace(/[\s-]+/g, ""));
+    let verified = false;
+    let usedBackupCode = false;
+    let backupCodesRemaining: number | undefined;
+
+    if (treatAsBackup) {
+      const backupRes = await consumeUserBackupCode(userRow.id, cleanedCode);
+      if (backupRes.ok) {
+        verified = true;
+        usedBackupCode = true;
+        backupCodesRemaining = backupRes.remainingCount;
+      }
+    } else {
+      const decryptedSecret = await decryptSecretValue(userRow.totp_secret_enc);
+      if (decryptedSecret) {
+        const totpRes = verifyTotpCode({
+          base32Secret: decryptedSecret,
+          code: cleanedCode,
+          lastUsedStep: userRow.totp_last_step,
+        });
+        if (totpRes.valid && totpRes.matchedStep != null) {
+          verified = true;
+          await run("UPDATE users SET totp_last_step = ? WHERE id = ?", [totpRes.matchedStep, userRow.id]);
+        }
+      }
+    }
+
+    if (!verified) {
+      await incrementTwoFactorChallengeAttempts(challenge.id);
+      await recordAuthAttempt({
+        attemptType: "login",
+        identifier: userRow.username,
+        ipAddress: ip,
+        success: false,
+      });
+      return c.json(
+        {
+          error: treatAsBackup
+            ? "Invalid or already used backup recovery code."
+            : "Invalid 6-digit authenticator code.",
+          code: "INVALID_2FA_CODE",
+        },
+        401,
+      );
+    }
+
+    const consumed = await consumeTwoFactorChallenge(challenge.id);
+    if (!consumed) {
+      return c.json({ error: "Verification session was already used. Please sign in again." }, 401);
+    }
+
+    await recordAuthAttempt({
+      attemptType: "login",
+      identifier: userRow.username,
+      ipAddress: ip,
+      success: true,
+    });
+
+    if (usedBackupCode) {
+      await recordAuthAuditLog({
+        actorUserId: userRow.id,
+        actorUsername: userRow.username,
+        targetUserId: userRow.id,
+        action: "totp_backup_code_used",
+        metadata: { remaining_codes: backupCodesRemaining ?? 0, ip_address: ip },
+      });
+    }
+
+    const created = await createUserSession({
+      userId: userRow.id,
+      userAgent: c.req.header("user-agent") || "",
+      ipAddress: ip,
+    });
+
+    const { effectivePermissions } = await getUserEffectivePermissions(userRow.id, userRow.role_id);
+    const isSystemAdmin = userRow.role_name.trim().toLowerCase() === "admin";
+    if (isSystemAdmin) effectivePermissions["action.users.manage"] = true;
+
+    const sessionUser: AuthenticatedSession = {
+      sessionId: created.sessionId,
+      userId: userRow.id,
+      username: userRow.username,
+      email: normalizeEmail(userRow.email),
+      displayName: userRow.display_name,
+      name: userRow.display_name,
+      roleId: userRow.role_id,
+      roleName: userRow.role_name,
+      role: isSystemAdmin
+        ? "admin"
+        : userRow.role_name.toLowerCase().includes("tech")
+          ? "technician"
+          : "dispatcher",
+      isSystemAdmin,
+      technicianId: userRow.technician_id || null,
+      assignedBoxId: userRow.assigned_box_id || null,
+      mustChangePassword: Number(userRow.must_change_password) === 1,
+      totpEnabled: true,
+      effectivePermissions,
+      adminUnlocked: false,
+      adminUnlockedUntil: null,
+      sessionExpiresAt: created.expiresAt,
+      authSource: "cookie",
+    };
+
+    const cookieHeader = buildSessionCookieHeader(created.rawToken, isRequestSecure(c), false);
+    c.header("Set-Cookie", cookieHeader);
+
+    const landingRoute = getDefaultLandingRoute(effectivePermissions, userRow.role_name);
+    const remaining =
+      backupCodesRemaining !== undefined ? backupCodesRemaining : await countRemainingBackupCodes(userRow.id);
+
+    return c.json(
+      {
+        token: created.rawToken,
+        user: formatClientSessionUser(sessionUser),
+        effectivePermissions,
+        sessionExpiresAt: created.expiresAt,
+        landingRoute,
+        backupCodesRemaining: remaining,
       },
       200,
     );
@@ -708,6 +966,473 @@ fsmAdminUsersApp.openapi(
 );
 
 // ════════════════════════════════════════════════════════════════════
+// 1B. SELF-SERVICE 2FA (RFC 6238 TOTP), BACKUP CODES, EMAIL & SESSIONS
+// ════════════════════════════════════════════════════════════════════
+
+fsmAdminUsersApp.openapi(
+  createRoute({
+    method: "get",
+    path: "/api/auth/2fa/status",
+    responses: {
+      200: {
+        description: "Current user's 2FA status and remaining backup codes count",
+        content: json(
+          z.object({
+            enabled: z.boolean(),
+            enabledAt: z.string().nullable(),
+            backupCodesRemaining: z.number(),
+          }),
+        ),
+      },
+      401: { description: "Authentication required", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const session = await getSessionFromContext(c);
+    if (!session) return c.json({ error: "Authentication required" }, 401);
+    const row = await get<{ totp_enabled: number; totp_enabled_at: string | null }>(
+      "SELECT totp_enabled, totp_enabled_at FROM users WHERE id = ?",
+      [session.userId],
+    );
+    const enabled = Number(row?.totp_enabled ?? 0) === 1;
+    const backupCodesRemaining = enabled ? await countRemainingBackupCodes(session.userId) : 0;
+    return c.json(
+      {
+        enabled,
+        enabledAt: enabled ? row?.totp_enabled_at || null : null,
+        backupCodesRemaining,
+      },
+      200,
+    );
+  },
+);
+
+fsmAdminUsersApp.openapi(
+  createRoute({
+    method: "post",
+    path: "/api/auth/2fa/setup",
+    responses: {
+      200: {
+        description: "Generated pending TOTP secret and otpauth URI",
+        content: json(z.object({ secret: z.string(), otpauthUrl: z.string(), issuer: z.string() })),
+      },
+      400: { description: "2FA already enabled", content: json(ErrorSchema) },
+      401: { description: "Authentication required", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const session = await getSessionFromContext(c);
+    if (!session) return c.json({ error: "Authentication required" }, 401);
+
+    const user = await get<{ totp_enabled: number; username: string; email: string | null }>(
+      "SELECT totp_enabled, username, email FROM users WHERE id = ?",
+      [session.userId],
+    );
+    if (!user) return c.json({ error: "Account not found." }, 401);
+    if (Number(user.totp_enabled) === 1) {
+      return c.json({ error: "Two-factor authentication is already enabled on this account." }, 400);
+    }
+
+    const secret = generateTotpSecret(20);
+    const encryptedPending = await encryptSecretValue(secret);
+    await run("UPDATE users SET totp_pending_secret_enc = ? WHERE id = ?", [encryptedPending, session.userId]);
+
+    let issuer = "Rikin";
+    try {
+      const ws = await get<{ company_name: string | null }>("SELECT company_name FROM workspace_settings WHERE id = 1");
+      if (ws?.company_name && ws.company_name.trim()) {
+        issuer = ws.company_name.trim();
+      }
+    } catch {
+      // Fallback to default issuer
+    }
+
+    const accountName = normalizeEmail(user.email) || user.username;
+    const otpauthUrl = buildTotpOtpAuthUri({ issuer, accountName, base32Secret: secret });
+    return c.json({ secret, otpauthUrl, issuer }, 200);
+  },
+);
+
+fsmAdminUsersApp.openapi(
+  createRoute({
+    method: "post",
+    path: "/api/auth/2fa/enable",
+    request: {
+      body: {
+        content: json(
+          z.object({
+            code: z.string().trim().min(6, "Enter the 6-digit code from your authenticator app").max(16),
+          }),
+        ),
+      },
+    },
+    responses: {
+      200: {
+        description: "2FA enabled and 8 single-use backup codes returned once",
+        content: json(z.object({ ok: z.boolean(), enabled: z.boolean(), backupCodes: z.array(z.string()) })),
+      },
+      400: { description: "Invalid code or setup not initiated", content: json(ErrorSchema) },
+      401: { description: "Authentication required", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const session = await getSessionFromContext(c);
+    if (!session) return c.json({ error: "Authentication required" }, 401);
+    const { code } = c.req.valid("json");
+
+    const user = await get<{ totp_enabled: number; totp_pending_secret_enc: string | null }>(
+      "SELECT totp_enabled, totp_pending_secret_enc FROM users WHERE id = ?",
+      [session.userId],
+    );
+    if (!user) return c.json({ error: "Account not found." }, 401);
+    if (Number(user.totp_enabled) === 1) {
+      return c.json({ error: "Two-factor authentication is already enabled." }, 400);
+    }
+    if (!user.totp_pending_secret_enc) {
+      return c.json({ error: "Start 2FA setup first before verifying a code." }, 400);
+    }
+
+    const pendingSecret = await decryptSecretValue(user.totp_pending_secret_enc);
+    if (!pendingSecret) {
+      return c.json({ error: "Pending 2FA setup secret could not be decrypted. Please restart setup." }, 400);
+    }
+
+    const verified = verifyTotpCode({ base32Secret: pendingSecret, code });
+    if (!verified.valid || verified.matchedStep == null) {
+      return c.json({ error: "Invalid 6-digit verification code. Check your authenticator app and try again." }, 400);
+    }
+
+    const nowIso = new Date().toISOString();
+    await run(
+      `UPDATE users
+       SET totp_secret_enc = ?,
+           totp_pending_secret_enc = NULL,
+           totp_enabled = 1,
+           totp_enabled_at = ?,
+           totp_last_step = ?
+       WHERE id = ?`,
+      [user.totp_pending_secret_enc, nowIso, verified.matchedStep, session.userId],
+    );
+
+    const backupCodes = await replaceUserBackupCodes(session.userId, 8);
+    await recordAuthAuditLog({
+      actorUserId: session.userId,
+      actorUsername: session.username,
+      targetUserId: session.userId,
+      action: "totp_enabled",
+      metadata: { codes_generated: backupCodes.length },
+    });
+
+    return c.json({ ok: true, enabled: true, backupCodes }, 200);
+  },
+);
+
+fsmAdminUsersApp.openapi(
+  createRoute({
+    method: "post",
+    path: "/api/auth/2fa/backup-codes/regenerate",
+    request: {
+      body: {
+        content: json(
+          z.object({
+            current_password: z.string().min(1, "Current password is required").max(128),
+            code: z.string().trim().min(6, "Current 6-digit authenticator code is required").max(16),
+          }),
+        ),
+      },
+    },
+    responses: {
+      200: {
+        description: "New set of 8 single-use backup codes generated",
+        content: json(z.object({ ok: z.boolean(), backupCodes: z.array(z.string()) })),
+      },
+      400: { description: "Invalid password or TOTP code", content: json(ErrorSchema) },
+      401: { description: "Authentication required", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const session = await getSessionFromContext(c);
+    if (!session) return c.json({ error: "Authentication required" }, 401);
+    const { current_password, code } = c.req.valid("json");
+
+    const user = await get<{
+      password_hash: string;
+      totp_enabled: number;
+      totp_secret_enc: string | null;
+      totp_last_step: number | null;
+    }>(
+      "SELECT password_hash, totp_enabled, totp_secret_enc, totp_last_step FROM users WHERE id = ?",
+      [session.userId],
+    );
+    if (!user || Number(user.totp_enabled) !== 1 || !user.totp_secret_enc) {
+      return c.json({ error: "Two-factor authentication is not enabled on this account." }, 400);
+    }
+    if (!(await verifySecret(current_password, user.password_hash))) {
+      return c.json({ error: "Current password is incorrect." }, 400);
+    }
+
+    const secret = await decryptSecretValue(user.totp_secret_enc);
+    const totpCheck = secret
+      ? verifyTotpCode({ base32Secret: secret, code, lastUsedStep: user.totp_last_step })
+      : { valid: false, matchedStep: null };
+    if (!totpCheck.valid || totpCheck.matchedStep == null) {
+      return c.json({ error: "Invalid 6-digit authenticator code." }, 400);
+    }
+
+    await run("UPDATE users SET totp_last_step = ? WHERE id = ?", [totpCheck.matchedStep, session.userId]);
+    const backupCodes = await replaceUserBackupCodes(session.userId, 8);
+    await recordAuthAuditLog({
+      actorUserId: session.userId,
+      actorUsername: session.username,
+      targetUserId: session.userId,
+      action: "totp_backup_codes_regenerated",
+      metadata: { codes_generated: backupCodes.length },
+    });
+
+    return c.json({ ok: true, backupCodes }, 200);
+  },
+);
+
+fsmAdminUsersApp.openapi(
+  createRoute({
+    method: "post",
+    path: "/api/auth/2fa/disable",
+    request: {
+      body: {
+        content: json(
+          z.object({
+            current_password: z.string().min(1, "Current password is required").max(128),
+            code: z.string().trim().min(6, "Authenticator or backup code is required").max(32),
+          }),
+        ),
+      },
+    },
+    responses: {
+      200: { description: "2FA disabled", content: json(z.object({ ok: z.boolean(), enabled: z.boolean() })) },
+      400: { description: "Invalid password or verification code", content: json(ErrorSchema) },
+      401: { description: "Authentication required", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const session = await getSessionFromContext(c);
+    if (!session) return c.json({ error: "Authentication required" }, 401);
+    const { current_password, code } = c.req.valid("json");
+
+    const user = await get<{
+      password_hash: string;
+      totp_enabled: number;
+      totp_secret_enc: string | null;
+      totp_last_step: number | null;
+    }>(
+      "SELECT password_hash, totp_enabled, totp_secret_enc, totp_last_step FROM users WHERE id = ?",
+      [session.userId],
+    );
+    if (!user || Number(user.totp_enabled) !== 1 || !user.totp_secret_enc) {
+      return c.json({ error: "Two-factor authentication is not enabled." }, 400);
+    }
+    if (!(await verifySecret(current_password, user.password_hash))) {
+      return c.json({ error: "Current password is incorrect." }, 400);
+    }
+
+    const cleanedCode = code.trim();
+    let codeOk = false;
+    let verificationMethod: "totp" | "backup" = "totp";
+
+    if (/^\d{6}$/.test(cleanedCode.replace(/[\s-]+/g, ""))) {
+      const secret = await decryptSecretValue(user.totp_secret_enc);
+      if (secret) {
+        const totpCheck = verifyTotpCode({ base32Secret: secret, code: cleanedCode, lastUsedStep: user.totp_last_step });
+        codeOk = totpCheck.valid;
+      }
+    }
+    if (!codeOk) {
+      const backupCheck = await consumeUserBackupCode(session.userId, cleanedCode);
+      if (backupCheck.ok) {
+        codeOk = true;
+        verificationMethod = "backup";
+      }
+    }
+    if (!codeOk) {
+      return c.json({ error: "Invalid authenticator or backup recovery code." }, 400);
+    }
+
+    await disableUserTotp(session.userId);
+    await recordAuthAuditLog({
+      actorUserId: session.userId,
+      actorUsername: session.username,
+      targetUserId: session.userId,
+      action: "totp_disabled",
+      metadata: { verification_method: verificationMethod },
+    });
+
+    return c.json({ ok: true, enabled: false }, 200);
+  },
+);
+
+fsmAdminUsersApp.openapi(
+  createRoute({
+    method: "put",
+    path: "/api/auth/email",
+    request: {
+      body: {
+        content: json(
+          z.object({
+            email: z.string().trim().max(160).nullable(),
+          }),
+        ),
+      },
+    },
+    responses: {
+      200: { description: "Account email updated", content: json(z.object({ ok: z.boolean(), email: z.string().nullable() })) },
+      400: { description: "Validation error", content: json(ErrorSchema) },
+      401: { description: "Authentication required", content: json(ErrorSchema) },
+      409: { description: "Duplicate email address", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const session = await getSessionFromContext(c);
+    if (!session) return c.json({ error: "Authentication required" }, 401);
+    const { email } = c.req.valid("json");
+    const normalized = normalizeEmail(email);
+
+    if (normalized && !isValidEmail(normalized)) {
+      return c.json({ error: "Please enter a valid email address." }, 400);
+    }
+    if (isEmailRequiredRoleName(session.roleName) && !normalized) {
+      return c.json({ error: `A valid email address is required for ${session.roleName} accounts.` }, 400);
+    }
+    if (normalized) {
+      const dup = await get<{ id: string }>(
+        "SELECT id FROM users WHERE lower(trim(email)) = lower(?) AND id != ?",
+        [normalized, session.userId],
+      );
+      if (dup) {
+        return c.json({ error: `Email "${normalized}" is already assigned to another account.` }, 409);
+      }
+    }
+
+    await run("UPDATE users SET email = ? WHERE id = ?", [normalized, session.userId]);
+    await syncUserTechnicianProfile(session.userId, { email: normalized ?? "" });
+    await recordAuthAuditLog({
+      actorUserId: session.userId,
+      actorUsername: session.username,
+      targetUserId: session.userId,
+      action: "self_email_updated",
+      metadata: { has_email: Boolean(normalized) },
+    });
+    void emitRealtimeEvent({ type: "user.updated", id: session.userId });
+    void emitRealtimeEvent({ type: "technician.updated", id: session.userId });
+
+    return c.json({ ok: true, email: normalized }, 200);
+  },
+);
+
+fsmAdminUsersApp.openapi(
+  createRoute({
+    method: "get",
+    path: "/api/auth/sessions",
+    responses: {
+      200: { description: "Active sessions for the currently logged-in user", content: json(z.any()) },
+      401: { description: "Authentication required", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const session = await getSessionFromContext(c);
+    if (!session) return c.json({ error: "Authentication required" }, 401);
+
+    const rows = await query<{
+      id: string;
+      user_agent: string;
+      ip_address: string;
+      admin_unlocked_until: string | null;
+      expires_at: string;
+      created_at: string;
+    }>(
+      `SELECT id, user_agent, ip_address, admin_unlocked_until, expires_at, created_at
+       FROM user_sessions
+       WHERE user_id = ? AND expires_at > datetime('now')
+       ORDER BY created_at DESC`,
+      [session.userId],
+    );
+
+    return c.json(
+      {
+        sessions: rows.map((s) => ({
+          ...s,
+          is_current: s.id === session.sessionId,
+        })),
+      },
+      200,
+    );
+  },
+);
+
+fsmAdminUsersApp.openapi(
+  createRoute({
+    method: "delete",
+    path: "/api/auth/sessions/{id}",
+    request: { params: IdParam },
+    responses: {
+      200: { description: "Own session revoked", content: json(OkSchema) },
+      401: { description: "Authentication required", content: json(ErrorSchema) },
+      404: { description: "Session not found", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const session = await getSessionFromContext(c);
+    if (!session) return c.json({ error: "Authentication required" }, 401);
+    const { id } = c.req.valid("param");
+
+    const res = await run("DELETE FROM user_sessions WHERE id = ? AND user_id = ?", [id, session.userId]);
+    if (Number(res.changes ?? 0) === 0) {
+      return c.json({ error: "Active session not found." }, 404);
+    }
+
+    await recordAuthAuditLog({
+      actorUserId: session.userId,
+      actorUsername: session.username,
+      targetUserId: session.userId,
+      action: "self_session_revoked",
+      metadata: { scope: id === session.sessionId ? "current_device" : "single_device" },
+    });
+
+    if (id === session.sessionId) {
+      c.header("Set-Cookie", buildSessionCookieHeader("", isRequestSecure(c), true));
+    }
+    return c.json({ ok: true }, 200);
+  },
+);
+
+fsmAdminUsersApp.openapi(
+  createRoute({
+    method: "delete",
+    path: "/api/auth/sessions",
+    responses: {
+      200: { description: "All other sessions revoked", content: json(z.object({ ok: z.boolean(), revokedCount: z.number() })) },
+      401: { description: "Authentication required", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const session = await getSessionFromContext(c);
+    if (!session) return c.json({ error: "Authentication required" }, 401);
+
+    const res = await run("DELETE FROM user_sessions WHERE user_id = ? AND id != ?", [
+      session.userId,
+      session.sessionId,
+    ]);
+    const revokedCount = Number(res.changes ?? 0);
+    await recordAuthAuditLog({
+      actorUserId: session.userId,
+      actorUsername: session.username,
+      targetUserId: session.userId,
+      action: "self_session_revoked",
+      metadata: { scope: "other_devices", revoked_count: revokedCount },
+    });
+    return c.json({ ok: true, revokedCount }, 200);
+  },
+);
+
+// ════════════════════════════════════════════════════════════════════
 // 2. ADMIN-ONLY ROLE PRESETS & CUSTOM ROLES (`/api/admin/roles`)
 // ════════════════════════════════════════════════════════════════════
 
@@ -981,6 +1706,8 @@ async function loadAllUsersSummary() {
     is_active: number;
     has_admin_pin: number;
     must_change_password: number;
+    totp_enabled: number;
+    totp_enabled_at: string | null;
     created_at: string;
     last_login_at: string | null;
     active_session_count: number;
@@ -997,6 +1724,8 @@ async function loadAllUsersSummary() {
        u.is_active,
        CASE WHEN u.admin_pin_hash IS NOT NULL AND u.admin_pin_hash != '' THEN 1 ELSE 0 END AS has_admin_pin,
        u.must_change_password,
+       u.totp_enabled,
+       u.totp_enabled_at,
        u.created_at, u.last_login_at,
        (SELECT COUNT(*) FROM user_sessions s WHERE s.user_id = u.id AND s.expires_at > datetime('now')) AS active_session_count,
        (SELECT COUNT(*) FROM user_permissions up WHERE up.user_id = u.id) AS override_count,
@@ -1019,6 +1748,8 @@ async function loadAllUsersSummary() {
     is_active: Number(u.is_active) === 1,
     has_admin_pin: Number(u.has_admin_pin) === 1,
     must_change_password: Number(u.must_change_password) === 1,
+    totp_enabled: Number(u.totp_enabled) === 1,
+    totp_enabled_at: u.totp_enabled_at || null,
     active_session_count: Number(u.active_session_count || 0),
     override_count: Number(u.override_count || 0),
     is_field_assignable: Number(u.is_field_assignable) === 1,
@@ -1402,6 +2133,63 @@ fsmAdminUsersApp.openapi(
 
 fsmAdminUsersApp.openapi(
   createRoute({
+    method: "post",
+    path: "/api/admin/users/{id}/reset-2fa",
+    request: { params: IdParam },
+    responses: {
+      200: { description: "Target user's 2FA disabled and active sessions revoked", content: json(OkSchema) },
+      400: { description: "Self-reset disallowed", content: json(ErrorSchema) },
+      403: { description: "Admin role, permission, and Admin PIN required", content: json(ErrorSchema) },
+      404: { description: "User not found", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const { session, errorResponse } = await checkPermission(c, "action.users.manage", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
+    if (errorResponse) return errorResponse as never;
+
+    const { id } = c.req.valid("param");
+    if (session && session.userId === id) {
+      return c.json(
+        {
+          error: "You cannot reset 2FA on your own currently logged-in account here. Use Account & Security settings instead.",
+          code: "SELF_RESET_FORBIDDEN",
+        },
+        400,
+      );
+    }
+
+    const target = await get<{ id: string; username: string; display_name: string; totp_enabled: number }>(
+      "SELECT id, username, display_name, totp_enabled FROM users WHERE id = ?",
+      [id],
+    );
+    if (!target) {
+      return c.json({ error: "User not found." }, 404);
+    }
+
+    await disableUserTotp(id);
+    await revokeAllUserSessions(id);
+    await recordAuthAuditLog({
+      actorUserId: session?.userId ?? null,
+      actorUsername: session?.username || "admin",
+      targetUserId: id,
+      action: "admin_totp_reset",
+      metadata: {
+        target_username: target.username,
+        was_enabled: Number(target.totp_enabled) === 1,
+        sessions_revoked: true,
+      },
+    });
+
+    void emitRealtimeEvent({ type: "user.updated", id });
+    return c.json({ ok: true }, 200);
+  },
+);
+
+fsmAdminUsersApp.openapi(
+  createRoute({
     method: "delete",
     path: "/api/admin/users/{id}",
     request: { params: IdParam },
@@ -1706,5 +2494,156 @@ fsmAdminUsersApp.openapi(
     const { id } = c.req.valid("param");
     await run("DELETE FROM user_sessions WHERE id = ?", [id]);
     return c.json({ ok: true }, 200);
+  },
+);
+
+// ════════════════════════════════════════════════════════════════════
+// 4. ADMIN SECURITY AUDIT LOG VIEWER & CSV EXPORT (`/api/admin/audit-log`)
+// ════════════════════════════════════════════════════════════════════
+
+fsmAdminUsersApp.openapi(
+  createRoute({
+    method: "get",
+    path: "/api/admin/audit-log",
+    request: {
+      query: z.object({
+        action: z.string().trim().max(80).optional(),
+        q: z.string().trim().max(120).optional(),
+        from: z.string().trim().max(40).optional(),
+        to: z.string().trim().max(40).optional(),
+        limit: z.string().trim().optional(),
+        format: z.enum(["json", "csv"]).optional(),
+      }),
+    },
+    responses: {
+      200: { description: "Security audit log entries (JSON or CSV)", content: json(z.any()) },
+      403: { description: "Admin sudo required", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const { errorResponse } = await checkPermission(c, "action.users.manage", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
+    if (errorResponse) return errorResponse as never;
+
+    const qParams = c.req.valid("query");
+    const parsedLimit = Number.parseInt(qParams.limit || "100", 10);
+    const limit = Number.isFinite(parsedLimit) ? Math.max(1, Math.min(500, parsedLimit)) : 100;
+
+    const where: string[] = [];
+    const params: unknown[] = [];
+
+    if (qParams.action && qParams.action !== "all") {
+      where.push("l.action = ?");
+      params.push(qParams.action);
+    }
+    if (qParams.q) {
+      const like = `%${qParams.q.toLowerCase()}%`;
+      where.push(
+        "(lower(l.actor_username) LIKE ? OR lower(COALESCE(tu.username, '')) LIKE ? OR lower(COALESCE(tu.display_name, '')) LIKE ? OR lower(l.action) LIKE ?)",
+      );
+      params.push(like, like, like, like);
+    }
+    if (qParams.from) {
+      where.push("l.created_at >= ?");
+      params.push(qParams.from);
+    }
+    if (qParams.to) {
+      where.push("l.created_at <= ?");
+      params.push(qParams.to.length === 10 ? `${qParams.to} 23:59:59` : qParams.to);
+    }
+
+    const whereClause = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+    const rows = await query<{
+      id: string;
+      actor_user_id: string | null;
+      actor_username: string;
+      target_user_id: string | null;
+      target_username: string | null;
+      target_display_name: string | null;
+      action: string;
+      metadata_json: string;
+      created_at: string;
+    }>(
+      `SELECT
+         l.id,
+         l.actor_user_id,
+         l.actor_username,
+         l.target_user_id,
+         tu.username AS target_username,
+         tu.display_name AS target_display_name,
+         l.action,
+         l.metadata_json,
+         l.created_at
+       FROM auth_audit_log l
+       LEFT JOIN users tu ON tu.id = l.target_user_id
+       ${whereClause}
+       ORDER BY l.created_at DESC, l.rowid DESC
+       LIMIT ?`,
+      [...params, limit],
+    );
+
+    const countRow = await get<{ n: number }>(
+      `SELECT COUNT(*) AS n
+       FROM auth_audit_log l
+       LEFT JOIN users tu ON tu.id = l.target_user_id
+       ${whereClause}`,
+      params,
+    );
+
+    if (qParams.format === "csv") {
+      const header = ["Timestamp", "Action", "Actor", "Target Username", "Target Name", "Details"].join(",");
+      const lines = rows.map((r) =>
+        [
+          csvSafeCell(r.created_at),
+          csvSafeCell(r.action),
+          csvSafeCell(r.actor_username || "system"),
+          csvSafeCell(r.target_username || ""),
+          csvSafeCell(r.target_display_name || ""),
+          csvSafeCell(r.metadata_json || "{}"),
+        ].join(","),
+      );
+      const csv = [header, ...lines].join("\r\n");
+      return new Response(csv, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/csv; charset=utf-8",
+          "Content-Disposition": 'attachment; filename="rikin-security-audit-log.csv"',
+          "Cache-Control": "no-store",
+        },
+      }) as never;
+    }
+
+    const actionRows = await query<{ action: string }>(
+      "SELECT DISTINCT action FROM auth_audit_log ORDER BY action ASC",
+    );
+
+    return c.json(
+      {
+        entries: rows.map((r) => {
+          let metadata: Record<string, unknown> = {};
+          try {
+            metadata = JSON.parse(r.metadata_json || "{}") as Record<string, unknown>;
+          } catch {
+            metadata = {};
+          }
+          return {
+            id: r.id,
+            actor_user_id: r.actor_user_id,
+            actor_username: r.actor_username,
+            target_user_id: r.target_user_id,
+            target_username: r.target_username,
+            target_display_name: r.target_display_name,
+            action: r.action,
+            metadata,
+            created_at: r.created_at,
+          };
+        }),
+        total: Number(countRow?.n ?? rows.length),
+        actions: actionRows.map((a) => a.action),
+      },
+      200,
+    );
   },
 );

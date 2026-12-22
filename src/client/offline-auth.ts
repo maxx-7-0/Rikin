@@ -16,6 +16,7 @@ export interface OfflineAuthSnapshot {
   isSystemAdmin: boolean;
   technicianId: string | null;
   assignedBoxId: string | null;
+  totpEnabled?: boolean;
   effectivePermissions: EffectivePermissionsMap;
   sessionExpiresAt: string;
   cachedAt: string;
@@ -56,6 +57,7 @@ export async function saveCachedSession(user: StaffSessionUser): Promise<void> {
     isSystemAdmin: Boolean(user.isSystemAdmin),
     technicianId: user.technicianId ?? null,
     assignedBoxId: user.assignedBoxId ?? null,
+    totpEnabled: Boolean(user.totpEnabled),
     effectivePermissions: user.effectivePermissions,
     sessionExpiresAt: user.sessionExpiresAt,
     cachedAt: new Date().toISOString(),
@@ -142,6 +144,7 @@ export async function loadCachedSession(): Promise<StaffSessionUser | null> {
     isSystemAdmin: Boolean(record.isSystemAdmin),
     technicianId: record.technicianId ?? null,
     assignedBoxId: record.assignedBoxId ?? null,
+    totpEnabled: Boolean(record.totpEnabled),
     effectivePermissions: record.effectivePermissions,
     adminUnlocked: false,
     adminUnlockedUntil: null,

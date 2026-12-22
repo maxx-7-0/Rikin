@@ -73,6 +73,7 @@ export interface StaffSessionUser {
   technicianId: string | null;
   assignedBoxId: string | null;
   mustChangePassword?: boolean;
+  totpEnabled?: boolean;
   effectivePermissions: EffectivePermissionsMap;
   adminUnlocked: boolean;
   adminUnlockedUntil: string | null;
@@ -123,6 +124,8 @@ export interface AdminUserRecord {
   assigned_box_id: string | null;
   assigned_box_identifier: string | null;
   must_change_password: boolean;
+  totp_enabled?: boolean;
+  totp_enabled_at?: string | null;
   has_admin_pin: boolean;
   override_count: number;
   active_session_count: number;
@@ -138,6 +141,18 @@ export interface AdminUserSessionRecord {
   expires_at: string;
   created_at: string;
   is_current?: boolean;
+}
+
+export interface AuthAuditLogEntry {
+  id: string;
+  actor_user_id: string | null;
+  actor_username: string;
+  target_user_id: string | null;
+  target_username: string | null;
+  target_display_name: string | null;
+  action: string;
+  metadata: Record<string, unknown>;
+  created_at: string;
 }
 
 export interface WorkspaceSettings {

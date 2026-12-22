@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomInt, scrypt as scryptCb, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomInt, scrypt as scryptCb, timingSafeEqual } from "node:crypto";
 
 const SCRYPT_N = 131072;
 const SCRYPT_R = 8;
@@ -143,4 +143,148 @@ export function generatePasswordResetToken(): { rawToken: string; tokenHash: str
   const rawToken = randomBytes(32).toString("base64url");
   return { rawToken, tokenHash: sha256Hex(rawToken) };
 }
+
+// ── RFC 6238 TOTP (HMAC-SHA1, 30-second step, 6 digits) & Backup Codes ──
+
+const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+const BASE32_LOOKUP: Record<string, number> = Object.fromEntries(
+  BASE32_ALPHABET.split("").map((ch, idx) => [ch, idx]),
+);
+
+export function base32Encode(buf: Buffer): string {
+  let bits = 0;
+  let value = 0;
+  let output = "";
+  for (const byte of buf) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      output += BASE32_ALPHABET[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) {
+    output += BASE32_ALPHABET[(value << (5 - bits)) & 31];
+  }
+  return output;
+}
+
+export function base32Decode(input: string): Buffer {
+  const cleaned = input.toUpperCase().replace(/[\s=-]+/g, "");
+  let bits = 0;
+  let value = 0;
+  const bytes: number[] = [];
+  for (const ch of cleaned) {
+    const idx = BASE32_LOOKUP[ch];
+    if (idx === undefined) {
+      throw new Error("Invalid Base32 character");
+    }
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      bytes.push((value >>> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(bytes);
+}
+
+export function generateTotpSecret(byteLength = 20): string {
+  return base32Encode(randomBytes(Math.max(16, byteLength)));
+}
+
+export function generateTotpCode(base32Secret: string, timeStep?: number): string {
+  const step = timeStep ?? Math.floor(Date.now() / 1000 / 30);
+  const key = base32Decode(base32Secret);
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(step));
+  const hmac = createHmac("sha1", key).update(counter).digest();
+  const offset = hmac[hmac.length - 1] & 0x0f;
+  const binary =
+    ((hmac[offset] & 0x7f) << 24) |
+    ((hmac[offset + 1] & 0xff) << 16) |
+    ((hmac[offset + 2] & 0xff) << 8) |
+    (hmac[offset + 3] & 0xff);
+  return String(binary % 1_000_000).padStart(6, "0");
+}
+
+export function verifyTotpCode(params: {
+  base32Secret: string;
+  code: string;
+  window?: number;
+  lastUsedStep?: number | null;
+  nowMs?: number;
+}): { valid: boolean; matchedStep: number | null } {
+  const cleaned = (params.code || "").replace(/[\s-]+/g, "");
+  if (!/^\d{6}$/.test(cleaned)) {
+    return { valid: false, matchedStep: null };
+  }
+  const windowSize = params.window ?? 1;
+  const currentStep = Math.floor((params.nowMs ?? Date.now()) / 1000 / 30);
+  try {
+    for (let delta = -windowSize; delta <= windowSize; delta++) {
+      const candidateStep = currentStep + delta;
+      if (candidateStep < 0) continue;
+      if (params.lastUsedStep != null && candidateStep <= params.lastUsedStep) {
+        continue;
+      }
+      const expected = generateTotpCode(params.base32Secret, candidateStep);
+      if (constantTimeStringEqual(cleaned, expected)) {
+        return { valid: true, matchedStep: candidateStep };
+      }
+    }
+  } catch {
+    return { valid: false, matchedStep: null };
+  }
+  return { valid: false, matchedStep: null };
+}
+
+export function buildTotpOtpAuthUri(params: {
+  issuer: string;
+  accountName: string;
+  base32Secret: string;
+}): string {
+  const issuer = (params.issuer || "Rikin").trim() || "Rikin";
+  const account = (params.accountName || "user").trim() || "user";
+  const label = `${encodeURIComponent(issuer)}:${encodeURIComponent(account)}`;
+  const qs = new URLSearchParams({
+    secret: params.base32Secret,
+    issuer,
+    algorithm: "SHA1",
+    digits: "6",
+    period: "30",
+  });
+  return `otpauth://totp/${label}?${qs.toString()}`;
+}
+
+const BACKUP_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+export function normalizeBackupCode(raw: string): string {
+  return (raw || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+}
+
+export function generateBackupCodes(
+  count = 8,
+): Array<{ plaintext: string; salt: string; hash: string }> {
+  const codes: Array<{ plaintext: string; salt: string; hash: string }> = [];
+  for (let i = 0; i < count; i++) {
+    let raw = "";
+    for (let j = 0; j < 10; j++) {
+      raw += BACKUP_CODE_ALPHABET[randomInt(BACKUP_CODE_ALPHABET.length)];
+    }
+    const plaintext = `${raw.slice(0, 5)}-${raw.slice(5)}`;
+    const salt = randomBytes(16).toString("hex");
+    const hash = sha256Hex(`${salt}:${raw}`);
+    codes.push({ plaintext, salt, hash });
+  }
+  return codes;
+}
+
+export function verifyBackupCodeHash(rawCode: string, salt: string, storedHash: string): boolean {
+  const normalized = normalizeBackupCode(rawCode);
+  if (normalized.length < 8) return false;
+  const candidate = sha256Hex(`${salt}:${normalized}`);
+  return constantTimeStringEqual(candidate, storedHash);
+}
+
 

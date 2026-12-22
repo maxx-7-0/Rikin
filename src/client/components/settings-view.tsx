@@ -73,6 +73,7 @@ import { BrowserBridgeSettings } from "./browser-bridge-settings";
 import { AccountingSettingsTab } from "./accounting-settings-tab";
 import { MobileAppSettingsTab } from "./mobile-app-settings-tab";
 import { TicketStatusesSettings } from "./ticket-statuses-settings";
+import { AccountSecurityCards } from "./account-security-cards";
 import { PortalModal } from "./portal-modal";
 import { useConnectivity } from "../hooks/use-connectivity";
 import {
@@ -190,6 +191,7 @@ export function SettingsView({
   const [newAdminPin, setNewAdminPin] = useState("");
   const [savingAdminPin, setSavingAdminPin] = useState(false);
   const [dismissedDefaultPwBanner, setDismissedDefaultPwBanner] = useState(false);
+  const [dismissed2faBanner, setDismissed2faBanner] = useState(false);
 
   // Workspace branding & financial defaults form
   const [wsForm, setWsForm] = useState<WorkspaceSettings>(workspace);
@@ -855,6 +857,31 @@ export function SettingsView({
         </div>
       )}
 
+      {isSystemAdmin && authStatus.user && !authStatus.user.totpEnabled && !dismissed2faBanner && activeTab !== "account" && (
+        <div class="default-password-banner" role="status">
+          <ShieldCheck size={16} />
+          <span>
+            <strong>Recommended for Administrators:</strong> Protect your account with Two-Factor Authentication (TOTP)
+            and 8 backup recovery codes in{" "}
+            <button
+              type="button"
+              class="btn-link-inline"
+              onClick={() => setActiveTab("account")}
+            >
+              Account &amp; Security
+            </button>
+            .
+          </span>
+          <button
+            type="button"
+            class="btn btn-sm"
+            onClick={() => setDismissed2faBanner(true)}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {visibleTabs.length > 1 && (
         <nav class="settings-tabs" data-tour="settings-customization-access" aria-label="Settings sections">
           {visibleTabs.map((tab) => {
@@ -1219,6 +1246,14 @@ export function SettingsView({
               </div>
             </form>
           </section>
+
+          <AccountSecurityCards
+            authStatus={authStatus}
+            onRefreshAuth={onRefreshAuth}
+            onSavedBanner={(msg) => setSavedBanner(msg)}
+            onError={(msg) => setError(msg)}
+            onLogout={onLogout}
+          />
 
           {isSystemAdmin && (
             <section class="settings-card settings-card-full">

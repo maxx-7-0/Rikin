@@ -558,10 +558,6 @@ export function LoginView({
             </button>
           </form>
         )}
-
-        <div class="login-footer-hint">
-          <span>Sessions stay signed in for 30 days and support offline field access.</span>
-        </div>
       </div>
     </div>
   );

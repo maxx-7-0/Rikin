@@ -52,6 +52,7 @@ export type View =
   | "messages"
   | "portal"
   | "rate"
+  | "payment-complete"
   | "settings"
   | "users"
   | "accounting"
@@ -562,11 +563,14 @@ export interface Job {
   recurrence_interval: string;
   next_recurrence_date: string;
   customer_name?: string;
+  customer_email?: string;
   customer_phone?: string;
   customer_address?: string;
   customer_city?: string;
   customer_state?: string;
   customer_zip?: string;
+  payment_status?: "unpaid" | "partial" | "paid";
+  is_demo?: number;
   technician_name?: string | null;
   technician_color?: string | null;
   helper_technician_ids?: string[];

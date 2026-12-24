@@ -295,8 +295,8 @@ test("SMTP settings encryption, Titan defaults, PIN protection, unified Email+SM
     assert.ok(completedEmail, "Job Completed Brand Studio HTML receipt should be delivered via SMTP");
     const completedHtml = extractHtmlPart(completedEmail.data);
     assert.ok(completedHtml.includes("/portal/"), "Receipt must include Customer Portal link");
-    assert.ok(!completedHtml.includes("<script>alert(1)</script>"), "Resolution notes must be HTML-escaped");
-    assert.ok(completedHtml.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert.ok(!completedHtml.includes("<script>alert(1)</script>"), "Resolution notes must never execute raw HTML");
+    assert.ok(!completedHtml.includes("Replaced dual run capacitor"), "Unpublished service report notes must stay hidden in automated completion email");
 
     // Wait briefly for all notification_logs rows to flush
     const logsAfterLifecycle = await waitFor(async () => {
@@ -309,7 +309,12 @@ test("SMTP settings encryption, Titan defaults, PIN protection, unified Email+SM
     assert.equal(sentEmails.length, 3);
     assert.equal(skippedSms.length, 3);
 
-    // 7. Manual Resend Receipt / Link with channel selection ("email")
+    // 7. Publish service report & Manual Resend Receipt / Link with channel selection ("email")
+    const pubRes = await req(`/api/tickets/${jobId}/service-report/publish`, {
+      method: "POST",
+      body: { published: true },
+    });
+    assert.equal(pubRes.status, 200);
     const beforeResendCount = mockSmtp.received.length;
     const resendRes = await req(`/api/jobs/${jobId}/resend-receipt`, {
       method: "POST",
@@ -320,6 +325,9 @@ test("SMTP settings encryption, Titan defaults, PIN protection, unified Email+SM
     assert.equal(resendRes.json.logs[0].channel, "email");
     assert.equal(resendRes.json.logs[0].status, "sent");
     assert.equal(mockSmtp.received.length, beforeResendCount + 1);
+    const resentHtml = extractHtmlPart(mockSmtp.received[mockSmtp.received.length - 1].data);
+    assert.ok(!resentHtml.includes("<script>alert(1)</script>"), "Published resolution notes must be HTML-escaped");
+    assert.ok(resentHtml.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
 
     // 8. Customer Opt-Out respect: opt customer out of Email, then resend "both"
     const optOutRes = await req(`/api/customers/${custRes.json.id}`, {

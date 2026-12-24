@@ -67,6 +67,47 @@ export interface EnqueuePhotoMutationInput {
   owner?: string;
 }
 
+export interface OfflineTicketPaymentPayload {
+  method: "cash" | "check";
+  amount_cents: number;
+  tendered_cents?: number | null;
+  change_due_cents?: number | null;
+  check_number?: string | null;
+  notes?: string | null;
+  idempotency_key: string;
+}
+
+export interface EnqueueOfflinePaymentInput {
+  ticketId: string;
+  method: "cash" | "check";
+  amount_cents: number;
+  tendered_cents?: number | null;
+  change_due_cents?: number | null;
+  check_number?: string | null;
+  notes?: string | null;
+  checkPhotoBlob?: Blob | null;
+  checkPhotoPreviewDataUrl?: string | null;
+  idempotencyKey?: string;
+  label?: string;
+  owner?: string;
+}
+
+export interface PendingOfflineTicketPayment {
+  mutationId: number;
+  idempotencyKey: string;
+  ticket_id: string;
+  method: "cash" | "check";
+  amount_cents: number;
+  tendered_cents: number | null;
+  change_due_cents: number | null;
+  check_number: string | null;
+  check_photo_url: string | null;
+  notes: string | null;
+  createdAt: number;
+  queueStatus: OfflineMutationStatus;
+  lastError?: string;
+}
+
 export interface OutboxOptions {
   cachePrefix?: string;
   maxQueued?: number;
@@ -337,6 +378,119 @@ export async function enqueueOfflinePhotoMutation(
   }
 }
 
+/**
+ * Enqueues an offline Cash or Check payment (with optional compressed Check photo Blob
+ * stored in IndexedDB `photo_blobs`) so reconnect flushes both atomically via idempotency_key.
+ */
+export async function enqueueOfflinePaymentMutation(
+  input: EnqueueOfflinePaymentInput,
+  opts?: OutboxOptions,
+): Promise<QueuedMutation> {
+  if (!isOfflineOutboxSupported()) {
+    throw new Error("Offline storage (IndexedDB) is unavailable in this browser.");
+  }
+  const url = normalizeMutationUrl(`/api/tickets/${encodeURIComponent(input.ticketId)}/payments/offline`);
+  const maxQueued = opts?.maxQueued ?? DEFAULT_MAX_QUEUED;
+  const key = (input.idempotencyKey?.trim() || generateIdempotencyKey()).trim();
+  if (!IDEMPOTENCY_KEY_RE.test(key)) {
+    throw new Error("Invalid idempotencyKey format.");
+  }
+  const owner = input.owner ?? (await readCurrentOfflineOwner(opts?.cachePrefix));
+  const payload: OfflineTicketPaymentPayload = {
+    method: input.method,
+    amount_cents: Math.round(input.amount_cents),
+    tendered_cents: input.tendered_cents ?? null,
+    change_due_cents: input.change_due_cents ?? null,
+    check_number: input.check_number?.trim() || null,
+    notes: input.notes?.trim() || null,
+    idempotency_key: key,
+  };
+  const hasPhoto = Boolean(input.checkPhotoBlob);
+  const photoBlobId = hasPhoto ? `check-blob-${key}` : undefined;
+
+  const db = await openOutboxDb(opts?.cachePrefix);
+  try {
+    const tx = db.transaction([STORE_NAME, PHOTO_STORE_NAME], "readwrite");
+    const store = tx.objectStore(STORE_NAME);
+    const existingCount = await idbReq(store.count());
+    if (existingCount >= maxQueued) {
+      tx.abort();
+      throw new Error(`Offline queue is full (${maxQueued} pending changes). Reconnect to sync first.`);
+    }
+    if (hasPhoto && input.checkPhotoBlob && photoBlobId) {
+      await idbReq(
+        tx.objectStore(PHOTO_STORE_NAME).put({
+          id: photoBlobId,
+          blob: input.checkPhotoBlob,
+          mimeType: input.checkPhotoBlob.type || "image/jpeg",
+          createdAt: Date.now(),
+        }),
+      );
+    }
+    const record: Omit<QueuedMutation, "id"> = {
+      idempotencyKey: key,
+      method: "POST",
+      url,
+      body: payload,
+      ...(photoBlobId ? { photoBlobId } : {}),
+      ...(input.checkPhotoPreviewDataUrl
+        ? {
+            photoMeta: {
+              category: "check_payment",
+              preview_data_url: input.checkPhotoPreviewDataUrl,
+              mime_type: input.checkPhotoBlob?.type || "image/jpeg",
+              occurred_at: new Date().toISOString(),
+            },
+          }
+        : {}),
+      entityKey: `ticket:${input.ticketId}`,
+      label:
+        input.label ||
+        `${input.method === "cash" ? "Cash" : "Check"} payment ($${(payload.amount_cents / 100).toFixed(2)})`,
+      ...(owner ? { owner } : {}),
+      createdAt: Date.now(),
+      attempts: 0,
+      status: "pending",
+    };
+    const assignedId = Number(await idbReq(store.add(record)));
+    await txDone(tx);
+    notifyOutboxChanged();
+    return { id: assignedId, ...record };
+  } finally {
+    db.close();
+  }
+}
+
+export async function listPendingTicketPayments(
+  ticketId: string,
+  opts?: OutboxOptions,
+): Promise<PendingOfflineTicketPayment[]> {
+  const all = await listOfflineMutations(opts);
+  const targetUrl = `/api/tickets/${encodeURIComponent(ticketId)}/payments/offline`;
+  const results: PendingOfflineTicketPayment[] = [];
+  for (const m of all) {
+    if (m.url !== targetUrl || !m.body || typeof m.body !== "object") continue;
+    const b = m.body as Partial<OfflineTicketPaymentPayload>;
+    if (b.method !== "cash" && b.method !== "check") continue;
+    results.push({
+      mutationId: m.id,
+      idempotencyKey: m.idempotencyKey,
+      ticket_id: ticketId,
+      method: b.method,
+      amount_cents: Number(b.amount_cents || 0),
+      tendered_cents: b.tendered_cents ?? null,
+      change_due_cents: b.change_due_cents ?? null,
+      check_number: b.check_number ?? null,
+      check_photo_url: m.photoMeta?.preview_data_url || null,
+      notes: b.notes ?? null,
+      createdAt: m.createdAt,
+      queueStatus: m.status,
+      lastError: m.lastError,
+    });
+  }
+  return results;
+}
+
 async function getPhotoBlobRecord(
   photoBlobId: string,
   cachePrefix?: string,
@@ -562,6 +716,7 @@ async function runFlushUnlocked(opts?: FlushOutboxOptions): Promise<FlushOutboxR
     const headers: Record<string, string> = {
       [OFFLINE_IDEMPOTENCY_HEADER]: item.idempotencyKey,
       "X-Mutation-Id": item.idempotencyKey,
+      "X-Requested-With": "RikinSPA",
     };
     let reqBody: BodyInit | undefined;
 
@@ -578,15 +733,29 @@ async function runFlushUnlocked(opts?: FlushOutboxOptions): Promise<FlushOutboxR
         continue;
       }
       const form = new FormData();
-      const ext = (blobRecord.mimeType || "image/webp").includes("jpeg") ? "jpg" : "webp";
-      form.append("file", blobRecord.blob, `field-photo-${item.id}.${ext}`);
-      form.append("category", item.photoMeta?.category || "before");
-      if (item.photoMeta?.caption) form.append("caption", item.photoMeta.caption);
-      if (item.photoMeta?.asset_id) form.append("asset_id", item.photoMeta.asset_id);
-      if (item.photoMeta?.width) form.append("width", String(item.photoMeta.width));
-      if (item.photoMeta?.height) form.append("height", String(item.photoMeta.height));
-      form.append("client_mutation_id", item.idempotencyKey);
-      form.append("occurred_at", item.photoMeta?.occurred_at || new Date(item.createdAt).toISOString());
+      const rawMime = blobRecord.mimeType || blobRecord.blob.type || "image/jpeg";
+      const ext = rawMime.includes("png") ? "png" : rawMime.includes("webp") ? "webp" : "jpg";
+      if (item.url.includes("/payments/offline") && item.body && typeof item.body === "object") {
+        const pay = item.body as Record<string, unknown>;
+        form.append("file", blobRecord.blob, `check-photo-${item.id}.${ext}`);
+        for (const [k, v] of Object.entries(pay)) {
+          if (v !== null && v !== undefined && String(v) !== "") {
+            form.append(k, String(v));
+          }
+        }
+        if (!pay.idempotency_key) {
+          form.append("idempotency_key", item.idempotencyKey);
+        }
+      } else {
+        form.append("file", blobRecord.blob, `field-photo-${item.id}.${ext}`);
+        form.append("category", item.photoMeta?.category || "before");
+        if (item.photoMeta?.caption) form.append("caption", item.photoMeta.caption);
+        if (item.photoMeta?.asset_id) form.append("asset_id", item.photoMeta.asset_id);
+        if (item.photoMeta?.width) form.append("width", String(item.photoMeta.width));
+        if (item.photoMeta?.height) form.append("height", String(item.photoMeta.height));
+        form.append("client_mutation_id", item.idempotencyKey);
+        form.append("occurred_at", item.photoMeta?.occurred_at || new Date(item.createdAt).toISOString());
+      }
       reqBody = form;
     } else if (item.body !== undefined) {
       headers["Content-Type"] = "application/json";

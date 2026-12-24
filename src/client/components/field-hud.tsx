@@ -42,6 +42,7 @@ import { useBackHandler } from "../hooks/use-back-layer";
 import { useSharedTechLocation, useTechLocationTracker } from "../hooks/use-tech-location-tracker";
 import { applyOutboxToQuotes, enqueueOfflineMutation, isOfflineOutboxSupported } from "../offline";
 import { isFieldScopedSession } from "../../shared/permissions";
+import { TicketPaymentSection } from "./ticket-payment-section";
 import type {
   Asset,
   Job,
@@ -61,6 +62,7 @@ import { BarcodeScannerModal } from "./barcode-scanner-modal";
 import { PWAInstallButton } from "./pwa-install-button";
 import { SignaturePad } from "./signature-pad";
 import { ServiceReportModal } from "./service-report-modal";
+import { ServiceReportCard } from "./service-report-card";
 import { PartsBoxesPanel, PartsBoxActionModal } from "./parts-boxes-panel";
 import { QuoteBuilderModal, QuotePresentationModal } from "./quotes-view";
 import { EntityTagsPicker } from "./entity-tags-picker";
@@ -1419,6 +1421,26 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                   Ticket Details
                 </button>
               </div>
+
+              <TicketPaymentSection
+                ticketId={activeJob.id}
+                jobIdentifier={activeJob.identifier}
+                jobPrice={activeJob.price}
+                customerName={activeJob.customer_name || ""}
+                customerEmail={activeJob.customer_email || ""}
+                compact
+                onPaymentsChanged={() => void refreshAll()}
+              />
+
+              <ServiceReportCard
+                ticketId={activeJob.id}
+                jobIdentifier={activeJob.identifier}
+                customerEmail={activeJob.customer_email || ""}
+                compact
+                disabled={readOnly}
+                onPreview={() => setShowServiceReport(true)}
+                onUpdated={() => void refreshAll()}
+              />
 
               <div class="field-custom-fields-wrap">
                 <DynamicCustomFields

@@ -47,7 +47,9 @@ import {
 } from "lucide-preact";
 import { useEffect } from "preact/hooks";
 import { ServiceReportModal } from "./service-report-modal";
+import { ServiceReportCard } from "./service-report-card";
 import { PartsBoxesPanel, PartsBoxActionModal } from "./parts-boxes-panel";
+import { TicketPaymentSection } from "./ticket-payment-section";
 import { QuoteBuilderModal, QuotePresentationModal } from "./quotes-view";
 import { AttachmentPreviewModal } from "./attachment-preview-modal";
 import { EntityTagsPicker } from "./entity-tags-picker";
@@ -106,6 +108,7 @@ export function JobDetail() {
     usePartUnitOffline,
     outboxMutations,
     customerLookup,
+    refreshAll,
     setError,
   } = useApp();
   const { readOnly, canEditOffline } = useConnectivity();
@@ -727,6 +730,30 @@ export function JobDetail() {
           </div>
 
           {/* Estimates & Good-Better-Best Quotes */}
+          {/* In-App Ticket Payment Collection (Cash, Check, Stripe Card & QR) */}
+          <div class="detail-section">
+            <TicketPaymentSection
+              ticketId={job.id}
+              jobIdentifier={job.identifier}
+              jobPrice={job.price}
+              customerName={job.customer_name || ""}
+              customerEmail={job.customer_email || ""}
+              onPaymentsChanged={() => void refreshAll()}
+            />
+          </div>
+
+          {/* Gated Service Report PDF Controls */}
+          <div class="detail-section">
+            <ServiceReportCard
+              ticketId={job.id}
+              jobIdentifier={job.identifier}
+              customerEmail={job.customer_email || ""}
+              disabled={readOnly}
+              onPreview={() => setShowServiceReport(true)}
+              onUpdated={() => void refreshAll()}
+            />
+          </div>
+
           <div class="detail-section">
             <div class="customer-context-heading" style={{ marginBottom: 10 }}>
               <h3 style={{ margin: 0 }}>

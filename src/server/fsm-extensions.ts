@@ -23,6 +23,7 @@ import { parseCustomFieldsJson } from "../shared/field-rules.js";
 import { isFieldScopedSession } from "../shared/permissions.js";
 import { enrichJobsWithOperationalSignals } from "./fsm-templates-sla.js";
 import { attachHelpersToJobs } from "./fsm-ops-upgrade.js";
+import { markServiceReportUpdatedIfPublished } from "./lib/service-report-pdf.js";
 import { ensureLiveGpsSchema, pruneExpiredTechnicianLocations } from "./fsm-live-gps.js";
 import {
   geocodeAddressChain,
@@ -1285,6 +1286,7 @@ fsmExtensionsApp.openapi(
         saved.sizeBytes,
       ],
     );
+    await markServiceReportUpdatedIfPublished(id);
     return c.json({ ...photo, url: `/api/photos/${photo!.id}/file` }, 201);
   },
 );
@@ -1392,8 +1394,12 @@ fsmExtensionsApp.openapi(
   }),
   async (c) => {
     const { id } = c.req.valid("param");
-    const photo = await get<{ file_path: string }>("SELECT file_path FROM job_photos WHERE id = ?", [id]);
+    const photo = await get<{ file_path: string; job_id: string | null }>(
+      "SELECT file_path, job_id FROM job_photos WHERE id = ?",
+      [id],
+    );
     await run("DELETE FROM job_photos WHERE id = ?", [id]);
+    if (photo?.job_id) await markServiceReportUpdatedIfPublished(photo.job_id);
     if (photo?.file_path) {
       const fullPath = safeUploadPath(photo.file_path);
       if (fullPath && existsSync(fullPath)) {

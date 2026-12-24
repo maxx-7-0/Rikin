@@ -5,6 +5,10 @@ import { query, get, run } from "./db.js";
 import { getSessionFromContext, isAgentBypassRequest } from "./middleware/permissions.js";
 import { isAccountingActive } from "./services/bigcapitalSync.js";
 import type { EffectivePermissionsMap } from "../shared/permissions.js";
+import {
+  getUnifiedInvoicePaymentSummary,
+  reconcileUnifiedInvoiceBalance,
+} from "./lib/ticket-payments-ledger.js";
 
 export type StaffRole = "admin" | "dispatcher" | "technician";
 
@@ -531,62 +535,22 @@ export async function getInvoicePaymentSummary(
   invoiceId: string,
   total: number,
   status: string,
-): Promise<{ amount_paid: number; balance_due: number; payment_count: number }> {
-  const row = await get<{ paid_sum: number; cnt: number }>(
-    "SELECT COALESCE(SUM(amount), 0) AS paid_sum, COUNT(*) AS cnt FROM invoice_payments WHERE invoice_id = ?",
-    [invoiceId],
-  );
-  const cnt = row?.cnt ?? 0;
-  if (cnt === 0 && status === "paid") {
-    return { amount_paid: Math.round(total * 100) / 100, balance_due: 0, payment_count: 0 };
-  }
-  const amountPaid = Math.round(Number(row?.paid_sum || 0) * 100) / 100;
-  const balanceDue = Math.max(0, Math.round((total - amountPaid) * 100) / 100);
-  return { amount_paid: amountPaid, balance_due: balanceDue, payment_count: cnt };
+): Promise<{
+  amount_paid: number;
+  balance_due: number;
+  amount_paid_cents: number;
+  balance_due_cents: number;
+  payment_count: number;
+  payment_status: "unpaid" | "partial" | "paid";
+}> {
+  return getUnifiedInvoicePaymentSummary(invoiceId, total, status);
 }
 
 export async function reconcileInvoiceBalance(
   invoiceId: string,
   latestPaidDate?: string,
 ): Promise<{ amount_paid: number; balance_due: number; status: string } | null> {
-  const inv = await get<{ id: string; total: number; status: string; paid_date: string }>(
-    "SELECT id, total, status, paid_date FROM invoices WHERE id = ?",
-    [invoiceId],
-  );
-  if (!inv) return null;
-  const row = await get<{ paid_sum: number; cnt: number }>(
-    "SELECT COALESCE(SUM(amount), 0) AS paid_sum, COUNT(*) AS cnt FROM invoice_payments WHERE invoice_id = ?",
-    [invoiceId],
-  );
-  const cnt = row?.cnt ?? 0;
-  const amountPaid = Math.round(Number(row?.paid_sum || 0) * 100) / 100;
-  const balanceDue = Math.max(0, Math.round((inv.total - amountPaid) * 100) / 100);
-  let nextStatus = inv.status;
-
-  if (cnt > 0 && inv.status !== "cancelled") {
-    if (balanceDue <= 0.005) {
-      nextStatus = "paid";
-      const pd = latestPaidDate || inv.paid_date || new Date().toISOString().split("T")[0];
-      await run(
-        "UPDATE invoices SET status = 'paid', paid_date = ?, updated_at = datetime('now') WHERE id = ?",
-        [pd, invoiceId],
-      );
-    } else if (inv.status === "paid") {
-      nextStatus = "sent";
-      await run(
-        "UPDATE invoices SET status = 'sent', paid_date = '', updated_at = datetime('now') WHERE id = ?",
-        [invoiceId],
-      );
-    }
-  } else if (cnt === 0 && inv.status === "paid") {
-    nextStatus = "sent";
-    await run(
-      "UPDATE invoices SET status = 'sent', paid_date = '', updated_at = datetime('now') WHERE id = ?",
-      [invoiceId],
-    );
-  }
-
-  return { amount_paid: amountPaid, balance_due: balanceDue, status: nextStatus };
+  return reconcileUnifiedInvoiceBalance(invoiceId, latestPaidDate);
 }
 
 export interface WorkspaceSettings {

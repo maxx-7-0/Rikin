@@ -30,6 +30,19 @@ import { computeEnhancedAnalytics, getKpiTargets, saveKpiTargets } from "./fsm-a
 import { resolveRequestPublicOrigin, scheduleReviewRequestForInvoice } from "./routes/reviews.js";
 import { triggerPaidInvoiceSync, triggerVendorBillSync } from "./services/bigcapitalSync.js";
 import { emitRealtimeEvent } from "./lib/realtime-bus.js";
+import { ensureServiceReportSchema } from "./lib/service-report-pdf.js";
+import {
+  getPaymentSettingsSummary,
+  getStripeClient,
+  getStripeSecretKey,
+  getStripeWebhookSecret,
+  resolveSafeAppOrigin,
+  resolveStripeCurrency,
+} from "./lib/stripe-config.js";
+import {
+  ensureTicketPaymentsSchema,
+  finalizeVerifiedStripePayment,
+} from "./lib/ticket-payments-ledger.js";
 
 export const fsmSuiteApp = new OpenAPIHono({
   defaultHook: (result, c) => {
@@ -1451,9 +1464,13 @@ fsmSuiteApp.get("/api/portal/:token", async (c) => {
   );
   if (!customer) return c.json({ error: "Customer not found" }, 404);
 
+  await ensureServiceReportSchema();
+
   const jobs = await query<Record<string, unknown>>(
     `SELECT j.id, j.identifier, j.status, j.scheduled_date, j.scheduled_time, j.duration, j.address,
        j.en_route_at, j.started_at, j.completed_at, j.drive_minutes, j.notes, j.completion_notes,
+       COALESCE(j.service_report_published, 0) AS service_report_published,
+       j.service_report_published_at, j.service_report_sent_at,
        t.name AS technician_name, st.name AS service_type_name,
        a.name AS asset_name, a.serial_number AS asset_serial_number,
        a.manufacturer AS asset_manufacturer, a.model AS asset_model
@@ -1469,27 +1486,41 @@ fsmSuiteApp.get("/api/portal/:token", async (c) => {
 
   const jobsWithSignatures = [];
   for (const jobRow of jobs) {
+    const reportPublished = Number(jobRow.service_report_published || 0) === 1;
     const sig = await get<{ signer_name: string; signature_data: string; signed_at: string }>(
       "SELECT signer_name, signature_data, signed_at FROM job_signatures WHERE job_id = ?",
       [jobRow.id],
     );
-    const checklist = await query<Record<string, unknown>>(
-      "SELECT id, label, checked, sort_order FROM job_checklist WHERE job_id = ? ORDER BY sort_order ASC",
-      [jobRow.id],
-    );
-    const jobMaterials = await query<Record<string, unknown>>(
-      `SELECT jm.id, jm.quantity, m.name AS material_name, m.unit AS material_unit, COALESCE(m.sku, '') AS material_sku
-       FROM job_materials jm LEFT JOIN materials m ON jm.material_id = m.id
-       WHERE jm.job_id = ? ORDER BY jm.rowid ASC`,
-      [jobRow.id],
-    );
-    const rawPhotos = await query<Record<string, unknown>>(
-      "SELECT id, job_id, category, caption, mime_type, created_at FROM job_photos WHERE job_id = ? ORDER BY created_at DESC",
-      [jobRow.id],
-    );
-    const photos = rawPhotos.map((p) => ({ ...p, url: `/api/photos/${p.id}/file` }));
+    let checklist: Record<string, unknown>[] = [];
+    let jobMaterials: Record<string, unknown>[] = [];
+    let photos: Array<Record<string, unknown>> = [];
+
+    if (reportPublished) {
+      checklist = await query<Record<string, unknown>>(
+        "SELECT id, label, checked, sort_order FROM job_checklist WHERE job_id = ? ORDER BY sort_order ASC",
+        [jobRow.id],
+      );
+      jobMaterials = await query<Record<string, unknown>>(
+        `SELECT jm.id, jm.quantity, m.name AS material_name, m.unit AS material_unit, COALESCE(m.sku, '') AS material_sku
+         FROM job_materials jm LEFT JOIN materials m ON jm.material_id = m.id
+         WHERE jm.job_id = ? ORDER BY jm.rowid ASC`,
+        [jobRow.id],
+      );
+      const rawPhotos = await query<Record<string, unknown>>(
+        "SELECT id, job_id, category, caption, mime_type, created_at FROM job_photos WHERE job_id = ? ORDER BY created_at DESC",
+        [jobRow.id],
+      );
+      photos = rawPhotos.map((p) => ({ ...p, url: `/api/photos/${p.id}/file` }));
+    }
+
     jobsWithSignatures.push({
       ...jobRow,
+      notes: reportPublished ? jobRow.notes : "",
+      completion_notes: reportPublished ? jobRow.completion_notes : "",
+      service_report_published: reportPublished,
+      service_report_pdf_url: reportPublished
+        ? `/api/portal/${encodeURIComponent(token)}/jobs/${encodeURIComponent(String(jobRow.id))}/service-report.pdf`
+        : null,
       signature: sig ?? null,
       checklist,
       job_materials: jobMaterials,
@@ -1525,7 +1556,11 @@ fsmSuiteApp.get("/api/portal/:token", async (c) => {
       Number(inv.total || 0),
       String(inv.status || "draft"),
     );
-    invoices.push({ ...inv, ...summary, lines });
+    const effectiveStatus =
+      summary.balance_due_cents <= 0 && summary.amount_paid_cents > 0
+        ? "paid"
+        : String(inv.status || "draft");
+    invoices.push({ ...inv, status: effectiveStatus, ...summary, lines });
   }
 
   const branding = await getWorkspaceSettings();
@@ -3840,12 +3875,17 @@ fsmSuiteApp.openapi(
   async (c) => {
     const { session, errorResponse } = await checkPermission(c, "action.quotes.create_send");
     if (errorResponse) return errorResponse as never;
+    await ensureTicketPaymentsSchema();
     const { id } = c.req.valid("param");
-    const inv = await get<{ id: string }>("SELECT id FROM invoices WHERE id = ?", [id]);
+    const inv = await get<{ id: string; job_id: string | null }>(
+      "SELECT id, job_id FROM invoices WHERE id = ?",
+      [id],
+    );
     if (!inv) return c.json({ error: "Invoice not found" }, 404);
     const body = c.req.valid("json");
     const paidDate = body.paid_date || new Date().toISOString().split("T")[0];
     const amountRounded = Math.round(body.amount * 100) / 100;
+    const amountCents = Math.max(1, Math.round(amountRounded * 100));
     const payment = await get<Record<string, unknown>>(
       `INSERT INTO invoice_payments (invoice_id, amount, method, reference, notes, paid_date, created_by)
        VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *`,
@@ -3859,6 +3899,27 @@ fsmSuiteApp.openapi(
         session?.username || "Office",
       ],
     );
+    if (payment?.id) {
+      const mappedMethod =
+        body.method === "cash" ? "cash" : body.method === "check" ? "check" : "stripe_card";
+      await run(
+        `INSERT OR IGNORE INTO ticket_payments
+          (ticket_id, invoice_id, method, amount_cents, status, check_number,
+           collected_by_user_id, collected_by_name, collected_at, notes, is_demo, legacy_invoice_payment_id)
+         VALUES (?, ?, ?, ?, 'succeeded', ?, ?, ?, datetime('now'), ?, 0, ?)`,
+        [
+          inv.job_id ?? null,
+          id,
+          mappedMethod,
+          amountCents,
+          mappedMethod === "check" ? body.reference?.trim() || null : null,
+          session?.userId ?? null,
+          session?.displayName || session?.username || "Office",
+          body.notes?.trim() || null,
+          String(payment.id),
+        ],
+      );
+    }
     const summary = await reconcileInvoiceBalance(id, paidDate);
     if (summary?.status === "paid") {
       triggerPaidInvoiceSync(id);
@@ -3885,10 +3946,15 @@ fsmSuiteApp.openapi(
   async (c) => {
     const { errorResponse } = await checkPermission(c, ["action.jobs.delete", "action.quotes.create_send"]);
     if (errorResponse) return errorResponse as never;
+    await ensureTicketPaymentsSchema();
     const { paymentId } = c.req.valid("param");
     const row = await get<{ invoice_id: string }>("SELECT invoice_id FROM invoice_payments WHERE id = ?", [paymentId]);
     if (!row) return c.json({ error: "Payment not found" }, 404);
     await run("DELETE FROM invoice_payments WHERE id = ?", [paymentId]);
+    await run(
+      "UPDATE ticket_payments SET status = 'voided', voided_at = datetime('now'), void_reason = 'Removed from invoice' WHERE legacy_invoice_payment_id = ?",
+      [paymentId],
+    );
     const summary = await reconcileInvoiceBalance(row.invoice_id);
     return c.json({ ok: true, ...summary }, 200);
   },
@@ -3972,127 +4038,33 @@ fsmSuiteApp.openapi(
 // 13. STRIPE ONLINE PORTAL PAYMENTS & WEBHOOK RECONCILIATION
 // ════════════════════════════════════════════════════════════════════
 
-async function getStripeSecretKey(): Promise<string> {
-  const saved = await getEncryptedAppSetting("stripe_secret_key");
-  if (saved) return saved;
-  return (process.env.STRIPE_SECRET_KEY || "").trim();
-}
-
-async function getStripeWebhookSecret(): Promise<string> {
-  const saved = await getEncryptedAppSetting("stripe_webhook_secret");
-  if (saved) return saved;
-  return (process.env.STRIPE_WEBHOOK_SECRET || "").trim();
-}
-
-async function getStripeClient(): Promise<Stripe | null> {
-  const key = await getStripeSecretKey();
-  if (!key) return null;
-  return new Stripe(key);
-}
-
-function resolveStripeCurrency(symbol?: string): string {
-  const s = (symbol || "$").trim();
-  if (s === "€") return "eur";
-  if (s === "£") return "gbp";
-  if (s === "¥") return "jpy";
-  if (s === "CA$" || s === "C$") return "cad";
-  if (s === "A$") return "aud";
-  return "usd";
-}
-
-function resolveSafeAppOrigin(c: { req: { header: (name: string) => string | undefined; url: string } }): string {
-  const forwardedProto = (c.req.header("x-forwarded-proto") || "").split(",")[0]?.trim();
-  const forwardedHost = (c.req.header("x-forwarded-host") || c.req.header("host") || "").split(",")[0]?.trim();
-  if (forwardedHost && /^[A-Za-z0-9.:-]+$/.test(forwardedHost)) {
-    const proto = forwardedProto === "https" || forwardedProto === "http" ? forwardedProto : "https";
-    return `${proto}://${forwardedHost}`;
-  }
-  try {
-    const parsed = new URL(c.req.url);
-    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-      return parsed.origin;
-    }
-  } catch {
-    // Fall back below
-  }
-  return "http://localhost:3000";
-}
-
 async function recordVerifiedStripePayment(params: {
   invoiceId: string;
   amountDollars: number;
   sessionId: string;
   paymentIntentId?: string | null;
 }) {
-  const inv = await get<{ id: string; identifier: string; customer_id: string; total: number; status: string }>(
-    "SELECT id, identifier, customer_id, total, status FROM invoices WHERE id = ?",
+  const inv = await get<{ id: string; job_id: string | null; total: number; status: string }>(
+    "SELECT id, job_id, total, status FROM invoices WHERE id = ?",
     [params.invoiceId],
   );
   if (!inv || inv.status === "cancelled") return null;
 
-  const extId = params.paymentIntentId || params.sessionId;
-  const existing = await get<{ id: string }>(
-    "SELECT id FROM invoice_payments WHERE external_payment_id = ? OR external_payment_id = ?",
-    [extId, params.sessionId],
-  );
-  if (existing) {
-    return await getInvoicePaymentSummary(inv.id, Number(inv.total || 0), inv.status);
-  }
+  const amountCents = Math.round(params.amountDollars * 100);
+  if (amountCents <= 0) return null;
 
-  const paidDate = new Date().toISOString().split("T")[0];
-  const amountRounded = Math.round(params.amountDollars * 100) / 100;
-  if (amountRounded <= 0) return null;
+  await finalizeVerifiedStripePayment({
+    ticketId: inv.job_id,
+    invoiceId: inv.id,
+    amountCents,
+    method: "customer_portal",
+    checkoutSessionId: params.sessionId,
+    paymentIntentId: params.paymentIntentId ?? null,
+    collectedByName: "Customer Portal (Stripe)",
+    notes: "Online balance payment via Customer Portal",
+  });
 
-  try {
-    await run(
-      `INSERT INTO invoice_payments (invoice_id, amount, method, reference, notes, paid_date, created_by, external_payment_id)
-       VALUES (?, ?, 'card', ?, ?, ?, 'Customer Portal (Stripe)', ?)`,
-      [
-        inv.id,
-        amountRounded,
-        params.sessionId,
-        "Online balance payment via Customer Portal",
-        paidDate,
-        extId,
-      ],
-    );
-  } catch (err) {
-    const msg = (err as Error).message || "";
-    if (!msg.includes("UNIQUE")) throw err;
-  }
-
-  const summary = await reconcileInvoiceBalance(inv.id, paidDate);
-  if (summary?.status === "paid") {
-    triggerPaidInvoiceSync(inv.id);
-    void emitWebhookEvent("invoice.paid", {
-      invoice_id: inv.id,
-      identifier: inv.identifier,
-      customer_id: inv.customer_id,
-      amount_paid: summary.amount_paid,
-      payment_method: "card",
-      stripe_session_id: params.sessionId,
-    });
-    await scheduleReviewRequestForInvoice({
-      invoiceId: inv.id,
-      triggerEvent: "invoice_paid",
-    });
-  }
-  return summary;
-}
-
-async function getPaymentSettingsSummary() {
-  const hasSavedStripeKey = await hasEncryptedAppSetting("stripe_secret_key");
-  const hasEnvStripeKey = Boolean((process.env.STRIPE_SECRET_KEY || "").trim());
-  const hasSavedWebhookSecret = await hasEncryptedAppSetting("stripe_webhook_secret");
-  const hasEnvWebhookSecret = Boolean((process.env.STRIPE_WEBHOOK_SECRET || "").trim());
-  return {
-    stripeConfigured: hasSavedStripeKey || hasEnvStripeKey,
-    hasSavedStripeKey,
-    hasEnvStripeKey,
-    webhookSecretConfigured: hasSavedWebhookSecret || hasEnvWebhookSecret,
-    hasSavedWebhookSecret,
-    hasEnvWebhookSecret,
-  };
+  return getInvoicePaymentSummary(inv.id, Number(inv.total || 0), inv.status);
 }
 
 fsmSuiteApp.openapi(
@@ -4124,8 +4096,10 @@ fsmSuiteApp.openapi(
         content: json(
           z.object({
             stripe_secret_key: z.string().trim().max(256).optional(),
+            stripe_publishable_key: z.string().trim().max(256).optional(),
             stripe_webhook_secret: z.string().trim().max(256).optional(),
             clear_stripe_key: z.boolean().optional(),
+            clear_publishable_key: z.boolean().optional(),
             clear_webhook_secret: z.boolean().optional(),
           }),
         ),
@@ -4153,6 +4127,15 @@ fsmSuiteApp.openapi(
         return c.json({ error: "Stripe secret key must start with sk_test_, sk_live_, rk_test_, or rk_live_." }, 400);
       }
       await setEncryptedAppSetting("stripe_secret_key", b.stripe_secret_key);
+    }
+
+    if (b.clear_publishable_key) {
+      await deleteAppSetting("stripe_publishable_key");
+    } else if (b.stripe_publishable_key !== undefined && b.stripe_publishable_key.length > 0) {
+      if (!/^pk_(test|live)_[A-Za-z0-9]+$/.test(b.stripe_publishable_key)) {
+        return c.json({ error: "Stripe publishable key must start with pk_test_ or pk_live_." }, 400);
+      }
+      await setEncryptedAppSetting("stripe_publishable_key", b.stripe_publishable_key);
     }
 
     if (b.clear_webhook_secret) {
@@ -4306,16 +4289,45 @@ fsmSuiteApp.post("/api/webhooks/stripe", async (c) => {
     return c.json({ error: `Webhook signature verification failed: ${(err as Error).message}` }, 400);
   }
 
-  if (event.type === "checkout.session.completed" || event.type === "checkout.session.async_payment_succeeded") {
-    const session = event.data.object as Stripe.Checkout.Session;
-    if (session.payment_status === "paid" && session.metadata?.invoice_id) {
-      const amountDollars = Number(session.amount_total || 0) / 100;
-      await recordVerifiedStripePayment({
-        invoiceId: session.metadata.invoice_id,
-        amountDollars,
-        sessionId: session.id,
-        paymentIntentId: typeof session.payment_intent === "string" ? session.payment_intent : null,
+  if (event.type === "payment_intent.succeeded") {
+    const pi = event.data.object as Stripe.PaymentIntent;
+    const amountCents = Number(pi.amount_received || pi.amount || 0);
+    if (amountCents > 0) {
+      const result = await finalizeVerifiedStripePayment({
+        ticketId: pi.metadata?.ticket_id || null,
+        invoiceId: pi.metadata?.invoice_id || null,
+        amountCents,
+        method: pi.metadata?.source === "in_app_qr" ? "stripe_qr" : "stripe_card",
+        paymentIntentId: pi.id,
+        collectedByUserId: pi.metadata?.collected_by_user_id || null,
+        collectedByName: pi.metadata?.collected_by_name || "Stripe Card",
+        origin: resolveSafeAppOrigin(c),
       });
+      const tid = result.state?.ticket_id || pi.metadata?.ticket_id;
+      if (tid) await emitRealtimeEvent({ type: "ticket.updated", id: tid });
+    }
+  } else if (event.type === "checkout.session.completed" || event.type === "checkout.session.async_payment_succeeded") {
+    const session = event.data.object as Stripe.Checkout.Session;
+    if (session.payment_status === "paid") {
+      const amountCents = Number(session.amount_total || 0);
+      if (amountCents > 0) {
+        const isInAppQr = session.metadata?.source === "in_app_qr";
+        const result = await finalizeVerifiedStripePayment({
+          ticketId: session.metadata?.ticket_id || null,
+          invoiceId: session.metadata?.invoice_id || null,
+          amountCents,
+          method: isInAppQr ? "stripe_qr" : "customer_portal",
+          checkoutSessionId: session.id,
+          paymentIntentId: typeof session.payment_intent === "string" ? session.payment_intent : null,
+          collectedByUserId: session.metadata?.collected_by_user_id || null,
+          collectedByName:
+            session.metadata?.collected_by_name || (isInAppQr ? "Scan-to-Pay QR" : "Customer Portal (Stripe)"),
+          notes: isInAppQr ? "Paid via Scan-to-Pay QR" : "Online balance payment via Customer Portal",
+          origin: resolveSafeAppOrigin(c),
+        });
+        const tid = result.state?.ticket_id || session.metadata?.ticket_id;
+        if (tid) await emitRealtimeEvent({ type: "ticket.updated", id: tid });
+      }
     }
   }
 

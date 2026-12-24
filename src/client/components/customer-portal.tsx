@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   Clock,
   CreditCard,
+  Download,
   FileText,
   MapPin,
   MessageSquare,
@@ -44,6 +45,8 @@ interface PortalJob {
   drive_minutes?: number;
   notes?: string;
   completion_notes?: string;
+  service_report_published?: boolean;
+  service_report_pdf_url?: string | null;
   technician_name?: string | null;
   service_type_name?: string | null;
   asset_name?: string | null;
@@ -398,11 +401,7 @@ export function CustomerPortalView({ token }: { token: string }) {
           ) : (
             <div class="portal-jobs-grid">
               {data.jobs.map((job) => {
-                const canViewReport =
-                  job.status === "completed" ||
-                  Boolean(job.signature) ||
-                  (job.photos?.length || 0) > 0 ||
-                  (job.checklist?.length || 0) > 0;
+                const canViewReport = Boolean(job.service_report_published);
                 return (
                   <div key={job.id} class={`portal-card${job.id === data.focus_job_id ? " is-highlighted" : ""}`}>
                     <div class="portal-card-top">
@@ -410,9 +409,20 @@ export function CustomerPortalView({ token }: { token: string }) {
                       <div class="action-btns">
                         <StatusBadge status={job.status} />
                         {canViewReport && (
-                          <button type="button" class="btn btn-sm" onClick={() => setReportJob(job)}>
-                            <Printer size={13} /> Service Report (PDF)
-                          </button>
+                          <>
+                            <button type="button" class="btn btn-sm" onClick={() => setReportJob(job)}>
+                              <Printer size={13} /> Service Report
+                            </button>
+                            {job.service_report_pdf_url && (
+                              <a
+                                href={job.service_report_pdf_url}
+                                class="btn btn-sm"
+                                download={`Service-Report-${job.identifier}.pdf`}
+                              >
+                                <Download size={13} /> PDF
+                              </a>
+                            )}
+                          </>
                         )}
                       </div>
                     </div>

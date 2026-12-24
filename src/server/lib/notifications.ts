@@ -17,6 +17,7 @@ import {
   type JobMessagePayload,
   type OutboundMessagePayload,
 } from "./realtime-hub.js";
+import { ensureServiceReportSchema } from "./service-report-pdf.js";
 
 const UUID_DEFAULT_EXPR =
   "(lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-' || substr('89ab', abs(random() % 4) + 1, 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6))))";
@@ -379,11 +380,18 @@ async function resolveEmailHookConfig(): Promise<{
 
 // ── Direct SMTP Delivery via Nodemailer ────────────────────────────
 
+export interface EmailAttachment {
+  filename: string;
+  content: Buffer;
+  contentType: string;
+}
+
 export async function sendSmtpEmailDirect(params: {
   to: string;
   subject: string;
   text: string;
   html?: string;
+  attachments?: EmailAttachment[];
   smtp?: LiveSmtpSettings;
 }): Promise<{
   status: "sent" | "failed";
@@ -436,6 +444,14 @@ export async function sendSmtpEmailDirect(params: {
       subject: safeSubject,
       text: params.text,
       html: params.html || undefined,
+      attachments:
+        params.attachments && params.attachments.length > 0
+          ? params.attachments.map((att) => ({
+              filename: att.filename,
+              content: att.content,
+              contentType: att.contentType,
+            }))
+          : undefined,
     });
 
     return {
@@ -463,6 +479,7 @@ export async function deliverEmailWithFallback(params: {
   subject: string;
   text: string;
   html?: string;
+  attachments?: EmailAttachment[];
   jobId?: string;
   jobIdentifier?: string;
   customerId?: string;
@@ -486,6 +503,7 @@ export async function deliverEmailWithFallback(params: {
       subject: params.subject,
       text: params.text,
       html: params.html,
+      attachments: params.attachments,
       smtp,
     });
   }
@@ -519,6 +537,14 @@ export async function deliverEmailWithFallback(params: {
           subject: params.subject,
           text: params.text,
           html: params.html || undefined,
+          attachments:
+            params.attachments && params.attachments.length > 0
+              ? params.attachments.map((att) => ({
+                  filename: att.filename,
+                  content_type: att.contentType,
+                  content_base64: att.content.toString("base64"),
+                }))
+              : undefined,
           job_id: params.jobId || "",
           job_identifier: params.jobIdentifier || "",
           customer_id: params.customerId || "",
@@ -693,11 +719,12 @@ interface JobNotificationContext {
   invoicePaid: number;
   invoiceBalance: number;
   invoiceStatus: string | null;
+  serviceReportPublished: boolean;
   ws: WorkspaceSettings;
   logoAbsoluteUrl: string | null;
 }
 
-function buildBrandEmailShell(params: {
+export function buildBrandEmailShell(params: {
   ws: WorkspaceSettings;
   logoAbsoluteUrl: string | null;
   preheader: string;
@@ -881,27 +908,29 @@ function composeLifecycleContent(
     };
   }
 
-  // job_completed — Brand Studio HTML Receipt Summary + Resolution Notes + Portal Invoice/Payment Link
+  // job_completed — Brand Studio HTML Receipt Summary + Invoice/Payment Link
+  // Safeguard: NEVER include Service Report notes or report wording when service_report_published = 0
   const totalStr = `${cur}${ctx.invoiceTotal.toFixed(2)}`;
   const balanceStr = `${cur}${ctx.invoiceBalance.toFixed(2)}`;
   const subject = `Service Receipt & Invoice Ready: ${ctx.identifier} — ${company}`;
   const text = [
     `Hi ${ctx.customerName}, thank you for choosing ${company}! Your service visit (${ctx.identifier}) is complete.`,
-    ctx.completionNotes ? `Resolution: ${ctx.completionNotes}` : "",
+    ctx.serviceReportPublished && ctx.completionNotes ? `Resolution: ${ctx.completionNotes}` : "",
     ctx.invoiceIdentifier
       ? `Invoice ${ctx.invoiceIdentifier} — Total: ${totalStr} (Balance Due: ${balanceStr})`
       : `Service Total: ${totalStr}`,
-    `View receipt & pay online: ${ctx.portalUrl}`,
+    `View invoice & receipt online: ${ctx.portalUrl}`,
   ]
     .filter(Boolean)
     .join(" ");
 
-  const resolutionBlock = ctx.completionNotes
-    ? `<div style="margin:16px 0;padding:14px 16px;background:#f8fafc;border-left:3px solid ${normalizeAccentColor(ctx.ws.brand_accent_color)};border-radius:4px;">
+  const resolutionBlock =
+    ctx.serviceReportPublished && ctx.completionNotes
+      ? `<div style="margin:16px 0;padding:14px 16px;background:#f8fafc;border-left:3px solid ${normalizeAccentColor(ctx.ws.brand_accent_color)};border-radius:4px;">
          <div style="font-size:11px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:#475569;margin-bottom:5px;">Resolution &amp; Technician Notes</div>
          <div style="font-size:13.5px;line-height:1.55;color:#0f172a;white-space:pre-line;">${escapeHtml(ctx.completionNotes)}</div>
        </div>`
-    : "";
+      : "";
 
   const receiptRows: Array<[string, string]> = [
     ["Service Ticket", ctx.identifier],
@@ -939,7 +968,12 @@ function composeLifecycleContent(
       eyebrow: "Service Receipt & Invoice",
       headline: `Service Completed — ${ctx.identifier}`,
       bodyHtml,
-      ctaLabel: ctx.invoiceBalance > 0 ? "View Invoice & Pay Online" : "View Receipt & Service Report",
+      ctaLabel:
+        ctx.invoiceBalance > 0
+          ? "View Invoice & Pay Online"
+          : ctx.serviceReportPublished
+            ? "View Receipt & Service Report"
+            : "View Invoice & Receipt",
       ctaUrl: ctx.portalUrl,
     }),
   };
@@ -947,7 +981,7 @@ function composeLifecycleContent(
 
 // ── Notification Log Persistence ───────────────────────────────────
 
-async function insertNotificationLog(entry: {
+export async function insertNotificationLog(entry: {
   jobId: string | null;
   customerId: string | null;
   channel: NotificationChannel;
@@ -991,6 +1025,7 @@ async function loadJobNotificationContext(
   jobId: string,
   options?: { etaMinutes?: number; origin?: string },
 ): Promise<JobNotificationContext | null> {
+  await ensureServiceReportSchema();
   const row = await get<{
     id: string;
     identifier: string;
@@ -1002,6 +1037,7 @@ async function loadJobNotificationContext(
     completion_notes: string;
     price: number;
     drive_minutes: number | null;
+    service_report_published: number;
     customer_id: string;
     customer_name: string;
     customer_email: string;
@@ -1020,6 +1056,7 @@ async function loadJobNotificationContext(
             COALESCE(j.completion_notes, '') AS completion_notes,
             COALESCE(j.price, 0) AS price,
             j.drive_minutes,
+            COALESCE(j.service_report_published, 0) AS service_report_published,
             c.id AS customer_id,
             c.name AS customer_name,
             COALESCE(c.email, '') AS customer_email,
@@ -1107,6 +1144,7 @@ async function loadJobNotificationContext(
     invoicePaid,
     invoiceBalance,
     invoiceStatus: invoice?.status || null,
+    serviceReportPublished: Number(row.service_report_published || 0) === 1,
     ws,
     logoAbsoluteUrl,
   };

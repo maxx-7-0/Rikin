@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
 import {
   Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Download,
   Edit3,
   KeyRound,
   Plus,
   Plug,
-  RefreshCw,
   Save,
+  ShieldAlert,
   Trash2,
   X,
 } from "lucide-preact";
@@ -26,12 +28,42 @@ export interface BridgeProfile {
   updated_at: string;
 }
 
+export interface BridgeTokenRecord {
+  id: string;
+  name: string;
+  token_prefix: string;
+  created_by_user_id: string | null;
+  created_by_name: string;
+  created_at: string;
+  last_used_at: string | null;
+  revoked_at: string | null;
+  revoked_by_user_id: string | null;
+  revoked_by_name: string | null;
+  status: "Active" | "Revoked";
+}
+
 interface BridgeSettingsPayload {
   bridge_enabled: boolean;
   has_token: boolean;
   token_hint: string;
   token_updated_at: string;
+  tokens?: BridgeTokenRecord[];
   profiles: BridgeProfile[];
+}
+
+function fmtBridgeTime(iso?: string | null): string {
+  if (!iso) return "Never";
+  const norm = iso.includes("T") ? iso : iso.replace(" ", "T");
+  const withTz = /[zZ]|[+-]\d{2}:\d{2}$/.test(norm) ? norm : `${norm}Z`;
+  const ms = Date.parse(withTz);
+  if (Number.isNaN(ms)) return "—";
+  return new Date(ms).toLocaleString([], {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
 }
 
 const EMPTY_DISPATCH_SELECTORS = JSON.stringify(
@@ -101,15 +133,16 @@ export function BrowserBridgeSettings({
 }) {
   const [loading, setLoading] = useState(true);
   const [bridgeEnabled, setBridgeEnabled] = useState(false);
-  const [hasToken, setHasToken] = useState(false);
-  const [tokenHint, setTokenHint] = useState("");
-  const [tokenUpdatedAt, setTokenUpdatedAt] = useState("");
+  const [tokens, setTokens] = useState<BridgeTokenRecord[]>([]);
   const [profiles, setProfiles] = useState<BridgeProfile[]>([]);
 
   const [togglingMaster, setTogglingMaster] = useState(false);
-  const [tokenBusy, setTokenBusy] = useState(false);
-  const [revealedToken, setRevealedToken] = useState<string | null>(null);
+  const [showCreateTokenModal, setShowCreateTokenModal] = useState(false);
+  const [newTokenName, setNewTokenName] = useState("");
+  const [creatingToken, setCreatingToken] = useState(false);
+  const [revealedToken, setRevealedToken] = useState<{ name: string; token: string } | null>(null);
   const [copiedToken, setCopiedToken] = useState(false);
+  const [showRevokedSection, setShowRevokedSection] = useState(false);
   const [downloadingZip, setDownloadingZip] = useState(false);
 
   // Profile editor state
@@ -124,7 +157,7 @@ export function BrowserBridgeSettings({
   const [togglingProfileId, setTogglingProfileId] = useState<string | null>(null);
 
   const [confirmAction, setConfirmAction] = useState<
-    | { kind: "revokeToken" }
+    | { kind: "revokeToken"; id: string; name: string }
     | { kind: "deleteProfile"; id: string; name: string }
     | null
   >(null);
@@ -133,12 +166,13 @@ export function BrowserBridgeSettings({
   const loadBridge = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await api<BridgeSettingsPayload>("GET", "/api/settings/bridge");
-      setBridgeEnabled(Boolean(res.bridge_enabled));
-      setHasToken(Boolean(res.has_token));
-      setTokenHint(res.token_hint || "");
-      setTokenUpdatedAt(res.token_updated_at || "");
-      setProfiles(res.profiles || []);
+      const [settingsRes, tokensRes] = await Promise.all([
+        api<BridgeSettingsPayload>("GET", "/api/settings/bridge"),
+        api<{ tokens: BridgeTokenRecord[] }>("GET", "/api/browser-bridge/tokens"),
+      ]);
+      setBridgeEnabled(Boolean(settingsRes.bridge_enabled));
+      setTokens(tokensRes.tokens || settingsRes.tokens || []);
+      setProfiles(settingsRes.profiles || []);
     } catch (err) {
       onError((err as Error).message);
     } finally {
@@ -166,31 +200,37 @@ export function BrowserBridgeSettings({
     }
   };
 
-  const handleGenerateToken = async () => {
-    setTokenBusy(true);
+  const handleCreateNamedToken = async (e: Event) => {
+    e.preventDefault();
+    const cleanName = newTokenName.trim();
+    if (!cleanName) {
+      onError("Enter a name for this Browser Bridge token.");
+      return;
+    }
+    setCreatingToken(true);
     try {
-      const res = await api<{ ok: boolean; token: string; token_hint: string; token_updated_at: string }>(
+      const res = await api<{ ok: boolean; token: string; record: BridgeTokenRecord }>(
         "POST",
-        "/api/settings/bridge/token",
-        {},
+        "/api/browser-bridge/tokens",
+        { name: cleanName },
       );
-      setHasToken(true);
-      setTokenHint(res.token_hint || "");
-      setTokenUpdatedAt(res.token_updated_at || "");
-      setRevealedToken(res.token);
+      setTokens((prev) => [res.record, ...prev]);
+      setShowCreateTokenModal(false);
+      setNewTokenName("");
+      setRevealedToken({ name: res.record.name, token: res.token });
       setCopiedToken(false);
-      onBanner("New Browser Bridge token generated. Copy it now — it will not be shown again.");
+      onBanner(`Created Browser Bridge token "${res.record.name}". Copy it now — it will not be shown again.`);
     } catch (err) {
       onError((err as Error).message);
     } finally {
-      setTokenBusy(false);
+      setCreatingToken(false);
     }
   };
 
   const handleCopyToken = async () => {
     if (!revealedToken) return;
     try {
-      await navigator.clipboard.writeText(revealedToken);
+      await navigator.clipboard.writeText(revealedToken.token);
       setCopiedToken(true);
       window.setTimeout(() => setCopiedToken(false), 2500);
     } catch {
@@ -318,12 +358,17 @@ export function BrowserBridgeSettings({
     setConfirmBusy(true);
     try {
       if (confirmAction.kind === "revokeToken") {
-        await api("DELETE", "/api/settings/bridge/token");
-        setHasToken(false);
-        setTokenHint("");
-        setTokenUpdatedAt("");
-        setRevealedToken(null);
-        onBanner("Browser Bridge token revoked. Connected extensions can no longer authenticate.");
+        const res = await api<{ ok: boolean; record: BridgeTokenRecord | null }>(
+          "POST",
+          `/api/browser-bridge/tokens/${confirmAction.id}/revoke`,
+          {},
+        );
+        if (res.record) {
+          setTokens((prev) => prev.map((t) => (t.id === confirmAction.id ? res.record! : t)));
+        } else {
+          await loadBridge();
+        }
+        onBanner(`Revoked "${confirmAction.name}". That Chrome extension immediately lost access.`);
       } else {
         await api("DELETE", `/api/settings/bridge/profiles/${confirmAction.id}`);
         setProfiles((prev) => prev.filter((p) => p.id !== confirmAction.id));
@@ -337,6 +382,9 @@ export function BrowserBridgeSettings({
       setConfirmBusy(false);
     }
   };
+
+  const activeTokens = tokens.filter((t) => t.status === "Active");
+  const revokedTokens = tokens.filter((t) => t.status === "Revoked");
 
   if (loading) {
     return <div class="loading-text">Loading Browser Bridge settings...</div>;
@@ -394,76 +442,117 @@ export function BrowserBridgeSettings({
         </div>
       </section>
 
-      {/* Bridge Bearer Token Vault */}
-      <section class="settings-card">
-        <div class="settings-card-head">
-          <KeyRound size={18} />
-          <div>
-            <h2>Bridge Authentication Token</h2>
-            <p class="text-muted">
-              Stored hashed and encrypted on the server. Paste the generated token into the Chrome Extension popup once after unpacking.
-            </p>
+      {/* Named Multi-Token Management */}
+      <section class="settings-card settings-card-full">
+        <div class="bridge-profiles-head">
+          <div class="settings-card-head" style={{ marginBottom: 0 }}>
+            <KeyRound size={18} />
+            <div>
+              <h2>Extension Access Tokens ({activeTokens.length} Active)</h2>
+              <p class="text-muted">
+                Issue individual named tokens per dispatcher workstation so you can track usage and revoke one browser without disrupting the rest of the team.
+              </p>
+            </div>
           </div>
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            onClick={() => {
+              setNewTokenName("");
+              setShowCreateTokenModal(true);
+            }}
+          >
+            <Plus size={14} />
+            <span>Create Named Token</span>
+          </button>
         </div>
 
-        <div class="bridge-token-status">
-          <div class="text-muted tabular-nums" style={{ fontSize: "13px" }}>
-            {hasToken ? (
-              <>
-                Active token: <code class="mono-num">{tokenHint || "Configured"}</code>
-                {tokenUpdatedAt ? ` · Generated ${new Date(tokenUpdatedAt).toLocaleString()}` : ""}
-              </>
-            ) : (
-              "No active bridge token. Generate one to authorize the Chrome Extension."
-            )}
+        {activeTokens.length === 0 ? (
+          <div class="bridge-empty-tokens">
+            No active Browser Bridge tokens yet. Click <strong>Create Named Token</strong> to authorize a dispatcher's Chrome extension.
           </div>
-          <div class="bridge-token-actions">
+        ) : (
+          <div class="bridge-tokens-table-wrap">
+            <table class="bridge-tokens-table">
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Token Prefix</th>
+                  <th>Created</th>
+                  <th>Last Used</th>
+                  <th style={{ textAlign: "right" }}>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {activeTokens.map((t) => (
+                  <tr key={t.id}>
+                    <td>
+                      <strong>{t.name}</strong>
+                    </td>
+                    <td>
+                      <code class="mono-num">{t.token_prefix}</code>
+                    </td>
+                    <td class="tabular-nums text-muted">
+                      {fmtBridgeTime(t.created_at)}
+                      {t.created_by_name ? ` · ${t.created_by_name}` : ""}
+                    </td>
+                    <td class="tabular-nums text-muted">{fmtBridgeTime(t.last_used_at)}</td>
+                    <td style={{ textAlign: "right" }}>
+                      <button
+                        type="button"
+                        class="btn btn-sm btn-danger-outline"
+                        onClick={() => setConfirmAction({ kind: "revokeToken", id: t.id, name: t.name })}
+                      >
+                        <Trash2 size={13} />
+                        <span>Revoke</span>
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {revokedTokens.length > 0 && (
+          <div class="bridge-revoked-section">
             <button
               type="button"
-              class="btn btn-primary btn-sm"
-              disabled={tokenBusy}
-              onClick={() => void handleGenerateToken()}
+              class="bridge-revoked-toggle"
+              onClick={() => setShowRevokedSection((v) => !v)}
             >
-              <RefreshCw size={14} />
-              <span>{tokenBusy ? "Generating..." : hasToken ? "Rotate Token" : "Generate Bridge Token"}</span>
+              {showRevokedSection ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+              <span>Revoked Tokens ({revokedTokens.length})</span>
             </button>
-            {hasToken && (
-              <button
-                type="button"
-                class="btn btn-sm btn-danger-outline"
-                disabled={tokenBusy}
-                onClick={() => setConfirmAction({ kind: "revokeToken" })}
-              >
-                <Trash2 size={14} />
-                <span>Revoke Token</span>
-              </button>
+            {showRevokedSection && (
+              <div class="bridge-tokens-table-wrap is-muted">
+                <table class="bridge-tokens-table">
+                  <thead>
+                    <tr>
+                      <th>Name</th>
+                      <th>Token Prefix</th>
+                      <th>Revoked</th>
+                      <th>Last Used</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {revokedTokens.map((t) => (
+                      <tr key={t.id} class="is-revoked-row">
+                        <td>{t.name}</td>
+                        <td>
+                          <code class="mono-num">{t.token_prefix}</code>
+                        </td>
+                        <td class="tabular-nums text-muted">
+                          {fmtBridgeTime(t.revoked_at)}
+                          {t.revoked_by_name ? ` · ${t.revoked_by_name}` : ""}
+                        </td>
+                        <td class="tabular-nums text-muted">{fmtBridgeTime(t.last_used_at)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             )}
-          </div>
-        </div>
-
-        {revealedToken && (
-          <div class="bridge-token-reveal" role="status">
-            <div class="bridge-token-reveal-head">
-              <strong>Copy your new Bridge Token now</strong>
-              <button
-                type="button"
-                class="btn-icon"
-                aria-label="Dismiss token"
-                onClick={() => setRevealedToken(null)}
-              >
-                <X size={15} />
-              </button>
-            </div>
-            <p class="text-muted" style={{ fontSize: "12px", margin: "2px 0 8px" }}>
-              For security, this plaintext token cannot be viewed again after you close this notice.
-            </p>
-            <div class="bridge-token-copy-row">
-              <code class="bridge-token-value mono-num">{revealedToken}</code>
-              <button type="button" class="btn btn-sm btn-primary" onClick={() => void handleCopyToken()}>
-                {copiedToken ? <Check size={14} /> : <Copy size={14} />}
-                <span>{copiedToken ? "Copied" : "Copy"}</span>
-              </button>
-            </div>
           </div>
         )}
       </section>
@@ -659,17 +748,109 @@ export function BrowserBridgeSettings({
         )}
       </section>
 
+      {/* Create Named Token Modal */}
+      {showCreateTokenModal && (
+        <div class="modal-overlay" onClick={() => { if (!creatingToken) setShowCreateTokenModal(false); }}>
+          <div class="modal modal-compact" onClick={(e) => e.stopPropagation()}>
+            <div class="modal-header">
+              <h2>Create Named Extension Token</h2>
+              <button
+                type="button"
+                class="btn-icon"
+                aria-label="Close"
+                disabled={creatingToken}
+                onClick={() => setShowCreateTokenModal(false)}
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <form onSubmit={(e) => void handleCreateNamedToken(e)}>
+              <div class="modal-body" style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+                <p class="text-muted" style={{ margin: 0, fontSize: "13px" }}>
+                  Label this token by dispatcher or workstation so you can recognize and revoke it individually later.
+                </p>
+                <div class="form-group" style={{ margin: 0 }}>
+                  <label>Assigned Name</label>
+                  <input
+                    type="text"
+                    required
+                    maxLength={100}
+                    autoFocus
+                    placeholder="e.g. Sarah Desk Chrome or Dispatch Laptop 2"
+                    value={newTokenName}
+                    disabled={creatingToken}
+                    onInput={(e) => setNewTokenName((e.target as HTMLInputElement).value)}
+                  />
+                </div>
+              </div>
+              <div class="modal-footer">
+                <button
+                  type="button"
+                  class="btn"
+                  disabled={creatingToken}
+                  onClick={() => setShowCreateTokenModal(false)}
+                >
+                  Cancel
+                </button>
+                <button type="submit" class="btn btn-primary" disabled={creatingToken || !newTokenName.trim()}>
+                  <KeyRound size={14} /> {creatingToken ? "Generating..." : "Create Token"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* One-Time Copy Token Modal */}
+      {revealedToken && (
+        <div class="modal-overlay" onClick={() => setRevealedToken(null)}>
+          <div class="modal modal-compact" onClick={(e) => e.stopPropagation()}>
+            <div class="modal-header">
+              <h2>Copy Token — {revealedToken.name}</h2>
+              <button
+                type="button"
+                class="btn-icon"
+                aria-label="Close"
+                onClick={() => setRevealedToken(null)}
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <div class="modal-body" style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+              <div class="bridge-onetime-warn">
+                <ShieldAlert size={16} />
+                <span>
+                  This full token will <strong>only be shown once</strong>. Copy it now and paste it into the Chrome Extension popup.
+                </span>
+              </div>
+              <div class="bridge-token-copy-row">
+                <code class="bridge-token-value mono-num">{revealedToken.token}</code>
+                <button type="button" class="btn btn-sm btn-primary" onClick={() => void handleCopyToken()}>
+                  {copiedToken ? <Check size={14} /> : <Copy size={14} />}
+                  <span>{copiedToken ? "Copied" : "Copy Token"}</span>
+                </button>
+              </div>
+            </div>
+            <div class="modal-footer">
+              <button type="button" class="btn btn-primary" onClick={() => setRevealedToken(null)}>
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {confirmAction && (
         <ConfirmDeleteModal
-          title={confirmAction.kind === "revokeToken" ? "Revoke Bridge Token" : "Delete Portal Profile"}
-          itemName={confirmAction.kind === "revokeToken" ? tokenHint || "Active Bridge Token" : confirmAction.name}
+          title={confirmAction.kind === "revokeToken" ? "Revoke Extension Token" : "Delete Portal Profile"}
+          itemName={confirmAction.name}
           description={
             confirmAction.kind === "revokeToken"
-              ? "All Chrome Extension installations using this token will immediately lose access until a new token is generated and saved."
+              ? `Revoke "${confirmAction.name}"? Their Chrome extension will immediately lose access.`
               : "This removes the portal URL pattern and selector mappings. Previously imported jobs and tags will not be affected."
           }
           confirmLabel={confirmAction.kind === "revokeToken" ? "Revoke Token" : "Delete Profile"}
-          countdownSeconds={3}
+          countdownSeconds={confirmAction.kind === "revokeToken" ? 2 : 3}
           busy={confirmBusy}
           onConfirm={handleConfirmDestructive}
           onCancel={() => !confirmBusy && setConfirmAction(null)}

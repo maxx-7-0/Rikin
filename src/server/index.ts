@@ -38,6 +38,10 @@ import {
 import { ensureAiSchema } from "./lib/ai-provider.js";
 import { fsmAiIngestionApp, linkAttachmentToRecord } from "./fsm-ai-ingestion.js";
 import { ensureAuthRbacSchema } from "./lib/auth-store.js";
+import { ticketPaymentsApp } from "./routes/ticket-payments.js";
+import { serviceReportsApp } from "./routes/service-reports.js";
+import { ensureServiceReportSchema, markServiceReportUpdatedIfPublished } from "./lib/service-report-pdf.js";
+import { ensureTicketPaymentsSchema } from "./lib/ticket-payments-ledger.js";
 import {
   canViewWholesaleCosts,
   checkPermission,
@@ -191,6 +195,8 @@ app.use("/api/*", idempotentMutationMiddleware);
 
 app.route("/", realtimeEventsApp);
 app.route("/", ticketWorkflowsApp);
+app.route("/", ticketPaymentsApp);
+app.route("/", serviceReportsApp);
 app.route("/", partsQueueUpgradeApp);
 app.route("/", fsmAdminUsersApp);
 app.route("/", fsmCustomizationApp);
@@ -467,17 +473,18 @@ const getStats = createRoute({
 });
 
 app.openapi(getStats, async (c) => {
+  await ensureTicketPaymentsSchema();
   await sweepOverdueInvoices();
   await generateDueRecurringJobs();
-  const jobs = await get<{ count: number }>("SELECT COUNT(*) as count FROM jobs");
+  const jobs = await get<{ count: number }>("SELECT COUNT(*) as count FROM jobs WHERE COALESCE(is_demo, 0) = 0");
   const customers = await get<{ count: number }>("SELECT COUNT(*) as count FROM customers");
   const technicians = await get<{ count: number }>("SELECT COUNT(*) as count FROM technicians WHERE active = 1");
   const serviceTypes = await get<{ count: number }>("SELECT COUNT(*) as count FROM service_types");
   const today = new Date().toISOString().split("T")[0];
-  const todayJobs = await get<{ count: number }>("SELECT COUNT(*) as count FROM jobs WHERE scheduled_date = ?", [today]);
-  const upcomingJobs = await get<{ count: number }>("SELECT COUNT(*) as count FROM jobs WHERE status IN ('scheduled', 'confirmed') AND scheduled_date >= ?", [today]);
-  const completedJobs = await get<{ count: number }>("SELECT COUNT(*) as count FROM jobs WHERE status = 'completed'");
-  const revenue = await get<{ total: number }>("SELECT COALESCE(SUM(price), 0) as total FROM jobs WHERE status = 'completed'");
+  const todayJobs = await get<{ count: number }>("SELECT COUNT(*) as count FROM jobs WHERE scheduled_date = ? AND COALESCE(is_demo, 0) = 0", [today]);
+  const upcomingJobs = await get<{ count: number }>("SELECT COUNT(*) as count FROM jobs WHERE status IN ('scheduled', 'confirmed') AND scheduled_date >= ? AND COALESCE(is_demo, 0) = 0", [today]);
+  const completedJobs = await get<{ count: number }>("SELECT COUNT(*) as count FROM jobs WHERE status = 'completed' AND COALESCE(is_demo, 0) = 0");
+  const revenue = await get<{ total: number }>("SELECT COALESCE(SUM(price), 0) as total FROM jobs WHERE status = 'completed' AND COALESCE(is_demo, 0) = 0");
   const invOutstanding = await get<{ count: number }>("SELECT COUNT(*) as count FROM invoices WHERE status IN ('sent')");
   const invOverdue = await get<{ count: number }>("SELECT COUNT(*) as count FROM invoices WHERE status = 'overdue'");
   return c.json({
@@ -629,13 +636,14 @@ const getJob = createRoute({
 });
 
 app.openapi(getJob, async (c) => {
+  await ensureServiceReportSchema();
   const { id } = c.req.valid("param");
   const job = await get<z.infer<typeof JobSchema>>(
     `SELECT j.*,
        COALESCE(j.lat, s.lat, c.lat) as lat,
        COALESCE(j.lng, s.lng, c.lng) as lng,
        COALESCE(NULLIF(j.place_id, ''), NULLIF(s.place_id, ''), c.place_id, '') as place_id,
-       c.name as customer_name, c.phone as customer_phone,
+       c.name as customer_name, c.email as customer_email, c.phone as customer_phone,
        c.address as customer_address, c.city as customer_city, c.state as customer_state, c.zip as customer_zip,
        t.name as technician_name, t.color as technician_color,
        st.name as service_type_name, st.color as service_type_color,
@@ -1152,6 +1160,12 @@ app.openapi(updateJob, async (c) => {
     fields.push("version = COALESCE(version, 1) + 1");
     fields.push("updated_at = datetime('now')");
     await run(`UPDATE jobs SET ${fields.join(", ")} WHERE id = ?`, [...vals, id]);
+    if (
+      (payload.notes !== undefined && payload.notes !== existing.notes) ||
+      (payload.completion_notes !== undefined && payload.completion_notes !== existing.completion_notes)
+    ) {
+      await markServiceReportUpdatedIfPublished(id);
+    }
     const verRow = await get<{ version: number }>("SELECT version FROM jobs WHERE id = ?", [id]);
     void emitRealtimeEvent({
       type: "ticket.updated",
@@ -1310,6 +1324,7 @@ app.openapi(addJobNote, async (c) => {
   const { id } = c.req.valid("param");
   const { content } = c.req.valid("json");
   const note = await get<z.infer<typeof JobNoteSchema>>("INSERT INTO job_notes (job_id, content) VALUES (?, ?) RETURNING *", [id, content]);
+  await markServiceReportUpdatedIfPublished(id);
   return c.json(note!, 201);
 });
 
@@ -1324,7 +1339,9 @@ const deleteJobNote = createRoute({
 
 app.openapi(deleteJobNote, async (c) => {
   const { id } = c.req.valid("param");
+  const noteRow = await get<{ job_id: string }>("SELECT job_id FROM job_notes WHERE id = ?", [id]);
   await run("DELETE FROM job_notes WHERE id = ?", [id]);
+  if (noteRow?.job_id) await markServiceReportUpdatedIfPublished(noteRow.job_id);
   return c.json({ ok: true }, 200);
 });
 
@@ -2082,6 +2099,7 @@ app.openapi(addChecklistItem, async (c) => {
   const { label } = c.req.valid("json");
   const maxOrder = await get<{ m: number }>("SELECT COALESCE(MAX(sort_order), 0) as m FROM job_checklist WHERE job_id = ?", [id]);
   await run("INSERT INTO job_checklist (job_id, label, sort_order) VALUES (?, ?, ?)", [id, label, (maxOrder?.m || 0) + 1]);
+  await markServiceReportUpdatedIfPublished(id);
   return c.json({ ok: true }, 201);
 });
 
@@ -2108,6 +2126,7 @@ const toggleChecklistItem = createRoute({
 
 app.openapi(toggleChecklistItem, async (c) => {
   const { id } = c.req.valid("param");
+  const itemRow = await get<{ job_id: string }>("SELECT job_id FROM job_checklist WHERE id = ?", [id]);
   let explicitChecked: number | null = null;
   try {
     const raw = await c.req.json<{ checked?: boolean | number }>();
@@ -2122,6 +2141,7 @@ app.openapi(toggleChecklistItem, async (c) => {
   } else {
     await run("UPDATE job_checklist SET checked = CASE WHEN checked = 0 THEN 1 ELSE 0 END WHERE id = ?", [id]);
   }
+  if (itemRow?.job_id) await markServiceReportUpdatedIfPublished(itemRow.job_id);
   return c.json({ ok: true }, 200);
 });
 
@@ -2136,7 +2156,9 @@ const deleteChecklistItem = createRoute({
 
 app.openapi(deleteChecklistItem, async (c) => {
   const { id } = c.req.valid("param");
+  const itemRow = await get<{ job_id: string }>("SELECT job_id FROM job_checklist WHERE id = ?", [id]);
   await run("DELETE FROM job_checklist WHERE id = ?", [id]);
+  if (itemRow?.job_id) await markServiceReportUpdatedIfPublished(itemRow.job_id);
   return c.json({ ok: true }, 200);
 });
 
@@ -2581,8 +2603,21 @@ app.openapi(getInvoice, async (c) => {
   const lines = await query<Record<string, unknown>>(
     "SELECT * FROM invoice_lines WHERE invoice_id = ? ORDER BY rowid ASC", [id]
   );
+  await ensureTicketPaymentsSchema();
   const payments = await query<Record<string, unknown>>(
-    "SELECT * FROM invoice_payments WHERE invoice_id = ? ORDER BY paid_date DESC, created_at DESC",
+    `SELECT tp.id, tp.invoice_id, tp.ticket_id,
+       ROUND(tp.amount_cents / 100.0, 2) AS amount,
+       tp.amount_cents, tp.method, tp.status,
+       COALESCE(tp.check_number, tp.stripe_checkout_session_id, tp.stripe_payment_intent_id, '') AS reference,
+       COALESCE(tp.notes, '') AS notes,
+       substr(tp.collected_at, 1, 10) AS paid_date,
+       COALESCE(NULLIF(tp.collected_by_name, ''), u.display_name, u.username, 'Staff') AS created_by,
+       tp.collected_at AS created_at,
+       tp.check_photo_url, tp.void_reason, tp.voided_at
+     FROM ticket_payments tp
+     LEFT JOIN users u ON u.id = tp.collected_by_user_id
+     WHERE tp.invoice_id = ?
+     ORDER BY tp.collected_at DESC`,
     [id],
   );
   const summary = await getInvoicePaymentSummary(

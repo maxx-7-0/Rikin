@@ -30,6 +30,9 @@ export type PermissionKey =
   | "action.financials.view_costs"
   | "action.view_part_cost"
   | "action.quotes.create_send"
+  | "action.payments.collect"
+  | "action.report.publish"
+  | "action.report.send"
   | "action.pricebook.edit"
   | "action.data.export"
   | "action.tags.assign"
@@ -214,6 +217,24 @@ export const PERMISSIONS_CATALOG: readonly PermissionDefinition[] = [
     description: "Create Good-Better-Best quotes, send customer portal links, and manage invoices.",
   },
   {
+    key: "action.payments.collect",
+    group: "action",
+    label: "Collect Payments on Tickets",
+    description: "Collect Cash, Check, Stripe Card, and Scan-to-Pay QR payments inside open tickets. Voiding payments remains restricted to Admins and Dispatchers.",
+  },
+  {
+    key: "action.report.publish",
+    group: "action",
+    label: "Publish / Hide Service Reports in Portal",
+    description: "Control whether a ticket's Service Report PDF and photos are visible to the customer in their Customer Portal.",
+  },
+  {
+    key: "action.report.send",
+    group: "action",
+    label: "Email Service Report PDF to Customer",
+    description: "Generate and email the Service Report PDF to the customer (also publishes the report to the Customer Portal).",
+  },
+  {
     key: "action.pricebook.edit",
     group: "action",
     label: "Edit Flat-Rate Pricebook",
@@ -366,6 +387,9 @@ export const SYSTEM_ROLE_SEEDS: readonly SystemRoleSeed[] = [
       "action.inventory.scan_use",
       "action.inventory.manage_rmas",
       "action.quotes.create_send",
+      "action.payments.collect",
+      "action.report.publish",
+      "action.report.send",
       "action.data.export",
       "action.tags.assign",
       "action.comms.internal_chat",
@@ -385,6 +409,7 @@ export const SYSTEM_ROLE_SEEDS: readonly SystemRoleSeed[] = [
       "action.field_assignable",
       "action.inventory.scan_use",
       "action.quotes.create_send",
+      "action.payments.collect",
       "action.comms.internal_chat",
     ]),
   },

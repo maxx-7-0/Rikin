@@ -41,6 +41,7 @@ import { PricebookView } from "./components/pricebook-view";
 import { QuotesView } from "./components/quotes-view";
 import { CustomerPortalView } from "./components/customer-portal";
 import { PublicRateView } from "./components/public-rate-view";
+import { PublicPaymentCompleteView } from "./components/public-payment-complete";
 import { PartsQueueView } from "./components/parts-queue-view";
 import { RecurringView } from "./components/recurring-view";
 import { RapidIntakeDrawer } from "./components/rapid-intake-drawer";
@@ -513,12 +514,15 @@ export function App() {
     await refreshAuthStatus();
   };
 
-  // Zero-Login Standalone Customer Portal (/portal/:token) & Public Rating Page (/rate/:token)
+  // Zero-Login Standalone Customer Portal (/portal/:token), Rating (/rate/:token) & QR Payment Complete (/payment-complete)
   if (view === "portal" && id) {
     return <CustomerPortalView token={id} />;
   }
   if (view === "rate" && id) {
     return <PublicRateView token={id} />;
+  }
+  if (view === "payment-complete") {
+    return <PublicPaymentCompleteView />;
   }
 
   // Full-screen company Login / Password Reset / Forced Password Change Views (unless in ?agent mode)

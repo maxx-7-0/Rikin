@@ -4,6 +4,7 @@ import { ensureCommsSchema } from "./fsm-comms.js";
 import { getActiveCustomFieldDefinitions } from "./fsm-customization.js";
 import { computeOperationalSignalsMap } from "./fsm-templates-sla.js";
 import { parseCustomFieldsJson } from "../shared/field-rules.js";
+import { ensureTicketPaymentsSchema } from "./lib/ticket-payments-ledger.js";
 
 export interface KpiTargets {
   first_time_fix_rate: number;
@@ -334,7 +335,8 @@ async function fetchFilteredJobs(filters: {
   cfKey?: string;
   cfValue?: string;
 }): Promise<{ jobs: RawJobRow[]; tagNamesByJob: Map<string, string[]> }> {
-  const where: string[] = ["j.scheduled_date >= ?", "j.scheduled_date <= ?"];
+  await ensureTicketPaymentsSchema();
+  const where: string[] = ["j.scheduled_date >= ?", "j.scheduled_date <= ?", "COALESCE(j.is_demo, 0) = 0"];
   const params: unknown[] = [filters.start, filters.end];
 
   if (filters.technicianId) {
@@ -810,7 +812,7 @@ export async function computeEnhancedAnalytics(opts: AnalyticsFilterParams) {
        FROM invoices i
        LEFT JOIN customers c ON c.id = i.customer_id
        LEFT JOIN jobs j ON j.id = i.job_id
-       WHERE i.status != 'cancelled'
+       WHERE i.status != 'cancelled' AND COALESCE(j.is_demo, 0) = 0
        ORDER BY i.created_at DESC`,
     ),
     getKpiTargets(),
@@ -1649,14 +1651,14 @@ export async function computeEnhancedAnalytics(opts: AnalyticsFilterParams) {
   const paidByInv = new Map<string, number>();
   if (unpaidInvoices.length > 0) {
     const iph = unpaidInvoices.map(() => "?").join(",");
-    const payRows = await query<{ invoice_id: string; paid: number }>(
-      `SELECT invoice_id, COALESCE(SUM(amount), 0) AS paid
-       FROM invoice_payments
-       WHERE invoice_id IN (${iph})
+    const payRows = await query<{ invoice_id: string; paid_cents: number }>(
+      `SELECT invoice_id, COALESCE(SUM(amount_cents), 0) AS paid_cents
+       FROM ticket_payments
+       WHERE invoice_id IN (${iph}) AND status = 'succeeded' AND COALESCE(is_demo, 0) = 0
        GROUP BY invoice_id`,
       unpaidInvoices.map((i) => i.id),
     );
-    for (const r of payRows) paidByInv.set(r.invoice_id, round2(Number(r.paid || 0)));
+    for (const r of payRows) paidByInv.set(r.invoice_id, round2(Number(r.paid_cents || 0) / 100));
   }
 
   const reminderRows = await query<{

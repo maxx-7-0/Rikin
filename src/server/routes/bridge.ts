@@ -106,6 +106,22 @@ export async function ensureBridgeSchema(): Promise<void> {
     await run("CREATE INDEX IF NOT EXISTS idx_bridge_dispatches_job ON bridge_dispatches(job_id)");
 
     await run(`
+      CREATE TABLE IF NOT EXISTS browser_bridge_tokens (
+        id TEXT PRIMARY KEY NOT NULL DEFAULT ${UUID_DEFAULT_EXPR},
+        name TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        token_prefix TEXT NOT NULL,
+        created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        last_used_at TEXT,
+        revoked_at TEXT,
+        revoked_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL
+      )
+    `);
+    await run("CREATE INDEX IF NOT EXISTS idx_browser_bridge_tokens_hash ON browser_bridge_tokens(token_hash)");
+    await run("CREATE INDEX IF NOT EXISTS idx_browser_bridge_tokens_revoked ON browser_bridge_tokens(revoked_at, created_at DESC)");
+
+    await run(`
       CREATE TABLE IF NOT EXISTS app_settings (
         key TEXT PRIMARY KEY NOT NULL,
         value TEXT NOT NULL DEFAULT '',
@@ -113,6 +129,9 @@ export async function ensureBridgeSchema(): Promise<void> {
       )
     `);
     await run("INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, '0')", [BRIDGE_ENABLED_KEY]);
+
+    // Seamless migration: if a legacy single token exists in app_settings, import it as "Legacy Token"
+    await migrateLegacyBridgeTokenIfNeeded();
 
     const seeded = await get<{ value: string }>(
       "SELECT value FROM _meta WHERE key = 'bridge_servicepower_seeded'",
@@ -184,6 +203,81 @@ async function getStoredBridgeTokenHash(): Promise<string> {
   return (await getEncryptedAppSetting(BRIDGE_TOKEN_HASH_KEY)).trim();
 }
 
+async function migrateLegacyBridgeTokenIfNeeded(): Promise<void> {
+  try {
+    const legacyHash = await getStoredBridgeTokenHash();
+    if (!legacyHash) return;
+    const existing = await get<{ id: string }>(
+      "SELECT id FROM browser_bridge_tokens WHERE token_hash = ?",
+      [legacyHash],
+    );
+    if (existing) return;
+    const [hintRow, updatedRow] = await Promise.all([
+      get<{ value: string }>("SELECT value FROM app_settings WHERE key = ?", [BRIDGE_TOKEN_HINT_KEY]),
+      get<{ value: string }>("SELECT value FROM app_settings WHERE key = ?", [BRIDGE_TOKEN_UPDATED_AT_KEY]),
+    ]);
+    await run(
+      `INSERT OR IGNORE INTO browser_bridge_tokens
+        (name, token_hash, token_prefix, created_at)
+       VALUES ('Legacy Token', ?, ?, COALESCE(NULLIF(?, ''), datetime('now')))`,
+      [legacyHash, hintRow?.value || "rikin_br_••••", updatedRow?.value || ""],
+    );
+  } catch {
+    // Best-effort migration
+  }
+}
+
+const lastUsedTouchCache = new Map<string, number>();
+
+function touchTokenLastUsedThrottled(tokenId: string, existingLastUsed: string | null): void {
+  const now = Date.now();
+  const prevTouch = lastUsedTouchCache.get(tokenId) || 0;
+  // Always record first use immediately; thereafter throttle DB writes to once per 60s
+  if (existingLastUsed && now - prevTouch < 60_000) return;
+  lastUsedTouchCache.set(tokenId, now);
+  void run("UPDATE browser_bridge_tokens SET last_used_at = datetime('now') WHERE id = ?", [tokenId]).catch(() => {});
+}
+
+interface BridgeTokenListRow {
+  id: string;
+  name: string;
+  token_prefix: string;
+  created_by_user_id: string | null;
+  created_by_name: string | null;
+  created_at: string;
+  last_used_at: string | null;
+  revoked_at: string | null;
+  revoked_by_user_id: string | null;
+  revoked_by_name: string | null;
+}
+
+async function listBridgeTokenRecords() {
+  await migrateLegacyBridgeTokenIfNeeded();
+  const rows = await query<BridgeTokenListRow>(
+    `SELECT t.id, t.name, t.token_prefix, t.created_by_user_id,
+            COALESCE(u1.display_name, u1.username, 'Admin') AS created_by_name,
+            t.created_at, t.last_used_at, t.revoked_at, t.revoked_by_user_id,
+            COALESCE(u2.display_name, u2.username) AS revoked_by_name
+     FROM browser_bridge_tokens t
+     LEFT JOIN users u1 ON u1.id = t.created_by_user_id
+     LEFT JOIN users u2 ON u2.id = t.revoked_by_user_id
+     ORDER BY CASE WHEN t.revoked_at IS NULL THEN 0 ELSE 1 END, t.created_at DESC`,
+  );
+  return rows.map((r) => ({
+    id: r.id,
+    name: r.name,
+    token_prefix: r.token_prefix,
+    created_by_user_id: r.created_by_user_id,
+    created_by_name: r.created_by_name || "Admin",
+    created_at: r.created_at,
+    last_used_at: r.last_used_at || null,
+    revoked_at: r.revoked_at || null,
+    revoked_by_user_id: r.revoked_by_user_id,
+    revoked_by_name: r.revoked_by_name || null,
+    status: r.revoked_at ? ("Revoked" as const) : ("Active" as const),
+  }));
+}
+
 function verifyBearerHashConstantTime(candidateToken: string, storedHexHash: string): boolean {
   if (!candidateToken || !storedHexHash) return false;
   const candidateBuf = Buffer.from(sha256Hex(candidateToken), "hex");
@@ -198,12 +292,13 @@ function applyExtensionCorsHeaders(c: Context): void {
     c.header("Access-Control-Allow-Origin", origin);
     c.header("Vary", "Origin");
     c.header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    c.header("Access-Control-Allow-Headers", "Authorization, Content-Type");
+    c.header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Bridge-Token");
   }
 }
 
 async function requireBridgeBearerAuth(c: Context): Promise<Response | null> {
   await ensureBridgeSchema();
+  await migrateLegacyBridgeTokenIfNeeded();
   applyExtensionCorsHeaders(c);
 
   const enabled = await isBridgeEnabled();
@@ -214,8 +309,11 @@ async function requireBridgeBearerAuth(c: Context): Promise<Response | null> {
     );
   }
 
-  const storedHash = await getStoredBridgeTokenHash();
-  if (!storedHash) {
+  const activeCountRow = await get<{ n: number }>(
+    "SELECT COUNT(*) AS n FROM browser_bridge_tokens WHERE revoked_at IS NULL",
+  );
+  const legacyHash = await getStoredBridgeTokenHash();
+  if ((activeCountRow?.n ?? 0) === 0 && !legacyHash) {
     return c.json(
       { error: "Browser Bridge token is not configured or has been revoked.", code: "BRIDGE_TOKEN_NOT_SET" },
       401,
@@ -223,16 +321,38 @@ async function requireBridgeBearerAuth(c: Context): Promise<Response | null> {
   }
 
   const authHeader = (c.req.header("authorization") || "").trim();
-  if (!authHeader.toLowerCase().startsWith("bearer ")) {
+  const altHeader = (c.req.header("x-bridge-token") || "").trim();
+  let candidateToken = "";
+  if (authHeader.toLowerCase().startsWith("bearer ")) {
+    candidateToken = authHeader.slice(7).trim();
+  } else if (altHeader) {
+    candidateToken = altHeader;
+  } else {
     return c.json({ error: "Missing Authorization: Bearer token.", code: "BRIDGE_UNAUTHORIZED" }, 401);
   }
 
-  const candidateToken = authHeader.slice(7).trim();
-  if (!verifyBearerHashConstantTime(candidateToken, storedHash)) {
-    return c.json({ error: "Invalid Browser Bridge token.", code: "BRIDGE_UNAUTHORIZED" }, 401);
+  const candidateHash = sha256Hex(candidateToken);
+  const matched = await get<{ id: string; token_hash: string; last_used_at: string | null }>(
+    "SELECT id, token_hash, last_used_at FROM browser_bridge_tokens WHERE token_hash = ? AND revoked_at IS NULL",
+    [candidateHash],
+  );
+  if (matched && verifyBearerHashConstantTime(candidateToken, matched.token_hash)) {
+    touchTokenLastUsedThrottled(matched.id, matched.last_used_at);
+    return null;
   }
 
-  return null;
+  // Fallback for legacy env/settings token ONLY if not explicitly revoked in browser_bridge_tokens
+  if (legacyHash && verifyBearerHashConstantTime(candidateToken, legacyHash)) {
+    const revokedLegacy = await get<{ id: string }>(
+      "SELECT id FROM browser_bridge_tokens WHERE token_hash = ? AND revoked_at IS NOT NULL",
+      [legacyHash],
+    );
+    if (!revokedLegacy) {
+      return null;
+    }
+  }
+
+  return c.json({ error: "Invalid or revoked Browser Bridge token.", code: "BRIDGE_UNAUTHORIZED" }, 401);
 }
 
 async function nextJobIdentifier(): Promise<string> {
@@ -1338,24 +1458,25 @@ bridgeApp.openapi(
     if (errorResponse) return errorResponse as never;
 
     await ensureBridgeSchema();
-    const [enabled, tokenHash, hintRow, updatedRow, profiles] = await Promise.all([
+    const [enabled, tokens, profiles] = await Promise.all([
       isBridgeEnabled(),
-      getStoredBridgeTokenHash(),
-      get<{ value: string }>("SELECT value FROM app_settings WHERE key = ?", [BRIDGE_TOKEN_HINT_KEY]),
-      get<{ value: string }>("SELECT value FROM app_settings WHERE key = ?", [BRIDGE_TOKEN_UPDATED_AT_KEY]),
+      listBridgeTokenRecords(),
       query<BridgeProfileRow>(
         `SELECT id, name, url_pattern, is_enabled, dispatch_selectors_json, claim_selectors_json, default_tag, updated_at
          FROM bridge_profiles
          ORDER BY lower(name) ASC`,
       ),
     ]);
+    const activeTokens = tokens.filter((t) => t.status === "Active");
+    const primaryToken = activeTokens[0] || null;
 
     return c.json(
       {
         bridge_enabled: enabled,
-        has_token: Boolean(tokenHash),
-        token_hint: tokenHash ? hintRow?.value || "" : "",
-        token_updated_at: tokenHash ? updatedRow?.value || "" : "",
+        has_token: activeTokens.length > 0,
+        token_hint: primaryToken?.token_prefix || "",
+        token_updated_at: primaryToken?.created_at || "",
+        tokens,
         profiles: profiles.map((p) => ({
           ...p,
           is_enabled: p.is_enabled === 1,
@@ -1392,6 +1513,115 @@ bridgeApp.openapi(
   },
 );
 
+// ── Multi-Token Browser Bridge Management Endpoints (Admin Only) ─────
+
+bridgeApp.get("/api/browser-bridge/tokens", async (c) => {
+  const { errorResponse } = await checkPermission(c, "tab.settings", {
+    requireAdminRole: true,
+    requireAdminStepUp: true,
+  });
+  if (errorResponse) return errorResponse;
+
+  await ensureBridgeSchema();
+  const tokens = await listBridgeTokenRecords();
+  return c.json({ tokens }, 200);
+});
+
+bridgeApp.post("/api/browser-bridge/tokens", async (c) => {
+  const { session, errorResponse } = await checkPermission(c, "tab.settings", {
+    requireAdminRole: true,
+    requireAdminStepUp: true,
+  });
+  if (errorResponse) return errorResponse;
+
+  const body = (await c.req.json().catch(() => null)) as { name?: string } | null;
+  const name = String(body?.name || "").trim().slice(0, 100);
+  if (!name) {
+    return c.json({ error: "A token name is required (e.g. 'Sarah Desk Chrome')." }, 400);
+  }
+
+  await ensureBridgeSchema();
+  const rawToken = `rikin_br_${randomBytes(32).toString("base64url")}`;
+  const tokenHash = sha256Hex(rawToken);
+  const tokenPrefix = `${rawToken.slice(0, 12)}••••${rawToken.slice(-4)}`;
+
+  const inserted = await get<{ id: string; created_at: string }>(
+    `INSERT INTO browser_bridge_tokens (name, token_hash, token_prefix, created_by_user_id)
+     VALUES (?, ?, ?, ?)
+     RETURNING id, created_at`,
+    [name, tokenHash, tokenPrefix, session?.userId ?? null],
+  );
+
+  return c.json(
+    {
+      ok: true,
+      token: rawToken,
+      record: {
+        id: inserted!.id,
+        name,
+        token_prefix: tokenPrefix,
+        created_by_user_id: session?.userId ?? null,
+        created_by_name: session?.displayName || session?.username || "Admin",
+        created_at: inserted!.created_at,
+        last_used_at: null,
+        revoked_at: null,
+        revoked_by_user_id: null,
+        revoked_by_name: null,
+        status: "Active" as const,
+      },
+    },
+    201,
+  );
+});
+
+bridgeApp.post("/api/browser-bridge/tokens/:id/revoke", async (c) => {
+  const { session, errorResponse } = await checkPermission(c, "tab.settings", {
+    requireAdminRole: true,
+    requireAdminStepUp: true,
+  });
+  if (errorResponse) return errorResponse;
+
+  const id = c.req.param("id");
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+    return c.json({ error: "Invalid token id." }, 400);
+  }
+
+  await ensureBridgeSchema();
+  const existing = await get<{ id: string; name: string; token_hash: string; revoked_at: string | null }>(
+    "SELECT id, name, token_hash, revoked_at FROM browser_bridge_tokens WHERE id = ?",
+    [id],
+  );
+  if (!existing) {
+    return c.json({ error: "Browser Bridge token not found." }, 404);
+  }
+
+  if (!existing.revoked_at) {
+    await run(
+      `UPDATE browser_bridge_tokens
+       SET revoked_at = datetime('now'),
+           revoked_by_user_id = ?
+       WHERE id = ?`,
+      [session?.userId ?? null, id],
+    );
+  }
+
+  // If this was the migrated legacy token, also clear legacy app_settings entries
+  const legacyHash = await getStoredBridgeTokenHash();
+  if (legacyHash && legacyHash === existing.token_hash) {
+    await Promise.all([
+      deleteAppSetting(BRIDGE_TOKEN_HASH_KEY),
+      deleteAppSetting(BRIDGE_TOKEN_HINT_KEY),
+      deleteAppSetting(BRIDGE_TOKEN_UPDATED_AT_KEY),
+    ]);
+  }
+
+  const tokens = await listBridgeTokenRecords();
+  const updated = tokens.find((t) => t.id === id) || null;
+  return c.json({ ok: true, record: updated }, 200);
+});
+
+// ── Legacy Single-Token Compatibility Endpoints ──────────────────────
+
 bridgeApp.openapi(
   createRoute({
     method: "post",
@@ -1402,7 +1632,7 @@ bridgeApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await checkPermission(c, "tab.settings", {
+    const { session, errorResponse } = await checkPermission(c, "tab.settings", {
       requireAdminRole: true,
       requireAdminStepUp: true,
     });
@@ -1411,8 +1641,23 @@ bridgeApp.openapi(
     await ensureBridgeSchema();
     const rawToken = `rikin_br_${randomBytes(32).toString("base64url")}`;
     const tokenHash = sha256Hex(rawToken);
-    const tokenHint = `rikin_br_••••${rawToken.slice(-4)}`;
+    const tokenHint = `${rawToken.slice(0, 12)}••••${rawToken.slice(-4)}`;
     const updatedAt = new Date().toISOString();
+
+    // Rotate any previously generated legacy/default token cleanly
+    const prevLegacyHash = await getStoredBridgeTokenHash();
+    if (prevLegacyHash) {
+      await run(
+        "UPDATE browser_bridge_tokens SET revoked_at = datetime('now'), revoked_by_user_id = ? WHERE token_hash = ? AND revoked_at IS NULL",
+        [session?.userId ?? null, prevLegacyHash],
+      );
+    }
+
+    await run(
+      `INSERT INTO browser_bridge_tokens (name, token_hash, token_prefix, created_by_user_id)
+       VALUES ('Default Extension Token', ?, ?, ?)`,
+      [tokenHash, tokenHint, session?.userId ?? null],
+    );
 
     await setEncryptedAppSetting(BRIDGE_TOKEN_HASH_KEY, tokenHash);
     await run(
@@ -1433,18 +1678,22 @@ bridgeApp.openapi(
     method: "delete",
     path: "/api/settings/bridge/token",
     responses: {
-      200: { description: "Revoked active Bridge Token", content: json(z.any()) },
+      200: { description: "Revoked active Bridge Token(s)", content: json(z.any()) },
       403: { description: "Admin role & Step-Up PIN required", content: json(ErrorSchema) },
     },
   }),
   async (c) => {
-    const { errorResponse } = await checkPermission(c, "tab.settings", {
+    const { session, errorResponse } = await checkPermission(c, "tab.settings", {
       requireAdminRole: true,
       requireAdminStepUp: true,
     });
     if (errorResponse) return errorResponse as never;
 
     await ensureBridgeSchema();
+    await run(
+      "UPDATE browser_bridge_tokens SET revoked_at = datetime('now'), revoked_by_user_id = ? WHERE revoked_at IS NULL",
+      [session?.userId ?? null],
+    );
     await Promise.all([
       deleteAppSetting(BRIDGE_TOKEN_HASH_KEY),
       deleteAppSetting(BRIDGE_TOKEN_HINT_KEY),

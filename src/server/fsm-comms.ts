@@ -5,6 +5,7 @@ import {
   deleteAppSetting,
   emitWebhookEvent,
   getEncryptedAppSetting,
+  getInvoicePaymentSummary,
   getWorkspaceSettings,
   hasEncryptedAppSetting,
   setEncryptedAppSetting,
@@ -121,10 +122,10 @@ const DEFAULT_TEMPLATES: DefaultTemplateSeed[] = [
   {
     template_key: "job_completed",
     name: "Service Completed Follow-Up",
-    description: "Follow-up after a job is marked Completed with link to Service Report.",
+    description: "Follow-up after a job is marked Completed with invoice and receipt link.",
     channel: "email",
     subject: "Service Completed: {{job_identifier}} — {{company_name}}",
-    body: "Hi {{customer_name}}, thank you for choosing {{company_name}}! Your service visit ({{job_identifier}}) is complete. View your signed service report and photos here: {{portal_url}}",
+    body: "Hi {{customer_name}}, thank you for choosing {{company_name}}! Your service visit ({{job_identifier}}) is complete. View your invoice and receipt here: {{portal_url}}",
     auto_send: 0,
   },
 ];
@@ -2167,11 +2168,8 @@ fsmCommsApp.post("/api/invoices/:id/remind", async (c) => {
     return c.json({ error: `Cannot send payment reminder for a ${inv.status} invoice.` }, 400);
   }
 
-  const paidRow = await get<{ paid: number }>(
-    "SELECT COALESCE(SUM(amount), 0) AS paid FROM invoice_payments WHERE invoice_id = ?",
-    [inv.id],
-  );
-  const balanceDue = Math.max(0, Math.round((Number(inv.total || 0) - Number(paidRow?.paid || 0)) * 100) / 100);
+  const paySummary = await getInvoicePaymentSummary(inv.id, Number(inv.total || 0), inv.status);
+  const balanceDue = paySummary.balance_due;
   const amountDueStr = `$${balanceDue.toFixed(2)}`;
   const dueRef = inv.due_date || inv.created_at.slice(0, 10);
   const dueMs = Date.parse(`${dueRef}T00:00:00Z`);

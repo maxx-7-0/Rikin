@@ -125,6 +125,10 @@ interface PaymentSettingsResponse {
   stripeConfigured: boolean;
   hasSavedStripeKey: boolean;
   hasEnvStripeKey: boolean;
+  publishableKeyConfigured?: boolean;
+  hasSavedPublishableKey?: boolean;
+  hasEnvPublishableKey?: boolean;
+  stripePublishableKeyPreview?: string;
   webhookSecretConfigured: boolean;
   hasSavedWebhookSecret: boolean;
   hasEnvWebhookSecret: boolean;
@@ -244,11 +248,13 @@ export function SettingsView({
   const [savingWebhook, setSavingWebhook] = useState(false);
   const [testingWebhook, setTestingWebhook] = useState(false);
 
-  // Stripe Customer Portal Payments (write-only server vault)
+  // Stripe Payments (Secret Key, Publishable Key & Webhook Secret)
   const [stripeStatus, setStripeStatus] = useState<PaymentSettingsResponse | null>(null);
   const [stripeKeyInput, setStripeKeyInput] = useState("");
   const [showStripeKey, setShowStripeKey] = useState(false);
   const [editingStripeKey, setEditingStripeKey] = useState(false);
+  const [stripePubKeyInput, setStripePubKeyInput] = useState("");
+  const [editingStripePubKey, setEditingStripePubKey] = useState(false);
   const [stripeWebhookInput, setStripeWebhookInput] = useState("");
   const [showStripeWebhook, setShowStripeWebhook] = useState(false);
   const [editingStripeWebhook, setEditingStripeWebhook] = useState(false);
@@ -299,6 +305,7 @@ export function SettingsView({
     | { kind: "mapsKey"; label: string }
     | { kind: "webhookUrl"; label: string }
     | { kind: "stripeKey"; label: string }
+    | { kind: "stripePubKey"; label: string }
     | { kind: "stripeWebhook"; label: string }
     | { kind: "aiKey"; label: string }
     | { kind: "preset"; id: string; label: string }
@@ -536,16 +543,27 @@ export function SettingsView({
     }
   };
 
-  const handleSaveStripeField = async (kind: "key" | "webhook") => {
-    const val = kind === "key" ? stripeKeyInput.trim() : stripeWebhookInput.trim();
+  const handleSaveStripeField = async (kind: "key" | "publishable" | "webhook") => {
+    const val =
+      kind === "key"
+        ? stripeKeyInput.trim()
+        : kind === "publishable"
+          ? stripePubKeyInput.trim()
+          : stripeWebhookInput.trim();
     if (!val || savingStripe) return;
     setSavingStripe(true);
     setSavedBanner(null);
     try {
+      const payload =
+        kind === "key"
+          ? { stripe_secret_key: val }
+          : kind === "publishable"
+            ? { stripe_publishable_key: val }
+            : { stripe_webhook_secret: val };
       const res = await api<PaymentSettingsResponse & { ok: boolean }>(
         "PUT",
         "/api/settings/payments",
-        kind === "key" ? { stripe_secret_key: val } : { stripe_webhook_secret: val },
+        payload,
       );
       setStripeStatus(res);
       if (kind === "key") {
@@ -553,6 +571,10 @@ export function SettingsView({
         setShowStripeKey(false);
         setEditingStripeKey(false);
         setSavedBanner("Stripe secret key encrypted and saved on server — hidden from view.");
+      } else if (kind === "publishable") {
+        setStripePubKeyInput("");
+        setEditingStripePubKey(false);
+        setSavedBanner("Stripe publishable key saved — embedded Card Element is now enabled on tickets.");
       } else {
         setStripeWebhookInput("");
         setShowStripeWebhook(false);
@@ -566,20 +588,30 @@ export function SettingsView({
     }
   };
 
-  const handleClearStripeField = async (kind: "key" | "webhook") => {
+  const handleClearStripeField = async (kind: "key" | "publishable" | "webhook") => {
     setSavingStripe(true);
     setSavedBanner(null);
     try {
+      const payload =
+        kind === "key"
+          ? { clear_stripe_key: true }
+          : kind === "publishable"
+            ? { clear_publishable_key: true }
+            : { clear_webhook_secret: true };
       const res = await api<PaymentSettingsResponse & { ok: boolean }>(
         "PUT",
         "/api/settings/payments",
-        kind === "key" ? { clear_stripe_key: true } : { clear_webhook_secret: true },
+        payload,
       );
       setStripeStatus(res);
       if (kind === "key") {
         setStripeKeyInput("");
         setEditingStripeKey(false);
         setSavedBanner("Removed saved Stripe secret key from server.");
+      } else if (kind === "publishable") {
+        setStripePubKeyInput("");
+        setEditingStripePubKey(false);
+        setSavedBanner("Removed saved Stripe publishable key from server.");
       } else {
         setStripeWebhookInput("");
         setEditingStripeWebhook(false);
@@ -779,6 +811,8 @@ export function SettingsView({
         await handleClearWebhook();
       } else if (pendingRemoval.kind === "stripeKey") {
         await handleClearStripeField("key");
+      } else if (pendingRemoval.kind === "stripePubKey") {
+        await handleClearStripeField("publishable");
       } else if (pendingRemoval.kind === "stripeWebhook") {
         await handleClearStripeField("webhook");
       } else if (pendingRemoval.kind === "aiKey") {
@@ -1834,9 +1868,9 @@ export function SettingsView({
               <div class="settings-card-head">
                 <CreditCard size={18} />
                 <div>
-                  <h2>Stripe Customer Portal Payments</h2>
+                  <h2>Stripe Online &amp; In-App Payments</h2>
                   <p class="text-muted">
-                    Customers can pay full remaining invoice balances online from their zero-login portal link. Keys entered here are encrypted on the server and hidden once saved.
+                    Powers Customer Portal balance payoffs, in-app Scan-to-Pay QR checkouts, and the embedded Card Element on open tickets. Secret keys are encrypted on the server and hidden once saved.
                   </p>
                 </div>
               </div>
@@ -1929,7 +1963,91 @@ export function SettingsView({
                         {stripeStatus.hasEnvStripeKey ? (
                           <span>Server environment <code>STRIPE_SECRET_KEY</code> is active (enter a key above to override).</span>
                         ) : (
-                          <span>Enables Pay Balance Online on unpaid Customer Portal invoices. Hidden from Settings after saving.</span>
+                          <span>Enables Pay Balance Online on Customer Portal and Scan-to-Pay QR on open tickets.</span>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {stripeStatus.hasSavedPublishableKey && !editingStripePubKey ? (
+                    <div class="vault-status-box">
+                      <div class="vault-status-info">
+                        <CreditCard size={15} class="vault-lock-icon" />
+                        <div>
+                          <strong>Stripe Publishable Key</strong>
+                          <span class="vault-status-text">
+                            Saved on server{stripeStatus.stripePublishableKeyPreview ? ` (${stripeStatus.stripePublishableKeyPreview})` : ""} — powers embedded Card Element
+                          </span>
+                        </div>
+                      </div>
+                      <div class="vault-status-actions">
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          onClick={() => {
+                            setEditingStripePubKey(true);
+                            setStripePubKeyInput("");
+                          }}
+                        >
+                          Replace Key
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          disabled={savingStripe}
+                          onClick={() =>
+                            setPendingRemoval({ kind: "stripePubKey", label: "Saved Stripe Publishable Key" })
+                          }
+                        >
+                          <Trash2 size={14} /> Remove
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div class="settings-key-box">
+                      <div class="form-group">
+                        <label htmlFor="settings-stripe-pk">
+                          <span class="settings-label-row">
+                            <CreditCard size={14} />{" "}
+                            {editingStripePubKey ? "Replace Stripe Publishable Key" : "Stripe Publishable Key (pk_live_... or pk_test_...)"}
+                          </span>
+                        </label>
+                        <div class="settings-key-input-row">
+                          <input
+                            id="settings-stripe-pk"
+                            type="text"
+                            autoComplete="off"
+                            placeholder="pk_live_... or pk_test_..."
+                            value={stripePubKeyInput}
+                            onInput={(e) => setStripePubKeyInput((e.target as HTMLInputElement).value)}
+                          />
+                          <button
+                            type="button"
+                            class="btn btn-primary btn-sm"
+                            disabled={savingStripe || !stripePubKeyInput.trim()}
+                            onClick={() => void handleSaveStripeField("publishable")}
+                          >
+                            <Save size={14} /> {savingStripe ? "Saving..." : "Save Key"}
+                          </button>
+                          {editingStripePubKey && (
+                            <button
+                              type="button"
+                              class="btn btn-sm"
+                              onClick={() => {
+                                setEditingStripePubKey(false);
+                                setStripePubKeyInput("");
+                              }}
+                            >
+                              Cancel
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <div class="settings-key-meta">
+                        {stripeStatus.hasEnvPublishableKey ? (
+                          <span>Server environment <code>STRIPE_PUBLISHABLE_KEY</code> is active (enter a key above to override).</span>
+                        ) : (
+                          <span>Required alongside your Secret Key to enable the embedded &ldquo;Charge Card Here&rdquo; tab on open tickets.</span>
                         )}
                       </div>
                     </div>
@@ -2462,11 +2580,13 @@ export function SettingsView({
                 ? "Remove Saved Webhook Endpoint"
                 : pendingRemoval.kind === "stripeKey"
                   ? "Remove Saved Stripe Secret Key"
-                  : pendingRemoval.kind === "stripeWebhook"
-                    ? "Remove Saved Stripe Webhook Secret"
-                    : pendingRemoval.kind === "aiKey"
-                      ? "Remove Saved AI Provider API Key"
-                      : "Remove Quick-Note Preset"
+                  : pendingRemoval.kind === "stripePubKey"
+                    ? "Remove Saved Stripe Publishable Key"
+                    : pendingRemoval.kind === "stripeWebhook"
+                      ? "Remove Saved Stripe Webhook Secret"
+                      : pendingRemoval.kind === "aiKey"
+                        ? "Remove Saved AI Provider API Key"
+                        : "Remove Quick-Note Preset"
           }
           itemName={pendingRemoval.label}
           description={
@@ -2475,12 +2595,14 @@ export function SettingsView({
               : pendingRemoval.kind === "webhookUrl"
                 ? "Automated lifecycle webhook deliveries to this saved endpoint will stop unless a server environment WEBHOOK_URL is configured."
                 : pendingRemoval.kind === "stripeKey"
-                  ? "Online Stripe Checkout payments in the Customer Portal will be disabled unless STRIPE_SECRET_KEY is configured on the server."
-                  : pendingRemoval.kind === "stripeWebhook"
-                    ? "Signed Stripe webhook verification will revert to STRIPE_WEBHOOK_SECRET from the server environment if present."
-                    : pendingRemoval.kind === "aiKey"
-                      ? "Saved AI provider credentials will be erased; local Ollama/LM Studio or server environment fallbacks will still work if configured."
-                      : "Technicians will no longer see this one-tap quick-note chip in the Field HUD or Job Detail."
+                  ? "Online Stripe Checkout and in-app Stripe payments will be disabled unless STRIPE_SECRET_KEY is configured on the server."
+                  : pendingRemoval.kind === "stripePubKey"
+                    ? "Embedded Card Element on open tickets will be disabled unless STRIPE_PUBLISHABLE_KEY is configured on the server."
+                    : pendingRemoval.kind === "stripeWebhook"
+                      ? "Signed Stripe webhook verification will revert to STRIPE_WEBHOOK_SECRET from the server environment if present."
+                      : pendingRemoval.kind === "aiKey"
+                        ? "Saved AI provider credentials will be erased; local Ollama/LM Studio or server environment fallbacks will still work if configured."
+                        : "Technicians will no longer see this one-tap quick-note chip in the Field HUD or Job Detail."
           }
           confirmLabel="Remove"
           countdownSeconds={3}

@@ -21,6 +21,7 @@ const EVENT_LABELS: Record<string, string> = {
   booking_confirmed: "Booking Confirmed",
   tech_en_route: "Tech En Route",
   job_completed: "Job Completed & Invoice",
+  service_report_sent: "Service Report PDF",
 };
 
 function formatLogTime(ts: string): string {

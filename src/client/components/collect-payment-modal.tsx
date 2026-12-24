@@ -545,7 +545,11 @@ export function CollectPaymentModal({
         },
       });
       elementsRef.current = elements;
-      const paymentEl = elements.create("payment", { layout: "tabs" });
+      const paymentEl = elements.create("payment", {
+        layout: "tabs",
+        paymentMethodOrder: ["card"],
+        wallets: { link: "never" },
+      });
       paymentElementRef.current = paymentEl;
       paymentEl.on("ready", () => setCardReady(true));
       paymentEl.on("loaderror", () => {

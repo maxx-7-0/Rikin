@@ -828,11 +828,16 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/stripe/intent", async (c) => {
   const idempKey = (body?.idempotency_key || `intent_${ticketId}_${paymentId}`).trim().slice(0, 128);
 
   try {
-    // Edge Case 1: Card-only PaymentIntent — pass payment_method_types: ['card'] and omit automatic_payment_methods completely
+    // Dashboard-managed payment methods: avoid deprecated payment_method_types.
+    // If STRIPE_CARD_PMC_ID is set, use that Payment Method Configuration instead of automatic_payment_methods.
+    const cardPmcId = process.env.STRIPE_CARD_PMC_ID?.trim() || "";
+    const paymentMethodConfig = cardPmcId
+      ? { payment_method_configuration: cardPmcId }
+      : { automatic_payment_methods: { enabled: true } };
     const paymentIntentParams = {
       amount: amountCents,
       currency: resolveStripeCurrency(ws.currency_symbol),
-      payment_method_types: ["card"],
+      ...paymentMethodConfig,
       receipt_email:
         jobMeta?.customer_email && jobMeta.customer_email.includes("@")
           ? jobMeta.customer_email

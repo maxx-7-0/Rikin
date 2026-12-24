@@ -439,17 +439,26 @@ test("Billing QA Fixes: All Unpaid multi-invoice, 3 edge cases, safe Draft delet
     );
 
     // =========================================================================
-    // 5. EDGE CASE #1 & #2 CODE-LEVEL INVARIANTS
+    // 5. STRIPE PAYMENTINTENT & CANCEL ATTEMPT CODE-LEVEL INVARIANTS
     // =========================================================================
     const tpSrc = readFileSync(join(process.cwd(), "src/server/routes/ticket-payments.ts"), "utf8");
-    assert.ok(
-      tpSrc.includes('payment_method_types: ["card"]') || tpSrc.includes("payment_method_types: ['card']"),
-      "Stripe Card PaymentIntent must pass payment_method_types: ['card']",
-    );
     assert.equal(
-      /\bautomatic_payment_methods\s*:/.test(tpSrc),
+      /\bpayment_method_types\s*:/.test(tpSrc),
       false,
-      "Stripe Card PaymentIntent must NOT pass automatic_payment_methods alongside payment_method_types",
+      "Stripe PaymentIntent must NOT pass deprecated payment_method_types",
+    );
+    assert.ok(
+      tpSrc.includes("automatic_payment_methods: { enabled: true }"),
+      "Stripe PaymentIntent must default to automatic_payment_methods: { enabled: true }",
+    );
+    assert.ok(
+      tpSrc.includes("STRIPE_CARD_PMC_ID") && tpSrc.includes("payment_method_configuration"),
+      "Stripe PaymentIntent must support optional STRIPE_CARD_PMC_ID payment_method_configuration override",
+    );
+    const collectModalSrc = readFileSync(join(process.cwd(), "src/client/components/collect-payment-modal.tsx"), "utf8");
+    assert.ok(
+      collectModalSrc.includes('paymentMethodOrder: ["card"]') && collectModalSrc.includes('wallets: { link: "never" }'),
+      "Stripe Payment Element must order card first and disable Link wallet",
     );
     assert.ok(
       tpSrc.includes("settled_instead_of_cancelled"),

@@ -68,6 +68,7 @@ export interface EnqueuePhotoMutationInput {
 }
 
 export interface OfflineTicketPaymentPayload {
+  invoice_id?: string | null;
   method: "cash" | "check";
   amount_cents: number;
   tendered_cents?: number | null;
@@ -79,6 +80,7 @@ export interface OfflineTicketPaymentPayload {
 
 export interface EnqueueOfflinePaymentInput {
   ticketId: string;
+  invoiceId?: string | null;
   method: "cash" | "check";
   amount_cents: number;
   tendered_cents?: number | null;
@@ -96,6 +98,7 @@ export interface PendingOfflineTicketPayment {
   mutationId: number;
   idempotencyKey: string;
   ticket_id: string;
+  invoice_id: string | null;
   method: "cash" | "check";
   amount_cents: number;
   tendered_cents: number | null;
@@ -397,6 +400,7 @@ export async function enqueueOfflinePaymentMutation(
   }
   const owner = input.owner ?? (await readCurrentOfflineOwner(opts?.cachePrefix));
   const payload: OfflineTicketPaymentPayload = {
+    ...(input.invoiceId ? { invoice_id: input.invoiceId } : {}),
     method: input.method,
     amount_cents: Math.round(input.amount_cents),
     tendered_cents: input.tendered_cents ?? null,
@@ -476,6 +480,7 @@ export async function listPendingTicketPayments(
       mutationId: m.id,
       idempotencyKey: m.idempotencyKey,
       ticket_id: ticketId,
+      invoice_id: b.invoice_id ?? null,
       method: b.method,
       amount_cents: Number(b.amount_cents || 0),
       tendered_cents: b.tendered_cents ?? null,

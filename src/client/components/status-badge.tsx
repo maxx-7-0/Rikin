@@ -10,6 +10,7 @@ const STATUS_TONES: Record<JobStatus | InvoiceStatus, string> = {
   cancelled: "muted",
   draft: "muted",
   sent: "info",
+  partial: "warning",
   paid: "success",
   overdue: "danger",
 };

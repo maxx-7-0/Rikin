@@ -559,15 +559,23 @@ export function CustomerPortalView({ token }: { token: string }) {
           <section class="portal-section no-print">
             <h2>Estimates for Review</h2>
             <div class="quotes-list">
-              {data.quotes.map((q) => (
+              {data.quotes.map((q) => {
+                const isApproved =
+                  q.status === "approved" || q.status === "converted" || Boolean(q.approved_option_id);
+                return (
                 <div key={q.id} class="portal-card">
                   <div class="portal-card-top">
                     <div>
                       <strong>{q.title}</strong> <span class="text-muted">({q.identifier})</span>
+                      {isApproved && q.approved_at && (
+                        <div class="text-muted" style={{ fontSize: 12, marginTop: 2 }}>
+                          Approved {new Date(q.approved_at).toLocaleDateString()}
+                        </div>
+                      )}
                     </div>
                     <div class="action-btns">
-                      <span class={`badge ${q.status === "approved" || q.status === "converted" ? "badge-success" : "badge-info"}`}>
-                        {q.status === "approved" || q.status === "converted" ? "Approved" : "Awaiting Selection"}
+                      <span class={`badge ${isApproved ? "badge-success" : "badge-info"}`}>
+                        {isApproved ? "Approved" : "Awaiting Selection"}
                       </span>
                       <button type="button" class="btn btn-sm" onClick={() => handlePrintQuote(q)}>
                         <Printer size={13} /> PDF / Print
@@ -599,7 +607,7 @@ export function CustomerPortalView({ token }: { token: string }) {
                               <div class="gbb-option-price tabular-nums">{cur}{opt.total.toFixed(2)}</div>
                               {opt.tax_amount > 0 && <small class="text-muted">Incl. {cur}{opt.tax_amount.toFixed(2)} tax</small>}
                             </div>
-                            {!q.approved_option_id && (
+                            {!isApproved && (
                               <button
                                 type="button"
                                 class="btn btn-primary btn-sm"
@@ -615,7 +623,8 @@ export function CustomerPortalView({ token }: { token: string }) {
                     })}
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           </section>
         )}
@@ -682,6 +691,20 @@ export function CustomerPortalView({ token }: { token: string }) {
                       </tbody>
                       <tfoot>
                         <tr>
+                          <td colSpan={3} class="text-right text-muted">Subtotal</td>
+                          <td class="text-right tabular-nums">{cur}{inv.subtotal.toFixed(2)}</td>
+                        </tr>
+                        {(inv.tax_rate > 0 || inv.tax_amount > 0) && (
+                          <tr>
+                            <td colSpan={3} class="text-right text-muted">Tax ({inv.tax_rate}%)</td>
+                            <td class="text-right tabular-nums">{cur}{inv.tax_amount.toFixed(2)}</td>
+                          </tr>
+                        )}
+                        <tr>
+                          <td colSpan={3} class="text-right text-bold">Total</td>
+                          <td class="text-right text-bold tabular-nums">{cur}{inv.total.toFixed(2)}</td>
+                        </tr>
+                        <tr>
                           <td colSpan={3} class="text-right text-muted">Amount Paid</td>
                           <td class="text-right tabular-nums">{cur}{paid.toFixed(2)}</td>
                         </tr>
@@ -732,11 +755,11 @@ export function CustomerPortalView({ token }: { token: string }) {
                 ))}
               </tbody>
               <tfoot>
-                <tr><td colSpan={3} class="text-right">Subtotal</td><td class="text-right">{cur}{printInvoice.subtotal.toFixed(2)}</td></tr>
-                {printInvoice.tax_amount > 0 && (
-                  <tr><td colSpan={3} class="text-right">Tax ({printInvoice.tax_rate}%)</td><td class="text-right">{cur}{printInvoice.tax_amount.toFixed(2)}</td></tr>
+                <tr><td colSpan={3} class="text-right">Subtotal</td><td class="text-right tabular-nums">{cur}{printInvoice.subtotal.toFixed(2)}</td></tr>
+                {(printInvoice.tax_rate > 0 || printInvoice.tax_amount > 0) && (
+                  <tr><td colSpan={3} class="text-right">Tax ({printInvoice.tax_rate}%)</td><td class="text-right tabular-nums">{cur}{printInvoice.tax_amount.toFixed(2)}</td></tr>
                 )}
-                <tr><td colSpan={3} class="text-right text-bold">Total</td><td class="text-right text-bold">{cur}{printInvoice.total.toFixed(2)}</td></tr>
+                <tr><td colSpan={3} class="text-right text-bold">Total</td><td class="text-right text-bold tabular-nums">{cur}{printInvoice.total.toFixed(2)}</td></tr>
                 <tr>
                   <td colSpan={3} class="text-right">Amount Paid</td>
                   <td class="text-right">{cur}{(printInvoice.amount_paid ?? (printInvoice.status === "paid" ? printInvoice.total : 0)).toFixed(2)}</td>

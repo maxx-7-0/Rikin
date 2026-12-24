@@ -1,5 +1,6 @@
 import { OpenAPIHono, createRoute, z } from "./app-factory.js";
 import { get, query, run } from "./db.js";
+import { syncUsedPartToDraftInvoice } from "./lib/billing-pipeline.js";
 import { deductTechnicianVanStock } from "./fsm-auth-webhooks.js";
 import { canViewWholesaleCosts, checkPermission, redactWholesaleFields } from "./middleware/permissions.js";
 import { isFieldScopedSession } from "../shared/permissions.js";
@@ -699,13 +700,26 @@ fsmPartsBoxesApp.openapi(
           [current.part_unit_id],
         );
         if (deltaUsed > 0) {
-          const mat = await get<{ unit_cost: number }>("SELECT unit_cost FROM materials WHERE id = ?", [current.material_id]);
+          const mat = await get<{ name: string; unit_cost: number; retail_price: number }>(
+            "SELECT name, unit_cost, COALESCE(retail_price, 0) AS retail_price FROM materials WHERE id = ?",
+            [current.material_id],
+          );
           const unitCost = Number(pu?.unit_cost || mat?.unit_cost || 0);
+          const retailPrice = Number(mat?.retail_price || 0) > 0 ? Number(mat?.retail_price) : unitCost;
           if (box.job_id) {
-            await run(
-              "INSERT INTO job_materials (job_id, material_id, quantity, unit_cost, part_unit_id, unit_code) VALUES (?, ?, ?, ?, ?, ?)",
-              [box.job_id, current.material_id, deltaUsed, unitCost, current.part_unit_id, pu?.unit_code || labelCode],
+            const jmRow = await get<{ id: string }>(
+              "INSERT INTO job_materials (job_id, material_id, quantity, unit_cost, unit_cost_snapshot, retail_price_snapshot, part_unit_id, unit_code) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+              [box.job_id, current.material_id, deltaUsed, unitCost, unitCost, retailPrice, current.part_unit_id, pu?.unit_code || labelCode],
             );
+            await syncUsedPartToDraftInvoice({
+              jobId: box.job_id,
+              materialId: current.material_id,
+              description: mat?.name || current.part_name || "Used Part",
+              quantity: deltaUsed,
+              unitPrice: retailPrice,
+              sourcePartLogId: jmRow?.id ?? null,
+              sourceBoxId: box.id,
+            });
           }
           await syncLocationAndMaterialStock(current.material_id, pu?.location_id ?? box.source_location_id, -deltaUsed);
         }
@@ -749,13 +763,27 @@ fsmPartsBoxesApp.openapi(
           });
         }
       } else if (deltaUsed > 0) {
-        const mat = await get<{ unit_cost: number }>("SELECT unit_cost FROM materials WHERE id = ?", [current.material_id]);
+        const mat = await get<{ name: string; unit_cost: number; retail_price: number }>(
+          "SELECT name, unit_cost, COALESCE(retail_price, 0) AS retail_price FROM materials WHERE id = ?",
+          [current.material_id],
+        );
+        const unitCost = Number(mat?.unit_cost ?? 0);
+        const retailPrice = Number(mat?.retail_price || 0) > 0 ? Number(mat?.retail_price) : unitCost;
         if (box.job_id) {
-          await run(
-            "INSERT INTO job_materials (job_id, material_id, quantity, unit_cost) VALUES (?, ?, ?, ?)",
-            [box.job_id, current.material_id, deltaUsed, mat?.unit_cost ?? 0],
+          const jmRow = await get<{ id: string }>(
+            "INSERT INTO job_materials (job_id, material_id, quantity, unit_cost, unit_cost_snapshot, retail_price_snapshot) VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+            [box.job_id, current.material_id, deltaUsed, unitCost, unitCost, retailPrice],
           );
           await deductTechnicianVanStock(box.job_id, current.material_id, deltaUsed);
+          await syncUsedPartToDraftInvoice({
+            jobId: box.job_id,
+            materialId: current.material_id,
+            description: mat?.name || current.part_name || "Used Part",
+            quantity: deltaUsed,
+            unitPrice: retailPrice,
+            sourcePartLogId: jmRow?.id ?? null,
+            sourceBoxId: box.id,
+          });
         } else if (box.source_location_id) {
           await syncLocationAndMaterialStock(current.material_id, box.source_location_id, -deltaUsed);
         }

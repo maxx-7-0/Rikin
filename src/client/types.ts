@@ -162,6 +162,7 @@ export interface WorkspaceSettings {
   support_phone: string;
   support_email: string;
   default_tax_rate: number;
+  credit_before_tax_default?: boolean;
   default_payment_terms_days: number;
   currency_symbol: string;
   job_prefix: string;
@@ -314,6 +315,7 @@ export interface QuoteRecord {
   title: string;
   status: "draft" | "sent" | "approved" | "declined" | "converted";
   approved_option_id: string | null;
+  approved_by?: string;
   converted_job_id: string | null;
   converted_invoice_id: string | null;
   invoice_identifier?: string | null;
@@ -507,7 +509,7 @@ export type JobStatus =
   | "cancelled";
 
 export type Priority = "low" | "normal" | "high" | "urgent";
-export type InvoiceStatus = "draft" | "sent" | "paid" | "overdue" | "cancelled";
+export type InvoiceStatus = "draft" | "sent" | "partial" | "paid" | "overdue" | "cancelled";
 export type PhotoCategory = "before" | "after" | "data_plate" | "damage";
 
 export interface JobPhoto {
@@ -1021,8 +1023,20 @@ export interface Invoice {
   tax_rate: number;
   tax_amount: number;
   total: number;
+  subtotal_cents?: number;
+  tax_cents?: number;
+  total_cents?: number;
   amount_paid?: number;
+  amount_paid_cents?: number;
   balance_due?: number;
+  balance_due_cents?: number;
+  source_quote_id?: string | null;
+  source_option_id?: string | null;
+  cancel_reason?: string;
+  cancelled_at?: string;
+  is_demo?: boolean;
+  has_succeeded_payments?: boolean;
+  locked_used_parts_count?: number;
   notes: string;
   due_date: string;
   paid_date: string;
@@ -1034,6 +1048,16 @@ export interface Invoice {
   updated_at: string;
 }
 
+export type InvoiceLineSourceType =
+  | "manual"
+  | "labor"
+  | "flat_rate"
+  | "quote_line"
+  | "used_part"
+  | "fee"
+  | "discount"
+  | "prior_invoice_credit";
+
 export interface InvoiceLine {
   id: string;
   invoice_id: string;
@@ -1041,6 +1065,42 @@ export interface InvoiceLine {
   quantity: number;
   unit_price: number;
   total: number;
+  source_type?: InvoiceLineSourceType;
+  source_part_id?: string | null;
+  source_part_log_id?: string | null;
+  source_box_id?: string | null;
+  source_box_identifier?: string | null;
+  source_quote_id?: string | null;
+  source_invoice_id?: string | null;
+  source_invoice_identifier?: string | null;
+  is_locked_used_part?: number;
+  is_taxable?: number;
+}
+
+export interface EligibleFeeCreditInvoice {
+  id: string;
+  identifier: string;
+  job_id: string | null;
+  job_identifier: string | null;
+  total_cents: number;
+  paid_cents: number;
+  already_credited_cents: number;
+  remaining_uncredited_cents: number;
+  paid_date: string;
+  created_at: string;
+}
+
+export interface CustomerCreditRecord {
+  id: string;
+  customer_id: string;
+  source_invoice_id: string | null;
+  source_invoice_identifier?: string | null;
+  amount_cents: number;
+  remaining_cents: number;
+  reason: string;
+  created_by_user_id: string | null;
+  created_by_name: string;
+  created_at: string;
 }
 
 export interface GlobalSearchResults {

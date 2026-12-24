@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
 import {
+  AlertTriangle,
   Ban,
   ChevronDown,
   ChevronUp,
   CreditCard,
+  FileEdit,
   Loader2,
   Mail,
 } from "lucide-preact";
 import { api } from "../api";
+import { useApp } from "../context";
 import { useConnectivity } from "../hooks/use-connectivity";
 import {
   listPendingTicketPayments,
@@ -15,16 +18,41 @@ import {
   type PendingOfflineTicketPayment,
 } from "../lib/offline-outbox";
 import { PortalModal } from "./portal-modal";
-import { CollectPaymentModal, type TicketPaymentRecord } from "./collect-payment-modal";
+import {
+  CollectPaymentModal,
+  type TicketInvoiceSummary,
+  type TicketPaymentRecord,
+} from "./collect-payment-modal";
+
+export interface DraftInvoiceSummary {
+  id: string;
+  identifier: string;
+  status: string;
+  subtotal_cents: number;
+  tax_cents: number;
+  total_cents: number;
+  created_at: string;
+}
+
+export interface TicketBillingSummary {
+  invoices: TicketInvoiceSummary[];
+  draft_invoices: DraftInvoiceSummary[];
+  balance_due_cents: number;
+  payment_status: "unpaid" | "partial" | "paid";
+}
 
 interface TicketPaymentsApiResponse {
   ticket_id: string;
+  customer_id?: string | null;
   invoice_id: string | null;
   invoice_identifier: string | null;
   invoice_total_cents: number;
   amount_paid_cents: number;
   balance_due_cents: number;
   payment_status: "unpaid" | "partial" | "paid";
+  invoices?: TicketInvoiceSummary[];
+  draft_invoices?: DraftInvoiceSummary[];
+  unassigned_payments?: TicketPaymentRecord[];
   is_demo: boolean;
   job_identifier: string;
   customer_name: string;
@@ -34,6 +62,9 @@ interface TicketPaymentsApiResponse {
   stripe_card_enabled: boolean;
   can_collect: boolean;
   can_void: boolean;
+  can_external_payment?: boolean;
+  is_admin?: boolean;
+  customer_credits_remaining_cents?: number;
   payments: TicketPaymentRecord[];
 }
 
@@ -53,6 +84,10 @@ function formatMethodLabel(method: TicketPaymentRecord["method"]): string {
       return "Scan QR";
     case "customer_portal":
       return "Portal";
+    case "external":
+      return "Prior / External";
+    case "customer_credit":
+      return "Account Credit";
     default:
       return method;
   }
@@ -84,7 +119,12 @@ export function TicketPaymentSection({
   customerName = "",
   customerEmail = "",
   compact = false,
+  refreshTrigger = 0,
+  openCollectForInvoiceId = null,
+  onConsumeOpenCollect,
+  onSummaryLoaded,
   onPaymentsChanged,
+  onReviewDraft,
 }: {
   ticketId: string;
   jobIdentifier?: string;
@@ -92,8 +132,14 @@ export function TicketPaymentSection({
   customerName?: string;
   customerEmail?: string;
   compact?: boolean;
+  refreshTrigger?: number;
+  openCollectForInvoiceId?: string | null;
+  onConsumeOpenCollect?: () => void;
+  onSummaryLoaded?: (summary: TicketBillingSummary) => void;
   onPaymentsChanged?: () => void;
+  onReviewDraft?: (invoiceId: string) => void;
 }) {
+  const { navigate } = useApp();
   const { isOffline } = useConnectivity();
   const [data, setData] = useState<TicketPaymentsApiResponse | null>(null);
   const [pendingOffline, setPendingOffline] = useState<PendingOfflineTicketPayment[]>([]);
@@ -101,6 +147,7 @@ export function TicketPaymentSection({
   const [error, setError] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState(true);
   const [showCollectModal, setShowCollectModal] = useState(false);
+  const [collectTargetInvoiceId, setCollectTargetInvoiceId] = useState<string | null>(null);
   const [previewPhotoUrl, setPreviewPhotoUrl] = useState<string | null>(null);
   const [voidTarget, setVoidTarget] = useState<TicketPaymentRecord | null>(null);
   const [voidReason, setVoidReason] = useState("");
@@ -108,6 +155,8 @@ export function TicketPaymentSection({
   const [voidError, setVoidError] = useState<string | null>(null);
   const [receiptBusyId, setReceiptBusyId] = useState<string | null>(null);
   const [receiptToast, setReceiptToast] = useState<string | null>(null);
+  const [assignTargets, setAssignTargets] = useState<Record<string, string>>({});
+  const [assignBusyId, setAssignBusyId] = useState<string | null>(null);
 
   const loadPayments = useCallback(async () => {
     if (!ticketId) return;
@@ -120,6 +169,12 @@ export function TicketPaymentSection({
         `/api/tickets/${encodeURIComponent(ticketId)}/payments`,
       );
       setData(res);
+      onSummaryLoaded?.({
+        invoices: res.invoices || [],
+        draft_invoices: res.draft_invoices || [],
+        balance_due_cents: res.balance_due_cents ?? 0,
+        payment_status: res.payment_status || "unpaid",
+      });
     } catch (err) {
       if (!isOffline) {
         setError((err as Error).message || "Unable to load payments.");
@@ -127,12 +182,21 @@ export function TicketPaymentSection({
     } finally {
       setLoading(false);
     }
-  }, [ticketId, isOffline]);
+  }, [ticketId, isOffline, onSummaryLoaded]);
 
   useEffect(() => {
     setLoading(true);
     void loadPayments();
-  }, [loadPayments]);
+  }, [loadPayments, refreshTrigger]);
+
+  useEffect(() => {
+    if (!openCollectForInvoiceId) return;
+    setCollectTargetInvoiceId(
+      openCollectForInvoiceId === "__any__" ? null : openCollectForInvoiceId,
+    );
+    setShowCollectModal(true);
+    onConsumeOpenCollect?.();
+  }, [openCollectForInvoiceId, onConsumeOpenCollect]);
 
   useEffect(() => {
     const onOutboxChange = () => {
@@ -143,34 +207,114 @@ export function TicketPaymentSection({
   }, [loadPayments]);
 
   const sym = data?.currency_symbol || "$";
-  const invoiceTotalCents = data?.invoice_total_cents ?? Math.max(0, Math.round(Number(jobPrice || 0) * 100));
-  const pendingOfflineCents = useMemo(
-    () => pendingOffline.reduce((sum, p) => sum + Math.max(0, p.amount_cents), 0),
-    [pendingOffline],
-  );
-  const serverPaidCents = data?.amount_paid_cents ?? 0;
-  const effectivePaidCents = serverPaidCents + pendingOfflineCents;
-  const effectiveBalanceCents = Math.max(0, invoiceTotalCents - effectivePaidCents);
 
-  const effectiveStatus: "unpaid" | "partial" | "paid" = useMemo(() => {
-    if (effectivePaidCents > 0 && effectiveBalanceCents === 0) return "paid";
-    if (effectivePaidCents > 0) return "partial";
-    return data?.payment_status || "unpaid";
-  }, [effectivePaidCents, effectiveBalanceCents, data?.payment_status]);
-
-  const combinedHistory = useMemo<TicketPaymentRecord[]>(() => {
+  const unsyncedOffline = useMemo(() => {
     const serverRows = data?.payments || [];
     const serverIdempKeys = new Set(
       serverRows
         .map((r) => (r as TicketPaymentRecord & { idempotency_key?: string | null }).idempotency_key)
         .filter(Boolean),
     );
-    const localRows: TicketPaymentRecord[] = pendingOffline
-      .filter((p) => !serverIdempKeys.has(p.idempotencyKey))
-      .map((p) => ({
+    return pendingOffline.filter((p) => !serverIdempKeys.has(p.idempotencyKey));
+  }, [data?.payments, pendingOffline]);
+
+  const pendingOfflineCents = useMemo(
+    () => unsyncedOffline.reduce((sum, p) => sum + Math.max(0, p.amount_cents), 0),
+    [unsyncedOffline],
+  );
+
+  // Per-invoice effective summaries incorporating locally queued offline payments
+  const effectiveInvoices = useMemo<TicketInvoiceSummary[]>(() => {
+    const baseInvoices = data?.invoices || [];
+    if (baseInvoices.length === 0) return [];
+    const queuedByInvoice = new Map<string, number>();
+    let unassignedQueuedCents = 0;
+    for (const p of unsyncedOffline) {
+      const amt = Math.max(0, p.amount_cents);
+      if (p.invoice_id && baseInvoices.some((inv) => inv.id === p.invoice_id)) {
+        queuedByInvoice.set(p.invoice_id, (queuedByInvoice.get(p.invoice_id) || 0) + amt);
+      } else {
+        unassignedQueuedCents += amt;
+      }
+    }
+    const defaultUnpaidId = baseInvoices.find((inv) => inv.balance_due_cents > 0)?.id ?? null;
+    if (unassignedQueuedCents > 0 && defaultUnpaidId) {
+      queuedByInvoice.set(
+        defaultUnpaidId,
+        (queuedByInvoice.get(defaultUnpaidId) || 0) + unassignedQueuedCents,
+      );
+    }
+    return baseInvoices.map((inv) => {
+      const extraPaid = queuedByInvoice.get(inv.id) || 0;
+      const paid = inv.amount_paid_cents + extraPaid;
+      const bal = Math.max(0, inv.total_cents - paid);
+      const payStatus: "unpaid" | "partial" | "paid" =
+        bal === 0 && inv.total_cents > 0 ? "paid" : paid > 0 ? "partial" : "unpaid";
+      return {
+        ...inv,
+        amount_paid_cents: paid,
+        balance_due_cents: bal,
+        payment_status: payStatus,
+      };
+    });
+  }, [data?.invoices, unsyncedOffline]);
+
+  const draftInvoices = data?.draft_invoices || [];
+  const unassignedPayments = data?.unassigned_payments || [];
+  const hasDraftOnly = effectiveInvoices.length === 0 && draftInvoices.length > 0;
+
+  const invoiceTotalCents = useMemo(() => {
+    if (effectiveInvoices.length > 0) {
+      return effectiveInvoices.reduce((sum, inv) => sum + inv.total_cents, 0);
+    }
+    if (hasDraftOnly) return 0;
+    return data?.invoice_total_cents ?? Math.max(0, Math.round(Number(jobPrice || 0) * 100));
+  }, [effectiveInvoices, hasDraftOnly, data?.invoice_total_cents, jobPrice]);
+
+  const effectivePaidCents = useMemo(() => {
+    if (effectiveInvoices.length > 0) {
+      return effectiveInvoices.reduce((sum, inv) => sum + inv.amount_paid_cents, 0);
+    }
+    return (data?.amount_paid_cents ?? 0) + pendingOfflineCents;
+  }, [effectiveInvoices, data?.amount_paid_cents, pendingOfflineCents]);
+
+  const effectiveBalanceCents = useMemo(() => {
+    if (effectiveInvoices.length > 0) {
+      return effectiveInvoices.reduce((sum, inv) => sum + inv.balance_due_cents, 0);
+    }
+    return Math.max(0, invoiceTotalCents - effectivePaidCents);
+  }, [effectiveInvoices, invoiceTotalCents, effectivePaidCents]);
+
+  const effectiveStatus: "unpaid" | "partial" | "paid" = useMemo(() => {
+    if (effectiveBalanceCents === 0 && invoiceTotalCents > 0) return "paid";
+    if (effectivePaidCents > 0) return "partial";
+    return data?.payment_status || "unpaid";
+  }, [effectivePaidCents, effectiveBalanceCents, invoiceTotalCents, data?.payment_status]);
+
+  // Display unpaid invoices first (oldest-unpaid first), then paid invoices
+  const orderedBreakdownInvoices = useMemo(() => {
+    const unpaid = effectiveInvoices.filter((inv) => inv.balance_due_cents > 0);
+    const paid = effectiveInvoices.filter((inv) => inv.balance_due_cents <= 0);
+    return [...unpaid, ...paid];
+  }, [effectiveInvoices]);
+
+  const invoiceIdentifierMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const inv of effectiveInvoices) {
+      map.set(inv.id, inv.identifier);
+    }
+    return map;
+  }, [effectiveInvoices]);
+
+  const combinedHistory = useMemo<TicketPaymentRecord[]>(() => {
+    const serverRows = data?.payments || [];
+    const localRows: TicketPaymentRecord[] = unsyncedOffline.map((p) => {
+      const invId = p.invoice_id ?? data?.invoice_id ?? null;
+      return {
         id: `pending-${p.mutationId}`,
         ticket_id: p.ticket_id,
-        invoice_id: data?.invoice_id ?? null,
+        invoice_id: invId,
+        invoice_identifier: invId ? invoiceIdentifierMap.get(invId) ?? null : null,
         method: p.method,
         amount_cents: p.amount_cents,
         tendered_cents: p.tendered_cents,
@@ -182,12 +326,15 @@ export function TicketPaymentSection({
         collected_at: new Date(p.createdAt).toISOString(),
         notes: p.notes,
         is_demo: data?.is_demo ? 1 : 0,
-      }));
+      };
+    });
     return [...localRows, ...serverRows];
-  }, [data, pendingOffline]);
+  }, [data, unsyncedOffline, invoiceIdentifierMap]);
 
   const canCollect = data ? data.can_collect : true;
   const canVoid = Boolean(data?.can_void && !isOffline);
+  const hasCollectibleBalance =
+    effectiveBalanceCents > 0 || effectiveInvoices.some((inv) => inv.balance_due_cents > 0);
 
   const handleConfirmVoid = async () => {
     if (!voidTarget || voidBusy) return;
@@ -235,6 +382,26 @@ export function TicketPaymentSection({
     }
   };
 
+  const handleAssignUnassignedPayment = async (paymentId: string) => {
+    const targetInvId = assignTargets[paymentId] || effectiveInvoices[0]?.id;
+    if (!targetInvId || assignBusyId) return;
+    setAssignBusyId(paymentId);
+    setError(null);
+    try {
+      await api(
+        "POST",
+        `/api/tickets/${encodeURIComponent(ticketId)}/payments/${encodeURIComponent(paymentId)}/assign-invoice`,
+        { invoice_id: targetInvId },
+      );
+      await loadPayments();
+      onPaymentsChanged?.();
+    } catch (err) {
+      setError((err as Error).message || "Failed to assign payment.");
+    } finally {
+      setAssignBusyId(null);
+    }
+  };
+
   const statusText =
     effectiveStatus === "paid" ? "Paid" : effectiveStatus === "partial" ? "Partial" : "Unpaid";
 
@@ -246,8 +413,14 @@ export function TicketPaymentSection({
             <h3>Payments</h3>
             <span class={`ticket-pay-status is-${effectiveStatus}`}>{statusText}</span>
             {data?.is_demo && <span class="ticket-pay-meta-sep">· Demo</span>}
-            {data?.invoice_identifier && (
-              <span class="ticket-pay-meta-sep">· {data.invoice_identifier}</span>
+            {effectiveInvoices.length > 1 ? (
+              <span class="ticket-pay-meta-sep">· {effectiveInvoices.length} invoices</span>
+            ) : effectiveInvoices.length === 1 ? (
+              <span class="ticket-pay-meta-sep">· {effectiveInvoices[0].identifier}</span>
+            ) : (
+              data?.invoice_identifier && (
+                <span class="ticket-pay-meta-sep">· {data.invoice_identifier}</span>
+              )
             )}
           </div>
           {pendingOfflineCents > 0 && (
@@ -257,11 +430,14 @@ export function TicketPaymentSection({
           )}
         </div>
 
-        {canCollect && effectiveBalanceCents > 0 && (
+        {canCollect && hasCollectibleBalance && (
           <button
             type="button"
             class="btn btn-primary btn-sm ticket-pay-cta"
-            onClick={() => setShowCollectModal(true)}
+            onClick={() => {
+              setCollectTargetInvoiceId(null);
+              setShowCollectModal(true);
+            }}
           >
             <CreditCard size={15} />
             <span>Collect Payment</span>
@@ -299,6 +475,120 @@ export function TicketPaymentSection({
             </div>
           </div>
 
+          {orderedBreakdownInvoices.length > 1 && (
+            <div class="ticket-pay-invoices" aria-label="Invoices on this ticket">
+              {orderedBreakdownInvoices.map((inv) => {
+                const isPaid = inv.balance_due_cents <= 0;
+                const isPartial = !isPaid && inv.amount_paid_cents > 0;
+                return (
+                  <div key={inv.id} class="ticket-pay-invoice-row">
+                    <div class="ticket-pay-invoice-info">
+                      <span class="ticket-pay-invoice-id tabular-nums">{inv.identifier}</span>
+                      <span
+                        class={`ticket-pay-invoice-state tabular-nums${
+                          isPaid ? " is-paid" : isPartial ? " is-partial" : " is-due"
+                        }`}
+                      >
+                        {isPaid
+                          ? `Paid ${formatMoney(inv.total_cents, sym)}`
+                          : isPartial
+                            ? `${formatMoney(inv.balance_due_cents, sym)} due of ${formatMoney(inv.total_cents, sym)}`
+                            : `${formatMoney(inv.balance_due_cents, sym)} due`}
+                      </span>
+                    </div>
+                    {canCollect && !isPaid && (
+                      <button
+                        type="button"
+                        class="btn btn-sm ticket-pay-inv-collect"
+                        onClick={() => {
+                          setCollectTargetInvoiceId(inv.id);
+                          setShowCollectModal(true);
+                        }}
+                      >
+                        Collect
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {draftInvoices.length > 0 && (
+            <div class="ticket-pay-drafts" aria-label="Draft invoices">
+              {draftInvoices.map((d) => (
+                <div key={d.id} class="ticket-pay-draft-row">
+                  <div class="ticket-pay-draft-info">
+                    <span class="ticket-pay-draft-tag">Draft</span>
+                    <strong class="tabular-nums">{d.identifier}</strong>
+                    <span class="text-muted tabular-nums">
+                      {formatMoney(d.total_cents, sym)} (not yet due)
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    onClick={() => {
+                      if (onReviewDraft) {
+                        onReviewDraft(d.id);
+                      } else {
+                        navigate(`/invoices/${encodeURIComponent(d.id)}`);
+                      }
+                    }}
+                  >
+                    <FileEdit size={13} /> Review &amp; Issue
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {data?.is_admin && unassignedPayments.length > 0 && effectiveInvoices.length > 0 && (
+            <div class="ticket-pay-unassigned-banner" role="alert">
+              <div class="ticket-pay-unassigned-head">
+                <AlertTriangle size={15} />
+                <span>
+                  {unassignedPayments.length} legacy payment{unassignedPayments.length > 1 ? "s are" : " is"} not linked to an invoice and excluded from invoice balances.
+                </span>
+              </div>
+              <div class="ticket-pay-unassigned-list">
+                {unassignedPayments.map((up) => (
+                  <div key={up.id} class="ticket-pay-unassigned-item">
+                    <span class="tabular-nums">
+                      <strong>{formatMoney(up.amount_cents, sym)}</strong> · {formatMethodLabel(up.method)} ·{" "}
+                      {new Date(up.collected_at).toLocaleDateString()}
+                    </span>
+                    <div class="ticket-pay-unassigned-ctrl">
+                      <select
+                        value={assignTargets[up.id] || effectiveInvoices[0]?.id || ""}
+                        onChange={(e) =>
+                          setAssignTargets((prev) => ({
+                            ...prev,
+                            [up.id]: (e.target as HTMLSelectElement).value,
+                          }))
+                        }
+                      >
+                        {effectiveInvoices.map((inv) => (
+                          <option key={inv.id} value={inv.id}>
+                            {inv.identifier} ({formatMoney(inv.total_cents, sym)})
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        disabled={assignBusyId === up.id}
+                        onClick={() => void handleAssignUnassignedPayment(up.id)}
+                      >
+                        {assignBusyId === up.id ? "Assigning…" : "Assign"}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {error && <div class="pay-inline-error" role="alert">{error}</div>}
           {receiptToast && <div class="pay-inline-success">{receiptToast}</div>}
 
@@ -323,7 +613,10 @@ export function TicketPaymentSection({
                       canVoid &&
                       !isPendingSync &&
                       p.status === "succeeded" &&
-                      (p.method === "cash" || p.method === "check");
+                      (p.method === "cash" ||
+                        p.method === "check" ||
+                        p.method === "external" ||
+                        p.method === "customer_credit");
                     const canEmailReceipt =
                       !isOffline &&
                       !isPendingSync &&
@@ -346,6 +639,12 @@ export function TicketPaymentSection({
                             </span>
                           </div>
                           <div class="ticket-pay-row-meta">
+                            {p.invoice_identifier && (
+                              <>
+                                <span class="tabular-nums">{p.invoice_identifier}</span>
+                                <span aria-hidden="true">·</span>
+                              </>
+                            )}
                             <span>{p.collected_by_name}</span>
                             <span aria-hidden="true">·</span>
                             <span>{new Date(p.collected_at).toLocaleString()}</span>
@@ -421,17 +720,25 @@ export function TicketPaymentSection({
         open={showCollectModal}
         ticketId={ticketId}
         jobIdentifier={data?.job_identifier || jobIdentifier}
+        customerId={data?.customer_id ?? null}
         customerName={data?.customer_name || customerName}
         customerEmail={data?.customer_email || customerEmail}
         currencySymbol={sym}
         invoiceTotalCents={invoiceTotalCents}
         amountPaidCents={effectivePaidCents}
         balanceDueCents={effectiveBalanceCents}
+        invoices={effectiveInvoices}
+        initialInvoiceId={collectTargetInvoiceId}
         stripeConfigured={Boolean(data?.stripe_configured)}
         stripeCardEnabled={Boolean(data?.stripe_card_enabled)}
+        canExternalPayment={Boolean(data?.can_external_payment)}
+        customerCreditsRemainingCents={data?.customer_credits_remaining_cents ?? 0}
         isDemo={Boolean(data?.is_demo)}
         isOffline={isOffline}
-        onClose={() => setShowCollectModal(false)}
+        onClose={() => {
+          setShowCollectModal(false);
+          setCollectTargetInvoiceId(null);
+        }}
         onPaymentRecorded={async () => {
           await loadPayments();
           onPaymentsChanged?.();

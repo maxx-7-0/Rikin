@@ -1,18 +1,22 @@
-import { useState } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
 import { useApp } from "../context";
 import { CustomerEquipment } from "./customer-equipment";
 import { AddressAutocomplete } from "./address-autocomplete";
 import { StatusBadge } from "./status-badge";
 import { EntityTagsPicker } from "./entity-tags-picker";
 import { DynamicCustomFields } from "./dynamic-custom-fields";
+import { PortalModal } from "./portal-modal";
 import { api } from "../api";
 import { useBackHandler } from "../hooks/use-back-layer";
-import { ArrowLeft, Copy, Edit3, ExternalLink, Link2, Save, Trash2, X } from "lucide-preact";
+import { ArrowLeft, Copy, Edit3, ExternalLink, Link2, Plus, Receipt, Save, Trash2, X } from "lucide-preact";
+import type { CustomerCreditRecord } from "../types";
 
 export function CustomerDetail() {
   const {
     selectedCustomer: customer,
     selectedCustomerJobs: jobs,
+    workspace,
+    authStatus,
     navigate,
     updateCustomer,
     deleteCustomer,
@@ -23,6 +27,12 @@ export function CustomerDetail() {
   const [saving, setSaving] = useState(false);
   const [portalPath, setPortalPath] = useState<string | null>(null);
   const [copiedPortal, setCopiedPortal] = useState(false);
+  const [credits, setCredits] = useState<CustomerCreditRecord[]>([]);
+  const [totalCreditCents, setTotalCreditCents] = useState(0);
+  const [showIssueCreditModal, setShowIssueCreditModal] = useState(false);
+  const [creditAmountInput, setCreditAmountInput] = useState("");
+  const [creditReasonInput, setCreditReasonInput] = useState("");
+  const [issuingCredit, setIssuingCredit] = useState(false);
   const [form, setForm] = useState({
     name: "",
     email: "",
@@ -45,7 +55,57 @@ export function CustomerDetail() {
     return true;
   });
 
+  const loadCredits = async (customerId: string) => {
+    try {
+      const res = await api<{ credits: CustomerCreditRecord[]; total_remaining_cents: number }>(
+        "GET",
+        `/api/customers/${customerId}/credits`,
+      );
+      setCredits(res.credits || []);
+      setTotalCreditCents(Number(res.total_remaining_cents || 0));
+    } catch {
+      setCredits([]);
+      setTotalCreditCents(0);
+    }
+  };
+
+  useEffect(() => {
+    if (!customer?.id) return;
+    void loadCredits(customer.id);
+  }, [customer?.id]);
+
   if (!customer) return null;
+
+  const cur = workspace.currency_symbol || "$";
+  const canIssueCredit =
+    !authStatus.rbacEnabled ||
+    authStatus.user?.isSystemAdmin ||
+    authStatus.user?.role === "admin" ||
+    authStatus.user?.role === "dispatcher";
+
+  const handleIssueCredit = async (e: Event) => {
+    e.preventDefault();
+    const amountCents = Math.round((parseFloat(creditAmountInput) || 0) * 100);
+    if (amountCents <= 0 || creditReasonInput.trim().length < 3) {
+      setError("Enter a valid credit amount and reason (at least 3 characters).");
+      return;
+    }
+    setIssuingCredit(true);
+    try {
+      await api("POST", `/api/customers/${customer.id}/credits`, {
+        amount_cents: amountCents,
+        reason: creditReasonInput.trim(),
+      });
+      setCreditAmountInput("");
+      setCreditReasonInput("");
+      setShowIssueCreditModal(false);
+      await loadCredits(customer.id);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setIssuingCredit(false);
+    }
+  };
 
   const nameMeta = getCoreFieldMeta("customer", "name");
   const emailMeta = getCoreFieldMeta("customer", "email");
@@ -306,6 +366,108 @@ export function CustomerDetail() {
           )}
 
           <CustomerEquipment key={customer.id} customerId={customer.id} />
+
+          {/* Customer Account Credits Pool */}
+          <div class="detail-section">
+            <div class="equipment-heading">
+              <h3>
+                <Receipt size={16} style={{ verticalAlign: "text-bottom" }} /> Account Credits ·{" "}
+                <span class="tabular-nums" style={{ color: totalCreditCents > 0 ? "var(--success)" : "var(--text-muted)" }}>
+                  {cur}{(totalCreditCents / 100).toFixed(2)} available
+                </span>
+              </h3>
+              {canIssueCredit && (
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  onClick={() => {
+                    setCreditAmountInput("");
+                    setCreditReasonInput("");
+                    setShowIssueCreditModal(true);
+                  }}
+                >
+                  <Plus size={14} /> Issue Credit
+                </button>
+              )}
+            </div>
+            {credits.length === 0 ? (
+              <p class="text-muted" style={{ fontSize: 13 }}>
+                No account credit memos on file for this customer.
+              </p>
+            ) : (
+              <div class="table-scroll">
+                <table class="table">
+                  <thead>
+                    <tr>
+                      <th>Date</th>
+                      <th>Reason</th>
+                      <th>Source Invoice</th>
+                      <th class="text-right">Original</th>
+                      <th class="text-right">Remaining</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {credits.map((cc) => (
+                      <tr key={cc.id} class="table-row">
+                        <td class="tabular-nums">{String(cc.created_at || "").slice(0, 10)}</td>
+                        <td>{cc.reason}</td>
+                        <td class="text-muted">{cc.source_invoice_identifier || "Manual"}</td>
+                        <td class="text-right tabular-nums">{cur}{(cc.amount_cents / 100).toFixed(2)}</td>
+                        <td
+                          class="text-right text-bold tabular-nums"
+                          style={{ color: cc.remaining_cents > 0 ? "var(--success)" : "var(--text-muted)" }}
+                        >
+                          {cur}{(cc.remaining_cents / 100).toFixed(2)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          <PortalModal
+            open={showIssueCreditModal}
+            title={`Issue Account Credit — ${customer.name}`}
+            size="sm"
+            onClose={() => setShowIssueCreditModal(false)}
+          >
+            <form onSubmit={handleIssueCredit} class="form-stack">
+              <div class="form-field">
+                <label>Credit Amount ({cur})</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  class="input tabular-nums"
+                  placeholder="0.00"
+                  value={creditAmountInput}
+                  onInput={(e) => setCreditAmountInput((e.target as HTMLInputElement).value)}
+                  required
+                />
+              </div>
+              <div class="form-field">
+                <label>Reason (required)</label>
+                <input
+                  type="text"
+                  class="input"
+                  placeholder="e.g., Prepaid diagnostic credit, goodwill adjustment"
+                  value={creditReasonInput}
+                  onInput={(e) => setCreditReasonInput((e.target as HTMLInputElement).value)}
+                  required
+                />
+              </div>
+              <div class="modal-actions">
+                <button type="button" class="btn" onClick={() => setShowIssueCreditModal(false)}>
+                  Cancel
+                </button>
+                <button type="submit" class="btn btn-primary" disabled={issuingCredit}>
+                  {issuingCredit ? "Issuing..." : "Issue Credit"}
+                </button>
+              </div>
+            </form>
+          </PortalModal>
 
           <div class="detail-section">
             <h3>Service History ({jobs.length})</h3>

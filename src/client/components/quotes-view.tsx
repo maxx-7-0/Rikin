@@ -898,6 +898,11 @@ export function QuotesView({
           {quotes.map((q) => {
             const approvedOpt = q.options.find((o) => o.id === q.approved_option_id);
             const isPendingOffline = q.id.startsWith("offline-");
+            const displayStatus = q.converted_invoice_id
+              ? "converted"
+              : q.approved_option_id
+                ? "approved"
+                : q.status;
             return (
               <div key={q.id} class="quote-card">
                 <div class="quote-card-head">
@@ -905,8 +910,8 @@ export function QuotesView({
                     <div class="quote-card-title-row">
                       <span class="identifier">{q.identifier}</span>
                       <strong>{q.title}</strong>
-                      <span class={`badge ${q.status === "approved" || q.status === "converted" ? "badge-success" : q.status === "sent" ? "badge-info" : "badge-muted"}`}>
-                        {isPendingOffline ? "queued offline" : q.status}
+                      <span class={`badge ${displayStatus === "approved" || displayStatus === "converted" ? "badge-success" : displayStatus === "sent" ? "badge-info" : "badge-muted"}`}>
+                        {isPendingOffline ? "queued offline" : displayStatus}
                       </span>
                     </div>
                     <div class="text-muted" style={{ fontSize: 13 }}>
@@ -916,7 +921,7 @@ export function QuotesView({
                     </div>
                   </div>
                   <div class="quote-card-actions">
-                    {q.status !== "converted" && !isPendingOffline && (
+                    {displayStatus !== "converted" && !isPendingOffline && (
                       <button type="button" class="btn btn-sm" onClick={() => openEdit(q)}>
                         <Edit3 size={14} /> Edit
                       </button>
@@ -987,7 +992,7 @@ export function QuotesView({
                               <small class="text-muted tabular-nums">Margin {opt.margin_percent}%</small>
                             )}
                           </div>
-                          {!isApproved && q.status !== "converted" && !isPendingOffline && (
+                          {!q.approved_option_id && displayStatus !== "converted" && !isPendingOffline && (
                             <button
                               type="button"
                               class="btn btn-sm"

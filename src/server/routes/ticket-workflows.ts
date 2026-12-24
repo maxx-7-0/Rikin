@@ -13,6 +13,7 @@ import {
 } from "../middleware/permissions.js";
 import { buildJobFieldDiffs, recordJobAudit, resolveActorFromContext } from "../fsm-intake-audit.js";
 import { emitWebhookEvent, ensureSuiteMigrations, getWorkspaceSettings } from "../fsm-auth-webhooks.js";
+import { syncUsedPartToDraftInvoice } from "../lib/billing-pipeline.js";
 import { ensureFsmMigrations } from "../fsm-extensions.js";
 import { dispatchLifecycleNotification } from "../lib/notifications.js";
 import { resolveRequestPublicOrigin, scheduleReviewRequestForWorkOrder } from "./reviews.js";
@@ -1839,6 +1840,15 @@ ticketWorkflowsApp.post("/api/tickets/:id/parts", async (c) => {
       200,
     );
   }
+
+  await syncUsedPartToDraftInvoice({
+    jobId: ticketId,
+    materialId,
+    description: txResult.matName || "Used Part",
+    quantity,
+    unitPrice: Number(txResult.part?.retail_price_snapshot || txResult.part?.unit_cost_snapshot || 0),
+    sourcePartLogId: txResult.part?.id ? String(txResult.part.id) : null,
+  });
 
   const auditActor = await resolveActorFromContext(c);
   await recordJobAudit({

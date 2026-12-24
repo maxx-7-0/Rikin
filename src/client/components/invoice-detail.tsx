@@ -2,11 +2,11 @@ import { useEffect, useState } from "preact/hooks";
 import { ArrowLeft, CreditCard, Plus, Printer, Trash2 } from "lucide-preact";
 import { StatusBadge } from "./status-badge";
 import { BrandLogo } from "./brand-logo";
+import { InvoiceEditorPanel } from "./invoice-editor-panel";
 import { useApp } from "../context";
 import { useBackHandler } from "../hooks/use-back-layer";
-import type { InvoiceStatus, PaymentMethod } from "../types";
+import type { Invoice, PaymentMethod } from "../types";
 
-const ALL_STATUSES: InvoiceStatus[] = ["draft", "sent", "paid", "overdue", "cancelled"];
 const PAYMENT_METHODS: { value: PaymentMethod; label: string }[] = [
   { value: "card", label: "Card" },
   { value: "ach", label: "ACH / Bank Transfer" },
@@ -20,7 +20,7 @@ export function InvoiceDetail() {
     selectedInvoice: invoice,
     workspace,
     navigate,
-    updateInvoice,
+    selectInvoice,
     deleteInvoice,
     addInvoicePayment,
     deleteInvoicePayment,
@@ -52,7 +52,8 @@ export function InvoiceDetail() {
     setPayAmount(computedBalance > 0 ? computedBalance.toFixed(2) : "");
     setConfirmDeleteInv(false);
     setConfirmVoidPaymentId(null);
-  }, [invoice?.id, computedBalance]);
+    if (invoice.status === "draft") setShowPaymentForm(false);
+  }, [invoice?.id, invoice?.status, computedBalance]);
 
   useBackHandler(true, () => {
     navigate("/invoices");
@@ -62,8 +63,15 @@ export function InvoiceDetail() {
   if (!invoice) return null;
 
   const cur = workspace.currency_symbol || "$";
-  const canManagePayments = !authStatus.rbacEnabled || authStatus.user?.role === "admin" || authStatus.user?.role === "dispatcher";
+  const isDraft = invoice.status === "draft";
+  const isCancelled = invoice.status === "cancelled";
+  const canManagePayments =
+    !authStatus.rbacEnabled || authStatus.user?.role === "admin" || authStatus.user?.role === "dispatcher";
   const payments = invoice.payments || [];
+
+  const handleInvoiceUpdated = (_updated: Invoice) => {
+    void selectInvoice(invoice.id);
+  };
 
   const handleRecordPayment = async (e: Event) => {
     e.preventDefault();
@@ -119,19 +127,21 @@ export function InvoiceDetail() {
           <button type="button" class="btn" onClick={() => window.print()}>
             <Printer size={14} /> Print / Save PDF
           </button>
-          {confirmDeleteInv ? (
-            <span class="inline-confirm-group">
-              <button class="btn btn-danger btn-sm" onClick={() => void deleteInvoice(invoice.id)}>
-                Confirm Delete
+          {isDraft && !invoice.has_succeeded_payments && (invoice.locked_used_parts_count || 0) === 0 && (
+            confirmDeleteInv ? (
+              <span class="inline-confirm-group">
+                <button class="btn btn-danger btn-sm" onClick={() => void deleteInvoice(invoice.id)}>
+                  Confirm Delete
+                </button>
+                <button class="btn btn-sm" onClick={() => setConfirmDeleteInv(false)}>
+                  Cancel
+                </button>
+              </span>
+            ) : (
+              <button class="btn btn-danger" onClick={() => setConfirmDeleteInv(true)}>
+                <Trash2 size={14} /> Delete Draft
               </button>
-              <button class="btn btn-sm" onClick={() => setConfirmDeleteInv(false)}>
-                Cancel
-              </button>
-            </span>
-          ) : (
-            <button class="btn btn-danger" onClick={() => setConfirmDeleteInv(true)}>
-              <Trash2 size={14} /> Delete
-            </button>
+            )
           )}
         </div>
       </div>
@@ -146,12 +156,24 @@ export function InvoiceDetail() {
           <div class="detail-meta-grid">
             <div class="detail-meta-item">
               <span class="detail-meta-label">Customer</span>
-              <span>{invoice.customer_name || "—"}</span>
+              <span
+                class="clickable-link"
+                onClick={() => navigate(`/customers/${invoice.customer_id}`)}
+                style={{ cursor: "pointer", textDecoration: "underline" }}
+              >
+                {invoice.customer_name || "—"}
+              </span>
             </div>
-            {invoice.job_identifier && (
+            {invoice.job_identifier && invoice.job_id && (
               <div class="detail-meta-item">
                 <span class="detail-meta-label">Job</span>
-                <span class="identifier">{invoice.job_identifier}</span>
+                <span
+                  class="identifier"
+                  style={{ cursor: "pointer", textDecoration: "underline" }}
+                  onClick={() => navigate(`/jobs/${invoice.job_id}`)}
+                >
+                  {invoice.job_identifier}
+                </span>
               </div>
             )}
             <div class="detail-meta-item">
@@ -168,8 +190,16 @@ export function InvoiceDetail() {
 
           <div class="invoice-balance-strip">
             <div class="invoice-balance-cell">
+              <span>Subtotal</span>
+              <strong class="tabular-nums">{cur}{Number(invoice.subtotal || 0).toFixed(2)}</strong>
+            </div>
+            <div class="invoice-balance-cell">
+              <span>Tax ({Number(invoice.tax_rate || 0)}%)</span>
+              <strong class="tabular-nums">{cur}{Number(invoice.tax_amount || 0).toFixed(2)}</strong>
+            </div>
+            <div class="invoice-balance-cell">
               <span>Invoice Total</span>
-              <strong class="tabular-nums">{cur}{invoice.total.toFixed(2)}</strong>
+              <strong class="tabular-nums">{cur}{Number(invoice.total || 0).toFixed(2)}</strong>
             </div>
             <div class="invoice-balance-cell">
               <span>Amount Paid</span>
@@ -177,223 +207,214 @@ export function InvoiceDetail() {
             </div>
             <div class="invoice-balance-cell">
               <span>Balance Due</span>
-              <strong class="tabular-nums" style={{ color: computedBalance > 0 ? "var(--warning)" : "var(--success)" }}>
-                {cur}{computedBalance.toFixed(2)}
+              <strong
+                class="tabular-nums"
+                style={{ color: isDraft ? "var(--text-muted)" : computedBalance > 0 ? "var(--warning)" : "var(--success)" }}
+              >
+                {isDraft ? "Draft" : `${cur}${computedBalance.toFixed(2)}`}
               </strong>
             </div>
           </div>
 
-          {/* Line items */}
-          <div class="detail-section">
-            <h3>Line Items</h3>
-            <div class="table-scroll">
-              <table class="table">
-                <thead>
-                  <tr><th>Description</th><th>Qty</th><th>Unit Price</th><th class="text-right">Total</th></tr>
-                </thead>
-                <tbody>
-                  {(invoice.lines || []).map((line) => (
-                    <tr key={line.id} class="table-row">
-                      <td>{line.description}</td>
-                      <td class="tabular-nums">{line.quantity}</td>
-                      <td class="tabular-nums">{cur}{line.unit_price.toFixed(2)}</td>
-                      <td class="text-right tabular-nums">{cur}{line.total.toFixed(2)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-                <tfoot>
-                  <tr>
-                    <td colSpan={3} class="text-right text-muted">Subtotal</td>
-                    <td class="text-right tabular-nums">{cur}{invoice.subtotal.toFixed(2)}</td>
-                  </tr>
-                  {invoice.tax_rate > 0 && (
-                    <tr>
-                      <td colSpan={3} class="text-right text-muted">Tax ({invoice.tax_rate}%)</td>
-                      <td class="text-right tabular-nums">{cur}{invoice.tax_amount.toFixed(2)}</td>
-                    </tr>
-                  )}
-                  <tr>
-                    <td colSpan={3} class="text-right text-bold">Total</td>
-                    <td class="text-right text-bold tabular-nums" style={{ fontSize: 16 }}>{cur}{invoice.total.toFixed(2)}</td>
-                  </tr>
-                  <tr>
-                    <td colSpan={3} class="text-right text-muted">Amount Paid</td>
-                    <td class="text-right tabular-nums">{cur}{computedPaid.toFixed(2)}</td>
-                  </tr>
-                  <tr>
-                    <td colSpan={3} class="text-right text-bold">Balance Due</td>
-                    <td class="text-right text-bold tabular-nums">{cur}{computedBalance.toFixed(2)}</td>
-                  </tr>
-                </tfoot>
-              </table>
-            </div>
-          </div>
+          {/* Unified Draft / Issued Line-Item Editor & Lifecycle Actions */}
+          <InvoiceEditorPanel
+            invoice={invoice}
+            currencySymbol={cur}
+            onInvoiceUpdated={handleInvoiceUpdated}
+            onIssueAndCollect={(issued) => {
+              handleInvoiceUpdated(issued);
+              setPayAmount(Number(issued.balance_due ?? issued.total ?? 0).toFixed(2));
+              setShowPaymentForm(true);
+            }}
+            onRequestCollectPayment={(issued) => {
+              setPayAmount(Number(issued.balance_due ?? issued.total ?? 0).toFixed(2));
+              setShowPaymentForm(true);
+            }}
+          />
 
-          {/* Payments & Balance Ledger */}
-          <div class="detail-section">
-            <div class="equipment-heading">
-              <h3><CreditCard size={16} style={{ verticalAlign: "text-bottom" }} /> Payments ({payments.length})</h3>
-              {canManagePayments ? (
-                <button
-                  type="button"
-                  class="btn btn-sm btn-primary"
-                  onClick={() => {
-                    setPayAmount(computedBalance > 0 ? computedBalance.toFixed(2) : "");
-                    setShowPaymentForm((v) => !v);
-                  }}
-                >
-                  <Plus size={14} /> {showPaymentForm ? "Close Form" : "Record Payment"}
-                </button>
-              ) : (
-                <button type="button" class="btn btn-sm" onClick={openAuthModal}>
-                  Sign in as Office/Admin to record payments
-                </button>
-              )}
-            </div>
+          {/* Payments & Balance Ledger (Issued invoices only — hidden on Drafts) */}
+          {!isDraft && (
+            <div class="detail-section">
+              <div class="equipment-heading">
+                <h3>
+                  <CreditCard size={16} style={{ verticalAlign: "text-bottom" }} /> Payments ({payments.length})
+                </h3>
+                {!isCancelled && (
+                  canManagePayments ? (
+                    computedBalance > 0 && (
+                      <button
+                        type="button"
+                        class="btn btn-sm btn-primary no-print"
+                        onClick={() => {
+                          setPayAmount(computedBalance > 0 ? computedBalance.toFixed(2) : "");
+                          setShowPaymentForm((v) => !v);
+                        }}
+                      >
+                        <Plus size={14} /> {showPaymentForm ? "Close Form" : "Record Payment"}
+                      </button>
+                    )
+                  ) : (
+                    <button type="button" class="btn btn-sm no-print" onClick={openAuthModal}>
+                      Sign in as Office/Admin to record payments
+                    </button>
+                  )
+                )}
+              </div>
 
-            {showPaymentForm && canManagePayments && (
-              <form class="invoice-payment-form" onSubmit={handleRecordPayment}>
-                <div class="invoice-payment-grid">
-                  <div class="form-group">
-                    <label>Amount ({cur}) *</label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      min="0.01"
-                      required
-                      value={payAmount}
-                      onInput={(e) => setPayAmount((e.target as HTMLInputElement).value)}
-                      placeholder="0.00"
-                    />
+              {showPaymentForm && canManagePayments && !isCancelled && (
+                <form class="payment-form-card no-print" onSubmit={handleRecordPayment}>
+                  <div class="payment-form-grid">
+                    <div class="form-field">
+                      <label>Amount ({cur})</label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0.01"
+                        class="input tabular-nums"
+                        value={payAmount}
+                        onInput={(e) => setPayAmount((e.target as HTMLInputElement).value)}
+                        required
+                      />
+                    </div>
+                    <div class="form-field">
+                      <label>Method</label>
+                      <select
+                        class="input"
+                        value={payMethod}
+                        onChange={(e) => setPayMethod((e.target as HTMLSelectElement).value as PaymentMethod)}
+                      >
+                        {PAYMENT_METHODS.map((m) => (
+                          <option key={m.value} value={m.value}>{m.label}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div class="form-field">
+                      <label>Paid Date</label>
+                      <input
+                        type="date"
+                        class="input"
+                        value={payDate}
+                        onInput={(e) => setPayDate((e.target as HTMLInputElement).value)}
+                      />
+                    </div>
+                    <div class="form-field">
+                      <label>Reference / Check #</label>
+                      <input
+                        type="text"
+                        class="input"
+                        placeholder="e.g., Check #1042"
+                        value={payReference}
+                        onInput={(e) => setPayReference((e.target as HTMLInputElement).value)}
+                      />
+                    </div>
                   </div>
-                  <div class="form-group">
-                    <label>Method</label>
-                    <select value={payMethod} onChange={(e) => setPayMethod((e.target as HTMLSelectElement).value as PaymentMethod)}>
-                      {PAYMENT_METHODS.map((m) => (
-                        <option key={m.value} value={m.value}>{m.label}</option>
-                      ))}
-                    </select>
-                  </div>
-                  <div class="form-group">
-                    <label>Date</label>
-                    <input
-                      type="date"
-                      value={payDate}
-                      onChange={(e) => setPayDate((e.target as HTMLInputElement).value)}
-                    />
-                  </div>
-                  <div class="form-group">
-                    <label>Reference / Check #</label>
+                  <div class="form-field" style={{ marginTop: 8 }}>
+                    <label>Notes</label>
                     <input
                       type="text"
-                      value={payReference}
-                      onInput={(e) => setPayReference((e.target as HTMLInputElement).value)}
-                      placeholder="Auth code, Check #..."
+                      class="input"
+                      placeholder="Optional payment memo"
+                      value={payNotes}
+                      onInput={(e) => setPayNotes((e.target as HTMLInputElement).value)}
                     />
                   </div>
-                </div>
-                <div class="form-group" style={{ marginTop: 10 }}>
-                  <label>Notes (optional)</label>
-                  <input
-                    type="text"
-                    value={payNotes}
-                    onInput={(e) => setPayNotes((e.target as HTMLInputElement).value)}
-                    placeholder="Deposit, partial payment, final balance..."
-                  />
-                </div>
-                <div class="invoice-payment-actions">
-                  <button type="button" class="btn btn-sm" onClick={() => setShowPaymentForm(false)}>
-                    Cancel
-                  </button>
-                  <button type="submit" class="btn btn-sm btn-primary" disabled={submittingPay}>
-                    {submittingPay ? "Recording..." : "Save Payment"}
-                  </button>
-                </div>
-              </form>
-            )}
-
-            {payments.length === 0 ? (
-              <p class="text-muted">No payments recorded yet.</p>
-            ) : (
-              <div class="invoice-payment-list">
-                {payments.map((p) => (
-                  <div key={p.id} class="invoice-payment-row">
-                    <div class="invoice-payment-main">
-                      <div class="invoice-payment-top">
-                        <strong class="tabular-nums">{cur}{p.amount.toFixed(2)}</strong>
-                        <span class="badge badge-info">{p.method.toUpperCase()}</span>
-                        {p.reference && <span class="text-muted">Ref: {p.reference}</span>}
-                      </div>
-                      <div class="text-muted" style={{ fontSize: 12 }}>
-                        {p.paid_date}{p.created_by ? ` · Recorded by ${p.created_by}` : ""}{p.notes ? ` · ${p.notes}` : ""}
-                      </div>
-                    </div>
-                    {canManagePayments && (
-                      confirmVoidPaymentId === p.id ? (
-                        <span class="inline-confirm-group">
-                          <button
-                            type="button"
-                            class="btn btn-sm btn-danger"
-                            onClick={() => {
-                              setConfirmVoidPaymentId(null);
-                              void deleteInvoicePayment(invoice.id, p.id);
-                            }}
-                          >
-                            Confirm
-                          </button>
-                          <button type="button" class="btn btn-sm" onClick={() => setConfirmVoidPaymentId(null)}>
-                            Cancel
-                          </button>
-                        </span>
-                      ) : (
-                        <button
-                          type="button"
-                          class="btn-icon danger"
-                          title="Void payment"
-                          onClick={() => setConfirmVoidPaymentId(p.id)}
-                        >
-                          <Trash2 size={14} />
-                        </button>
-                      )
-                    )}
+                  <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 10 }}>
+                    <button type="button" class="btn btn-sm" onClick={() => setShowPaymentForm(false)}>
+                      Cancel
+                    </button>
+                    <button type="submit" class="btn btn-sm btn-primary" disabled={submittingPay}>
+                      {submittingPay ? "Saving..." : "Save Payment"}
+                    </button>
                   </div>
-                ))}
-              </div>
-            )}
-          </div>
+                </form>
+              )}
+
+              {payments.length === 0 ? (
+                <p class="text-muted" style={{ fontSize: 13 }}>
+                  No payments recorded on this invoice yet.
+                </p>
+              ) : (
+                <div class="table-scroll">
+                  <table class="table">
+                    <thead>
+                      <tr>
+                        <th>Date</th>
+                        <th>Method</th>
+                        <th>Reference / Notes</th>
+                        <th class="text-right">Amount</th>
+                        {canManagePayments && <th class="no-print" />}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {payments.map((p) => (
+                        <tr key={p.id} class="table-row">
+                          <td class="tabular-nums">{p.paid_date}</td>
+                          <td style={{ textTransform: "capitalize" }}>{String(p.method).replaceAll("_", " ")}</td>
+                          <td class="text-muted">
+                            {[p.reference, p.notes].filter(Boolean).join(" · ") || "—"}
+                          </td>
+                          <td class="text-right text-bold tabular-nums">
+                            {cur}{Number(p.amount || 0).toFixed(2)}
+                          </td>
+                          {canManagePayments && (
+                            <td class="no-print text-right">
+                              {confirmVoidPaymentId === p.id ? (
+                                <span class="inline-confirm-group">
+                                  <button
+                                    type="button"
+                                    class="btn btn-sm btn-danger"
+                                    onClick={() => {
+                                      setConfirmVoidPaymentId(null);
+                                      void deleteInvoicePayment(invoice.id, p.id);
+                                    }}
+                                  >
+                                    Remove
+                                  </button>
+                                  <button type="button" class="btn btn-sm" onClick={() => setConfirmVoidPaymentId(null)}>
+                                    Cancel
+                                  </button>
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  class="btn-icon danger"
+                                  onClick={() => setConfirmVoidPaymentId(p.id)}
+                                  title="Void / remove payment"
+                                >
+                                  <Trash2 size={13} />
+                                </button>
+                              )}
+                            </td>
+                          )}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
 
           {invoice.notes && (
             <div class="detail-section">
               <h3>Notes</h3>
-              <p class="detail-notes">{invoice.notes}</p>
+              <p class="notes-text">{invoice.notes}</p>
             </div>
           )}
         </div>
 
-        <div class="detail-sidebar">
-          <div class="detail-sidebar-section">
-            <h4>Status</h4>
-            <div class="status-buttons">
-              {ALL_STATUSES.map((s) => (
-                <button
-                  key={s}
-                  class={`status-btn ${invoice.status === s ? "active" : ""}`}
-                  onClick={() => updateInvoice(invoice.id, { status: s, ...(s === "paid" ? { paid_date: new Date().toISOString().split("T")[0] } : {}) })}
-                >
-                  {s}
-                </button>
-              ))}
+        <div class="detail-sidebar no-print">
+          <div class="sidebar-section">
+            <h4>Ledger Status</h4>
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div><StatusBadge status={invoice.status} /></div>
+              <p class="text-muted" style={{ fontSize: 12, margin: 0, lineHeight: 1.5 }}>
+                Status is driven automatically by invoice issuance and recorded payments.
+                {isDraft
+                  ? " Issue this invoice to make it payable and visible in the Customer Portal."
+                  : " Record a payment, apply a customer credit, or reopen ($0 paid) to adjust."}
+              </p>
             </div>
-          </div>
-
-          <div class="detail-sidebar-section">
-            <h4>Due Date</h4>
-            <input
-              type="date"
-              value={invoice.due_date}
-              onChange={(e) => updateInvoice(invoice.id, { due_date: (e.target as HTMLInputElement).value })}
-              style={{ width: "100%", padding: "6px 8px", border: "1px solid var(--border)", borderRadius: "var(--radius-sm)", fontSize: 13 }}
-            />
           </div>
         </div>
       </div>

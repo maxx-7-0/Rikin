@@ -427,6 +427,7 @@ export function SettingsView({
         support_phone: wsForm.support_phone.trim(),
         support_email: wsForm.support_email.trim(),
         default_tax_rate: Number(wsForm.default_tax_rate) || 0,
+        credit_before_tax_default: wsForm.credit_before_tax_default !== false,
         default_payment_terms_days: Math.max(0, Math.round(Number(wsForm.default_payment_terms_days) || 0)),
         currency_symbol: wsForm.currency_symbol.trim() || "$",
         job_prefix: wsForm.job_prefix.trim().toUpperCase(),
@@ -1453,6 +1454,19 @@ export function SettingsView({
                     value={wsForm.currency_symbol}
                     onInput={(e) => setWsForm({ ...wsForm, currency_symbol: (e.target as HTMLInputElement).value })}
                   />
+                </div>
+                <div class="form-group full-width" style={{ gridColumn: "1 / -1" }}>
+                  <label class="checkbox-label" style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
+                    <input
+                      id="ws-credit-before-tax"
+                      type="checkbox"
+                      checked={wsForm.credit_before_tax_default !== false}
+                      onChange={(e) =>
+                        setWsForm({ ...wsForm, credit_before_tax_default: (e.target as HTMLInputElement).checked })
+                      }
+                    />
+                    <span>Apply fee / diagnostic credits before tax by default (reduces taxable subtotal)</span>
+                  </label>
                 </div>
                 <div class="form-group">
                   <label htmlFor="ws-job-prefix">Job ID Prefix</label>

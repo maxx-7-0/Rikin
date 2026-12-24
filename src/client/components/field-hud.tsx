@@ -9,6 +9,7 @@ import {
   CheckSquare,
   Clock,
   CloudOff,
+  CreditCard,
   Edit3,
   FileSpreadsheet,
   FileText,
@@ -42,9 +43,12 @@ import { useBackHandler } from "../hooks/use-back-layer";
 import { useSharedTechLocation, useTechLocationTracker } from "../hooks/use-tech-location-tracker";
 import { applyOutboxToQuotes, enqueueOfflineMutation, isOfflineOutboxSupported } from "../offline";
 import { isFieldScopedSession } from "../../shared/permissions";
-import { TicketPaymentSection } from "./ticket-payment-section";
+import { TicketPaymentSection, type TicketBillingSummary } from "./ticket-payment-section";
+import { BillingProgressStrip } from "./billing-progress-strip";
+import { InvoiceEditorPanel } from "./invoice-editor-panel";
 import type {
   Asset,
+  Invoice,
   Job,
   JobStatus,
   Material,
@@ -247,6 +251,65 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
   const [fieldCustomDraft, setFieldCustomDraft] = useState<Record<string, unknown>>({});
   const [fieldCustomDirty, setFieldCustomDirty] = useState(false);
   const [savingFieldCustom, setSavingFieldCustom] = useState(false);
+
+  // Unified billing pipeline state (in-place Draft editor + adaptive CTA)
+  const [billingSummary, setBillingSummary] = useState<TicketBillingSummary>({
+    invoices: [],
+    draft_invoices: [],
+    balance_due_cents: 0,
+    payment_status: "unpaid",
+  });
+  const [paymentRefreshKey, setPaymentRefreshKey] = useState(0);
+  const [draftModalInvoiceId, setDraftModalInvoiceId] = useState<string | null>(null);
+  const [draftModalInvoice, setDraftModalInvoice] = useState<Invoice | null>(null);
+  const [draftModalLoading, setDraftModalLoading] = useState(false);
+  const [pendingCollectInvoiceId, setPendingCollectInvoiceId] = useState<string | null>(null);
+
+  const handleBillingSummaryLoaded = useCallback((summary: TicketBillingSummary) => {
+    setBillingSummary(summary);
+  }, []);
+
+  const handleConsumeOpenCollect = useCallback(() => {
+    setPendingCollectInvoiceId(null);
+  }, []);
+
+  useEffect(() => {
+    if (!draftModalInvoiceId) {
+      setDraftModalInvoice(null);
+      setDraftModalLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setDraftModalLoading(true);
+    void api<{ invoice: Invoice }>("GET", `/api/invoices/${encodeURIComponent(draftModalInvoiceId)}`)
+      .then((res) => {
+        if (!cancelled) setDraftModalInvoice(res.invoice || null);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setError((err as Error).message || "Unable to load draft invoice.");
+          setDraftModalInvoiceId(null);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setDraftModalLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [draftModalInvoiceId, setError]);
+
+  useEffect(() => {
+    setBillingSummary({
+      invoices: [],
+      draft_invoices: [],
+      balance_due_cents: 0,
+      payment_status: "unpaid",
+    });
+    setDraftModalInvoiceId(null);
+    setDraftModalInvoice(null);
+    setPendingCollectInvoiceId(null);
+  }, [jobId]);
 
   const photoSectionRef = useRef<HTMLDivElement>(null);
 
@@ -783,8 +846,18 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
     if (!activeJob || busyAction) return;
     setBusyAction("invoice");
     try {
-      await createInvoiceFromJob(activeJob.id);
+      const created = await api<{ id?: string; invoice_id?: string; identifier: string }>(
+        "POST",
+        `/api/jobs/${encodeURIComponent(activeJob.id)}/invoice`,
+      );
       setShowInvoicePromptAfterComplete(false);
+      setPaymentRefreshKey((k) => k + 1);
+      await refreshAll();
+      const newInvId = created?.invoice_id || created?.id;
+      if (newInvId) {
+        setDraftModalInvoiceId(newInvId);
+        setHudNotice(`Created draft ${created.identifier}. Review lines and issue when ready.`);
+      }
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -857,14 +930,22 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
     if (!q.approved_option_id || busyAction) return;
     setBusyAction(`quote-inv:${q.id}`);
     try {
-      const res = await api<{ invoice_id?: string; identifier: string }>(
+      const res = await api<{ invoice_id?: string; identifier: string; already_converted?: boolean }>(
         "POST",
         `/api/quotes/${q.id}/convert`,
         { target: "invoice", option_id: q.approved_option_id },
       );
+      setPaymentRefreshKey((k) => k + 1);
       await refreshAll();
       await loadFieldQuotes();
-      if (res.invoice_id) navigate(`/invoices/${res.invoice_id}`);
+      if (res.invoice_id) {
+        setDraftModalInvoiceId(res.invoice_id);
+        setHudNotice(
+          res.already_converted
+            ? `Opened existing invoice ${res.identifier}.`
+            : `Created draft ${res.identifier} from ${q.identifier}.`,
+        );
+      }
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -1403,16 +1484,74 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                 >
                   <FileSpreadsheet size={14} /> New Quote
                 </button>
-                {canCreateInvoice && (
-                  <button
-                    type="button"
-                    disabled={readOnly || busyAction === "invoice"}
-                    class="btn btn-sm btn-primary"
-                    onClick={() => void handleCreateInvoice()}
-                  >
-                    <FileText size={14} /> {busyAction === "invoice" ? "Creating..." : "Create Invoice"}
-                  </button>
-                )}
+                {(() => {
+                  const firstDraft = billingSummary.draft_invoices[0] || null;
+                  const firstIssued = billingSummary.invoices[0] || null;
+                  const approvedUnconverted =
+                    jobQuotes.find(
+                      (q) => q.approved_option_id && !q.converted_invoice_id && !q.id.startsWith("offline-"),
+                    ) || null;
+                  if (firstDraft) {
+                    return (
+                      <button
+                        type="button"
+                        disabled={readOnly}
+                        class="btn btn-sm btn-primary"
+                        onClick={() => setDraftModalInvoiceId(firstDraft.id)}
+                      >
+                        <Edit3 size={14} /> Review Draft {firstDraft.identifier}
+                      </button>
+                    );
+                  }
+                  if (billingSummary.balance_due_cents > 0) {
+                    return (
+                      <button
+                        type="button"
+                        class="btn btn-sm btn-primary"
+                        onClick={() => setPendingCollectInvoiceId("__any__")}
+                      >
+                        <CreditCard size={14} /> Collect ${(billingSummary.balance_due_cents / 100).toFixed(2)}
+                      </button>
+                    );
+                  }
+                  if (firstIssued) {
+                    return (
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        onClick={() => navigate(`/invoices/${firstIssued.id}`)}
+                      >
+                        <FileText size={14} /> View Paid Invoice
+                      </button>
+                    );
+                  }
+                  if (approvedUnconverted && canCreateInvoice) {
+                    return (
+                      <button
+                        type="button"
+                        disabled={readOnly || busyAction !== null}
+                        class="btn btn-sm btn-primary"
+                        onClick={() => void handleConvertQuoteToInvoice(approvedUnconverted)}
+                      >
+                        <FileText size={14} />{" "}
+                        {busyAction === `quote-inv:${approvedUnconverted.id}` ? "Creating..." : "Create Draft Invoice"}
+                      </button>
+                    );
+                  }
+                  if (canCreateInvoice) {
+                    return (
+                      <button
+                        type="button"
+                        disabled={readOnly || busyAction === "invoice"}
+                        class="btn btn-sm btn-primary"
+                        onClick={() => void handleCreateInvoice()}
+                      >
+                        <FileText size={14} /> {busyAction === "invoice" ? "Creating..." : "Create Invoice"}
+                      </button>
+                    );
+                  }
+                  return null;
+                })()}
                 <button
                   type="button"
                   class="btn btn-sm"
@@ -1422,6 +1561,21 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                 </button>
               </div>
 
+              <BillingProgressStrip
+                compact
+                hasQuote={jobQuotes.length > 0}
+                quoteApproved={jobQuotes.some(
+                  (q) => q.status === "approved" || q.status === "converted" || Boolean(q.approved_option_id),
+                )}
+                hasDraft={billingSummary.draft_invoices.length > 0}
+                hasIssued={billingSummary.invoices.length > 0}
+                isFullyPaid={
+                  billingSummary.invoices.length > 0 &&
+                  billingSummary.balance_due_cents <= 0 &&
+                  billingSummary.draft_invoices.length === 0
+                }
+              />
+
               <TicketPaymentSection
                 ticketId={activeJob.id}
                 jobIdentifier={activeJob.identifier}
@@ -1429,6 +1583,11 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                 customerName={activeJob.customer_name || ""}
                 customerEmail={activeJob.customer_email || ""}
                 compact
+                refreshTrigger={paymentRefreshKey}
+                openCollectForInvoiceId={pendingCollectInvoiceId}
+                onConsumeOpenCollect={handleConsumeOpenCollect}
+                onSummaryLoaded={handleBillingSummaryLoaded}
+                onReviewDraft={(invId) => setDraftModalInvoiceId(invId)}
                 onPaymentsChanged={() => void refreshAll()}
               />
 
@@ -1496,17 +1655,31 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
               <section class="field-section-card">
                 <div class="field-section-head">
                   <h3><FileSpreadsheet size={16} /> Estimates &amp; Options ({jobQuotes.length})</h3>
-                  <button
-                    type="button"
-                    class="btn btn-sm btn-primary"
-                    disabled={editDisabled}
-                    onClick={() => {
-                      setEditingQuote(null);
-                      setShowQuoteBuilder(true);
-                    }}
-                  >
-                    <Plus size={14} /> Build Estimate
-                  </button>
+                  <div class="action-btns">
+                    {(billingSummary.invoices.length > 0 || billingSummary.draft_invoices.length > 0) &&
+                      canCreateInvoice &&
+                      !readOnly && (
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          disabled={busyAction === "invoice"}
+                          onClick={() => void handleCreateInvoice()}
+                        >
+                          <Plus size={13} /> Separate Invoice
+                        </button>
+                      )}
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-primary"
+                      disabled={editDisabled}
+                      onClick={() => {
+                        setEditingQuote(null);
+                        setShowQuoteBuilder(true);
+                      }}
+                    >
+                      <Plus size={14} /> Build Estimate
+                    </button>
+                  </div>
                 </div>
                 {jobQuotes.length === 0 ? (
                   <p class="text-muted">No estimates built for this visit yet. Tap Build Estimate to present Good-Better-Best options on site (works offline).</p>
@@ -1515,6 +1688,11 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                     {jobQuotes.map((q) => {
                       const isPending = q.id.startsWith("offline-");
                       const approved = q.options.find((o) => o.id === q.approved_option_id);
+                      const displayStatus = q.converted_invoice_id
+                        ? "CONVERTED"
+                        : q.approved_option_id
+                          ? "APPROVED"
+                          : q.status.toUpperCase();
                       const priceRange =
                         q.options.length > 0
                           ? `$${Math.min(...q.options.map((o) => o.total)).toFixed(0)}–$${Math.max(...q.options.map((o) => o.total)).toFixed(0)}`
@@ -1527,12 +1705,12 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                               <strong>{q.title}</strong>
                             </div>
                             <div class="text-muted tabular-nums" style={{ fontSize: 12 }}>
-                              {isPending ? "Queued offline" : q.status.toUpperCase()} · {q.options.length} option{q.options.length === 1 ? "" : "s"} ({priceRange})
+                              {isPending ? "Queued offline" : displayStatus} · {q.options.length} option{q.options.length === 1 ? "" : "s"} ({priceRange})
                               {approved ? ` · Approved ${approved.name} ($${approved.total.toFixed(2)})` : ""}
                             </div>
                           </div>
                           <div class="action-btns" style={{ flexWrap: "wrap" }}>
-                            {!isPending && q.status !== "converted" && (
+                            {!isPending && !q.converted_invoice_id && (
                               <button
                                 type="button"
                                 class="btn btn-sm"
@@ -1560,6 +1738,24 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                                 onClick={() => void handleConvertQuoteToInvoice(q)}
                               >
                                 <FileText size={13} /> Invoice
+                              </button>
+                            )}
+                            {q.converted_invoice_id && (
+                              <button
+                                type="button"
+                                class="btn btn-sm"
+                                onClick={() => {
+                                  const isDraft = billingSummary.draft_invoices.some(
+                                    (d) => d.id === q.converted_invoice_id,
+                                  );
+                                  if (isDraft) {
+                                    setDraftModalInvoiceId(q.converted_invoice_id!);
+                                  } else {
+                                    navigate(`/invoices/${q.converted_invoice_id}`);
+                                  }
+                                }}
+                              >
+                                <FileText size={13} /> Open Invoice
                               </button>
                             )}
                           </div>
@@ -2294,6 +2490,48 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
           onClose={() => setPresentingQuote(null)}
         />
       )}
+
+      {/* In-Place Draft Invoice Editor Modal */}
+      <PortalModal
+        open={Boolean(draftModalInvoiceId)}
+        title={draftModalInvoice ? `Review ${draftModalInvoice.identifier}` : "Review Draft Invoice"}
+        subtitle={activeJob ? `${activeJob.identifier} · ${activeJob.customer_name || "Customer"}` : undefined}
+        onClose={() => setDraftModalInvoiceId(null)}
+        size="lg"
+        testId="field-draft-invoice-modal"
+      >
+        {draftModalLoading || !draftModalInvoice ? (
+          <div class="loading-text" style={{ padding: "24px 0" }}>Loading draft invoice…</div>
+        ) : (
+          <InvoiceEditorPanel
+            invoice={draftModalInvoice}
+            currencySymbol={workspace.currency_symbol || "$"}
+            compact
+            onInvoiceUpdated={(updated) => {
+              setDraftModalInvoice(updated);
+              setPaymentRefreshKey((k) => k + 1);
+              void refreshAll();
+              void loadFieldQuotes();
+              if (updated.status === "sent" || updated.status === "cancelled") {
+                setDraftModalInvoiceId(null);
+                setHudNotice(
+                  updated.status === "sent"
+                    ? `${updated.identifier} issued and ready for payment.`
+                    : `${updated.identifier} cancelled.`,
+                );
+              }
+            }}
+            onIssueAndCollect={(issuedInv) => {
+              setDraftModalInvoiceId(null);
+              setPaymentRefreshKey((k) => k + 1);
+              void refreshAll();
+              void loadFieldQuotes();
+              setHudNotice(`${issuedInv.identifier} issued — collect payment now.`);
+              setPendingCollectInvoiceId(issuedInv.id);
+            }}
+          />
+        )}
+      </PortalModal>
     </div>
   );
 }

@@ -11,6 +11,7 @@ const STATUSES: { value: string; label: string }[] = [
   { value: "", label: "All" },
   { value: "draft", label: "Draft" },
   { value: "sent", label: "Sent" },
+  { value: "partial", label: "Partial" },
   { value: "paid", label: "Paid" },
   { value: "overdue", label: "Overdue" },
   { value: "cancelled", label: "Cancelled" },
@@ -40,11 +41,20 @@ export function InvoiceList() {
     );
   }
 
-  const pageTotal = invoices.reduce((sum, inv) => sum + inv.total, 0);
-  const pageBalance = invoices.reduce((sum, inv) => {
+  // Separate Drafts from Issued A/R so Draft invoices never inflate Issued Balances Due
+  const draftInvoices = invoices.filter((inv) => inv.status === "draft");
+  const issuedInvoices = invoices.filter((inv) => inv.status !== "draft" && inv.status !== "cancelled");
+
+  const draftTotal = draftInvoices.reduce((sum, inv) => sum + Number(inv.total || 0), 0);
+  const issuedTotal = issuedInvoices.reduce((sum, inv) => sum + Number(inv.total || 0), 0);
+  const issuedPaid = issuedInvoices.reduce((sum, inv) => {
     const paid = inv.amount_paid ?? (inv.status === "paid" ? inv.total : 0);
-    const bal = inv.balance_due ?? Math.max(0, inv.total - paid);
-    return sum + bal;
+    return sum + Number(paid || 0);
+  }, 0);
+  const issuedBalance = issuedInvoices.reduce((sum, inv) => {
+    const paid = inv.amount_paid ?? (inv.status === "paid" ? inv.total : 0);
+    const bal = inv.balance_due ?? Math.max(0, Number(inv.total || 0) - Number(paid || 0));
+    return sum + Number(bal || 0);
   }, 0);
 
   return (
@@ -70,7 +80,7 @@ export function InvoiceList() {
       {invoices.length === 0 ? (
         <div class="empty-state">
           <p>No invoices yet</p>
-          <p class="text-muted">Create invoices from completed jobs</p>
+          <p class="text-muted">Create invoices from jobs or approved estimates</p>
         </div>
       ) : (
         <>
@@ -91,8 +101,13 @@ export function InvoiceList() {
               </thead>
               <tbody>
                 {invoices.map((inv) => {
-                  const paid = inv.amount_paid ?? (inv.status === "paid" ? inv.total : 0);
-                  const balance = inv.balance_due ?? Math.max(0, Number((inv.total - paid).toFixed(2)));
+                  const isDraft = inv.status === "draft";
+                  const isCancelled = inv.status === "cancelled";
+                  const paid = isDraft ? 0 : inv.amount_paid ?? (inv.status === "paid" ? inv.total : 0);
+                  const balance =
+                    isDraft || isCancelled
+                      ? 0
+                      : inv.balance_due ?? Math.max(0, Number((inv.total - paid).toFixed(2)));
                   return (
                     <tr key={inv.id} class="table-row clickable" onClick={() => navigate(`/invoices/${inv.id}`)}>
                       <td><span class="identifier">{inv.identifier}</span></td>
@@ -103,9 +118,20 @@ export function InvoiceList() {
                       </td>
                       <td class="text-muted">{inv.due_date || "—"}</td>
                       <td class="text-bold text-right tabular-nums">{cur}{inv.total.toFixed(2)}</td>
-                      <td class="text-muted text-right tabular-nums">{cur}{paid.toFixed(2)}</td>
-                      <td class="text-bold text-right tabular-nums" style={{ color: balance > 0 ? "var(--warning)" : "var(--success)" }}>
-                        {cur}{balance.toFixed(2)}
+                      <td class="text-muted text-right tabular-nums">
+                        {isDraft ? "—" : `${cur}${paid.toFixed(2)}`}
+                      </td>
+                      <td
+                        class="text-bold text-right tabular-nums"
+                        style={{
+                          color: isDraft || isCancelled
+                            ? "var(--text-muted)"
+                            : balance > 0
+                              ? "var(--warning)"
+                              : "var(--success)",
+                        }}
+                      >
+                        {isDraft ? "Draft" : isCancelled ? "—" : `${cur}${balance.toFixed(2)}`}
                       </td>
                       {isAgent && (
                         <td onClick={(e) => e.stopPropagation()}>
@@ -131,20 +157,38 @@ export function InvoiceList() {
               </tbody>
               <tfoot>
                 <tr>
-                  <td colSpan={5}>This page · {invoices.length} invoices</td>
-                  <td class="text-right tabular-nums">{cur}{pageTotal.toFixed(2)}</td>
-                  <td class="text-right text-muted tabular-nums">{cur}{(pageTotal - pageBalance).toFixed(2)}</td>
-                  <td class="text-right text-bold tabular-nums">{cur}{pageBalance.toFixed(2)}</td>
+                  <td colSpan={5}>
+                    Issued A/R · {issuedInvoices.length} invoice{issuedInvoices.length === 1 ? "" : "s"}
+                  </td>
+                  <td class="text-right tabular-nums">{cur}{issuedTotal.toFixed(2)}</td>
+                  <td class="text-right text-muted tabular-nums">{cur}{issuedPaid.toFixed(2)}</td>
+                  <td class="text-right text-bold tabular-nums">{cur}{issuedBalance.toFixed(2)}</td>
                   {isAgent && <td />}
                 </tr>
+                {draftInvoices.length > 0 && (
+                  <tr class="text-muted">
+                    <td colSpan={5}>
+                      Drafts (excluded from Balance Due) · {draftInvoices.length} draft{draftInvoices.length === 1 ? "" : "s"}
+                    </td>
+                    <td class="text-right tabular-nums">{cur}{draftTotal.toFixed(2)}</td>
+                    <td class="text-right tabular-nums">—</td>
+                    <td class="text-right tabular-nums">—</td>
+                    {isAgent && <td />}
+                  </tr>
+                )}
               </tfoot>
             </table>
           </div>
 
           <div class="mobile-card-list">
             {invoices.map((inv) => {
-              const paid = inv.amount_paid ?? (inv.status === "paid" ? inv.total : 0);
-              const balance = inv.balance_due ?? Math.max(0, Number((inv.total - paid).toFixed(2)));
+              const isDraft = inv.status === "draft";
+              const isCancelled = inv.status === "cancelled";
+              const paid = isDraft ? 0 : inv.amount_paid ?? (inv.status === "paid" ? inv.total : 0);
+              const balance =
+                isDraft || isCancelled
+                  ? 0
+                  : inv.balance_due ?? Math.max(0, Number((inv.total - paid).toFixed(2)));
               return (
                 <div key={inv.id} class="mobile-record-card" onClick={() => navigate(`/invoices/${inv.id}`)}>
                   <div class="mobile-record-top">
@@ -158,10 +202,19 @@ export function InvoiceList() {
                   </div>
                   <div class="mobile-record-foot">
                     <span class="tabular-nums text-muted">
-                      Total {cur}{inv.total.toFixed(2)} · Paid {cur}{paid.toFixed(2)}
+                      Total {cur}{inv.total.toFixed(2)}{!isDraft ? ` · Paid ${cur}${paid.toFixed(2)}` : ""}
                     </span>
-                    <strong class="tabular-nums" style={{ color: balance > 0 ? "var(--warning)" : "var(--success)" }}>
-                      Bal {cur}{balance.toFixed(2)}
+                    <strong
+                      class="tabular-nums"
+                      style={{
+                        color: isDraft || isCancelled
+                          ? "var(--text-muted)"
+                          : balance > 0
+                            ? "var(--warning)"
+                            : "var(--success)",
+                      }}
+                    >
+                      {isDraft ? "Draft" : isCancelled ? "Cancelled" : `Bal ${cur}${balance.toFixed(2)}`}
                     </strong>
                   </div>
                 </div>

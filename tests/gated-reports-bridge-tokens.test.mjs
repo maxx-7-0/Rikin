@@ -205,6 +205,14 @@ test("Part A (Gated Service Report PDFs) & Part B (Browser Bridge Multi-Token Ma
       },
     });
     assert.equal(invCreate.status, 201);
+    const createdInvId = invCreate.json.id || invCreate.json.invoice?.id;
+    assert.ok(createdInvId, "Created invoice id should be returned");
+    const invIssue = await req(`/api/invoices/${createdInvId}/issue`, {
+      method: "POST",
+      token: adminSess.rawToken,
+      body: { send_email: false },
+    });
+    assert.equal(invIssue.status, 200);
     const addCheck = await req(`/api/jobs/${job.id}/checklist`, {
       method: "POST",
       token: adminSess.rawToken,

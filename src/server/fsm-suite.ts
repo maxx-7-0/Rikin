@@ -32,6 +32,11 @@ import { triggerPaidInvoiceSync, triggerVendorBillSync } from "./services/bigcap
 import { emitRealtimeEvent } from "./lib/realtime-bus.js";
 import { ensureServiceReportSchema } from "./lib/service-report-pdf.js";
 import {
+  ensureBillingPipelineSchema,
+  nextPaddedInvoiceIdentifier,
+  recalculateInvoiceTotals,
+} from "./lib/billing-pipeline.js";
+import {
   getPaymentSettingsSummary,
   getStripeClient,
   getStripeSecretKey,
@@ -866,6 +871,14 @@ fsmSuiteApp.openapi(
 
     const b = c.req.valid("json");
     const nextTaxRate = b.tax_rate ?? Number(existing.tax_rate || 0);
+    // Keep status & approved_option_id synchronized: replacing options clears approval and reverts approved -> sent
+    let nextStatus = b.status ?? existing.status;
+    if (b.options && existing.status === "approved") {
+      nextStatus = b.status ?? "sent";
+    }
+    if (!b.options && existing.status === "approved" && b.status === "sent") {
+      nextStatus = "approved";
+    }
     await run(
       `UPDATE quotes
        SET customer_id = ?, job_id = ?, asset_id = ?, title = ?, tax_rate = ?, notes = ?, status = ?, updated_at = datetime('now')
@@ -877,14 +890,14 @@ fsmSuiteApp.openapi(
         b.title ?? existing.title,
         nextTaxRate,
         b.notes ?? existing.notes,
-        b.status ?? existing.status,
+        nextStatus,
         id,
       ],
     );
 
     if (b.options) {
       await run("DELETE FROM quote_options WHERE quote_id = ?", [id]);
-      await run("UPDATE quotes SET approved_option_id = NULL WHERE id = ?", [id]);
+      await run("UPDATE quotes SET approved_option_id = NULL, approved_at = '', approved_by = '' WHERE id = ?", [id]);
       await writeQuoteOptions(id, nextTaxRate, b.options);
     }
 
@@ -914,7 +927,12 @@ fsmSuiteApp.openapi(
     const quote = await loadQuoteWithOptions(id, true);
     if (!quote) return c.json({ error: "Quote not found" }, 404);
 
-    await run("UPDATE quotes SET status = 'sent', sent_at = datetime('now'), updated_at = datetime('now') WHERE id = ?", [id]);
+    // Never regress an already approved or converted quote back to 'sent'
+    if (quote.status === "draft" || quote.status === "declined") {
+      await run("UPDATE quotes SET status = 'sent', sent_at = datetime('now'), updated_at = datetime('now') WHERE id = ?", [id]);
+    } else {
+      await run("UPDATE quotes SET sent_at = COALESCE(NULLIF(sent_at,''), datetime('now')), updated_at = datetime('now') WHERE id = ?", [id]);
+    }
     const token = await getOrCreatePortalToken(String(quote.customer_id), (quote.job_id as string | null) ?? null);
     const portalPath = `/portal/${token}`;
 
@@ -959,19 +977,27 @@ fsmSuiteApp.openapi(
     responses: {
       200: { description: "Option approved", content: json(z.any()) },
       404: { description: "Not found", content: json(ErrorSchema) },
+      409: { description: "Already converted", content: json(ErrorSchema) },
     },
   }),
   async (c) => {
+    await ensureBillingPipelineSchema();
     const { id } = c.req.valid("param");
     const { option_id } = c.req.valid("json");
+    const existingQuote = await get<{ id: string; status: string }>("SELECT id, status FROM quotes WHERE id = ?", [id]);
+    if (!existingQuote) return c.json({ error: "Quote not found" }, 404);
+    if (existingQuote.status === "converted") {
+      return c.json({ error: "This estimate has already been converted." }, 409) as never;
+    }
     const opt = await get<{ id: string; tier: string; name: string; total: number }>(
       "SELECT id, tier, name, total FROM quote_options WHERE id = ? AND quote_id = ?",
       [option_id, id],
     );
     if (!opt) return c.json({ error: "Quote option not found" }, 404);
+    const actor = await resolveActorFromContext(c);
     await run(
-      "UPDATE quotes SET status = 'approved', approved_option_id = ?, approved_at = datetime('now'), updated_at = datetime('now') WHERE id = ?",
-      [option_id, id],
+      "UPDATE quotes SET status = 'approved', approved_option_id = ?, approved_at = datetime('now'), approved_by = ?, updated_at = datetime('now') WHERE id = ?",
+      [option_id, actor.actorName || "Staff", id],
     );
     const quote = await loadQuoteWithOptions(id);
     if (quote) {
@@ -1041,12 +1067,13 @@ fsmSuiteApp.openapi(
       description: string;
       quantity: number;
       unit_price: number;
+      taxable: number;
       total: number;
       pricebook_item_id: string | null;
       material_id: string | null;
       part_unit_id: string | null;
     }>(
-      "SELECT description, quantity, unit_price, total, pricebook_item_id, material_id, part_unit_id FROM quote_option_items WHERE option_id = ?",
+      "SELECT description, quantity, unit_price, COALESCE(taxable, 1) AS taxable, total, pricebook_item_id, material_id, part_unit_id FROM quote_option_items WHERE option_id = ?",
       [chosenOptionId],
     );
 
@@ -1357,44 +1384,169 @@ fsmSuiteApp.openapi(
     }
 
     // Target === "invoice"
+    await ensureBillingPipelineSchema();
+
+    // Idempotency guard: if already converted to an existing non-cancelled invoice, return it instead of duplicating
+    if (quote.converted_invoice_id) {
+      const existingInv = await get<{ id: string; identifier: string; status: string }>(
+        "SELECT id, identifier, status FROM invoices WHERE id = ? AND status != 'cancelled'",
+        [quote.converted_invoice_id],
+      );
+      if (existingInv) {
+        return c.json(
+          {
+            ok: true,
+            target: "invoice",
+            already_converted: true,
+            invoice_id: existingInv.id,
+            identifier: existingInv.identifier,
+          },
+          200,
+        ) as never;
+      }
+    }
+
     const ws = await getWorkspaceSettings();
-    const invIdent = await nextMetaIdentifier("invoice_counter", "invoice_prefix", "INV");
+    const invIdent = await nextPaddedInvoiceIdentifier();
     const dueDate = new Date(Date.now() + ws.default_payment_terms_days * 86400000).toISOString().split("T")[0];
+    const linkedJobId = (quote.converted_job_id as string | null) ?? (quote.job_id as string | null) ?? null;
+
+    const optionTitle = String(opt.name || quote.title || "Service Estimate").trim();
+    const optionSummary = String(opt.summary || "").trim();
+    const invoiceNotes = optionSummary
+      ? `Approved Estimate ${quote.identifier} — ${optionTitle}: ${optionSummary}`
+      : `Approved Estimate ${quote.identifier} — ${optionTitle}`;
+
     const inv = await get<{ id: string; identifier: string }>(
-      `INSERT INTO invoices (identifier, customer_id, job_id, status, subtotal, tax_rate, tax_amount, total, notes, due_date)
-       VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?) RETURNING id, identifier`,
+      `INSERT INTO invoices
+         (identifier, customer_id, job_id, status, subtotal, tax_rate, tax_amount, total, notes, due_date, source_quote_id, source_option_id)
+       VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id, identifier`,
       [
         invIdent,
         quote.customer_id,
-        quote.converted_job_id ?? quote.job_id ?? null,
+        linkedJobId,
         Number(opt.subtotal || 0),
         Number(quote.tax_rate || 0),
         Number(opt.tax_amount || 0),
         Number(opt.total || 0),
-        `Approved Estimate ${quote.identifier} — ${opt.name}`,
+        invoiceNotes,
         dueDate,
+        quote.id,
+        chosenOptionId,
       ],
     );
 
-    for (const item of items) {
-      let desc = item.description;
-      if (item.material_id) {
-        const mat = await get<{ part_number: string; sku: string }>(
-          "SELECT COALESCE(part_number, '') AS part_number, COALESCE(sku, '') AS sku FROM materials WHERE id = ?",
-          [item.material_id],
+    // Load any parts already marked Used on the linked job so matching quote lines link & lock cleanly (zero duplicates!)
+    const usedJobMats = linkedJobId
+      ? await query<{
+          id: string;
+          material_id: string;
+          quantity: number;
+          unit_cost: number;
+          retail_price_snapshot: number;
+          material_name: string;
+          material_retail_price: number;
+          part_number: string;
+        }>(
+          `SELECT jm.id, jm.material_id, jm.quantity, COALESCE(jm.unit_cost, 0) AS unit_cost,
+                  COALESCE(jm.retail_price_snapshot, 0) AS retail_price_snapshot,
+                  COALESCE(m.name, 'Part') AS material_name,
+                  COALESCE(m.retail_price, 0) AS material_retail_price,
+                  COALESCE(m.part_number, '') AS part_number
+           FROM job_materials jm
+           LEFT JOIN materials m ON m.id = jm.material_id
+           WHERE jm.job_id = ? AND jm.quantity > 0`,
+          [linkedJobId],
+        )
+      : [];
+    const matchedUsedMaterialIds = new Set<string>();
+
+    if (items.length > 0) {
+      for (const item of items) {
+        let desc = String(item.description || "").trim() || optionTitle;
+        if (item.material_id) {
+          const mat = await get<{ part_number: string; sku: string }>(
+            "SELECT COALESCE(part_number, '') AS part_number, COALESCE(sku, '') AS sku FROM materials WHERE id = ?",
+            [item.material_id],
+          );
+          const mpn = mat?.part_number || mat?.sku;
+          if (mpn && !desc.includes(mpn)) desc = `${desc} (${mpn})`;
+        }
+
+        const matchedUsed = item.material_id
+          ? usedJobMats.find((um) => um.material_id === item.material_id)
+          : undefined;
+        if (matchedUsed && item.material_id) {
+          matchedUsedMaterialIds.add(item.material_id);
+        }
+
+        const sourceType = matchedUsed
+          ? "used_part"
+          : item.pricebook_item_id
+            ? "flat_rate"
+            : "quote_line";
+        const isLockedUsedPart = matchedUsed ? 1 : 0;
+        const lineTotal = Math.round(Number(item.quantity || 1) * Number(item.unit_price || 0) * 100) / 100;
+
+        await run(
+          `INSERT INTO invoice_lines
+             (invoice_id, description, quantity, unit_price, total,
+              source_type, source_part_id, source_part_log_id, source_quote_id, is_locked_used_part, is_taxable)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            inv!.id,
+            desc,
+            Number(item.quantity || 1),
+            Number(item.unit_price || 0),
+            lineTotal,
+            sourceType,
+            item.material_id ?? null,
+            matchedUsed?.id ?? null,
+            quote.id,
+            isLockedUsedPart,
+            Number(item.taxable ?? 1) ? 1 : 0,
+          ],
         );
-        const mpn = mat?.part_number || mat?.sku;
-        if (mpn && !desc.includes(mpn)) desc = `${desc} (${mpn})`;
       }
+    } else {
+      // Option had no individual sub-items: preserve exact option name & subtotal (NEVER "Standard Service")
+      const fallbackAmount = Math.round(Number(opt.subtotal || opt.total || 0) * 100) / 100;
       await run(
-        "INSERT INTO invoice_lines (invoice_id, description, quantity, unit_price, total) VALUES (?, ?, ?, ?, ?)",
-        [inv!.id, desc, item.quantity, item.unit_price, item.total],
+        `INSERT INTO invoice_lines
+           (invoice_id, description, quantity, unit_price, total, source_type, source_quote_id, is_locked_used_part, is_taxable)
+         VALUES (?, ?, 1, ?, ?, 'quote_line', ?, 0, 1)`,
+        [inv!.id, optionTitle, fallbackAmount, fallbackAmount, quote.id],
       );
     }
 
+    // Append any already-used parts on the job that were NOT already included in the quote option
+    for (const um of usedJobMats) {
+      if (matchedUsedMaterialIds.has(um.material_id)) continue;
+      const unitPrice =
+        Number(um.retail_price_snapshot || 0) > 0
+          ? Number(um.retail_price_snapshot)
+          : Number(um.material_retail_price || 0) > 0
+            ? Number(um.material_retail_price)
+            : Number(um.unit_cost || 0);
+      const lineTotal = Math.round(Number(um.quantity || 1) * unitPrice * 100) / 100;
+      const desc =
+        um.part_number && !um.material_name.includes(um.part_number)
+          ? `${um.material_name} (${um.part_number})`
+          : um.material_name;
+      await run(
+        `INSERT INTO invoice_lines
+           (invoice_id, description, quantity, unit_price, total,
+            source_type, source_part_id, source_part_log_id, is_locked_used_part, is_taxable)
+         VALUES (?, ?, ?, ?, ?, 'used_part', ?, ?, 1, 1)`,
+        [inv!.id, desc, um.quantity, unitPrice, lineTotal, um.material_id, um.id],
+      );
+    }
+
+    await recalculateInvoiceTotals(inv!.id);
+
     await run(
-      "UPDATE quotes SET status = 'converted', approved_option_id = ?, converted_invoice_id = ?, approved_at = COALESCE(NULLIF(approved_at,''), datetime('now')), updated_at = datetime('now') WHERE id = ?",
-      [chosenOptionId, inv!.id, id],
+      "UPDATE quotes SET status = 'converted', approved_option_id = ?, converted_invoice_id = ?, approved_at = COALESCE(NULLIF(approved_at,''), datetime('now')), approved_by = COALESCE(NULLIF(approved_by,''), ?), updated_at = datetime('now') WHERE id = ?",
+      [chosenOptionId, inv!.id, actor.actorName || "Staff", id],
     );
 
     return c.json({ ok: true, target: "invoice", invoice_id: inv!.id, identifier: inv!.identifier }, 201);
@@ -1541,26 +1693,40 @@ fsmSuiteApp.get("/api/portal/:token", async (c) => {
 
   const invRows = await query<Record<string, unknown>>(
     `SELECT id, identifier, status, subtotal, tax_rate, tax_amount, total, notes, due_date, paid_date, created_at
-     FROM invoices WHERE customer_id = ? AND status != 'cancelled'
+     FROM invoices WHERE customer_id = ? AND status NOT IN ('draft', 'cancelled')
      ORDER BY created_at DESC LIMIT 15`,
     [link.customer_id],
   );
+  const todayIso = new Date().toISOString().split("T")[0];
   const invoices = [];
   for (const inv of invRows) {
     const lines = await query<Record<string, unknown>>(
-      "SELECT id, description, quantity, unit_price, total FROM invoice_lines WHERE invoice_id = ? ORDER BY rowid ASC",
+      "SELECT id, description, quantity, unit_price, total, source_type, is_taxable FROM invoice_lines WHERE invoice_id = ? ORDER BY rowid ASC",
       [inv.id],
     );
     const summary = await getInvoicePaymentSummary(
       String(inv.id),
       Number(inv.total || 0),
-      String(inv.status || "draft"),
+      String(inv.status || "sent"),
     );
+    const dueDateStr = String(inv.due_date || "");
     const effectiveStatus =
       summary.balance_due_cents <= 0 && summary.amount_paid_cents > 0
         ? "paid"
-        : String(inv.status || "draft");
-    invoices.push({ ...inv, status: effectiveStatus, ...summary, lines });
+        : summary.amount_paid_cents > 0 && summary.balance_due_cents > 0
+          ? "partial"
+          : dueDateStr && dueDateStr < todayIso
+            ? "overdue"
+            : String(inv.status || "sent");
+    invoices.push({
+      ...inv,
+      status: effectiveStatus,
+      subtotal_cents: Math.round(Number(inv.subtotal || 0) * 100),
+      tax_cents: Math.round(Number(inv.tax_amount || 0) * 100),
+      total_cents: Math.max(0, Math.round(Number(inv.total || 0) * 100)),
+      ...summary,
+      lines,
+    });
   }
 
   const branding = await getWorkspaceSettings();
@@ -1591,6 +1757,7 @@ fsmSuiteApp.get("/api/portal/:token", async (c) => {
 });
 
 fsmSuiteApp.post("/api/portal/:token/quotes/:quoteId/approve", async (c) => {
+  await ensureBillingPipelineSchema();
   const token = c.req.param("token");
   const quoteId = c.req.param("quoteId");
   const link = await get<{ customer_id: string; revoked: number }>(
@@ -1602,11 +1769,20 @@ fsmSuiteApp.post("/api/portal/:token/quotes/:quoteId/approve", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as { option_id?: string };
   if (!body.option_id) return c.json({ error: "option_id is required" }, 400);
 
-  const quote = await get<{ id: string; identifier: string; customer_id: string; status: string }>(
-    "SELECT id, identifier, customer_id, status FROM quotes WHERE id = ? AND customer_id = ?",
+  const quote = await get<{
+    id: string;
+    identifier: string;
+    customer_id: string;
+    status: string;
+    approved_option_id: string | null;
+  }>(
+    "SELECT id, identifier, customer_id, status, approved_option_id FROM quotes WHERE id = ? AND customer_id = ?",
     [quoteId, link.customer_id],
   );
-  if (!quote) return c.json({ error: "Estimate not found for this customer" }, 404);
+  if (!quote || quote.status === "draft") return c.json({ error: "Estimate not found for this customer" }, 404);
+  if (quote.status === "approved" || quote.status === "converted" || quote.approved_option_id) {
+    return c.json({ error: "This estimate has already been approved and locked." }, 409);
+  }
 
   const opt = await get<{ id: string; tier: string; name: string; total: number }>(
     "SELECT id, tier, name, total FROM quote_options WHERE id = ? AND quote_id = ?",
@@ -1614,9 +1790,12 @@ fsmSuiteApp.post("/api/portal/:token/quotes/:quoteId/approve", async (c) => {
   );
   if (!opt) return c.json({ error: "Option not found" }, 404);
 
+  const cust = await get<{ name: string }>("SELECT name FROM customers WHERE id = ?", [link.customer_id]);
+  const approvedBy = cust?.name ? `${cust.name} (Customer Portal)` : "Customer Portal";
+
   await run(
-    "UPDATE quotes SET status = 'approved', approved_option_id = ?, approved_at = datetime('now'), updated_at = datetime('now') WHERE id = ?",
-    [opt.id, quoteId],
+    "UPDATE quotes SET status = 'approved', approved_option_id = ?, approved_at = datetime('now'), approved_by = ?, updated_at = datetime('now') WHERE id = ?",
+    [opt.id, approvedBy, quoteId],
   );
 
   void emitWebhookEvent("quote.approved", {
@@ -1779,6 +1958,7 @@ fsmSuiteApp.openapi(
             support_phone: z.string().trim().max(40).optional(),
             support_email: z.string().trim().max(120).optional(),
             default_tax_rate: z.number().min(0).max(30).optional(),
+            credit_before_tax_default: z.boolean().optional(),
             default_payment_terms_days: z.number().int().min(0).max(365).optional(),
             currency_symbol: z.string().trim().min(1).max(4).optional(),
             job_prefix: z.string().trim().regex(/^[A-Z0-9]{2,8}$/, "Prefix must be 2-8 uppercase alphanumeric chars").optional(),
@@ -1827,6 +2007,9 @@ fsmSuiteApp.openapi(
     if (b.support_phone !== undefined) await upsertSetting("support_phone", b.support_phone);
     if (b.support_email !== undefined) await upsertSetting("support_email", b.support_email);
     if (b.default_tax_rate !== undefined) await upsertSetting("default_tax_rate", String(b.default_tax_rate));
+    if (b.credit_before_tax_default !== undefined) {
+      await upsertSetting("credit_before_tax_default", b.credit_before_tax_default ? "1" : "0");
+    }
     if (b.default_payment_terms_days !== undefined) {
       await upsertSetting("default_payment_terms_days", String(b.default_payment_terms_days));
     }
@@ -3249,7 +3432,9 @@ async function computeAnalytics(start: string, end: string) {
     { key: "61_90", label: "61–90 Days Overdue", count: 0, total: 0 },
     { key: "90_plus", label: "90+ Days Overdue", count: 0, total: 0 },
   ];
-  const unpaidInvoices = invoices.filter((i) => i.status === "sent" || i.status === "overdue" || i.status === "draft");
+  const unpaidInvoices = invoices.filter(
+    (i) => i.status === "sent" || i.status === "partial" || i.status === "overdue",
+  );
   const unpaidDetails = [];
   let totalUnpaidBalance = 0;
   for (const inv of unpaidInvoices) {
@@ -3877,11 +4062,17 @@ fsmSuiteApp.openapi(
     if (errorResponse) return errorResponse as never;
     await ensureTicketPaymentsSchema();
     const { id } = c.req.valid("param");
-    const inv = await get<{ id: string; job_id: string | null }>(
-      "SELECT id, job_id FROM invoices WHERE id = ?",
+    const inv = await get<{ id: string; job_id: string | null; status: string }>(
+      "SELECT id, job_id, status FROM invoices WHERE id = ?",
       [id],
     );
     if (!inv) return c.json({ error: "Invoice not found" }, 404);
+    if (inv.status === "draft" || inv.status === "cancelled") {
+      return c.json(
+        { error: "Payments cannot be recorded on Draft or Cancelled invoices. Issue the invoice first." },
+        400,
+      ) as never;
+    }
     const body = c.req.valid("json");
     const paidDate = body.paid_date || new Date().toISOString().split("T")[0];
     const amountRounded = Math.round(body.amount * 100) / 100;

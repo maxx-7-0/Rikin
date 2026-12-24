@@ -1645,7 +1645,7 @@ export async function computeEnhancedAnalytics(opts: AnalyticsFilterParams) {
   ];
 
   const unpaidInvoices = scopedInvoices.filter(
-    (i) => i.status === "sent" || i.status === "overdue" || i.status === "draft",
+    (i) => i.status === "sent" || i.status === "partial" || i.status === "overdue" || i.status === "draft",
   );
 
   const paidByInv = new Map<string, number>();

@@ -559,6 +559,7 @@ export interface WorkspaceSettings {
   support_phone: string;
   support_email: string;
   default_tax_rate: number;
+  credit_before_tax_default: boolean;
   default_payment_terms_days: number;
   currency_symbol: string;
   job_prefix: string;
@@ -579,7 +580,7 @@ export async function getWorkspaceSettings(): Promise<WorkspaceSettings> {
   const [settingsRows, metaRows, assetRows, accountingEnabled] = await Promise.all([
     query<{ key: string; value: string }>(
       `SELECT key, value FROM app_settings
-       WHERE key IN ('company_name','company_tagline','support_phone','support_email','default_tax_rate','default_payment_terms_days','currency_symbol','brand_accent_color','browser_title_suffix')`,
+       WHERE key IN ('company_name','company_tagline','support_phone','support_email','default_tax_rate','credit_before_tax_default','default_payment_terms_days','currency_symbol','brand_accent_color','browser_title_suffix')`,
     ),
     query<{ key: string; value: string }>(
       "SELECT key, value FROM _meta WHERE key IN ('identifier_prefix','invoice_prefix','quote_prefix')",
@@ -595,6 +596,8 @@ export async function getWorkspaceSettings(): Promise<WorkspaceSettings> {
   const aMap = new Map(assetRows.map((r) => [r.slot, r.version_hash]));
 
   const taxParsed = parseFloat(sMap.get("default_tax_rate") ?? "8.25");
+  const creditBeforeTaxRaw = sMap.get("credit_before_tax_default");
+  const creditBeforeTaxDefault = creditBeforeTaxRaw === undefined ? true : creditBeforeTaxRaw !== "0" && creditBeforeTaxRaw !== "false";
   const termsParsed = parseInt(sMap.get("default_payment_terms_days") ?? "14", 10);
   const rawAccent = (sMap.get("brand_accent_color") || "").trim();
   const brandAccent = /^#[0-9a-fA-F]{6}$/.test(rawAccent) ? rawAccent.toLowerCase() : "";
@@ -609,6 +612,7 @@ export async function getWorkspaceSettings(): Promise<WorkspaceSettings> {
     support_phone: sMap.get("support_phone") || "",
     support_email: sMap.get("support_email") || "",
     default_tax_rate: Number.isFinite(taxParsed) ? Math.max(0, Math.min(30, taxParsed)) : 8.25,
+    credit_before_tax_default: creditBeforeTaxDefault,
     default_payment_terms_days: Number.isFinite(termsParsed) ? Math.max(0, Math.min(365, termsParsed)) : 14,
     currency_symbol: sMap.get("currency_symbol") || "$",
     job_prefix: mMap.get("identifier_prefix") || "JOB",

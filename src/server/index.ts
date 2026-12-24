@@ -39,9 +39,18 @@ import { ensureAiSchema } from "./lib/ai-provider.js";
 import { fsmAiIngestionApp, linkAttachmentToRecord } from "./fsm-ai-ingestion.js";
 import { ensureAuthRbacSchema } from "./lib/auth-store.js";
 import { ticketPaymentsApp } from "./routes/ticket-payments.js";
+import { billingPipelineApp, loadEnrichedInvoiceDetail } from "./routes/billing-pipeline.js";
 import { serviceReportsApp } from "./routes/service-reports.js";
 import { ensureServiceReportSchema, markServiceReportUpdatedIfPublished } from "./lib/service-report-pdf.js";
-import { ensureTicketPaymentsSchema } from "./lib/ticket-payments-ledger.js";
+import { ensureTicketPaymentsSchema, recalculateTicketPaymentState } from "./lib/ticket-payments-ledger.js";
+import {
+  ensureBillingPipelineSchema,
+  inspectInvoiceSafetyGuards,
+  nextPaddedInvoiceIdentifier,
+  recalculateInvoiceTotals,
+  syncUsedPartToDraftInvoice,
+  unsyncUsedPartFromInvoice,
+} from "./lib/billing-pipeline.js";
 import {
   canViewWholesaleCosts,
   checkPermission,
@@ -161,6 +170,7 @@ app.use("*", async (c, next) => {
   await ensureMobileSchema();
   await ensureRealtimeSchema();
   await ensureTicketWorkflowSchema();
+  await ensureBillingPipelineSchema();
   c.header("X-Content-Type-Options", "nosniff");
   c.header("Referrer-Policy", "strict-origin-when-cross-origin");
   c.header("Permissions-Policy", "camera=(self), microphone=(self), geolocation=(self), fullscreen=(self)");
@@ -196,6 +206,7 @@ app.use("/api/*", idempotentMutationMiddleware);
 app.route("/", realtimeEventsApp);
 app.route("/", ticketWorkflowsApp);
 app.route("/", ticketPaymentsApp);
+app.route("/", billingPipelineApp);
 app.route("/", serviceReportsApp);
 app.route("/", partsQueueUpgradeApp);
 app.route("/", fsmAdminUsersApp);
@@ -441,11 +452,7 @@ async function nextIdentifier(): Promise<string> {
 }
 
 async function nextInvoiceIdentifier(): Promise<string> {
-  const prefix = await get<{ value: string }>("SELECT value FROM _meta WHERE key = 'invoice_prefix'");
-  const counter = await get<{ value: string }>(
-    "INSERT INTO _meta (key, value) VALUES ('invoice_counter', '1') ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1 RETURNING value"
-  );
-  return `${prefix?.value || "INV"}-${counter!.value}`;
+  return nextPaddedInvoiceIdentifier();
 }
 
 // ── Stats ──────────────────────────────────────────────────────────
@@ -485,7 +492,7 @@ app.openapi(getStats, async (c) => {
   const upcomingJobs = await get<{ count: number }>("SELECT COUNT(*) as count FROM jobs WHERE status IN ('scheduled', 'confirmed') AND scheduled_date >= ? AND COALESCE(is_demo, 0) = 0", [today]);
   const completedJobs = await get<{ count: number }>("SELECT COUNT(*) as count FROM jobs WHERE status = 'completed' AND COALESCE(is_demo, 0) = 0");
   const revenue = await get<{ total: number }>("SELECT COALESCE(SUM(price), 0) as total FROM jobs WHERE status = 'completed' AND COALESCE(is_demo, 0) = 0");
-  const invOutstanding = await get<{ count: number }>("SELECT COUNT(*) as count FROM invoices WHERE status IN ('sent')");
+  const invOutstanding = await get<{ count: number }>("SELECT COUNT(*) as count FROM invoices WHERE status IN ('sent', 'partial')");
   const invOverdue = await get<{ count: number }>("SELECT COUNT(*) as count FROM invoices WHERE status = 'overdue'");
   return c.json({
     jobs: jobs?.count || 0,
@@ -2457,12 +2464,21 @@ app.openapi(addJobMaterial, async (c) => {
     data.retail_price !== undefined && (data.retail_price > 0 || (allowCosts && data.retail_price === 0))
       ? data.retail_price
       : baseRetail;
-  await run(
-    "INSERT INTO job_materials (job_id, material_id, quantity, unit_cost, unit_cost_snapshot, retail_price_snapshot, occurred_at, synced_at) VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))",
+  const insertedJm = await get<{ id: string }>(
+    "INSERT INTO job_materials (job_id, material_id, quantity, unit_cost, unit_cost_snapshot, retail_price_snapshot, occurred_at, synced_at) VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now')) RETURNING id",
     [id, data.material_id, data.quantity, cost, cost, retail],
   );
   // Automatically deduct logged quantity from technician's assigned van stock (or Main Warehouse fallback)
   await deductTechnicianVanStock(id, data.material_id, data.quantity);
+  // Bidirectional Parts Used -> Draft Invoice sync (links existing quote line or appends/spawns Draft)
+  await syncUsedPartToDraftInvoice({
+    jobId: id,
+    materialId: data.material_id,
+    description: mat?.name || "Used Part",
+    quantity: data.quantity,
+    unitPrice: retail,
+    sourcePartLogId: insertedJm?.id ?? null,
+  });
   const actor = await resolveActorFromContext(c);
   await recordJobAudit({
     jobId: id,
@@ -2483,6 +2499,7 @@ const deleteJobMaterial = createRoute({
   request: { params: IdParam },
   responses: {
     200: { description: "Deleted", content: { "application/json": { schema: OkSchema } } },
+    409: { description: "Already billed on issued invoice", content: { "application/json": { schema: ErrorSchema } } },
   },
 });
 
@@ -2490,11 +2507,22 @@ app.openapi(deleteJobMaterial, async (c) => {
   const { errorResponse } = await checkPermission(c, "action.inventory.scan_use");
   if (errorResponse) return errorResponse as never;
   const { id } = c.req.valid("param");
-  const existing = await get<{ job_id: string; quantity: number; material_name: string }>(
-    `SELECT jm.job_id, jm.quantity, COALESCE(m.name, 'Material') as material_name
+  const existing = await get<{ job_id: string; material_id: string; quantity: number; material_name: string }>(
+    `SELECT jm.job_id, jm.material_id, jm.quantity, COALESCE(m.name, 'Material') as material_name
      FROM job_materials jm LEFT JOIN materials m ON m.id = jm.material_id WHERE jm.id = ?`,
     [id],
   );
+  if (existing?.job_id) {
+    const unsync = await unsyncUsedPartFromInvoice({
+      jobId: existing.job_id,
+      materialId: existing.material_id,
+      sourcePartLogId: id,
+      quantity: existing.quantity,
+    });
+    if (unsync.blocked) {
+      return c.json({ error: unsync.message || "Part is billed on an issued invoice." }, 409) as never;
+    }
+  }
   await run("DELETE FROM job_materials WHERE id = ?", [id]);
   if (existing?.job_id) {
     const actor = await resolveActorFromContext(c);
@@ -2575,7 +2603,15 @@ app.openapi(listInvoices, async (c) => {
       Number(inv.total || 0),
       String(inv.status || "draft"),
     );
-    enriched.push({ ...inv, ...summary });
+    enriched.push({
+      ...inv,
+      ...summary,
+      subtotal_cents: Math.round(Number(inv.subtotal || 0) * 100),
+      tax_cents: Math.round(Number(inv.tax_amount || 0) * 100),
+      total_cents: Math.max(0, Math.round(Number(inv.total || 0) * 100)),
+      amount_paid_cents: Math.max(0, Math.round(Number(summary.amount_paid || 0) * 100)),
+      balance_due_cents: Math.max(0, Math.round(Number(summary.balance_due || 0) * 100)),
+    });
   }
   return c.json({ invoices: enriched, total: countRow?.count || 0 }, 200);
 });
@@ -2592,40 +2628,9 @@ const getInvoice = createRoute({
 
 app.openapi(getInvoice, async (c) => {
   const { id } = c.req.valid("param");
-  const invoice = await get<Record<string, unknown>>(
-    `SELECT i.*, c.name as customer_name, j.identifier as job_identifier
-     FROM invoices i
-     LEFT JOIN customers c ON i.customer_id = c.id
-     LEFT JOIN jobs j ON i.job_id = j.id
-     WHERE i.id = ?`, [id]
-  );
+  const invoice = await loadEnrichedInvoiceDetail(id);
   if (!invoice) return c.json({ error: "Invoice not found" }, 404);
-  const lines = await query<Record<string, unknown>>(
-    "SELECT * FROM invoice_lines WHERE invoice_id = ? ORDER BY rowid ASC", [id]
-  );
-  await ensureTicketPaymentsSchema();
-  const payments = await query<Record<string, unknown>>(
-    `SELECT tp.id, tp.invoice_id, tp.ticket_id,
-       ROUND(tp.amount_cents / 100.0, 2) AS amount,
-       tp.amount_cents, tp.method, tp.status,
-       COALESCE(tp.check_number, tp.stripe_checkout_session_id, tp.stripe_payment_intent_id, '') AS reference,
-       COALESCE(tp.notes, '') AS notes,
-       substr(tp.collected_at, 1, 10) AS paid_date,
-       COALESCE(NULLIF(tp.collected_by_name, ''), u.display_name, u.username, 'Staff') AS created_by,
-       tp.collected_at AS created_at,
-       tp.check_photo_url, tp.void_reason, tp.voided_at
-     FROM ticket_payments tp
-     LEFT JOIN users u ON u.id = tp.collected_by_user_id
-     WHERE tp.invoice_id = ?
-     ORDER BY tp.collected_at DESC`,
-    [id],
-  );
-  const summary = await getInvoicePaymentSummary(
-    id,
-    Number(invoice.total || 0),
-    String(invoice.status || "draft"),
-  );
-  return c.json({ invoice: { ...invoice, ...summary, lines, payments } }, 200);
+  return c.json({ invoice }, 200);
 });
 
 const createInvoice = createRoute({
@@ -2702,10 +2707,13 @@ const updateInvoice = createRoute({
       notes: z.string().optional(),
       due_date: z.string().optional(),
       paid_date: z.string().optional(),
+      tax_rate: z.number().min(0).max(30).optional(),
     }) } } },
   },
   responses: {
     200: { description: "Updated", content: { "application/json": { schema: OkSchema } } },
+    400: { description: "Invalid status transition", content: { "application/json": { schema: ErrorSchema } } },
+    404: { description: "Not found", content: { "application/json": { schema: ErrorSchema } } },
   },
 });
 
@@ -2718,6 +2726,34 @@ app.openapi(updateInvoice, async (c) => {
     "SELECT identifier, customer_id, job_id, status, total, due_date FROM invoices WHERE id = ?",
     [id],
   );
+  if (!existing) return c.json({ error: "Invoice not found" }, 404);
+
+  // Enforce Part 7 ledger-driven status: block direct manual overrides to paid/partial/unpaid/cancelled
+  if (data.status !== undefined && data.status !== existing.status) {
+    if (data.status === "paid" || data.status === "partial" || data.status === "unpaid") {
+      return c.json(
+        { error: "Invoice payment status is derived automatically from recorded payments. Record a payment or credit instead." },
+        400,
+      );
+    }
+    if (data.status === "cancelled") {
+      return c.json(
+        { error: "Use POST /api/invoices/:id/cancel with a reason to cancel or void an invoice safely." },
+        400,
+      );
+    }
+    if (data.status === "draft") {
+      return c.json(
+        { error: "Use POST /api/invoices/:id/reopen-draft to reopen an unpaid invoice to Draft." },
+        400,
+      );
+    }
+  }
+
+  if (data.tax_rate !== undefined && existing.status !== "draft") {
+    return c.json({ error: "Tax rate can only be modified while the invoice is in Draft status." }, 400);
+  }
+
   const fields: string[] = [];
   const vals: unknown[] = [];
   for (const [k, v] of Object.entries(data)) {
@@ -2727,8 +2763,15 @@ app.openapi(updateInvoice, async (c) => {
     fields.push("updated_at = datetime('now')");
     await run(`UPDATE invoices SET ${fields.join(", ")} WHERE id = ?`, [...vals, id]);
   }
+  if (data.tax_rate !== undefined) {
+    await recalculateInvoiceTotals(id);
+  }
+  if (existing.job_id && data.status === "sent" && existing.status === "draft") {
+    await recalculateTicketPaymentState(existing.job_id);
+  }
+
   const reqOrigin = new URL(c.req.url).origin;
-  if (existing && data.status === "sent" && existing.status !== "sent" && existing.job_id) {
+  if (data.status === "sent" && existing.status !== "sent" && existing.job_id) {
     const ws = await getWorkspaceSettings();
     const cur = ws.currency_symbol || "$";
     void triggerCustomerNotification({
@@ -2746,17 +2789,7 @@ app.openapi(updateInvoice, async (c) => {
       origin: resolveRequestPublicOrigin(c),
     });
   }
-  if (existing && data.status === "paid" && existing.status !== "paid") {
-    triggerPaidInvoiceSync(id);
-    if (existing.job_id) {
-      await scheduleReviewRequestForInvoice({
-        invoiceId: id,
-        triggerEvent: "invoice_paid",
-        origin: resolveRequestPublicOrigin(c),
-      });
-    }
-  }
-  if (existing && data.status === "overdue" && existing.status !== "overdue") {
+  if (data.status === "overdue" && existing.status !== "overdue") {
     void emitWebhookEvent("invoice.overdue", {
       invoice_id: id,
       identifier: existing.identifier,
@@ -2774,6 +2807,7 @@ const deleteInvoice = createRoute({
   request: { params: IdParam },
   responses: {
     200: { description: "Deleted", content: { "application/json": { schema: OkSchema } } },
+    409: { description: "Blocked by safety guard", content: { "application/json": { schema: ErrorSchema } } },
   },
 });
 
@@ -2781,7 +2815,30 @@ app.openapi(deleteInvoice, async (c) => {
   const { errorResponse } = await checkPermission(c, "action.jobs.delete");
   if (errorResponse) return errorResponse as never;
   const { id } = c.req.valid("param");
+
+  // Safeguard #3: Block silent deletion if invoice has succeeded payments or locked used_part rows
+  const guards = await inspectInvoiceSafetyGuards(id);
+  if (guards.has_succeeded_payments || guards.has_locked_used_parts) {
+    const reasons: string[] = [];
+    if (guards.has_succeeded_payments) {
+      reasons.push(`$${(guards.paid_cents / 100).toFixed(2)} in succeeded payments`);
+    }
+    if (guards.has_locked_used_parts) {
+      reasons.push(`${guards.locked_used_parts_count} locked Used Part line(s)`);
+    }
+    return c.json(
+      {
+        error: `Cannot delete this invoice because it has ${reasons.join(" and ")}. Cancel / Void the invoice with a reason instead so payments and parts inventory can be reconciled.`,
+      },
+      409,
+    ) as never;
+  }
+
+  const existing = await get<{ job_id: string | null }>("SELECT job_id FROM invoices WHERE id = ?", [id]);
   await run("DELETE FROM invoices WHERE id = ?", [id]);
+  if (existing?.job_id) {
+    await recalculateTicketPaymentState(existing.job_id);
+  }
   return c.json({ ok: true }, 200);
 });
 
@@ -2808,7 +2865,7 @@ app.openapi(invoiceFromJob, async (c) => {
   if (!job) return c.json({ error: "Job not found" }, 404);
 
   const identifier = await nextInvoiceIdentifier();
-  const price = job.price as number;
+  const price = Number(job.price || 0);
 
   // Gather materials used (bill customer using retail_price_snapshot / material retail_price)
   const mats = await query<Record<string, unknown>>(
@@ -2818,12 +2875,36 @@ app.openapi(invoiceFromJob, async (c) => {
      LEFT JOIN materials m ON jm.material_id = m.id WHERE jm.job_id = ?`, [id]
   );
 
-  let subtotal = price;
-  const lines: { description: string; quantity: number; unit_price: number; total: number }[] = [
-    { description: (job.service_type_name as string) || "Service", quantity: 1, unit_price: price, total: price },
-  ];
+  let subtotal = 0;
+  const lines: Array<{
+    description: string;
+    quantity: number;
+    unit_price: number;
+    total: number;
+    source_type: string;
+    source_part_id: string | null;
+    source_part_log_id: string | null;
+    is_locked_used_part: number;
+  }> = [];
+
+  if (price > 0 || mats.length === 0) {
+    const svcPrice = Math.round(price * 100) / 100;
+    lines.push({
+      description: (job.service_type_name as string) || "Service",
+      quantity: 1,
+      unit_price: svcPrice,
+      total: svcPrice,
+      source_type: "labor",
+      source_part_id: null,
+      source_part_log_id: null,
+      is_locked_used_part: 0,
+    });
+    subtotal += svcPrice;
+  }
+
   for (const m of mats) {
     const qty = Number(m.quantity || 0);
+    if (qty <= 0) continue;
     const retailSnap = Number(m.retail_price_snapshot || 0);
     const matRetail = Number(m.material_retail_price || 0);
     const unitPrice =
@@ -2840,6 +2921,10 @@ app.openapi(invoiceFromJob, async (c) => {
       quantity: qty,
       unit_price: unitPrice,
       total: lineTotal,
+      source_type: "used_part",
+      source_part_id: m.material_id ? String(m.material_id) : null,
+      source_part_log_id: m.id ? String(m.id) : null,
+      is_locked_used_part: 1,
     });
     subtotal += lineTotal;
   }
@@ -2859,12 +2944,25 @@ app.openapi(invoiceFromJob, async (c) => {
   const inv = await get<{ id: string }>("SELECT id FROM invoices WHERE identifier = ?", [identifier]);
   for (const line of lines) {
     await run(
-      "INSERT INTO invoice_lines (invoice_id, description, quantity, unit_price, total) VALUES (?, ?, ?, ?, ?)",
-      [inv!.id, line.description, line.quantity, line.unit_price, line.total]
+      `INSERT INTO invoice_lines
+         (invoice_id, description, quantity, unit_price, total, source_type, source_part_id, source_part_log_id, is_locked_used_part, is_taxable)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+      [
+        inv!.id,
+        line.description,
+        line.quantity,
+        line.unit_price,
+        line.total,
+        line.source_type,
+        line.source_part_id,
+        line.source_part_log_id,
+        line.is_locked_used_part,
+      ]
     );
   }
+  await recalculateInvoiceTotals(inv!.id);
 
-  return c.json({ ok: true, invoice_id: inv!.id }, 201);
+  return c.json({ ok: true, id: inv!.id, invoice_id: inv!.id, identifier, status: "draft" }, 201);
 });
 
 export default app;

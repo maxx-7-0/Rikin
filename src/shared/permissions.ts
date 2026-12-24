@@ -31,6 +31,7 @@ export type PermissionKey =
   | "action.view_part_cost"
   | "action.quotes.create_send"
   | "action.payments.collect"
+  | "action.invoice.apply_credit"
   | "action.report.publish"
   | "action.report.send"
   | "action.pricebook.edit"
@@ -223,6 +224,12 @@ export const PERMISSIONS_CATALOG: readonly PermissionDefinition[] = [
     description: "Collect Cash, Check, Stripe Card, and Scan-to-Pay QR payments inside open tickets. Voiding payments remains restricted to Admins and Dispatchers.",
   },
   {
+    key: "action.invoice.apply_credit",
+    group: "action",
+    label: "Apply Fee / Diagnostic Credits on Draft Invoices",
+    description: "Apply auditable diagnostic or prior-invoice fee credits to draft invoices (linked to a paid source invoice).",
+  },
+  {
     key: "action.report.publish",
     group: "action",
     label: "Publish / Hide Service Reports in Portal",
@@ -388,6 +395,7 @@ export const SYSTEM_ROLE_SEEDS: readonly SystemRoleSeed[] = [
       "action.inventory.manage_rmas",
       "action.quotes.create_send",
       "action.payments.collect",
+      "action.invoice.apply_credit",
       "action.report.publish",
       "action.report.send",
       "action.data.export",

@@ -1,5 +1,6 @@
 import { OpenAPIHono, createRoute, z } from "./app-factory.js";
 import { get, query, run } from "./db.js";
+import { syncUsedPartToDraftInvoice } from "./lib/billing-pipeline.js";
 import { recordJobAudit, resolveActorFromContext } from "./fsm-intake-audit.js";
 import { ensureAiSchema } from "./lib/ai-provider.js";
 import { canViewWholesaleCosts, checkPermission, redactWholesaleFields } from "./middleware/permissions.js";
@@ -835,13 +836,23 @@ fsmPartUnitsApp.openapi(
       );
     }
 
-    await run(
+    const jmRow = await get<{ id: string }>(
       `INSERT INTO job_materials (job_id, material_id, quantity, unit_cost, unit_cost_snapshot, retail_price_snapshot, part_unit_id, unit_code, occurred_at, synced_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now')) RETURNING id`,
       [job.id, unit.material_id, unit.quantity || 1, cost, cost, retail, unit.id, unit.unit_code],
     );
 
     await syncLocationAndMaterialStock(unit.material_id, unit.location_id, -(unit.quantity || 1));
+
+    await syncUsedPartToDraftInvoice({
+      jobId: job.id,
+      materialId: unit.material_id,
+      description: mat?.name || unit.part_number || "Used Part",
+      quantity: unit.quantity || 1,
+      unitPrice: retail,
+      sourcePartLogId: jmRow?.id ?? null,
+      sourceBoxId: unit.current_box_id ?? null,
+    });
 
     await recordPartUnitEvent({
       partUnitId: unit.id,

@@ -45,11 +45,12 @@ import {
   Wrench,
   X,
 } from "lucide-preact";
-import { useEffect } from "preact/hooks";
+import { useCallback, useEffect } from "preact/hooks";
 import { ServiceReportModal } from "./service-report-modal";
 import { ServiceReportCard } from "./service-report-card";
 import { PartsBoxesPanel, PartsBoxActionModal } from "./parts-boxes-panel";
-import { TicketPaymentSection } from "./ticket-payment-section";
+import { TicketPaymentSection, type TicketBillingSummary } from "./ticket-payment-section";
+import { BillingProgressStrip } from "./billing-progress-strip";
 import { QuoteBuilderModal, QuotePresentationModal } from "./quotes-view";
 import { AttachmentPreviewModal } from "./attachment-preview-modal";
 import { EntityTagsPicker } from "./entity-tags-picker";
@@ -148,6 +149,17 @@ export function JobDetail() {
   const [editingHelpers, setEditingHelpers] = useState(false);
   const [helperDraft, setHelperDraft] = useState<string[]>([]);
   const [savingHelpers, setSavingHelpers] = useState(false);
+  const [billingSummary, setBillingSummary] = useState<TicketBillingSummary>({
+    invoices: [],
+    draft_invoices: [],
+    balance_due_cents: 0,
+    payment_status: "unpaid",
+  });
+  const [convertingQuoteId, setConvertingQuoteId] = useState<string | null>(null);
+
+  const handleBillingSummaryLoaded = useCallback((summary: TicketBillingSummary) => {
+    setBillingSummary(summary);
+  }, []);
 
   const jobIdVal = job?.id || null;
   const canAssignDispatch = hasPermission("action.jobs.assign_dispatch");
@@ -729,15 +741,28 @@ export function JobDetail() {
             )}
           </div>
 
-          {/* Estimates & Good-Better-Best Quotes */}
-          {/* In-App Ticket Payment Collection (Cash, Check, Stripe Card & QR) */}
+          {/* 4-Step Billing Pipeline Progress + In-App Ticket Payment Collection */}
           <div class="detail-section">
+            <BillingProgressStrip
+              hasQuote={jobQuotes.length > 0}
+              quoteApproved={jobQuotes.some(
+                (q) => q.status === "approved" || q.status === "converted" || Boolean(q.approved_option_id),
+              )}
+              hasDraft={billingSummary.draft_invoices.length > 0}
+              hasIssued={billingSummary.invoices.length > 0}
+              isFullyPaid={
+                billingSummary.invoices.length > 0 &&
+                billingSummary.balance_due_cents <= 0 &&
+                billingSummary.draft_invoices.length === 0
+              }
+            />
             <TicketPaymentSection
               ticketId={job.id}
               jobIdentifier={job.identifier}
               jobPrice={job.price}
               customerName={job.customer_name || ""}
               customerEmail={job.customer_email || ""}
+              onSummaryLoaded={handleBillingSummaryLoaded}
               onPaymentsChanged={() => void refreshAll()}
             />
           </div>
@@ -783,17 +808,22 @@ export function JobDetail() {
                 {jobQuotes.map((q) => {
                   const approved = q.options.find((o) => o.id === q.approved_option_id);
                   const isPending = q.id.startsWith("offline-");
+                  const displayStatus = q.converted_invoice_id
+                    ? "CONVERTED"
+                    : q.approved_option_id
+                      ? "APPROVED"
+                      : q.status.toUpperCase();
                   return (
                     <div key={q.id} class="note-item" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
                       <div>
                         <span class="identifier">{q.identifier}</span> <strong>{q.title}</strong>
                         <div class="text-muted" style={{ fontSize: 12.5 }}>
-                          {isPending ? "Queued offline" : q.status.toUpperCase()} · {q.options.length} option{q.options.length === 1 ? "" : "s"}
+                          {isPending ? "Queued offline" : displayStatus} · {q.options.length} option{q.options.length === 1 ? "" : "s"}
                           {approved ? ` · Approved ${approved.name} ($${approved.total.toFixed(2)})` : ""}
                         </div>
                       </div>
                       <div class="action-btns">
-                        {!isPending && q.status !== "converted" && (
+                        {!isPending && !q.converted_invoice_id && (
                           <button type="button" class="btn btn-sm" onClick={() => { setEditingQuote(q); setShowQuoteBuilder(true); }}>
                             <Edit3 size={13} /> Edit
                           </button>
@@ -801,6 +831,41 @@ export function JobDetail() {
                         <button type="button" class="btn btn-sm" onClick={() => setPresentingQuote(q)}>
                           <MonitorPlay size={13} /> Present
                         </button>
+                        {approved && !q.converted_invoice_id && !isPending && !readOnly && (
+                          <button
+                            type="button"
+                            class="btn btn-sm btn-primary"
+                            disabled={convertingQuoteId === q.id}
+                            onClick={async () => {
+                              setConvertingQuoteId(q.id);
+                              try {
+                                const res = await api<{ invoice_id?: string }>(
+                                  "POST",
+                                  `/api/quotes/${encodeURIComponent(q.id)}/convert`,
+                                  { target: "invoice", option_id: q.approved_option_id },
+                                );
+                                await refreshAll();
+                                await loadJobQuotes();
+                                if (res.invoice_id) navigate(`/invoices/${res.invoice_id}`);
+                              } catch (err) {
+                                setError((err as Error).message);
+                              } finally {
+                                setConvertingQuoteId(null);
+                              }
+                            }}
+                          >
+                            <FileText size={13} /> {convertingQuoteId === q.id ? "Creating..." : "Create Invoice"}
+                          </button>
+                        )}
+                        {q.converted_invoice_id && (
+                          <button
+                            type="button"
+                            class="btn btn-sm"
+                            onClick={() => navigate(`/invoices/${q.converted_invoice_id}`)}
+                          >
+                            <FileText size={13} /> Open Invoice
+                          </button>
+                        )}
                       </div>
                     </div>
                   );

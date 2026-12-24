@@ -431,10 +431,15 @@ export interface TicketTimerLog {
   id: string;
   ticket_id: string;
   technician_id: string | null;
+  action?: "start" | "stop" | "pause" | "log";
   started_at: string;
+  ended_at?: string;
   stopped_at: string | null;
+  duration_seconds?: number;
   duration_minutes: number;
+  is_active?: boolean;
   note: string;
+  created_by?: string;
   client_mutation_id: string | null;
   occurred_at: string;
   synced_at: string;

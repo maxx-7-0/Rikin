@@ -9,6 +9,7 @@ import {
   checkPermission,
   findUnauthorizedCostWriteFields,
   getActorAttribution,
+  isAgentBypassRequest,
   redactWholesaleFields,
 } from "../middleware/permissions.js";
 import { buildJobFieldDiffs, recordJobAudit, resolveActorFromContext } from "../fsm-intake-audit.js";
@@ -379,7 +380,235 @@ export async function ensureTicketWorkflowSchema(): Promise<void> {
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_parts_orders_mutation ON parts_orders(client_mutation_id) WHERE client_mutation_id IS NOT NULL AND client_mutation_id != ''",
   );
 
+  // 9. One-time / idempotent repair of legacy paired start+stop timers and orphaned open timers on completed jobs
+  repairAllOrphanedTicketTimersSync(db);
+
   workflowSchemaDbRef = db;
+}
+
+export function parseTimerIsoMs(raw?: string | null): number | null {
+  if (!raw) return null;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return null;
+  const norm = trimmed.includes("T") ? trimmed : trimmed.replace(/\s+/, "T");
+  const withTz = /[zZ]|[+-]\d{2}:\d{2}$/.test(norm) ? norm : `${norm}Z`;
+  const ts = Date.parse(withTz);
+  return Number.isNaN(ts) ? null : ts;
+}
+
+export interface NormalizedTicketTimerLog {
+  id: string;
+  ticket_id: string;
+  technician_id: string | null;
+  action: "start" | "stop" | "pause" | "log";
+  started_at: string;
+  ended_at: string;
+  stopped_at: string | null;
+  duration_seconds: number;
+  duration_minutes: number;
+  is_active: boolean;
+  note: string;
+  created_by: string;
+  client_mutation_id: string | null;
+  occurred_at: string;
+  synced_at: string;
+}
+
+export function normalizeTimerLogRow(row: Record<string, unknown>): NormalizedTicketTimerLog {
+  const actionRaw = String(row.action || "log").toLowerCase();
+  const action: NormalizedTicketTimerLog["action"] =
+    actionRaw === "start" || actionRaw === "stop" || actionRaw === "pause" ? actionRaw : "log";
+  const endedAt = String(row.ended_at || "").trim();
+  const durationSeconds = Math.max(0, Math.round(Number(row.duration_seconds || 0) || 0));
+  return {
+    id: String(row.id || ""),
+    ticket_id: String(row.ticket_id || ""),
+    technician_id: row.technician_id ? String(row.technician_id) : null,
+    action,
+    started_at: String(row.started_at || ""),
+    ended_at: endedAt,
+    stopped_at: endedAt || null,
+    duration_seconds: durationSeconds,
+    duration_minutes: Math.round((durationSeconds / 60) * 100) / 100,
+    is_active: action === "start" && !endedAt,
+    note: String(row.note || ""),
+    created_by: String(row.created_by || ""),
+    client_mutation_id: row.client_mutation_id ? String(row.client_mutation_id) : null,
+    occurred_at: String(row.occurred_at || ""),
+    synced_at: String(row.synced_at || ""),
+  };
+}
+
+/**
+ * Closes all open `'start'` timer rows for a ticket inside a SQLite transaction,
+ * recording exact `ended_at` and `duration_seconds` solely on the `'start'` row
+ * so legacy `'stop'` rows are never double-counted.
+ */
+export function closeOpenTicketTimersSync(
+  db: ReturnType<typeof getRawDatabase>,
+  ticketId: string,
+  stopIso: string,
+  noteAppend?: string,
+): number {
+  const openRows = db
+    .prepare(
+      `SELECT id, started_at, occurred_at, note
+       FROM ticket_timer_logs
+       WHERE ticket_id = ?
+         AND action = 'start'
+         AND (ended_at IS NULL OR TRIM(ended_at) = '')
+       ORDER BY occurred_at ASC, rowid ASC`,
+    )
+    .all(ticketId) as unknown as Array<{
+    id: string;
+    started_at: string;
+    occurred_at: string;
+    note: string;
+  }>;
+
+  if (openRows.length === 0) return 0;
+
+  const endMs = parseTimerIsoMs(stopIso) ?? Date.now();
+  const updateStmt = db.prepare(
+    `UPDATE ticket_timer_logs
+     SET ended_at = ?, duration_seconds = ?, note = ?
+     WHERE id = ?`,
+  );
+
+  for (const r of openRows) {
+    const startMs = parseTimerIsoMs(r.started_at || r.occurred_at);
+    const durSec = startMs != null ? Math.max(0, Math.round((endMs - startMs) / 1000)) : 0;
+    const nextNote = noteAppend
+      ? r.note && !r.note.includes(noteAppend)
+        ? `${r.note} · ${noteAppend}`.slice(0, 300)
+        : r.note || noteAppend
+      : r.note || "";
+    updateStmt.run(stopIso, durSec, nextNote, r.id);
+  }
+  return openRows.length;
+}
+
+/**
+ * Repairs legacy unpaired `'start'` + `'stop'`/`'pause'` rows AND orphaned open `'start'`
+ * rows on already-completed jobs for a single ticket.
+ * Safeguard #1: ensures paired legacy `'stop'`/`'pause'` rows have `duration_seconds = 0`
+ * once their `'start'` row holds the canonical duration so nothing is double-counted.
+ */
+export function repairTicketTimersSync(
+  db: ReturnType<typeof getRawDatabase>,
+  ticketId: string,
+): number {
+  let repaired = 0;
+  const rows = db
+    .prepare(
+      `SELECT id, action, started_at, ended_at, duration_seconds, occurred_at, rowid
+       FROM ticket_timer_logs
+       WHERE ticket_id = ?
+       ORDER BY occurred_at ASC, rowid ASC`,
+    )
+    .all(ticketId) as unknown as Array<{
+    id: string;
+    action: string;
+    started_at: string;
+    ended_at: string;
+    duration_seconds: number;
+    occurred_at: string;
+    rowid: number;
+  }>;
+
+  if (rows.length === 0) return 0;
+
+  // 1. Pair any legacy open 'start' row with the earliest subsequent 'stop'/'pause' row
+  const openStarts: typeof rows = [];
+  for (const row of rows) {
+    const act = String(row.action || "").toLowerCase();
+    if (act === "start") {
+      if (!String(row.ended_at || "").trim()) {
+        openStarts.push(row);
+      }
+    } else if (act === "stop" || act === "pause") {
+      if (openStarts.length > 0) {
+        const stopTs = String(row.ended_at || row.occurred_at || new Date().toISOString()).trim();
+        const stopMs = parseTimerIsoMs(stopTs);
+        while (openStarts.length > 0) {
+          const st = openStarts.shift()!;
+          const startMs = parseTimerIsoMs(st.started_at || st.occurred_at);
+          const durSec =
+            startMs != null && stopMs != null ? Math.max(0, Math.round((stopMs - startMs) / 1000)) : 0;
+          db.prepare("UPDATE ticket_timer_logs SET ended_at = ?, duration_seconds = ? WHERE id = ?").run(
+            stopTs,
+            durSec,
+            st.id,
+          );
+          repaired += 1;
+        }
+      }
+      // Clear duration_seconds on stop/pause marker rows so legacy stop rows can never be double-counted
+      if (Number(row.duration_seconds || 0) > 0) {
+        db.prepare("UPDATE ticket_timer_logs SET duration_seconds = 0 WHERE id = ?").run(row.id);
+      }
+    }
+  }
+
+  // 2. If the job is already completed (status = 'completed' OR completed_at set), auto-close any still-open 'start' rows
+  if (openStarts.length > 0) {
+    const job = db
+      .prepare("SELECT status, completed_at FROM jobs WHERE id = ?")
+      .get(ticketId) as { status?: string; completed_at?: string | null } | undefined;
+    const isCompleted =
+      job?.status === "completed" || Boolean(job?.completed_at && String(job.completed_at).trim());
+    if (isCompleted) {
+      const stopTs =
+        job?.completed_at && String(job.completed_at).trim()
+          ? String(job.completed_at).trim()
+          : new Date().toISOString();
+      repaired += closeOpenTicketTimersSync(db, ticketId, stopTs, "Auto-stopped on job completion");
+    }
+  }
+
+  return repaired;
+}
+
+function repairAllOrphanedTicketTimersSync(db: ReturnType<typeof getRawDatabase>): void {
+  const candidates = db
+    .prepare(
+      `SELECT DISTINCT t.ticket_id
+       FROM ticket_timer_logs t
+       JOIN jobs j ON j.id = t.ticket_id
+       WHERE (t.action = 'start' AND (t.ended_at IS NULL OR TRIM(t.ended_at) = ''))
+          OR (t.action IN ('stop', 'pause') AND COALESCE(t.duration_seconds, 0) > 0)`,
+    )
+    .all() as unknown as Array<{ ticket_id: string }>;
+
+  for (const row of candidates) {
+    if (row.ticket_id) {
+      repairTicketTimersSync(db, row.ticket_id);
+    }
+  }
+}
+
+export async function closeOpenTicketTimers(
+  ticketId: string,
+  stopIso?: string | null,
+  noteAppend?: string,
+): Promise<number> {
+  await ensureTicketWorkflowSchema();
+  const effectiveStop = stopIso && String(stopIso).trim() ? String(stopIso).trim() : new Date().toISOString();
+  return runInTransactionSync((db) => closeOpenTicketTimersSync(db, ticketId, effectiveStop, noteAppend));
+}
+
+export async function loadNormalizedTicketTimerLogs(
+  ticketId: string,
+): Promise<NormalizedTicketTimerLog[]> {
+  await ensureTicketWorkflowSchema();
+  runInTransactionSync((db) => {
+    repairTicketTimersSync(db, ticketId);
+  });
+  const rows = await query<Record<string, unknown>>(
+    "SELECT * FROM ticket_timer_logs WHERE ticket_id = ? ORDER BY occurred_at DESC, rowid DESC",
+    [ticketId],
+  );
+  return rows.map(normalizeTimerLogRow);
 }
 
 export async function resolveStatusByIdOrKey(
@@ -446,10 +675,7 @@ async function hydrateTicketPayload(ticketId: string, allowCosts: boolean): Prom
        ORDER BY h.occurred_at DESC, h.rowid DESC`,
       [ticketId],
     ),
-    query<Record<string, unknown>>(
-      "SELECT * FROM ticket_timer_logs WHERE ticket_id = ? ORDER BY occurred_at DESC, rowid DESC",
-      [ticketId],
-    ),
+    loadNormalizedTicketTimerLogs(ticketId),
     query<Record<string, unknown>>(
       "SELECT * FROM parts_orders WHERE job_id = ? ORDER BY requested_at DESC",
       [ticketId],
@@ -1119,6 +1345,10 @@ async function handleStatusTransition(c: import("hono").Context) {
       params.push(occurredAt);
     }
     if (targetStatus.system_effect === "completed") {
+      const effectiveCompletedAt =
+        fresh.completed_at && String(fresh.completed_at).trim()
+          ? String(fresh.completed_at).trim()
+          : occurredAt;
       if (!fresh.completed_at) {
         updates.push("completed_at = ?");
         params.push(occurredAt);
@@ -1127,6 +1357,7 @@ async function handleStatusTransition(c: import("hono").Context) {
         updates.push("completion_notes = ?");
         params.push(note);
       }
+      closeOpenTicketTimersSync(db, ticketId, effectiveCompletedAt, "Auto-stopped on job completion");
     }
     if (targetStatus.system_effect === "rescheduled" && rescheduleDate) {
       updates.push("scheduled_date = ?");
@@ -1564,10 +1795,7 @@ ticketWorkflowsApp.post("/api/tickets/:id/signatures", async (c) => {
 ticketWorkflowsApp.get("/api/tickets/:id/timer", async (c) => {
   await ensureTicketWorkflowSchema();
   const ticketId = c.req.param("id");
-  const logs = await query<Record<string, unknown>>(
-    "SELECT * FROM ticket_timer_logs WHERE ticket_id = ? ORDER BY occurred_at DESC, rowid DESC",
-    [ticketId],
-  );
+  const logs = await loadNormalizedTicketTimerLogs(ticketId);
   return c.json({ logs }, 200);
 });
 
@@ -1588,42 +1816,240 @@ ticketWorkflowsApp.post("/api/tickets/:id/timer", async (c) => {
       "SELECT * FROM ticket_timer_logs WHERE client_mutation_id = ?",
       [clientMutationId],
     );
-    if (existing) return c.json({ ok: true, idempotent_replay: true, log: existing }, 200);
+    if (existing) {
+      const timerLogs = await loadNormalizedTicketTimerLogs(ticketId);
+      return c.json(
+        {
+          ok: true,
+          idempotent_replay: true,
+          log: normalizeTimerLogRow(existing),
+          timer_logs: timerLogs,
+        },
+        200,
+      );
+    }
   }
 
-  const job = await get<{ id: string; technician_id: string | null; started_at: string }>(
-    "SELECT id, technician_id, started_at FROM jobs WHERE id = ?",
+  const job = await get<{
+    id: string;
+    technician_id: string | null;
+    status: string;
+    started_at: string | null;
+    completed_at: string | null;
+  }>(
+    "SELECT id, technician_id, status, started_at, completed_at FROM jobs WHERE id = ?",
     [ticketId],
   );
   if (!job) return c.json({ error: "Ticket not found." }, 404);
 
   const rawAction = String(body.action || "log").trim().toLowerCase();
   const action = ["start", "stop", "pause", "log"].includes(rawAction) ? rawAction : "log";
-  const occurredAt = String(body.occurred_at || new Date().toISOString());
+  const occurredAt = String(body.occurred_at || new Date().toISOString()).trim() || new Date().toISOString();
   const syncedAt = new Date().toISOString();
-  const startedAt = String(body.started_at || (action === "start" ? occurredAt : ""));
-  const endedAt = String(body.ended_at || (action === "stop" || action === "pause" ? occurredAt : ""));
-  const durationSeconds = Math.max(0, Math.round(Number(body.duration_seconds || 0) || 0));
   const note = String(body.note || "").trim().slice(0, 300);
   const techId = (body.technician_id ? String(body.technician_id) : null) || session?.technicianId || job.technician_id || null;
   const actor = await getActorAttribution(c);
 
-  const log = await get<Record<string, unknown>>(
-    `INSERT INTO ticket_timer_logs (ticket_id, technician_id, action, started_at, ended_at, duration_seconds, note, created_by, client_mutation_id, occurred_at, synced_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
-    [ticketId, techId, action, startedAt, endedAt, durationSeconds, note, actor.username, clientMutationId || null, occurredAt, syncedAt],
-  );
-
-  if (action === "start" && !job.started_at) {
-    await run("UPDATE jobs SET started_at = ?, updated_at = datetime('now') WHERE id = ?", [occurredAt, ticketId]);
+  const isCompletedJob = job.status === "completed" || Boolean(job.completed_at && String(job.completed_at).trim());
+  if (action === "start" && isCompletedJob) {
+    return c.json({ error: "Cannot start Wrench Time on a completed job." }, 400);
   }
+
+  const txResult = runInTransactionSync((db) => {
+    // First repair any legacy unpaired rows on this ticket so open state is canonical
+    repairTicketTimersSync(db, ticketId);
+
+    if (action === "start") {
+      // Idempotently return any already-active timer session instead of stacking duplicates
+      const existingOpen = db
+        .prepare(
+          `SELECT * FROM ticket_timer_logs
+           WHERE ticket_id = ? AND action = 'start' AND (ended_at IS NULL OR TRIM(ended_at) = '')
+           ORDER BY occurred_at DESC, rowid DESC LIMIT 1`,
+        )
+        .get(ticketId) as Record<string, unknown> | undefined;
+      if (existingOpen) {
+        return { log: existingOpen, closedCount: 0, alreadyRunning: true };
+      }
+
+      const startedAt = String(body.started_at || occurredAt).trim() || occurredAt;
+      const inserted = db
+        .prepare(
+          `INSERT INTO ticket_timer_logs (ticket_id, technician_id, action, started_at, ended_at, duration_seconds, note, created_by, client_mutation_id, occurred_at, synced_at)
+           VALUES (?, ?, 'start', ?, '', 0, ?, ?, ?, ?, ?) RETURNING *`,
+        )
+        .get(
+          ticketId,
+          techId,
+          startedAt,
+          note,
+          actor.username,
+          clientMutationId || null,
+          occurredAt,
+          syncedAt,
+        ) as Record<string, unknown>;
+
+      if (!job.started_at) {
+        db.prepare("UPDATE jobs SET started_at = ?, updated_at = datetime('now') WHERE id = ?").run(
+          startedAt,
+          ticketId,
+        );
+      }
+      return { log: inserted, closedCount: 0, alreadyRunning: false };
+    }
+
+    if (action === "stop" || action === "pause") {
+      const stopAt = String(body.ended_at || occurredAt).trim() || occurredAt;
+      // Atomically close every open 'start' session row with ended_at & exact duration_seconds
+      const closedCount = closeOpenTicketTimersSync(db, ticketId, stopAt);
+      // Record an audit marker row with duration_seconds = 0 (Safeguard #1: duration lives ONLY on the closed 'start' row)
+      const inserted = db
+        .prepare(
+          `INSERT INTO ticket_timer_logs (ticket_id, technician_id, action, started_at, ended_at, duration_seconds, note, created_by, client_mutation_id, occurred_at, synced_at)
+           VALUES (?, ?, ?, '', ?, 0, ?, ?, ?, ?, ?) RETURNING *`,
+        )
+        .get(
+          ticketId,
+          techId,
+          action,
+          stopAt,
+          note,
+          actor.username,
+          clientMutationId || null,
+          occurredAt,
+          syncedAt,
+        ) as Record<string, unknown>;
+      return { log: inserted, closedCount, alreadyRunning: false };
+    }
+
+    // Standalone manual 'log' entry
+    const startedAt = String(body.started_at || "").trim();
+    const endedAt = String(body.ended_at || occurredAt).trim();
+    const durationSeconds = Math.max(0, Math.round(Number(body.duration_seconds || 0) || 0));
+    const inserted = db
+      .prepare(
+        `INSERT INTO ticket_timer_logs (ticket_id, technician_id, action, started_at, ended_at, duration_seconds, note, created_by, client_mutation_id, occurred_at, synced_at)
+         VALUES (?, ?, 'log', ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+      )
+      .get(
+        ticketId,
+        techId,
+        startedAt,
+        endedAt,
+        durationSeconds,
+        note,
+        actor.username,
+        clientMutationId || null,
+        occurredAt,
+        syncedAt,
+      ) as Record<string, unknown>;
+    return { log: inserted, closedCount: 0, alreadyRunning: false };
+  });
+
+  const timerLogs = await loadNormalizedTicketTimerLogs(ticketId);
 
   await emitRealtimeEvent({
     type: "ticket.timer_logged",
     id: ticketId,
     actor_mutation_id: clientMutationId || null,
   });
-  return c.json({ ok: true, log }, 201);
+  return c.json(
+    {
+      ok: true,
+      log: normalizeTimerLogRow(txResult.log),
+      closed_count: txResult.closedCount,
+      already_running: txResult.alreadyRunning,
+      timer_logs: timerLogs,
+    },
+    txResult.alreadyRunning ? 200 : 201,
+  );
+});
+
+// Admin / Dispatcher Wrench Time duration editor (caps/corrects saved total without double-counting)
+ticketWorkflowsApp.put("/api/tickets/:id/timer/duration", async (c) => {
+  const { session, errorResponse } = await checkPermission(c, "action.jobs.create_edit");
+  if (errorResponse) return errorResponse;
+  const agentBypass = isAgentBypassRequest(c);
+  const canEditDuration =
+    agentBypass ||
+    Boolean(session?.isSystemAdmin) ||
+    session?.role === "admin" ||
+    session?.role === "dispatcher";
+  if (!canEditDuration) {
+    return c.json(
+      { error: "Only Admins and Dispatchers can edit saved Wrench Time duration." },
+      403,
+    );
+  }
+
+  await ensureTicketWorkflowSchema();
+  const ticketId = c.req.param("id");
+  const body = (await c.req.json().catch(() => null)) as {
+    duration_minutes?: number;
+    note?: string;
+  } | null;
+  if (!body || body.duration_minutes === undefined || body.duration_minutes === null) {
+    return c.json({ error: "duration_minutes is required." }, 400);
+  }
+  const durationMinutes = Number(body.duration_minutes);
+  if (!Number.isFinite(durationMinutes) || durationMinutes < 0 || durationMinutes > 14400) {
+    return c.json({ error: "duration_minutes must be between 0 and 14400 (240 hours)." }, 400);
+  }
+
+  const job = await get<{
+    id: string;
+    technician_id: string | null;
+    started_at: string | null;
+    completed_at: string | null;
+  }>(
+    "SELECT id, technician_id, started_at, completed_at FROM jobs WHERE id = ?",
+    [ticketId],
+  );
+  if (!job) return c.json({ error: "Ticket not found." }, 404);
+
+  const actor = await getActorAttribution(c);
+  const nowIso = new Date().toISOString();
+  const effectiveEnd =
+    job.completed_at && String(job.completed_at).trim() ? String(job.completed_at).trim() : nowIso;
+  const durationSeconds = Math.max(0, Math.round(durationMinutes * 60));
+  const reasonNote = String(body.note || "").trim().slice(0, 220);
+  const fullNote = reasonNote
+    ? `Admin adjusted Wrench Time (${Math.round(durationMinutes)}m): ${reasonNote}`
+    : `Admin adjusted Wrench Time to ${Math.round(durationMinutes)}m`;
+
+  runInTransactionSync((db) => {
+    closeOpenTicketTimersSync(db, ticketId, effectiveEnd, "Closed during Admin duration edit");
+    // Zero out previous rows' duration_seconds while keeping start/end timestamps intact for audit trail
+    db.prepare("UPDATE ticket_timer_logs SET duration_seconds = 0 WHERE ticket_id = ?").run(ticketId);
+    db.prepare(
+      `INSERT INTO ticket_timer_logs (ticket_id, technician_id, action, started_at, ended_at, duration_seconds, note, created_by, occurred_at, synced_at)
+       VALUES (?, ?, 'log', ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      ticketId,
+      job.technician_id || null,
+      String(job.started_at || ""),
+      effectiveEnd,
+      durationSeconds,
+      fullNote,
+      actor.username,
+      nowIso,
+      nowIso,
+    );
+  });
+
+  const timerLogs = await loadNormalizedTicketTimerLogs(ticketId);
+  await emitRealtimeEvent({ type: "ticket.timer_logged", id: ticketId });
+  await emitRealtimeEvent({ type: "ticket.updated", id: ticketId });
+
+  return c.json(
+    {
+      ok: true,
+      duration_minutes: Math.round(durationMinutes),
+      duration_seconds: durationSeconds,
+      timer_logs: timerLogs,
+    },
+    200,
+  );
 });
 
 // 4e. Atomic Add Part (van stock decrement + offline stock_discrepancy safety): POST /api/tickets/:id/parts

@@ -15040,6 +15040,92 @@ body.rikin-scroll-locked {
   color: var(--danger, #dc2626);
 }
 
+/* ── Collapsible Payment Attempts Drawer (Desktop & Mobile) ── */
+.payment-attempts-drawer {
+  margin-top: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-sunken);
+  overflow: hidden;
+}
+
+.payment-attempts-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+}
+
+.payment-attempts-toggle:hover {
+  color: var(--text);
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+}
+
+.payment-attempts-toggle-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pay-drawer-review-alert {
+  margin-top: 0;
+}
+
+.payment-attempts-body {
+  border-top: 1px solid var(--border);
+  padding: 8px 10px;
+  background: color-mix(in srgb, var(--card-bg) 65%, var(--surface-sunken));
+}
+
+.payment-attempts-body .table {
+  margin: 0;
+}
+
+/* ── Wrench Time Admin Duration Editor ── */
+.field-time-cell-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  margin-top: 4px;
+  flex-wrap: wrap;
+}
+
+.wrench-edit-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px;
+  font-size: 11px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.wrench-edit-btn:hover {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+.wrench-edit-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
 
 
 

@@ -517,7 +517,7 @@ export async function expireStalePendingStripePayments(filter?: {
        SET status = 'expired',
            notes = CASE WHEN COALESCE(notes, '') = '' THEN 'Expired after 24 hours without completion' ELSE notes END
        WHERE status = 'pending'
-         AND method IN ('stripe_card', 'stripe_qr')
+         AND method IN ('stripe_card', 'stripe_qr', 'customer_portal')
          AND ticket_id = ?
          AND datetime(collected_at) <= datetime('now', '-24 hours')`,
       [filter.ticketId],
@@ -530,7 +530,7 @@ export async function expireStalePendingStripePayments(filter?: {
        SET status = 'expired',
            notes = CASE WHEN COALESCE(notes, '') = '' THEN 'Expired after 24 hours without completion' ELSE notes END
        WHERE status = 'pending'
-         AND method IN ('stripe_card', 'stripe_qr')
+         AND method IN ('stripe_card', 'stripe_qr', 'customer_portal')
          AND (
            invoice_id = ?
            OR EXISTS (SELECT 1 FROM ticket_payment_allocations a WHERE a.payment_id = ticket_payments.id AND a.invoice_id = ?)
@@ -545,7 +545,7 @@ export async function expireStalePendingStripePayments(filter?: {
      SET status = 'expired',
          notes = CASE WHEN COALESCE(notes, '') = '' THEN 'Expired after 24 hours without completion' ELSE notes END
      WHERE status = 'pending'
-       AND method IN ('stripe_card', 'stripe_qr')
+       AND method IN ('stripe_card', 'stripe_qr', 'customer_portal')
        AND datetime(collected_at) <= datetime('now', '-24 hours')`,
   );
   return Number((res as { changes?: number })?.changes || 0);

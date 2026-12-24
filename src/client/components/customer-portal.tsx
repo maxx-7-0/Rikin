@@ -276,7 +276,18 @@ export function CustomerPortalView({ token }: { token: string }) {
         `/api/portal/${encodeURIComponent(token)}/invoices/${encodeURIComponent(inv.id)}/checkout`,
         { method: "POST" },
       );
-      const json = (await res.json()) as { checkout_url?: string; error?: string };
+      const json = (await res.json()) as {
+        already_succeeded?: boolean;
+        paid?: boolean;
+        checkout_url?: string;
+        error?: string;
+      };
+      if (res.ok && (json.already_succeeded || json.paid)) {
+        setApprovedBanner("Payment received! Thank you — your invoice balance has been updated.");
+        setPayingInvoiceId(null);
+        await loadPortal(true);
+        return;
+      }
       if (!res.ok || !json.checkout_url) {
         throw new Error(json.error || "Unable to start online checkout.");
       }

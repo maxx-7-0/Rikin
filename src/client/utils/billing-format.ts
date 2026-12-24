@@ -81,6 +81,7 @@ export function formatPaymentMethodLabel(method: string | null | undefined): str
     case "scan_qr":
       return "Scan QR";
     case "stripe_portal":
+    case "customer_portal":
     case "portal":
       return "Portal";
     case "cash":
@@ -133,7 +134,21 @@ export function isManualVoidableMethod(method: string | null | undefined): boole
 
 export function isStripeMethod(method: string | null | undefined): boolean {
   const m = String(method || "").toLowerCase().trim();
-  return m === "stripe_card" || m === "stripe_qr" || m === "stripe_portal";
+  return (
+    m === "stripe_card" ||
+    m === "stripe_qr" ||
+    m === "stripe_portal" ||
+    m === "customer_portal"
+  );
+}
+
+/**
+ * Returns true for transient/unsettled attempt statuses that belong in the
+ * collapsed "Payment Attempts" drawer rather than the primary Payments ledger.
+ */
+export function isPaymentAttemptStatus(status: string | null | undefined): boolean {
+  const s = String(status || "").toLowerCase().trim();
+  return s === "pending" || s === "expired" || s === "failed";
 }
 
 export function parseInvoiceSeq(identifier: string): number {

@@ -618,17 +618,35 @@ export function CollectPaymentModal({
     try {
       const allocFields = buildAllocationRequestFields();
       const res = await api<{
+        already_succeeded?: boolean;
+        reused?: boolean;
         payment_id: string;
         session_id: string;
-        checkout_url: string;
+        checkout_url?: string;
         amount_cents: number;
-        is_demo: boolean;
+        balance_due_cents?: number;
+        is_demo?: boolean;
       }>("POST", `/api/tickets/${encodeURIComponent(ticketId)}/payments/stripe/qr-session`, {
         amount_cents: amountCents,
         ...allocFields,
       });
+      if (res.already_succeeded) {
+        setCompleted({
+          paymentId: res.payment_id,
+          invoiceIdentifier: isAllUnpaid ? `${plannedAllocations.length} Invoices` : selectedInvoice?.identifier ?? null,
+          allocationsSummary: isAllUnpaid ? allocationsSummaryText : null,
+          method: "stripe_qr",
+          amountCents: res.amount_cents || amountCents,
+          remainingBalanceCents:
+            res.balance_due_cents ?? Math.max(0, balanceDueCents - (res.amount_cents || amountCents)),
+          invoiceRemainingBalanceCents: Math.max(0, targetBalanceCents - (res.amount_cents || amountCents)),
+          queuedOffline: false,
+        });
+        await onPaymentRecorded();
+        return;
+      }
       setQrPaymentId(res.payment_id);
-      setQrCheckoutUrl(res.checkout_url);
+      setQrCheckoutUrl(res.checkout_url || null);
       setQrAmountCents(res.amount_cents);
       setQrTargetKey(selectedTarget);
       setQrDemoMode(Boolean(res.is_demo));

@@ -4,6 +4,8 @@ import {
   ArrowLeft,
   Ban,
   Check,
+  ChevronDown,
+  ChevronUp,
   CreditCard,
   Printer,
   RefreshCw,
@@ -25,6 +27,7 @@ import {
   formatPaymentMethodLabel,
   formatPaymentStatusLabel,
   isManualVoidableMethod,
+  isPaymentAttemptStatus,
   isStripeMethod,
 } from "../utils/billing-format";
 import type { Invoice, InvoicePayment, PaymentMethod } from "../types";
@@ -80,9 +83,10 @@ export function InvoiceDetail() {
   const [payNotes, setPayNotes] = useState("");
   const [submittingPay, setSubmittingPay] = useState(false);
 
-  // Pending Stripe actions & Manual Void modal
+  // Pending Stripe actions, Attempts drawer & Manual Void modal
   const [busyPaymentId, setBusyPaymentId] = useState<string | null>(null);
   const [ledgerNotice, setLedgerNotice] = useState<string | null>(null);
+  const [attemptsOpen, setAttemptsOpen] = useState(false);
   const [voidTarget, setVoidTarget] = useState<InvoicePayment | null>(null);
   const [voidReason, setVoidReason] = useState("");
   const [voiding, setVoiding] = useState(false);
@@ -99,6 +103,7 @@ export function InvoiceDetail() {
     setDueDateInput(invoice.due_date || "");
     setDueDateSaved(false);
     setLedgerNotice(null);
+    setAttemptsOpen(false);
     setVoidTarget(null);
     setVoidReason("");
     setPayAmount(computedBalance > 0 ? computedBalance.toFixed(2) : "");
@@ -161,15 +166,19 @@ export function InvoiceDetail() {
   }, [loadTicketPaymentContext]);
 
   const payments = invoice?.payments || [];
-  const paymentCounts = useMemo(() => {
-    let succeeded = 0;
-    let pending = 0;
+  const { ledgerPayments, attemptPayments, hasFlaggedAttempts } = useMemo(() => {
+    const ledger: InvoicePayment[] = [];
+    const attempts: InvoicePayment[] = [];
+    let flagged = false;
     for (const p of payments) {
-      const st = String(p.status || "succeeded").toLowerCase();
-      if (st === "succeeded" || st === "paid") succeeded += 1;
-      else if (st === "pending") pending += 1;
+      if (isPaymentAttemptStatus(p.status)) {
+        attempts.push(p);
+        if (Number(p.needs_admin_review || 0) === 1) flagged = true;
+      } else {
+        ledger.push(p);
+      }
     }
-    return { succeeded, pending };
+    return { ledgerPayments: ledger, attemptPayments: attempts, hasFlaggedAttempts: flagged };
   }, [payments]);
 
   if (!invoice) return null;
@@ -307,12 +316,7 @@ export function InvoiceDetail() {
   };
 
   const supportLine = [workspace.support_phone, workspace.support_email].filter(Boolean).join(" · ");
-  const paymentsHeadingSummary =
-    payments.length === 0
-      ? "Payments (0)"
-      : paymentCounts.pending > 0
-        ? `Payments (${paymentCounts.succeeded} succeeded · ${paymentCounts.pending} pending)`
-        : `Payments (${paymentCounts.succeeded} succeeded)`;
+  const paymentsHeadingSummary = `Payments (${ledgerPayments.length})`;
 
   return (
     <div class={`page invoice-print-page ${isDraft ? "invoice-print-is-draft" : ""}`}>
@@ -478,7 +482,7 @@ export function InvoiceDetail() {
                 </div>
               )}
 
-              {payments.length === 0 ? (
+              {ledgerPayments.length === 0 ? (
                 <p class="text-muted" style={{ fontSize: 13 }}>
                   No payments recorded on this invoice yet.
                 </p>
@@ -496,12 +500,10 @@ export function InvoiceDetail() {
                       </tr>
                     </thead>
                     <tbody>
-                      {payments.map((p) => {
+                      {ledgerPayments.map((p) => {
                         const rawStatus = String(p.status || "succeeded").toLowerCase();
                         const isSucceeded = rawStatus === "succeeded" || rawStatus === "paid";
-                        const isPending = rawStatus === "pending";
                         const isMuted = !isSucceeded;
-                        const isStripe = isStripeMethod(p.method);
                         const canSoftVoid = isSucceeded && isManualVoidableMethod(p.method);
                         const allocatedDollars =
                           p.allocated_amount_cents != null
@@ -566,28 +568,7 @@ export function InvoiceDetail() {
                             </td>
                             {canManagePayments && (
                               <td class="no-print text-right" style={{ whiteSpace: "nowrap" }}>
-                                {isPending && isStripe ? (
-                                  <span class="inline-confirm-group" style={{ justifyContent: "flex-end" }}>
-                                    <button
-                                      type="button"
-                                      class="btn btn-sm"
-                                      disabled={busyPaymentId === p.id}
-                                      onClick={() => void handleCheckPaymentStatus(p)}
-                                      title="Poll Stripe for latest payment status"
-                                    >
-                                      <RefreshCw size={12} /> Check Status
-                                    </button>
-                                    <button
-                                      type="button"
-                                      class="btn btn-sm btn-danger"
-                                      disabled={busyPaymentId === p.id}
-                                      onClick={() => void handleCancelPendingAttempt(p)}
-                                      title="Verify with Stripe and cancel if still pending"
-                                    >
-                                      <XCircle size={12} /> Cancel Attempt
-                                    </button>
-                                  </span>
-                                ) : canSoftVoid ? (
+                                {canSoftVoid ? (
                                   <button
                                     type="button"
                                     class="btn btn-sm"
@@ -609,6 +590,144 @@ export function InvoiceDetail() {
                       })}
                     </tbody>
                   </table>
+                </div>
+              )}
+
+              {attemptPayments.length > 0 && (
+                <div class="payment-attempts-drawer no-print">
+                  <button
+                    type="button"
+                    class="payment-attempts-toggle"
+                    onClick={() => setAttemptsOpen((v) => !v)}
+                    aria-expanded={attemptsOpen}
+                  >
+                    <span class="payment-attempts-toggle-left">
+                      <span>Payment Attempts ({attemptPayments.length})</span>
+                      {hasFlaggedAttempts && (
+                        <span
+                          class="pay-admin-review-tag pay-drawer-review-alert"
+                          title="One or more payment attempts require Admin review"
+                        >
+                          <AlertTriangle size={11} /> Admin Review
+                        </span>
+                      )}
+                    </span>
+                    {attemptsOpen ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+                  </button>
+
+                  {attemptsOpen && (
+                    <div class="payment-attempts-body">
+                      <div class="table-scroll">
+                        <table class="table">
+                          <thead>
+                            <tr>
+                              <th>Date</th>
+                              <th>Method</th>
+                              <th>Status</th>
+                              <th>Reference / Notes</th>
+                              <th class="text-right">Amount</th>
+                              {canManagePayments && <th class="no-print text-right">Actions</th>}
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {attemptPayments.map((p) => {
+                              const rawStatus = String(p.status || "pending").toLowerCase();
+                              const isPending = rawStatus === "pending";
+                              const isStripe = isStripeMethod(p.method);
+                              const allocatedDollars =
+                                p.allocated_amount_cents != null
+                                  ? p.allocated_amount_cents / 100
+                                  : Number(p.amount || 0);
+                              const totalPaymentDollars =
+                                p.amount_cents != null ? p.amount_cents / 100 : allocatedDollars;
+                              const isSplitMulti = Array.isArray(p.allocations) && p.allocations.length > 1;
+                              const needsReview = Boolean(p.needs_admin_review);
+                              const displayDate = formatLocalDateTime(
+                                p.collected_at || p.created_at || p.paid_date,
+                              );
+
+                              return (
+                                <tr key={p.id} class="table-row payment-row-muted">
+                                  <td class="tabular-nums" style={{ whiteSpace: "nowrap" }}>
+                                    {displayDate}
+                                  </td>
+                                  <td>
+                                    <span>{formatPaymentMethodLabel(p.method)}</span>
+                                    {isSplitMulti && (
+                                      <div class="text-muted" style={{ fontSize: 11, marginTop: 2 }}>
+                                        Multi-invoice ({cur}{totalPaymentDollars.toFixed(2)} total)
+                                      </div>
+                                    )}
+                                  </td>
+                                  <td>
+                                    <span class={`pay-status-pill pay-status-${rawStatus}`}>
+                                      {formatPaymentStatusLabel(rawStatus)}
+                                    </span>
+                                    {needsReview && (
+                                      <div class="pay-admin-review-tag">
+                                        <AlertTriangle size={11} /> Admin Review
+                                      </div>
+                                    )}
+                                  </td>
+                                  <td class="text-muted">
+                                    <div>{[p.reference, p.notes].filter(Boolean).join(" · ") || "—"}</div>
+                                    {isSplitMulti && p.allocations && (
+                                      <div style={{ fontSize: 11, marginTop: 2 }}>
+                                        Split:{" "}
+                                        {p.allocations
+                                          .map(
+                                            (a) =>
+                                              `${a.invoice_identifier || "Invoice"} (${cur}${(a.amount_cents / 100).toFixed(2)})`,
+                                          )
+                                          .join(" + ")}
+                                      </div>
+                                    )}
+                                    {needsReview && (p.unallocated_excess_cents || 0) > 0 && (
+                                      <div style={{ fontSize: 11, color: "var(--warning)", marginTop: 2 }}>
+                                        Unallocated excess: {cur}
+                                        {((p.unallocated_excess_cents || 0) / 100).toFixed(2)}
+                                      </div>
+                                    )}
+                                  </td>
+                                  <td class="text-right text-bold tabular-nums">
+                                    {cur}{allocatedDollars.toFixed(2)}
+                                  </td>
+                                  {canManagePayments && (
+                                    <td class="no-print text-right" style={{ whiteSpace: "nowrap" }}>
+                                      {isPending && isStripe ? (
+                                        <span class="inline-confirm-group" style={{ justifyContent: "flex-end" }}>
+                                          <button
+                                            type="button"
+                                            class="btn btn-sm"
+                                            disabled={busyPaymentId === p.id}
+                                            onClick={() => void handleCheckPaymentStatus(p)}
+                                            title="Poll Stripe for latest payment status"
+                                          >
+                                            <RefreshCw size={12} /> Check Status
+                                          </button>
+                                          <button
+                                            type="button"
+                                            class="btn btn-sm btn-danger"
+                                            disabled={busyPaymentId === p.id}
+                                            onClick={() => void handleCancelPendingAttempt(p)}
+                                            title="Verify with Stripe and cancel if still pending"
+                                          >
+                                            <XCircle size={12} /> Cancel Attempt
+                                          </button>
+                                        </span>
+                                      ) : (
+                                        <span class="text-muted" style={{ fontSize: 11 }}>—</span>
+                                      )}
+                                    </td>
+                                  )}
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
             </div>

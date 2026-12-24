@@ -451,6 +451,7 @@ export function applyOutboxToJob(
     parts_boxes: job.parts_boxes ? applyOutboxToBoxes(job.parts_boxes, relevant) : undefined,
     custom_fields: job.custom_fields ? { ...job.custom_fields } : {},
     tags: job.tags ? job.tags.map((t) => ({ ...t })) : [],
+    timer_logs: job.timer_logs ? job.timer_logs.map((tl) => ({ ...tl })) : [],
   };
 
   for (const m of relevant) {
@@ -483,6 +484,58 @@ export function applyOutboxToJob(
             next.technician_name = found.name;
             next.technician_color = found.color;
           }
+        }
+      }
+    } else if (m.method === "POST" && m.url === `/api/tickets/${job.id}/timer`) {
+      const act = String(body.action || "").toLowerCase();
+      const ts = typeof body.occurred_at === "string" && body.occurred_at ? body.occurred_at : new Date(m.createdAt).toISOString();
+      const logs = next.timer_logs || [];
+      if (act === "stop" || act === "pause") {
+        const stopMs = Date.parse(ts);
+        next.timer_logs = logs.map((tl) => {
+          const isStart = String(tl.action || "start").toLowerCase() === "start";
+          const isOpen = !String(tl.ended_at || tl.stopped_at || "").trim();
+          if (!isStart || !isOpen) return tl;
+          const startMs = Date.parse(tl.started_at || tl.occurred_at);
+          const durSec =
+            !Number.isNaN(startMs) && !Number.isNaN(stopMs)
+              ? Math.max(0, Math.round((stopMs - startMs) / 1000))
+              : 0;
+          return {
+            ...tl,
+            ended_at: ts,
+            stopped_at: ts,
+            duration_seconds: durSec,
+            duration_minutes: Math.round((durSec / 60) * 100) / 100,
+            is_active: false,
+          };
+        });
+      } else if (act === "start") {
+        const hasOpen = logs.some(
+          (tl) =>
+            String(tl.action || "start").toLowerCase() === "start" &&
+            !String(tl.ended_at || tl.stopped_at || "").trim(),
+        );
+        if (!hasOpen) {
+          next.timer_logs = [
+            {
+              id: `offline-timer-${m.id}`,
+              ticket_id: job.id,
+              technician_id: (body.technician_id as string | null) ?? job.technician_id ?? null,
+              action: "start",
+              started_at: ts,
+              ended_at: "",
+              stopped_at: null,
+              duration_seconds: 0,
+              duration_minutes: 0,
+              is_active: true,
+              note: "",
+              client_mutation_id: m.idempotencyKey || null,
+              occurred_at: ts,
+              synced_at: "",
+            },
+            ...logs,
+          ];
         }
       }
     } else if (m.method === "POST" && m.url === `/api/entities/job/${job.id}/tags`) {

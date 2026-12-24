@@ -958,8 +958,44 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/stripe/qr-session", async (c) 
     [ticketId],
   );
 
+  const targetSig = allocationSignature(plan.allocations);
+  const existingQrPendings = await query<TicketPaymentRow>(
+    `SELECT * FROM ticket_payments
+     WHERE ticket_id = ? AND method = 'stripe_qr' AND status = 'pending'
+     ORDER BY collected_at DESC, rowid DESC`,
+    [ticketId],
+  );
+  const existingQrAllocMap = await getPaymentAllocationsMap(existingQrPendings.map((p) => p.id));
+
   // Demo mode isolation: NEVER call live Stripe when is_demo = 1
   if (stateBefore.is_demo) {
+    for (const p of existingQrPendings) {
+      if (!p.is_demo || !p.stripe_checkout_session_id) continue;
+      const pAllocs = existingQrAllocMap.get(p.id) || [];
+      if (
+        p.amount_cents === amountCents &&
+        (p.allocation_mode || "single") === plan.allocation_mode &&
+        allocationSignature(pAllocs) === targetSig
+      ) {
+        const checkoutUrl = `${origin}/payment-complete?status=demo&ticket=${encodeURIComponent(jobMeta?.identifier || "")}&session_id=${encodeURIComponent(p.stripe_checkout_session_id)}`;
+        return c.json(
+          {
+            payment_id: p.id,
+            invoice_id: plan.primary_invoice_id,
+            invoice_identifier: plan.primary_invoice_identifier,
+            allocation_mode: plan.allocation_mode,
+            allocations: plan.allocations,
+            session_id: p.stripe_checkout_session_id,
+            checkout_url: checkoutUrl,
+            amount_cents: amountCents,
+            is_demo: true,
+            reused: true,
+          },
+          200,
+        );
+      }
+    }
+
     const paymentId = randomUUID();
     const demoCsId = `cs_demo_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
     runInTransactionSync((db) => {
@@ -1008,6 +1044,76 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/stripe/qr-session", async (c) 
   const [stripe, ws] = await Promise.all([getStripeClient(), getWorkspaceSettings()]);
   if (!stripe) {
     return c.json({ error: "Stripe Secret Key is not configured in Settings." }, 503);
+  }
+
+  // Reuse an existing open Stripe Checkout Session matching exact amount, allocation_mode, and target invoice set
+  for (const p of existingQrPendings) {
+    if (!p.stripe_checkout_session_id || p.is_demo) continue;
+    const pAllocs = existingQrAllocMap.get(p.id) || [];
+    if (
+      p.amount_cents === amountCents &&
+      (p.allocation_mode || "single") === plan.allocation_mode &&
+      allocationSignature(pAllocs) === targetSig
+    ) {
+      try {
+        const liveSession = await stripe.checkout.sessions.retrieve(p.stripe_checkout_session_id);
+        if (liveSession.payment_status === "paid") {
+          const settled = await finalizeVerifiedStripePayment({
+            paymentId: p.id,
+            ticketId,
+            invoiceId: plan.primary_invoice_id,
+            amountCents: Number(liveSession.amount_total || amountCents),
+            method: "stripe_qr",
+            checkoutSessionId: liveSession.id,
+            paymentIntentId:
+              typeof liveSession.payment_intent === "string" ? liveSession.payment_intent : null,
+            collectedByUserId: p.collected_by_user_id,
+            collectedByName: p.collected_by_name,
+            origin,
+          });
+          await emitRealtimeEvent({ type: "ticket.updated", id: ticketId });
+          return c.json(
+            {
+              already_succeeded: true,
+              payment_id: p.id,
+              invoice_id: plan.primary_invoice_id,
+              invoice_identifier: plan.primary_invoice_identifier,
+              allocation_mode: plan.allocation_mode,
+              allocations: plan.allocations,
+              session_id: liveSession.id,
+              amount_cents: amountCents,
+              ...(settled.state || {}),
+            },
+            200,
+          );
+        }
+        const isNotExpired = !liveSession.expires_at || liveSession.expires_at * 1000 > Date.now();
+        if (liveSession.status === "open" && isNotExpired && liveSession.url) {
+          return c.json(
+            {
+              payment_id: p.id,
+              invoice_id: plan.primary_invoice_id,
+              invoice_identifier: plan.primary_invoice_identifier,
+              allocation_mode: plan.allocation_mode,
+              allocations: plan.allocations,
+              session_id: liveSession.id,
+              checkout_url: liveSession.url,
+              amount_cents: amountCents,
+              is_demo: false,
+              reused: true,
+            },
+            200,
+          );
+        }
+        if (liveSession.status === "expired" || !isNotExpired) {
+          await run("UPDATE ticket_payments SET status = 'expired' WHERE id = ? AND status = 'pending'", [
+            p.id,
+          ]);
+        }
+      } catch {
+        // Proceed to next candidate or create a fresh Checkout Session if retrieval fails
+      }
+    }
   }
 
   const paymentId = randomUUID();
@@ -1199,7 +1305,7 @@ async function refreshPendingPaymentStatus(payment: TicketPaymentRow, origin: st
               ticketId: payment.ticket_id,
               invoiceId: payment.invoice_id || checkout.metadata?.invoice_id || null,
               amountCents: Number(checkout.amount_total || payment.amount_cents),
-              method: "stripe_qr",
+              method: payment.method === "customer_portal" ? "customer_portal" : "stripe_qr",
               checkoutSessionId: checkout.id,
               paymentIntentId: typeof checkout.payment_intent === "string" ? checkout.payment_intent : null,
               collectedByUserId: payment.collected_by_user_id,
@@ -1208,7 +1314,10 @@ async function refreshPendingPaymentStatus(payment: TicketPaymentRow, origin: st
             });
             settled = true;
             if (payment.ticket_id) await emitRealtimeEvent({ type: "ticket.updated", id: payment.ticket_id });
-          } else if (checkout.status === "expired") {
+          } else if (
+            checkout.status === "expired" ||
+            (checkout.expires_at && checkout.expires_at * 1000 <= Date.now())
+          ) {
             await run("UPDATE ticket_payments SET status = 'expired' WHERE id = ? AND status = 'pending'", [
               payment.id,
             ]);
@@ -1251,20 +1360,25 @@ async function cancelPendingStripeAttempt(
       payment,
     };
   }
-  if (payment.method !== "stripe_card" && payment.method !== "stripe_qr") {
+  const isCancelablePortal =
+    payment.method === "customer_portal" && Boolean(payment.stripe_checkout_session_id);
+  if (payment.method !== "stripe_card" && payment.method !== "stripe_qr" && !isCancelablePortal) {
     return {
       ok: false,
       settled: false,
-      message: "Cancel Attempt is only valid for pending Stripe Card or Scan QR attempts.",
+      message: "Cancel Attempt is only valid for pending Stripe Card, Scan QR, or Portal Checkout attempts.",
       payment,
     };
   }
 
-  let nextLocalStatus: "voided" | "expired" = payment.method === "stripe_qr" ? "expired" : "voided";
+  let nextLocalStatus: "voided" | "expired" =
+    payment.method === "stripe_qr" || payment.method === "customer_portal" ? "expired" : "voided";
   let cancelNote =
-    payment.method === "stripe_qr"
-      ? "Expired/cancelled pending Scan QR session"
-      : "Cancelled pending Stripe card attempt";
+    payment.method === "customer_portal"
+      ? "Expired/cancelled pending Customer Portal checkout session"
+      : payment.method === "stripe_qr"
+        ? "Expired/cancelled pending Scan QR session"
+        : "Cancelled pending Stripe card attempt";
 
   if (!payment.is_demo) {
     const stripe = await getStripeClient();
@@ -1319,7 +1433,7 @@ async function cancelPendingStripeAttempt(
               ticketId: payment.ticket_id,
               invoiceId: payment.invoice_id || liveSession.metadata?.invoice_id || null,
               amountCents: Number(liveSession.amount_total || payment.amount_cents),
-              method: "stripe_qr",
+              method: payment.method === "customer_portal" ? "customer_portal" : "stripe_qr",
               checkoutSessionId: liveSession.id,
               paymentIntentId: typeof liveSession.payment_intent === "string" ? liveSession.payment_intent : null,
               collectedByUserId: payment.collected_by_user_id,

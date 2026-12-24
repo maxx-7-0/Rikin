@@ -45,7 +45,7 @@ import {
   Wrench,
   X,
 } from "lucide-preact";
-import { useCallback, useEffect } from "preact/hooks";
+import { useCallback, useEffect, useMemo } from "preact/hooks";
 import { ServiceReportModal } from "./service-report-modal";
 import { ServiceReportCard } from "./service-report-card";
 import { PartsBoxesPanel, PartsBoxActionModal } from "./parts-boxes-panel";
@@ -58,6 +58,8 @@ import { DynamicCustomFields } from "./dynamic-custom-fields";
 import { JobCommsPanel } from "./job-comms-panel";
 import { JobNotificationHistory } from "./job-notification-history";
 import { JobOperationalAlerts } from "./job-operational-alerts";
+import { PortalModal } from "./portal-modal";
+import { computeWrenchTimeMetrics, formatWrenchDuration } from "../utils/wrench-timer";
 import { applyOutboxToQuotes } from "../offline";
 import type { JobStatus, PartsBox, PricebookItem, QuoteRecord, StockLocation } from "../types";
 import { useConnectivity } from "../hooks/use-connectivity";
@@ -111,8 +113,9 @@ export function JobDetail() {
     customerLookup,
     refreshAll,
     setError,
+    authStatus,
   } = useApp();
-  const { readOnly, canEditOffline } = useConnectivity();
+  const { readOnly, canEditOffline, isOffline } = useConnectivity();
   const editDisabled = readOnly && !canEditOffline;
 
   useBackHandler(true, () => {
@@ -156,6 +159,12 @@ export function JobDetail() {
     payment_status: "unpaid",
   });
   const [convertingQuoteId, setConvertingQuoteId] = useState<string | null>(null);
+  const [showWrenchEdit, setShowWrenchEdit] = useState(false);
+  const [wrenchEditHours, setWrenchEditHours] = useState("0");
+  const [wrenchEditMins, setWrenchEditMins] = useState("0");
+  const [wrenchEditNote, setWrenchEditNote] = useState("");
+  const [wrenchEditBusy, setWrenchEditBusy] = useState(false);
+  const [wrenchEditError, setWrenchEditError] = useState<string | null>(null);
 
   const handleBillingSummaryLoaded = useCallback((summary: TicketBillingSummary) => {
     setBillingSummary(summary);
@@ -163,6 +172,47 @@ export function JobDetail() {
 
   const jobIdVal = job?.id || null;
   const canAssignDispatch = hasPermission("action.jobs.assign_dispatch");
+  const canEditWrenchTime =
+    !authStatus.rbacEnabled ||
+    Boolean(authStatus.user?.isSystemAdmin) ||
+    authStatus.user?.role === "admin" ||
+    authStatus.user?.role === "dispatcher";
+  const wrenchMetrics = useMemo(() => computeWrenchTimeMetrics(job, Date.now()), [job]);
+
+  const openWrenchEditModal = () => {
+    const total = Math.max(0, Math.round(wrenchMetrics.wrenchMins));
+    setWrenchEditHours(String(Math.floor(total / 60)));
+    setWrenchEditMins(String(total % 60));
+    setWrenchEditNote("");
+    setWrenchEditError(null);
+    setShowWrenchEdit(true);
+  };
+
+  const handleSaveWrenchDuration = async (e: Event) => {
+    e.preventDefault();
+    if (!job || wrenchEditBusy) return;
+    const hrs = Math.max(0, Number.parseInt(wrenchEditHours || "0", 10) || 0);
+    const mins = Math.max(0, Number.parseInt(wrenchEditMins || "0", 10) || 0);
+    const totalMinutes = hrs * 60 + mins;
+    if (totalMinutes > 14400) {
+      setWrenchEditError("Duration cannot exceed 240 hours.");
+      return;
+    }
+    setWrenchEditBusy(true);
+    setWrenchEditError(null);
+    try {
+      await api("PUT", `/api/tickets/${encodeURIComponent(job.id)}/timer/duration`, {
+        duration_minutes: totalMinutes,
+        note: wrenchEditNote.trim() || undefined,
+      });
+      await selectJob(job.id);
+      setShowWrenchEdit(false);
+    } catch (err) {
+      setWrenchEditError((err as Error).message || "Unable to update Wrench Time.");
+    } finally {
+      setWrenchEditBusy(false);
+    }
+  };
 
   useEffect(() => {
     setCustomFieldsDraft(job?.custom_fields || {});
@@ -1207,6 +1257,24 @@ export function JobDetail() {
               <div><dt>En Route</dt><dd>{fmtTimestamp(job.en_route_at)}</dd></div>
               <div><dt>Started</dt><dd>{fmtTimestamp(job.started_at)}</dd></div>
               <div><dt>Completed</dt><dd>{fmtTimestamp(job.completed_at)}</dd></div>
+              <div>
+                <dt>
+                  Wrench Time {wrenchMetrics.wrenchLive && <span class="live-dot" />}
+                </dt>
+                <dd style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <span>{formatWrenchDuration(wrenchMetrics.wrenchMins)}</span>
+                  {canEditWrenchTime && !isOffline && (
+                    <button
+                      type="button"
+                      class="wrench-edit-btn"
+                      onClick={openWrenchEditModal}
+                      title="Edit saved Wrench Time duration"
+                    >
+                      <Edit3 size={11} /> Edit
+                    </button>
+                  )}
+                </dd>
+              </div>
               {job.drive_minutes ? <div><dt>Est. Drive</dt><dd>{job.drive_minutes} min</dd></div> : null}
             </dl>
           </div>
@@ -1303,6 +1371,71 @@ export function JobDetail() {
           onClose={() => setPreviewDispatchFile(false)}
         />
       )}
+      <PortalModal
+        open={showWrenchEdit}
+        title="Edit Wrench Time"
+        subtitle={`${job.identifier} · ${job.customer_name || "Customer"}`}
+        onClose={() => !wrenchEditBusy && setShowWrenchEdit(false)}
+        size="sm"
+      >
+        <form class="form" onSubmit={(e) => void handleSaveWrenchDuration(e)}>
+          <p class="text-muted" style={{ fontSize: 12.5, margin: "0 0 10px" }}>
+            Set the total saved Wrench Time for this ticket. Any open timer will be stopped and prior timer durations will be normalized to this total.
+          </p>
+          {wrenchEditError && (
+            <div class="inline-error-banner" role="alert" style={{ marginBottom: 10, fontSize: 12 }}>
+              {wrenchEditError}
+            </div>
+          )}
+          <div class="wrench-edit-grid">
+            <div class="form-group">
+              <label for="job-wrench-hours">Hours</label>
+              <input
+                id="job-wrench-hours"
+                type="number"
+                min="0"
+                max="240"
+                value={wrenchEditHours}
+                onInput={(e) => setWrenchEditHours((e.target as HTMLInputElement).value)}
+              />
+            </div>
+            <div class="form-group">
+              <label for="job-wrench-mins">Minutes</label>
+              <input
+                id="job-wrench-mins"
+                type="number"
+                min="0"
+                max="59"
+                value={wrenchEditMins}
+                onInput={(e) => setWrenchEditMins((e.target as HTMLInputElement).value)}
+              />
+            </div>
+          </div>
+          <div class="form-group">
+            <label for="job-wrench-note">Reason / Note (optional)</label>
+            <input
+              id="job-wrench-note"
+              type="text"
+              placeholder="e.g. Tech forgot to stop timer after completion"
+              value={wrenchEditNote}
+              onInput={(e) => setWrenchEditNote((e.target as HTMLInputElement).value)}
+            />
+          </div>
+          <div class="form-actions" style={{ justifyContent: "flex-end", marginTop: 12 }}>
+            <button
+              type="button"
+              class="btn"
+              disabled={wrenchEditBusy}
+              onClick={() => setShowWrenchEdit(false)}
+            >
+              Cancel
+            </button>
+            <button type="submit" class="btn btn-primary" disabled={wrenchEditBusy}>
+              {wrenchEditBusy ? "Saving…" : "Save Duration"}
+            </button>
+          </div>
+        </form>
+      </PortalModal>
     </div>
   );
 }

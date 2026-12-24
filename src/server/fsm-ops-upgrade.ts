@@ -8,6 +8,7 @@ import {
   getEntityTags,
 } from "./fsm-customization.js";
 import { resolveRequestPublicOrigin, scheduleReviewRequestForWorkOrder } from "./routes/reviews.js";
+import { closeOpenTicketTimers } from "./routes/ticket-workflows.js";
 
 const UUID_DEFAULT_EXPR =
   "(lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-' || substr('89ab', abs(random() % 4) + 1, 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6))))";
@@ -423,6 +424,11 @@ fsmOpsUpgradeApp.openapi(
           });
         }
         if (body.status === "completed") {
+          await closeOpenTicketTimers(
+            jobId,
+            String(payload.completed_at || existing.completed_at || nowIso),
+            "Auto-stopped on job completion",
+          );
           await scheduleReviewRequestForWorkOrder({
             workOrderId: jobId,
             triggerEvent: "work_order_completed",

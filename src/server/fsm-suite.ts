@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import Stripe from "stripe";
 import { OpenAPIHono, createRoute, z } from "./app-factory.js";
 import { query, get, run, runInTransactionSync } from "./db.js";
@@ -47,6 +47,7 @@ import {
 } from "./lib/stripe-config.js";
 import {
   ensureTicketPaymentsSchema,
+  expireStalePendingStripePayments,
   finalizeVerifiedStripePayment,
 } from "./lib/ticket-payments-ledger.js";
 
@@ -4251,6 +4252,7 @@ fsmSuiteApp.openapi(
 // ════════════════════════════════════════════════════════════════════
 
 async function recordVerifiedStripePayment(params: {
+  paymentId?: string | null;
   invoiceId: string;
   amountDollars: number;
   sessionId: string;
@@ -4266,6 +4268,7 @@ async function recordVerifiedStripePayment(params: {
   if (amountCents <= 0) return null;
 
   await finalizeVerifiedStripePayment({
+    paymentId: params.paymentId ?? null,
     ticketId: inv.job_id,
     invoiceId: inv.id,
     amountCents,
@@ -4383,13 +4386,23 @@ fsmSuiteApp.post("/api/portal/:token/invoices/:invoiceId/checkout", async (c) =>
     return c.json({ error: "Online card payments are not configured on the server yet." }, 503);
   }
 
-  const inv = await get<{ id: string; identifier: string; status: string; total: number; customer_id: string }>(
-    "SELECT id, identifier, status, total, customer_id FROM invoices WHERE id = ? AND customer_id = ?",
+  const inv = await get<{
+    id: string;
+    identifier: string;
+    status: string;
+    total: number;
+    customer_id: string;
+    job_id: string | null;
+  }>(
+    "SELECT id, identifier, status, total, customer_id, job_id FROM invoices WHERE id = ? AND customer_id = ?",
     [invoiceId, link.customer_id],
   );
   if (!inv || inv.status === "cancelled") {
     return c.json({ error: "Invoice not found for this customer" }, 404);
   }
+
+  await ensureTicketPaymentsSchema();
+  await expireStalePendingStripePayments({ invoiceId: inv.id });
 
   const summary = await getInvoicePaymentSummary(inv.id, Number(inv.total || 0), inv.status);
   if (summary.balance_due <= 0.005) {
@@ -4404,6 +4417,92 @@ fsmSuiteApp.post("/api/portal/:token/invoices/:invoiceId/checkout", async (c) =>
   const currency = resolveStripeCurrency(branding.currency_symbol);
   const unitAmountCents = Math.round(summary.balance_due * 100);
   const origin = resolveSafeAppOrigin(c);
+
+  // Check for an existing pending Customer Portal Checkout Session matching this invoice & exact amount
+  const existingPortalPendings = await query<{
+    id: string;
+    stripe_checkout_session_id: string | null;
+    amount_cents: number;
+  }>(
+    `SELECT id, stripe_checkout_session_id, amount_cents
+     FROM ticket_payments
+     WHERE invoice_id = ?
+       AND method = 'customer_portal'
+       AND status = 'pending'
+       AND amount_cents = ?
+       AND COALESCE(allocation_mode, 'single') = 'single'
+       AND stripe_checkout_session_id IS NOT NULL
+     ORDER BY collected_at DESC, rowid DESC`,
+    [inv.id, unitAmountCents],
+  );
+
+  for (const p of existingPortalPendings) {
+    if (!p.stripe_checkout_session_id) continue;
+    try {
+      const liveSession = await stripe.checkout.sessions.retrieve(p.stripe_checkout_session_id);
+      if (liveSession.payment_status === "paid") {
+        const updatedSummary = await recordVerifiedStripePayment({
+          paymentId: p.id,
+          invoiceId: inv.id,
+          amountDollars: Number(liveSession.amount_total || unitAmountCents) / 100,
+          sessionId: liveSession.id,
+          paymentIntentId:
+            typeof liveSession.payment_intent === "string" ? liveSession.payment_intent : null,
+        });
+        if (inv.job_id) await emitRealtimeEvent({ type: "ticket.updated", id: inv.job_id });
+        return c.json(
+          {
+            already_succeeded: true,
+            paid: true,
+            payment_id: p.id,
+            session_id: liveSession.id,
+            amount: summary.balance_due,
+            summary: updatedSummary,
+          },
+          200,
+        );
+      }
+      const isNotExpired = !liveSession.expires_at || liveSession.expires_at * 1000 > Date.now();
+      if (liveSession.status === "open" && isNotExpired && liveSession.url) {
+        return c.json(
+          {
+            checkout_url: liveSession.url,
+            session_id: liveSession.id,
+            payment_id: p.id,
+            amount: summary.balance_due,
+            reused: true,
+          },
+          200,
+        );
+      }
+      if (liveSession.status === "expired" || !isNotExpired) {
+        await run("UPDATE ticket_payments SET status = 'expired' WHERE id = ? AND status = 'pending'", [
+          p.id,
+        ]);
+      }
+    } catch {
+      // Proceed to next candidate or create a fresh Checkout Session if retrieval fails
+    }
+  }
+
+  let isDemo = 0;
+  if (inv.job_id) {
+    const jRow = await get<{ is_demo: number }>("SELECT COALESCE(is_demo, 0) AS is_demo FROM jobs WHERE id = ?", [
+      inv.job_id,
+    ]);
+    isDemo = Number(jRow?.is_demo || 0) ? 1 : 0;
+  }
+
+  const paymentId = randomUUID();
+  const portalMeta = {
+    payment_id: paymentId,
+    ticket_id: inv.job_id || "",
+    invoice_id: inv.id,
+    invoice_identifier: inv.identifier,
+    customer_id: link.customer_id,
+    portal_token: token,
+    source: "customer_portal",
+  };
 
   try {
     const session = await stripe.checkout.sessions.create({
@@ -4423,20 +4522,38 @@ fsmSuiteApp.post("/api/portal/:token/invoices/:invoiceId/checkout", async (c) =>
           quantity: 1,
         },
       ],
-      metadata: {
-        invoice_id: inv.id,
-        invoice_identifier: inv.identifier,
-        customer_id: link.customer_id,
-        portal_token: token,
-      },
+      metadata: portalMeta,
+      payment_intent_data: { metadata: portalMeta },
       success_url: `${origin}/portal/${encodeURIComponent(token)}?payment=success&session_id={CHECKOUT_SESSION_ID}`,
       cancel_url: `${origin}/portal/${encodeURIComponent(token)}?payment=cancelled`,
+    });
+
+    runInTransactionSync((db) => {
+      db.prepare(
+        `INSERT INTO ticket_payments
+          (id, ticket_id, invoice_id, method, amount_cents, status,
+           stripe_checkout_session_id, idempotency_key,
+           collected_by_name, collected_at, notes, is_demo, allocation_mode)
+         VALUES (?, ?, ?, 'customer_portal', ?, 'pending', ?, ?, 'Customer Portal (Stripe)', datetime('now'), 'Online balance payment via Customer Portal', ?, 'single')`,
+      ).run(
+        paymentId,
+        inv.job_id || null,
+        inv.id,
+        unitAmountCents,
+        session.id,
+        `portal_${session.id}`,
+        isDemo,
+      );
+      db.prepare(
+        "INSERT OR IGNORE INTO ticket_payment_allocations (payment_id, invoice_id, amount_cents) VALUES (?, ?, ?)",
+      ).run(paymentId, inv.id, unitAmountCents);
     });
 
     return c.json(
       {
         checkout_url: session.url,
         session_id: session.id,
+        payment_id: paymentId,
         amount: summary.balance_due,
       },
       200,
@@ -4469,6 +4586,7 @@ fsmSuiteApp.get("/api/portal/:token/checkout-status", async (c) => {
     if (session.payment_status === "paid" && session.metadata?.invoice_id) {
       const amountDollars = Number(session.amount_total || 0) / 100;
       const summary = await recordVerifiedStripePayment({
+        paymentId: session.metadata?.payment_id || null,
         invoiceId: session.metadata.invoice_id,
         amountDollars,
         sessionId: session.id,

@@ -106,7 +106,9 @@ import {
 import { ensureMobileSchema, mobileApp } from "./routes/mobile.js";
 import { emitRealtimeEvent, ensureRealtimeSchema, realtimeEventsApp } from "./lib/realtime-bus.js";
 import {
+  closeOpenTicketTimers,
   ensureTicketWorkflowSchema,
+  loadNormalizedTicketTimerLogs,
   mapLegacyStatusToDefaultKey,
   resolveStatusByIdOrKey,
   ticketWorkflowsApp,
@@ -729,10 +731,7 @@ app.openapi(getJob, async (c) => {
        ORDER BY h.occurred_at DESC, h.rowid DESC`,
       [id],
     ),
-    query<Record<string, unknown>>(
-      "SELECT * FROM ticket_timer_logs WHERE ticket_id = ? ORDER BY occurred_at DESC, rowid DESC",
-      [id],
-    ),
+    loadNormalizedTicketTimerLogs(id),
     query<Record<string, unknown>>(
       "SELECT * FROM parts_orders WHERE job_id = ? ORDER BY requested_at DESC",
       [id],
@@ -1168,6 +1167,13 @@ app.openapi(updateJob, async (c) => {
     fields.push("version = COALESCE(version, 1) + 1");
     fields.push("updated_at = datetime('now')");
     await run(`UPDATE jobs SET ${fields.join(", ")} WHERE id = ?`, [...vals, id]);
+    if (
+      payload.status === "completed" ||
+      (typeof payload.completed_at === "string" && payload.completed_at.trim().length > 0)
+    ) {
+      const stopAt = String(payload.completed_at || existing.completed_at || nowIso);
+      await closeOpenTicketTimers(id, stopAt, "Auto-stopped on job completion");
+    }
     if (
       (payload.notes !== undefined && payload.notes !== existing.notes) ||
       (payload.completion_notes !== undefined && payload.completion_notes !== existing.completion_notes)

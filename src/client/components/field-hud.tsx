@@ -79,6 +79,10 @@ import {
   formatScheduledTimeDisplay,
   getHudCardFieldChips,
 } from "../lib/field-hud-format";
+import {
+  computeWrenchTimeMetrics,
+  formatWrenchDuration,
+} from "../utils/wrench-timer";
 
 const STORAGE_TECH_KEY = "rikin:field-tech-id";
 export const OPEN_NEEDS_REVIEW_EVENT = "rikin:open-needs-review";
@@ -189,6 +193,13 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [hudNotice, setHudNotice] = useState<string | null>(null);
+  const [timerError, setTimerError] = useState<string | null>(null);
+  const [showWrenchEdit, setShowWrenchEdit] = useState(false);
+  const [wrenchEditHours, setWrenchEditHours] = useState("0");
+  const [wrenchEditMins, setWrenchEditMins] = useState("0");
+  const [wrenchEditNote, setWrenchEditNote] = useState("");
+  const [wrenchEditBusy, setWrenchEditBusy] = useState(false);
+  const [wrenchEditError, setWrenchEditError] = useState<string | null>(null);
 
   // Admin-configurable ticket statuses
   const [ticketStatuses, setTicketStatuses] = useState<TicketStatus[]>([]);
@@ -318,10 +329,7 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
     return true;
   });
 
-  useEffect(() => {
-    const id = window.setInterval(() => setNowMs(Date.now()), 15000);
-    return () => window.clearInterval(id);
-  }, []);
+  // Timer interval is managed below right after timeMetrics so it clears immediately when stopped or completed.
 
   // Load admin-configured ticket statuses & van stock
   const loadWorkflowLookups = useCallback(async () => {
@@ -626,22 +634,81 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
     }
   };
 
-  // Timer start / stop (append-only POST /api/tickets/:id/timer)
-  const activeTimerLog = useMemo(
-    () => (activeJob?.timer_logs || []).find((t) => !t.stopped_at) || null,
-    [activeJob?.timer_logs],
+  // Timer metrics & active session (UTC-aware, Safeguard #1 no legacy double-counting)
+  const timeMetrics = useMemo(
+    () => computeWrenchTimeMetrics(activeJob, nowMs),
+    [activeJob, nowMs],
   );
+  const activeTimerLog = timeMetrics.activeTimerLog;
+
+  // Run live tick interval ONLY while Drive Time or Wrench Time is actively running
+  useEffect(() => {
+    if (!timeMetrics.driveLive && !timeMetrics.wrenchLive) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 15000);
+    return () => window.clearInterval(id);
+  }, [timeMetrics.driveLive, timeMetrics.wrenchLive, activeJob?.id]);
+
+  useEffect(() => {
+    setTimerError(null);
+  }, [activeJob?.id]);
+
+  const canEditWrenchTime =
+    !authStatus.rbacEnabled ||
+    Boolean(authStatus.user?.isSystemAdmin) ||
+    authStatus.user?.role === "admin" ||
+    authStatus.user?.role === "dispatcher";
+
+  const openWrenchEditModal = () => {
+    const total = Math.max(0, Math.round(timeMetrics.wrenchMins));
+    setWrenchEditHours(String(Math.floor(total / 60)));
+    setWrenchEditMins(String(total % 60));
+    setWrenchEditNote("");
+    setWrenchEditError(null);
+    setShowWrenchEdit(true);
+  };
+
+  const handleSaveWrenchDuration = async (e: Event) => {
+    e.preventDefault();
+    if (!activeJob || wrenchEditBusy) return;
+    const hrs = Math.max(0, Number.parseInt(wrenchEditHours || "0", 10) || 0);
+    const mins = Math.max(0, Number.parseInt(wrenchEditMins || "0", 10) || 0);
+    const totalMinutes = hrs * 60 + mins;
+    if (totalMinutes > 14400) {
+      setWrenchEditError("Duration cannot exceed 240 hours.");
+      return;
+    }
+    setWrenchEditBusy(true);
+    setWrenchEditError(null);
+    try {
+      await api("PUT", `/api/tickets/${encodeURIComponent(activeJob.id)}/timer/duration`, {
+        duration_minutes: totalMinutes,
+        note: wrenchEditNote.trim() || undefined,
+      });
+      await selectJob(activeJob.id);
+      setNowMs(Date.now());
+      setShowWrenchEdit(false);
+      setHudNotice(`Wrench Time updated to ${formatWrenchDuration(totalMinutes)}.`);
+    } catch (err) {
+      setWrenchEditError((err as Error).message || "Unable to update Wrench Time.");
+    } finally {
+      setWrenchEditBusy(false);
+    }
+  };
 
   const handleToggleTimer = async () => {
     if (!activeJob || editDisabled || busyAction) return;
+    if (timeMetrics.isCompleted && !activeTimerLog) return;
     setBusyAction("timer");
+    setTimerError(null);
     const action = activeTimerLog ? "stop" : "start";
     const mutationId = createClientMutationId();
+    const occurredAt = new Date().toISOString();
     const payload = {
       action,
       technician_id: effectiveTechId || activeJob.technician_id || undefined,
       client_mutation_id: mutationId,
-      occurred_at: new Date().toISOString(),
+      occurred_at: occurredAt,
     };
     try {
       const queueOffline = async () => {
@@ -653,15 +720,17 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
           entityKey: `job:${activeJob.id}`,
           label: action === "start" ? "Start job timer" : "Stop job timer",
         });
+        setNowMs(Date.now());
         setHudNotice(`Timer ${action} queued offline.`);
       };
       if (!navigator.onLine && isOfflineOutboxSupported()) {
         await queueOffline();
       } else {
         try {
-          await api("POST", `/api/tickets/${activeJob.id}/timer`, payload);
+          await api("POST", `/api/tickets/${encodeURIComponent(activeJob.id)}/timer`, payload);
           await selectJob(activeJob.id);
-          setHudNotice(action === "start" ? "Wrench timer started." : "Wrench timer stopped and logged.");
+          setNowMs(Date.now());
+          setHudNotice(action === "start" ? "Wrench timer started." : "Wrench timer stopped and saved.");
         } catch (err) {
           if (err instanceof OfflineError && err.kind === "write" && isOfflineOutboxSupported()) {
             await queueOffline();
@@ -671,7 +740,9 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
         }
       }
     } catch (err) {
-      setError((err as Error).message);
+      const msg = (err as Error).message || `Unable to ${action} Wrench Time timer.`;
+      setTimerError(msg);
+      setError(msg);
     } finally {
       setBusyAction(null);
     }
@@ -953,49 +1024,7 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
     }
   };
 
-  const timeMetrics = useMemo(() => {
-    if (!activeJob) return { driveMins: 0, wrenchMins: 0, driveLive: false, wrenchLive: false };
-    const enRouteMs = parseIsoMs(activeJob.en_route_at);
-    const startMs = parseIsoMs(activeJob.started_at);
-    const doneMs = parseIsoMs(activeJob.completed_at);
-
-    let driveMins = 0;
-    let driveLive = false;
-    if (enRouteMs != null) {
-      const endDrive = startMs ?? (activeJob.status === "en_route" ? nowMs : null);
-      if (endDrive != null && endDrive >= enRouteMs) {
-        driveMins = Math.round((endDrive - enRouteMs) / 60000);
-        driveLive = startMs == null && activeJob.status === "en_route";
-      }
-    } else if (activeJob.drive_minutes) {
-      driveMins = activeJob.drive_minutes;
-    }
-
-    let wrenchMins = 0;
-    let wrenchLive = false;
-    const logs = activeJob.timer_logs || [];
-    if (logs.length > 0) {
-      for (const lg of logs) {
-        if (lg.stopped_at) {
-          wrenchMins += Number(lg.duration_minutes || 0);
-        } else {
-          const sMs = parseIsoMs(lg.started_at);
-          if (sMs != null && nowMs >= sMs) {
-            wrenchMins += Math.round((nowMs - sMs) / 60000);
-            wrenchLive = true;
-          }
-        }
-      }
-    } else if (startMs != null) {
-      const endWrench = doneMs ?? (activeJob.status === "in_progress" ? nowMs : null);
-      if (endWrench != null && endWrench >= startMs) {
-        wrenchMins = Math.round((endWrench - startMs) / 60000);
-        wrenchLive = doneMs == null && activeJob.status === "in_progress";
-      }
-    }
-
-    return { driveMins, wrenchMins, driveLive, wrenchLive };
-  }, [activeJob, nowMs]);
+  // (timeMetrics is computed earlier using computeWrenchTimeMetrics so the live interval reacts immediately)
 
   const navUrl = activeJob
     ? buildNativeNavigationUrl(activeJob.lat, activeJob.lng, formatJobNavigationAddress(activeJob))
@@ -1365,16 +1394,36 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                     Wrench Time {timeMetrics.wrenchLive && <span class="live-dot" />}
                   </span>
                   <strong class="field-time-val tabular-nums">{formatDurationMinutes(timeMetrics.wrenchMins)}</strong>
-                  <button
-                    type="button"
-                    class="btn btn-sm"
-                    style={{ marginTop: "4px", padding: "2px 8px", fontSize: "11px" }}
-                    disabled={editDisabled || busyAction === "timer"}
-                    onClick={() => void handleToggleTimer()}
-                  >
-                    {activeTimerLog ? <StopCircle size={12} /> : <Play size={12} />}
-                    {activeTimerLog ? " Stop Timer" : " Start Timer"}
-                  </button>
+                  <div class="field-time-cell-actions">
+                    {(!timeMetrics.isCompleted || activeTimerLog) && (
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        style={{ padding: "2px 8px", fontSize: "11px" }}
+                        disabled={editDisabled || busyAction === "timer"}
+                        onClick={() => void handleToggleTimer()}
+                      >
+                        {activeTimerLog ? <StopCircle size={12} /> : <Play size={12} />}
+                        {busyAction === "timer"
+                          ? activeTimerLog
+                            ? " Stopping…"
+                            : " Starting…"
+                          : activeTimerLog
+                            ? " Stop Timer"
+                            : " Start Timer"}
+                      </button>
+                    )}
+                    {canEditWrenchTime && !isOffline && (
+                      <button
+                        type="button"
+                        class="wrench-edit-btn"
+                        onClick={openWrenchEditModal}
+                        title="Adjust saved Wrench Time duration"
+                      >
+                        <Edit3 size={11} /> Edit
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <div class="field-time-cell">
                   <span class="field-time-label">Completed</span>
@@ -1382,6 +1431,12 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                   <small>{activeJob.service_type_name || "Service"}</small>
                 </div>
               </div>
+              {timerError && (
+                <div class="inline-error-banner" role="alert" style={{ marginTop: 8, fontSize: 12 }}>
+                  <AlertTriangle size={13} style={{ verticalAlign: "text-bottom", marginRight: 5 }} />
+                  {timerError}
+                </div>
+              )}
 
               <div class="field-thumb-grid">
                 {navUrl ? (
@@ -2540,6 +2595,72 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
             }}
           />
         )}
+      </PortalModal>
+
+      <PortalModal
+        open={showWrenchEdit}
+        title="Edit Wrench Time"
+        subtitle={activeJob ? `${activeJob.identifier} · ${activeJob.customer_name || "Customer"}` : undefined}
+        onClose={() => !wrenchEditBusy && setShowWrenchEdit(false)}
+        size="sm"
+      >
+        <form class="form" onSubmit={(e) => void handleSaveWrenchDuration(e)}>
+          <p class="text-muted" style={{ fontSize: 12.5, margin: "0 0 10px" }}>
+            Set the total saved Wrench Time for this ticket. Any open timer will be stopped and prior timer durations will be normalized to this total.
+          </p>
+          {wrenchEditError && (
+            <div class="inline-error-banner" role="alert" style={{ marginBottom: 10, fontSize: 12 }}>
+              {wrenchEditError}
+            </div>
+          )}
+          <div class="wrench-edit-grid">
+            <div class="form-group">
+              <label for="hud-wrench-hours">Hours</label>
+              <input
+                id="hud-wrench-hours"
+                type="number"
+                min="0"
+                max="240"
+                value={wrenchEditHours}
+                onInput={(e) => setWrenchEditHours((e.target as HTMLInputElement).value)}
+              />
+            </div>
+            <div class="form-group">
+              <label for="hud-wrench-mins">Minutes</label>
+              <input
+                id="hud-wrench-mins"
+                type="number"
+                min="0"
+                max="59"
+                value={wrenchEditMins}
+                onInput={(e) => setWrenchEditMins((e.target as HTMLInputElement).value)}
+              />
+            </div>
+          </div>
+          <div class="form-group">
+            <label for="hud-wrench-note">Reason / Note (optional)</label>
+            <input
+              id="hud-wrench-note"
+              type="text"
+              placeholder="e.g. Tech forgot to stop timer after completion"
+              value={wrenchEditNote}
+              onInput={(e) => setWrenchEditNote((e.target as HTMLInputElement).value)}
+            />
+          </div>
+          <div class="form-actions" style={{ justifyContent: "flex-end", marginTop: 12 }}>
+            <button
+              type="button"
+              class="btn"
+              disabled={wrenchEditBusy}
+              onClick={() => setShowWrenchEdit(false)}
+            >
+              Cancel
+            </button>
+            <button type="submit" class="btn btn-primary" disabled={wrenchEditBusy}>
+              {wrenchEditBusy ? "Saving…" : "Save Duration"}
+            </button>
+          </div>
+        </form>
       </PortalModal>
     </div>
   );

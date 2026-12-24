@@ -1,11 +1,16 @@
-import { useState } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
+import { Plus, Trash2 } from "lucide-preact";
+import { api } from "../api";
 import { StatusBadge } from "./status-badge";
 import { OfflineUnavailable } from "./offline-unavailable";
+import { PortalModal } from "./portal-modal";
+import { DraftDeleteDialog } from "./draft-delete-dialog";
 import { useApp } from "../context";
 import { useConnectivity } from "../hooks/use-connectivity";
 import { isOfflineReadUnavailable } from "../offline";
 import { Pagination } from "./pagination";
-import { Trash2 } from "lucide-preact";
+import { formatLocalDateTime } from "../utils/billing-format";
+import type { Invoice, Job } from "../types";
 
 const STATUSES: { value: string; label: string }[] = [
   { value: "", label: "All" },
@@ -17,15 +22,106 @@ const STATUSES: { value: string; label: string }[] = [
   { value: "cancelled", label: "Cancelled" },
 ];
 
+function computeDefaultDueDate(termsDays: number): string {
+  const days = Number.isFinite(termsDays) && termsDays >= 0 ? termsDays : 14;
+  return new Date(Date.now() + days * 86400000).toISOString().split("T")[0];
+}
+
 export function InvoiceList() {
   const {
-    invoices, invoicesPag, setInvoicesPage, invoicesStatusFilter, setInvoicesStatusFilter,
-    workspace, navigate, deleteInvoice, isAgent, liveDataLoaded,
+    invoices,
+    invoicesPag,
+    setInvoicesPage,
+    invoicesStatusFilter,
+    setInvoicesStatusFilter,
+    workspace,
+    navigate,
+    addInvoice,
+    deleteInvoice,
+    customerLookup,
+    authStatus,
+    liveDataLoaded,
+    setError,
   } = useApp();
   const { readOnly } = useConnectivity();
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  const [deleteTarget, setDeleteTarget] = useState<Invoice | null>(null);
+  const [showNewDraftModal, setShowNewDraftModal] = useState(false);
+  const [newCustomerId, setNewCustomerId] = useState("");
+  const [newJobId, setNewJobId] = useState("");
+  const [newDueDate, setNewDueDate] = useState(() =>
+    computeDefaultDueDate(workspace.default_payment_terms_days),
+  );
+  const [customerJobs, setCustomerJobs] = useState<Job[]>([]);
+  const [loadingCustomerJobs, setLoadingCustomerJobs] = useState(false);
+  const [creatingDraft, setCreatingDraft] = useState(false);
 
   const cur = workspace.currency_symbol || "$";
+  const perms = authStatus.user?.effectivePermissions;
+  const isSystemAdmin = Boolean(authStatus.user?.isSystemAdmin || authStatus.user?.role === "admin");
+  const canCreateInvoice =
+    !readOnly &&
+    (!authStatus.rbacEnabled || isSystemAdmin || Boolean(perms?.["action.quotes.create_send"]));
+  const canDeleteDraft =
+    !readOnly &&
+    (!authStatus.rbacEnabled || isSystemAdmin || Boolean(perms?.["action.jobs.delete"]));
+
+  useEffect(() => {
+    if (!showNewDraftModal || !newCustomerId) {
+      setCustomerJobs([]);
+      return;
+    }
+    let cancelled = false;
+    setLoadingCustomerJobs(true);
+    api<{ jobs?: Job[]; data?: Job[] }>(
+      "GET",
+      `/api/jobs?customer_id=${encodeURIComponent(newCustomerId)}&limit=50`,
+    )
+      .then((res) => {
+        if (!cancelled) {
+          const list = Array.isArray(res.jobs) ? res.jobs : Array.isArray(res.data) ? res.data : [];
+          setCustomerJobs(list.filter((j) => j.customer_id === newCustomerId));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setCustomerJobs([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingCustomerJobs(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [showNewDraftModal, newCustomerId]);
+
+  const openNewDraftModal = () => {
+    setNewCustomerId(customerLookup[0]?.id || "");
+    setNewJobId("");
+    setNewDueDate(computeDefaultDueDate(workspace.default_payment_terms_days));
+    setShowNewDraftModal(true);
+  };
+
+  const handleCreateQuickDraft = async (e: Event) => {
+    e.preventDefault();
+    if (!newCustomerId || creatingDraft) return;
+    setCreatingDraft(true);
+    try {
+      const created = await addInvoice({
+        customer_id: newCustomerId,
+        job_id: newJobId || null,
+        due_date: newDueDate || undefined,
+        lines: [],
+      });
+      setShowNewDraftModal(false);
+      if (created?.id) {
+        navigate(`/invoices/${created.id}`);
+      }
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setCreatingDraft(false);
+    }
+  };
 
   if (isOfflineReadUnavailable(liveDataLoaded, readOnly)) {
     return (
@@ -61,6 +157,18 @@ export function InvoiceList() {
     <div class="page">
       <div class="page-header">
         <h1>Invoices</h1>
+        {canCreateInvoice && (
+          <div class="page-header-right">
+            <button
+              type="button"
+              class="btn btn-primary"
+              disabled={creatingDraft}
+              onClick={openNewDraftModal}
+            >
+              <Plus size={15} /> New Invoice
+            </button>
+          </div>
+        )}
       </div>
 
       <div class="toolbar">
@@ -80,7 +188,7 @@ export function InvoiceList() {
       {invoices.length === 0 ? (
         <div class="empty-state">
           <p>No invoices yet</p>
-          <p class="text-muted">Create invoices from jobs or approved estimates</p>
+          <p class="text-muted">Create a new Draft invoice above or convert an approved estimate</p>
         </div>
       ) : (
         <>
@@ -96,7 +204,7 @@ export function InvoiceList() {
                   <th class="text-right">Total</th>
                   <th class="text-right">Paid</th>
                   <th class="text-right">Balance</th>
-                  {isAgent && <th>Actions</th>}
+                  {canDeleteDraft && <th class="text-right">Actions</th>}
                 </tr>
               </thead>
               <tbody>
@@ -108,6 +216,10 @@ export function InvoiceList() {
                     isDraft || isCancelled
                       ? 0
                       : inv.balance_due ?? Math.max(0, Number((inv.total - paid).toFixed(2)));
+                  const canDeleteRow =
+                    canDeleteDraft &&
+                    isDraft &&
+                    Math.round(Number(inv.amount_paid || 0) * 100) === 0;
                   return (
                     <tr key={inv.id} class="table-row clickable" onClick={() => navigate(`/invoices/${inv.id}`)}>
                       <td><span class="identifier">{inv.identifier}</span></td>
@@ -116,7 +228,9 @@ export function InvoiceList() {
                       <td>
                         <StatusBadge status={inv.status} />
                       </td>
-                      <td class="text-muted">{inv.due_date || "—"}</td>
+                      <td class="text-muted">
+                        {inv.due_date ? formatLocalDateTime(inv.due_date, { dateOnly: true }) : "—"}
+                      </td>
                       <td class="text-bold text-right tabular-nums">{cur}{inv.total.toFixed(2)}</td>
                       <td class="text-muted text-right tabular-nums">
                         {isDraft ? "—" : `${cur}${paid.toFixed(2)}`}
@@ -133,21 +247,19 @@ export function InvoiceList() {
                       >
                         {isDraft ? "Draft" : isCancelled ? "—" : `${cur}${balance.toFixed(2)}`}
                       </td>
-                      {isAgent && (
-                        <td onClick={(e) => e.stopPropagation()}>
-                          {confirmDeleteId === inv.id ? (
-                            <span class="inline-confirm-group">
-                              <button class="btn btn-sm btn-danger" onClick={() => { setConfirmDeleteId(null); void deleteInvoice(inv.id); }}>
-                                Confirm
-                              </button>
-                              <button class="btn btn-sm" onClick={() => setConfirmDeleteId(null)}>
-                                Cancel
-                              </button>
-                            </span>
-                          ) : (
-                            <button class="btn-icon danger" onClick={() => setConfirmDeleteId(inv.id)}>
-                              <Trash2 size={14} />
+                      {canDeleteDraft && (
+                        <td class="text-right" onClick={(e) => e.stopPropagation()}>
+                          {canDeleteRow ? (
+                            <button
+                              type="button"
+                              class="btn btn-sm btn-danger"
+                              onClick={() => setDeleteTarget(inv)}
+                              title={`Delete Draft ${inv.identifier}`}
+                            >
+                              <Trash2 size={13} /> Delete Draft
                             </button>
+                          ) : (
+                            <span class="text-muted" style={{ fontSize: 12 }}>—</span>
                           )}
                         </td>
                       )}
@@ -163,7 +275,7 @@ export function InvoiceList() {
                   <td class="text-right tabular-nums">{cur}{issuedTotal.toFixed(2)}</td>
                   <td class="text-right text-muted tabular-nums">{cur}{issuedPaid.toFixed(2)}</td>
                   <td class="text-right text-bold tabular-nums">{cur}{issuedBalance.toFixed(2)}</td>
-                  {isAgent && <td />}
+                  {canDeleteDraft && <td />}
                 </tr>
                 {draftInvoices.length > 0 && (
                   <tr class="text-muted">
@@ -173,7 +285,7 @@ export function InvoiceList() {
                     <td class="text-right tabular-nums">{cur}{draftTotal.toFixed(2)}</td>
                     <td class="text-right tabular-nums">—</td>
                     <td class="text-right tabular-nums">—</td>
-                    {isAgent && <td />}
+                    {canDeleteDraft && <td />}
                   </tr>
                 )}
               </tfoot>
@@ -189,6 +301,10 @@ export function InvoiceList() {
                 isDraft || isCancelled
                   ? 0
                   : inv.balance_due ?? Math.max(0, Number((inv.total - paid).toFixed(2)));
+              const canDeleteRow =
+                canDeleteDraft &&
+                isDraft &&
+                Math.round(Number(inv.amount_paid || 0) * 100) === 0;
               return (
                 <div key={inv.id} class="mobile-record-card" onClick={() => navigate(`/invoices/${inv.id}`)}>
                   <div class="mobile-record-top">
@@ -197,7 +313,11 @@ export function InvoiceList() {
                   </div>
                   <div class="mobile-record-title">{inv.customer_name || "Customer"}</div>
                   <div class="mobile-record-meta">
-                    <span>{inv.due_date ? `Due ${inv.due_date}` : "No due date"}</span>
+                    <span>
+                      {inv.due_date
+                        ? `Due ${formatLocalDateTime(inv.due_date, { dateOnly: true })}`
+                        : "No due date"}
+                    </span>
                     {inv.job_identifier && <span> · {inv.job_identifier}</span>}
                   </div>
                   <div class="mobile-record-foot">
@@ -217,6 +337,20 @@ export function InvoiceList() {
                       {isDraft ? "Draft" : isCancelled ? "Cancelled" : `Bal ${cur}${balance.toFixed(2)}`}
                     </strong>
                   </div>
+                  {canDeleteRow && (
+                    <div
+                      style={{ marginTop: 8, display: "flex", justifyContent: "flex-end" }}
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <button
+                        type="button"
+                        class="btn btn-sm btn-danger"
+                        onClick={() => setDeleteTarget(inv)}
+                      >
+                        <Trash2 size={13} /> Delete Draft
+                      </button>
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -225,6 +359,101 @@ export function InvoiceList() {
       )}
 
       <Pagination pag={invoicesPag} setPage={setInvoicesPage} />
+
+      {/* Quick New Draft Invoice Modal */}
+      <PortalModal
+        open={showNewDraftModal}
+        title="New Draft Invoice"
+        subtitle="Create a Draft invoice and add line items on the next screen"
+        size="sm"
+        onClose={() => {
+          if (!creatingDraft) setShowNewDraftModal(false);
+        }}
+      >
+        <form onSubmit={handleCreateQuickDraft} class="form-stack">
+          <div class="form-field">
+            <label htmlFor="new-draft-customer">Customer *</label>
+            <select
+              id="new-draft-customer"
+              class="input"
+              value={newCustomerId}
+              onChange={(e) => {
+                setNewCustomerId((e.target as HTMLSelectElement).value);
+                setNewJobId("");
+              }}
+              required
+            >
+              <option value="">Select customer...</option>
+              {customerLookup.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div class="form-field">
+            <label htmlFor="new-draft-job">Link to Job (optional)</label>
+            <select
+              id="new-draft-job"
+              class="input"
+              value={newJobId}
+              disabled={!newCustomerId || loadingCustomerJobs}
+              onChange={(e) => setNewJobId((e.target as HTMLSelectElement).value)}
+            >
+              <option value="">
+                {loadingCustomerJobs ? "Loading customer jobs..." : "Standalone invoice (no job)"}
+              </option>
+              {customerJobs.map((j) => (
+                <option key={j.id} value={j.id}>
+                  {j.identifier} — {j.service_type_name || j.status}
+                  {j.scheduled_date ? ` (${j.scheduled_date})` : ""}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div class="form-field">
+            <label htmlFor="new-draft-due">Due Date</label>
+            <input
+              id="new-draft-due"
+              type="date"
+              class="input"
+              value={newDueDate}
+              onInput={(e) => setNewDueDate((e.target as HTMLInputElement).value)}
+            />
+          </div>
+
+          <div class="modal-actions">
+            <button
+              type="button"
+              class="btn"
+              disabled={creatingDraft}
+              onClick={() => setShowNewDraftModal(false)}
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              class="btn btn-primary"
+              disabled={creatingDraft || !newCustomerId}
+            >
+              {creatingDraft ? "Creating..." : "Create Draft"}
+            </button>
+          </div>
+        </form>
+      </PortalModal>
+
+      {/* Safe Draft Delete Dialog */}
+      <DraftDeleteDialog
+        open={Boolean(deleteTarget)}
+        invoice={deleteTarget}
+        onClose={() => setDeleteTarget(null)}
+        onDeleted={(deletedId) => {
+          void deleteInvoice(deletedId, { skipApi: true });
+        }}
+        onError={(msg) => setError(msg)}
+      />
     </div>
   );
 }

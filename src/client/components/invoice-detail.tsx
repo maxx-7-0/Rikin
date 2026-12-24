@@ -1,19 +1,54 @@
-import { useEffect, useState } from "preact/hooks";
-import { ArrowLeft, CreditCard, Plus, Printer, Trash2 } from "lucide-preact";
+import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
+import {
+  AlertTriangle,
+  ArrowLeft,
+  Ban,
+  Check,
+  CreditCard,
+  Printer,
+  RefreshCw,
+  XCircle,
+} from "lucide-preact";
+import { api } from "../api";
 import { StatusBadge } from "./status-badge";
 import { BrandLogo } from "./brand-logo";
 import { InvoiceEditorPanel } from "./invoice-editor-panel";
+import { PortalModal } from "./portal-modal";
+import {
+  CollectPaymentModal,
+  type TicketInvoiceSummary,
+} from "./collect-payment-modal";
 import { useApp } from "../context";
 import { useBackHandler } from "../hooks/use-back-layer";
-import type { Invoice, PaymentMethod } from "../types";
+import {
+  formatLocalDateTime,
+  formatPaymentMethodLabel,
+  formatPaymentStatusLabel,
+  isManualVoidableMethod,
+  isStripeMethod,
+} from "../utils/billing-format";
+import type { Invoice, InvoicePayment, PaymentMethod } from "../types";
 
-const PAYMENT_METHODS: { value: PaymentMethod; label: string }[] = [
-  { value: "card", label: "Card" },
-  { value: "ach", label: "ACH / Bank Transfer" },
-  { value: "check", label: "Check" },
+const STANDALONE_PAYMENT_METHODS: { value: PaymentMethod; label: string }[] = [
   { value: "cash", label: "Cash" },
+  { value: "check", label: "Check" },
+  { value: "ach", label: "External / ACH" },
+  { value: "card", label: "Card" },
   { value: "other", label: "Other" },
 ];
+
+interface TicketPaymentContextState {
+  customer_name: string;
+  customer_email: string;
+  invoice_total_cents: number;
+  amount_paid_cents: number;
+  balance_due_cents: number;
+  invoices: TicketInvoiceSummary[];
+  stripe_configured: boolean;
+  stripe_card_enabled: boolean;
+  customer_credits_remaining_cents: number;
+  is_demo: boolean;
+}
 
 export function InvoiceDetail() {
   const {
@@ -23,15 +58,34 @@ export function InvoiceDetail() {
     selectInvoice,
     deleteInvoice,
     addInvoicePayment,
-    deleteInvoicePayment,
     authStatus,
-    openAuthModal,
     setError,
   } = useApp();
 
-  const [confirmDeleteInv, setConfirmDeleteInv] = useState(false);
-  const [confirmVoidPaymentId, setConfirmVoidPaymentId] = useState<string | null>(null);
-  const [showPaymentForm, setShowPaymentForm] = useState(false);
+  const [dueDateInput, setDueDateInput] = useState(invoice?.due_date || "");
+  const [savingDueDate, setSavingDueDate] = useState(false);
+  const [dueDateSaved, setDueDateSaved] = useState(false);
+
+  // Unified CollectPaymentModal state (for job-linked invoices)
+  const [showCollectModal, setShowCollectModal] = useState(false);
+  const [ticketPayCtx, setTicketPayCtx] = useState<TicketPaymentContextState | null>(null);
+  const [loadingTicketPayCtx, setLoadingTicketPayCtx] = useState(false);
+
+  // Standalone fallback modal (only when invoice.job_id is null)
+  const [showStandalonePayModal, setShowStandalonePayModal] = useState(false);
+  const [payAmount, setPayAmount] = useState("");
+  const [payMethod, setPayMethod] = useState<PaymentMethod>("cash");
+  const [payDate, setPayDate] = useState(() => new Date().toISOString().split("T")[0]);
+  const [payReference, setPayReference] = useState("");
+  const [payNotes, setPayNotes] = useState("");
+  const [submittingPay, setSubmittingPay] = useState(false);
+
+  // Pending Stripe actions & Manual Void modal
+  const [busyPaymentId, setBusyPaymentId] = useState<string | null>(null);
+  const [ledgerNotice, setLedgerNotice] = useState<string | null>(null);
+  const [voidTarget, setVoidTarget] = useState<InvoicePayment | null>(null);
+  const [voidReason, setVoidReason] = useState("");
+  const [voiding, setVoiding] = useState(false);
 
   const computedPaid = invoice
     ? invoice.amount_paid ?? (invoice.status === "paid" ? invoice.total : 0)
@@ -40,40 +94,193 @@ export function InvoiceDetail() {
     ? invoice.balance_due ?? Math.max(0, Number((invoice.total - computedPaid).toFixed(2)))
     : 0;
 
-  const [payAmount, setPayAmount] = useState(() => (computedBalance > 0 ? computedBalance.toFixed(2) : ""));
-  const [payMethod, setPayMethod] = useState<PaymentMethod>("card");
-  const [payDate, setPayDate] = useState(() => new Date().toISOString().split("T")[0]);
-  const [payReference, setPayReference] = useState("");
-  const [payNotes, setPayNotes] = useState("");
-  const [submittingPay, setSubmittingPay] = useState(false);
-
   useEffect(() => {
     if (!invoice) return;
+    setDueDateInput(invoice.due_date || "");
+    setDueDateSaved(false);
+    setLedgerNotice(null);
+    setVoidTarget(null);
+    setVoidReason("");
     setPayAmount(computedBalance > 0 ? computedBalance.toFixed(2) : "");
-    setConfirmDeleteInv(false);
-    setConfirmVoidPaymentId(null);
-    if (invoice.status === "draft") setShowPaymentForm(false);
-  }, [invoice?.id, invoice?.status, computedBalance]);
+  }, [invoice?.id, invoice?.due_date, computedBalance]);
 
   useBackHandler(true, () => {
     navigate("/invoices");
     return true;
   });
 
+  const loadTicketPaymentContext = useCallback(async (jobId: string) => {
+    setLoadingTicketPayCtx(true);
+    try {
+      const res = await api<{
+        ticket?: {
+          customer_name?: string;
+          customer_email?: string;
+          is_demo?: number;
+        };
+        summary?: {
+          invoice_total_cents?: number;
+          amount_paid_cents?: number;
+          balance_due_cents?: number;
+        };
+        invoices?: TicketInvoiceSummary[];
+        stripe?: {
+          configured?: boolean;
+          card_enabled?: boolean;
+        };
+        customer_credits_remaining_cents?: number;
+      }>("GET", `/api/tickets/${jobId}/payments`);
+      setTicketPayCtx({
+        customer_name: res.ticket?.customer_name || invoice?.customer_name || "Customer",
+        customer_email: res.ticket?.customer_email || "",
+        invoice_total_cents: res.summary?.invoice_total_cents ?? Math.round((invoice?.total || 0) * 100),
+        amount_paid_cents: res.summary?.amount_paid_cents ?? Math.round(computedPaid * 100),
+        balance_due_cents: res.summary?.balance_due_cents ?? Math.round(computedBalance * 100),
+        invoices: res.invoices || [],
+        stripe_configured: Boolean(res.stripe?.configured),
+        stripe_card_enabled: Boolean(res.stripe?.card_enabled),
+        customer_credits_remaining_cents: res.customer_credits_remaining_cents ?? 0,
+        is_demo: Boolean(res.ticket?.is_demo || invoice?.is_demo),
+      });
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setLoadingTicketPayCtx(false);
+    }
+  }, [invoice?.customer_name, invoice?.total, invoice?.is_demo, computedPaid, computedBalance, setError]);
+
+  const openUnifiedCollectModal = useCallback(async (targetInvoice: Invoice) => {
+    if (targetInvoice.job_id) {
+      await loadTicketPaymentContext(targetInvoice.job_id);
+      setShowCollectModal(true);
+    } else {
+      const bal = Number(targetInvoice.balance_due ?? targetInvoice.total ?? 0);
+      setPayAmount(bal > 0 ? bal.toFixed(2) : "");
+      setShowStandalonePayModal(true);
+    }
+  }, [loadTicketPaymentContext]);
+
+  const payments = invoice?.payments || [];
+  const paymentCounts = useMemo(() => {
+    let succeeded = 0;
+    let pending = 0;
+    for (const p of payments) {
+      const st = String(p.status || "succeeded").toLowerCase();
+      if (st === "succeeded" || st === "paid") succeeded += 1;
+      else if (st === "pending") pending += 1;
+    }
+    return { succeeded, pending };
+  }, [payments]);
+
   if (!invoice) return null;
 
   const cur = workspace.currency_symbol || "$";
   const isDraft = invoice.status === "draft";
-  const isCancelled = invoice.status === "cancelled";
+  const isSystemAdmin = Boolean(authStatus.user?.isSystemAdmin || authStatus.user?.role === "admin");
+  const perms = authStatus.user?.effectivePermissions;
   const canManagePayments =
-    !authStatus.rbacEnabled || authStatus.user?.role === "admin" || authStatus.user?.role === "dispatcher";
-  const payments = invoice.payments || [];
+    !authStatus.rbacEnabled ||
+    isSystemAdmin ||
+    authStatus.user?.role === "dispatcher" ||
+    Boolean(perms?.["action.jobs.assign_dispatch"]);
 
   const handleInvoiceUpdated = (_updated: Invoice) => {
     void selectInvoice(invoice.id);
   };
 
-  const handleRecordPayment = async (e: Event) => {
+  const handleDueDateChange = async (nextDate: string) => {
+    setDueDateInput(nextDate);
+    if (!isDraft) return;
+    setSavingDueDate(true);
+    setDueDateSaved(false);
+    try {
+      await api("PUT", `/api/invoices/${invoice.id}`, { due_date: nextDate });
+      await selectInvoice(invoice.id);
+      setDueDateSaved(true);
+      setTimeout(() => setDueDateSaved(false), 2000);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSavingDueDate(false);
+    }
+  };
+
+  const handleCheckPaymentStatus = async (payment: InvoicePayment) => {
+    setBusyPaymentId(payment.id);
+    setLedgerNotice(null);
+    try {
+      const res = await api<{
+        ok?: boolean;
+        status?: string;
+        settled?: boolean;
+        message?: string;
+      }>("GET", `/api/invoices/${invoice.id}/payments/${payment.id}/status`);
+      await selectInvoice(invoice.id);
+      if (res.settled || res.status === "succeeded") {
+        setLedgerNotice(`Stripe confirmed payment succeeded — ${invoice.identifier} balance updated.`);
+      } else if (res.status === "expired") {
+        setLedgerNotice("Pending Stripe attempt has expired and been marked Expired.");
+      } else {
+        setLedgerNotice(res.message || `Latest Stripe status: ${formatPaymentStatusLabel(res.status)}.`);
+      }
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusyPaymentId(null);
+    }
+  };
+
+  const handleCancelPendingAttempt = async (payment: InvoicePayment) => {
+    setBusyPaymentId(payment.id);
+    setLedgerNotice(null);
+    try {
+      const res = await api<{
+        ok?: boolean;
+        status?: string;
+        settled_instead_of_cancelled?: boolean;
+        message?: string;
+      }>("POST", `/api/invoices/${invoice.id}/payments/${payment.id}/cancel`);
+      await selectInvoice(invoice.id);
+      if (res.settled_instead_of_cancelled) {
+        setLedgerNotice(
+          res.message ||
+            "Stripe already settled this payment — recorded as Paid instead of canceling.",
+        );
+      } else {
+        setLedgerNotice(res.message || "Pending Stripe payment attempt canceled.");
+      }
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusyPaymentId(null);
+    }
+  };
+
+  const handleConfirmVoidManualPayment = async (e: Event) => {
+    e.preventDefault();
+    if (!voidTarget) return;
+    if (voidReason.trim().length < 3) {
+      setError("Enter a short reason (at least 3 characters) to void this payment.");
+      return;
+    }
+    setVoiding(true);
+    try {
+      await api("POST", `/api/invoices/${invoice.id}/payments/${voidTarget.id}/void`, {
+        void_reason: voidReason.trim(),
+        reason: voidReason.trim(),
+      });
+      setVoidTarget(null);
+      setVoidReason("");
+      setLedgerNotice("Payment voided and invoice balance recalculated.");
+      await selectInvoice(invoice.id);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setVoiding(false);
+    }
+  };
+
+  const handleStandalonePaymentSubmit = async (e: Event) => {
     e.preventDefault();
     const numericAmount = parseFloat(payAmount);
     if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
@@ -91,7 +298,7 @@ export function InvoiceDetail() {
       });
       setPayReference("");
       setPayNotes("");
-      setShowPaymentForm(false);
+      setShowStandalonePayModal(false);
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -100,9 +307,21 @@ export function InvoiceDetail() {
   };
 
   const supportLine = [workspace.support_phone, workspace.support_email].filter(Boolean).join(" · ");
+  const paymentsHeadingSummary =
+    payments.length === 0
+      ? "Payments (0)"
+      : paymentCounts.pending > 0
+        ? `Payments (${paymentCounts.succeeded} succeeded · ${paymentCounts.pending} pending)`
+        : `Payments (${paymentCounts.succeeded} succeeded)`;
 
   return (
-    <div class="page invoice-print-page">
+    <div class={`page invoice-print-page ${isDraft ? "invoice-print-is-draft" : ""}`}>
+      {isDraft && (
+        <div class="doc-print-only doc-print-draft-watermark" aria-hidden="true">
+          DRAFT — NOT AN INVOICE
+        </div>
+      )}
+
       <div class="doc-print-only doc-print-header">
         <div class="doc-brand-row">
           <BrandLogo branding={workspace} variant="document" forceLightSurface />
@@ -113,9 +332,11 @@ export function InvoiceDetail() {
           </div>
         </div>
         <div class="doc-print-meta">
-          <div class="doc-print-type">INVOICE</div>
+          <div class="doc-print-type">{isDraft ? "DRAFT INVOICE" : "INVOICE"}</div>
           <div class="doc-print-id">{invoice.identifier}</div>
-          <div class="doc-print-sub">Status: {invoice.status.toUpperCase()}</div>
+          <div class="doc-print-sub">
+            {isDraft ? "DRAFT — NOT AN INVOICE" : `Status: ${invoice.status.toUpperCase()}`}
+          </div>
         </div>
       </div>
 
@@ -127,22 +348,6 @@ export function InvoiceDetail() {
           <button type="button" class="btn" onClick={() => window.print()}>
             <Printer size={14} /> Print / Save PDF
           </button>
-          {isDraft && !invoice.has_succeeded_payments && (invoice.locked_used_parts_count || 0) === 0 && (
-            confirmDeleteInv ? (
-              <span class="inline-confirm-group">
-                <button class="btn btn-danger btn-sm" onClick={() => void deleteInvoice(invoice.id)}>
-                  Confirm Delete
-                </button>
-                <button class="btn btn-sm" onClick={() => setConfirmDeleteInv(false)}>
-                  Cancel
-                </button>
-              </span>
-            ) : (
-              <button class="btn btn-danger" onClick={() => setConfirmDeleteInv(true)}>
-                <Trash2 size={14} /> Delete Draft
-              </button>
-            )
-          )}
         </div>
       </div>
 
@@ -178,12 +383,34 @@ export function InvoiceDetail() {
             )}
             <div class="detail-meta-item">
               <span class="detail-meta-label">Due Date</span>
-              <span>{invoice.due_date || "Not set"}</span>
+              {isDraft ? (
+                <span class="draft-due-date-editor no-print">
+                  <input
+                    type="date"
+                    class="input input-sm"
+                    value={dueDateInput}
+                    disabled={savingDueDate}
+                    onChange={(e) => void handleDueDateChange((e.target as HTMLInputElement).value)}
+                  />
+                  {dueDateSaved && (
+                    <span class="due-saved-tag">
+                      <Check size={12} /> Saved
+                    </span>
+                  )}
+                </span>
+              ) : (
+                <span>{invoice.due_date ? formatLocalDateTime(invoice.due_date, { dateOnly: true }) : "Not set"}</span>
+              )}
+              {isDraft && (
+                <span class="doc-print-only">
+                  {invoice.due_date ? formatLocalDateTime(invoice.due_date, { dateOnly: true }) : "Not set"}
+                </span>
+              )}
             </div>
             {invoice.paid_date && (
               <div class="detail-meta-item">
                 <span class="detail-meta-label">Paid Date</span>
-                <span>{invoice.paid_date}</span>
+                <span>{formatLocalDateTime(invoice.paid_date, { dateOnly: true })}</span>
               </div>
             )}
           </div>
@@ -221,14 +448,15 @@ export function InvoiceDetail() {
             invoice={invoice}
             currencySymbol={cur}
             onInvoiceUpdated={handleInvoiceUpdated}
+            onInvoiceDeleted={(deletedId) => {
+              void deleteInvoice(deletedId, { skipApi: true });
+            }}
             onIssueAndCollect={(issued) => {
               handleInvoiceUpdated(issued);
-              setPayAmount(Number(issued.balance_due ?? issued.total ?? 0).toFixed(2));
-              setShowPaymentForm(true);
+              void openUnifiedCollectModal(issued);
             }}
             onRequestCollectPayment={(issued) => {
-              setPayAmount(Number(issued.balance_due ?? issued.total ?? 0).toFixed(2));
-              setShowPaymentForm(true);
+              void openUnifiedCollectModal(issued);
             }}
           />
 
@@ -237,96 +465,17 @@ export function InvoiceDetail() {
             <div class="detail-section">
               <div class="equipment-heading">
                 <h3>
-                  <CreditCard size={16} style={{ verticalAlign: "text-bottom" }} /> Payments ({payments.length})
+                  <CreditCard size={16} style={{ verticalAlign: "text-bottom" }} /> {paymentsHeadingSummary}
                 </h3>
-                {!isCancelled && (
-                  canManagePayments ? (
-                    computedBalance > 0 && (
-                      <button
-                        type="button"
-                        class="btn btn-sm btn-primary no-print"
-                        onClick={() => {
-                          setPayAmount(computedBalance > 0 ? computedBalance.toFixed(2) : "");
-                          setShowPaymentForm((v) => !v);
-                        }}
-                      >
-                        <Plus size={14} /> {showPaymentForm ? "Close Form" : "Record Payment"}
-                      </button>
-                    )
-                  ) : (
-                    <button type="button" class="btn btn-sm no-print" onClick={openAuthModal}>
-                      Sign in as Office/Admin to record payments
-                    </button>
-                  )
+                {loadingTicketPayCtx && (
+                  <span class="text-muted" style={{ fontSize: 12 }}>Loading payment options...</span>
                 )}
               </div>
 
-              {showPaymentForm && canManagePayments && !isCancelled && (
-                <form class="payment-form-card no-print" onSubmit={handleRecordPayment}>
-                  <div class="payment-form-grid">
-                    <div class="form-field">
-                      <label>Amount ({cur})</label>
-                      <input
-                        type="number"
-                        step="0.01"
-                        min="0.01"
-                        class="input tabular-nums"
-                        value={payAmount}
-                        onInput={(e) => setPayAmount((e.target as HTMLInputElement).value)}
-                        required
-                      />
-                    </div>
-                    <div class="form-field">
-                      <label>Method</label>
-                      <select
-                        class="input"
-                        value={payMethod}
-                        onChange={(e) => setPayMethod((e.target as HTMLSelectElement).value as PaymentMethod)}
-                      >
-                        {PAYMENT_METHODS.map((m) => (
-                          <option key={m.value} value={m.value}>{m.label}</option>
-                        ))}
-                      </select>
-                    </div>
-                    <div class="form-field">
-                      <label>Paid Date</label>
-                      <input
-                        type="date"
-                        class="input"
-                        value={payDate}
-                        onInput={(e) => setPayDate((e.target as HTMLInputElement).value)}
-                      />
-                    </div>
-                    <div class="form-field">
-                      <label>Reference / Check #</label>
-                      <input
-                        type="text"
-                        class="input"
-                        placeholder="e.g., Check #1042"
-                        value={payReference}
-                        onInput={(e) => setPayReference((e.target as HTMLInputElement).value)}
-                      />
-                    </div>
-                  </div>
-                  <div class="form-field" style={{ marginTop: 8 }}>
-                    <label>Notes</label>
-                    <input
-                      type="text"
-                      class="input"
-                      placeholder="Optional payment memo"
-                      value={payNotes}
-                      onInput={(e) => setPayNotes((e.target as HTMLInputElement).value)}
-                    />
-                  </div>
-                  <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 10 }}>
-                    <button type="button" class="btn btn-sm" onClick={() => setShowPaymentForm(false)}>
-                      Cancel
-                    </button>
-                    <button type="submit" class="btn btn-sm btn-primary" disabled={submittingPay}>
-                      {submittingPay ? "Saving..." : "Save Payment"}
-                    </button>
-                  </div>
-                </form>
+              {ledgerNotice && (
+                <div class="inline-success-banner no-print" style={{ marginBottom: 10 }}>
+                  <Check size={14} /> <span>{ledgerNotice}</span>
+                </div>
               )}
 
               {payments.length === 0 ? (
@@ -340,54 +489,124 @@ export function InvoiceDetail() {
                       <tr>
                         <th>Date</th>
                         <th>Method</th>
+                        <th>Status</th>
                         <th>Reference / Notes</th>
                         <th class="text-right">Amount</th>
-                        {canManagePayments && <th class="no-print" />}
+                        {canManagePayments && <th class="no-print text-right">Actions</th>}
                       </tr>
                     </thead>
                     <tbody>
-                      {payments.map((p) => (
-                        <tr key={p.id} class="table-row">
-                          <td class="tabular-nums">{p.paid_date}</td>
-                          <td style={{ textTransform: "capitalize" }}>{String(p.method).replaceAll("_", " ")}</td>
-                          <td class="text-muted">
-                            {[p.reference, p.notes].filter(Boolean).join(" · ") || "—"}
-                          </td>
-                          <td class="text-right text-bold tabular-nums">
-                            {cur}{Number(p.amount || 0).toFixed(2)}
-                          </td>
-                          {canManagePayments && (
-                            <td class="no-print text-right">
-                              {confirmVoidPaymentId === p.id ? (
-                                <span class="inline-confirm-group">
-                                  <button
-                                    type="button"
-                                    class="btn btn-sm btn-danger"
-                                    onClick={() => {
-                                      setConfirmVoidPaymentId(null);
-                                      void deleteInvoicePayment(invoice.id, p.id);
-                                    }}
-                                  >
-                                    Remove
-                                  </button>
-                                  <button type="button" class="btn btn-sm" onClick={() => setConfirmVoidPaymentId(null)}>
-                                    Cancel
-                                  </button>
-                                </span>
-                              ) : (
-                                <button
-                                  type="button"
-                                  class="btn-icon danger"
-                                  onClick={() => setConfirmVoidPaymentId(p.id)}
-                                  title="Void / remove payment"
-                                >
-                                  <Trash2 size={13} />
-                                </button>
+                      {payments.map((p) => {
+                        const rawStatus = String(p.status || "succeeded").toLowerCase();
+                        const isSucceeded = rawStatus === "succeeded" || rawStatus === "paid";
+                        const isPending = rawStatus === "pending";
+                        const isMuted = !isSucceeded;
+                        const isStripe = isStripeMethod(p.method);
+                        const canSoftVoid = isSucceeded && isManualVoidableMethod(p.method);
+                        const allocatedDollars =
+                          p.allocated_amount_cents != null
+                            ? p.allocated_amount_cents / 100
+                            : Number(p.amount || 0);
+                        const totalPaymentDollars =
+                          p.amount_cents != null ? p.amount_cents / 100 : allocatedDollars;
+                        const isSplitMulti = Array.isArray(p.allocations) && p.allocations.length > 1;
+                        const needsReview = Boolean(p.needs_admin_review);
+                        const displayDate = formatLocalDateTime(
+                          p.collected_at || p.created_at || p.paid_date,
+                        );
+
+                        return (
+                          <tr
+                            key={p.id}
+                            class={`table-row ${isMuted ? "payment-row-muted" : ""}`}
+                          >
+                            <td class="tabular-nums" style={{ whiteSpace: "nowrap" }}>
+                              {displayDate}
+                            </td>
+                            <td>
+                              <span>{formatPaymentMethodLabel(p.method)}</span>
+                              {isSplitMulti && (
+                                <div class="text-muted" style={{ fontSize: 11, marginTop: 2 }}>
+                                  Multi-invoice ({cur}{totalPaymentDollars.toFixed(2)} total)
+                                </div>
                               )}
                             </td>
-                          )}
-                        </tr>
-                      ))}
+                            <td>
+                              <span class={`pay-status-pill pay-status-${rawStatus}`}>
+                                {formatPaymentStatusLabel(rawStatus)}
+                              </span>
+                              {needsReview && (
+                                <div class="pay-admin-review-tag">
+                                  <AlertTriangle size={11} /> Admin Review
+                                </div>
+                              )}
+                            </td>
+                            <td class="text-muted">
+                              <div>{[p.reference, p.notes].filter(Boolean).join(" · ") || "—"}</div>
+                              {isSplitMulti && p.allocations && (
+                                <div style={{ fontSize: 11, marginTop: 2 }}>
+                                  Split:{" "}
+                                  {p.allocations
+                                    .map(
+                                      (a) =>
+                                        `${a.invoice_identifier || "Invoice"} (${cur}${(a.amount_cents / 100).toFixed(2)})`,
+                                    )
+                                    .join(" + ")}
+                                </div>
+                              )}
+                              {needsReview && (p.unallocated_excess_cents || 0) > 0 && (
+                                <div style={{ fontSize: 11, color: "var(--warning)", marginTop: 2 }}>
+                                  Unallocated excess: {cur}
+                                  {((p.unallocated_excess_cents || 0) / 100).toFixed(2)}
+                                </div>
+                              )}
+                            </td>
+                            <td class="text-right text-bold tabular-nums">
+                              {cur}{allocatedDollars.toFixed(2)}
+                            </td>
+                            {canManagePayments && (
+                              <td class="no-print text-right" style={{ whiteSpace: "nowrap" }}>
+                                {isPending && isStripe ? (
+                                  <span class="inline-confirm-group" style={{ justifyContent: "flex-end" }}>
+                                    <button
+                                      type="button"
+                                      class="btn btn-sm"
+                                      disabled={busyPaymentId === p.id}
+                                      onClick={() => void handleCheckPaymentStatus(p)}
+                                      title="Poll Stripe for latest payment status"
+                                    >
+                                      <RefreshCw size={12} /> Check Status
+                                    </button>
+                                    <button
+                                      type="button"
+                                      class="btn btn-sm btn-danger"
+                                      disabled={busyPaymentId === p.id}
+                                      onClick={() => void handleCancelPendingAttempt(p)}
+                                      title="Verify with Stripe and cancel if still pending"
+                                    >
+                                      <XCircle size={12} /> Cancel Attempt
+                                    </button>
+                                  </span>
+                                ) : canSoftVoid ? (
+                                  <button
+                                    type="button"
+                                    class="btn btn-sm"
+                                    onClick={() => {
+                                      setVoidTarget(p);
+                                      setVoidReason("");
+                                    }}
+                                    title="Soft-void manual payment (preserves audit trail)"
+                                  >
+                                    <Ban size={12} /> Void
+                                  </button>
+                                ) : (
+                                  <span class="text-muted" style={{ fontSize: 11 }}>—</span>
+                                )}
+                              </td>
+                            )}
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -412,12 +631,169 @@ export function InvoiceDetail() {
                 Status is driven automatically by invoice issuance and recorded payments.
                 {isDraft
                   ? " Issue this invoice to make it payable and visible in the Customer Portal."
-                  : " Record a payment, apply a customer credit, or reopen ($0 paid) to adjust."}
+                  : " Collect a payment, apply a customer credit, or reopen ($0 paid) to adjust."}
               </p>
             </div>
           </div>
         </div>
       </div>
+
+      {/* Unified CollectPaymentModal (for Job-linked invoices) */}
+      {invoice.job_id && ticketPayCtx && (
+        <CollectPaymentModal
+          open={showCollectModal}
+          ticketId={invoice.job_id}
+          jobIdentifier={invoice.job_identifier || invoice.identifier}
+          customerId={invoice.customer_id}
+          customerName={ticketPayCtx.customer_name}
+          customerEmail={ticketPayCtx.customer_email}
+          currencySymbol={cur}
+          invoiceTotalCents={ticketPayCtx.invoice_total_cents}
+          amountPaidCents={ticketPayCtx.amount_paid_cents}
+          balanceDueCents={ticketPayCtx.balance_due_cents}
+          invoices={ticketPayCtx.invoices}
+          initialInvoiceId={invoice.id}
+          stripeConfigured={ticketPayCtx.stripe_configured}
+          stripeCardEnabled={ticketPayCtx.stripe_card_enabled}
+          canExternalPayment={canManagePayments}
+          customerCreditsRemainingCents={ticketPayCtx.customer_credits_remaining_cents}
+          isDemo={ticketPayCtx.is_demo}
+          isOffline={typeof navigator !== "undefined" && !navigator.onLine}
+          onClose={() => setShowCollectModal(false)}
+          onPaymentRecorded={async () => {
+            await selectInvoice(invoice.id);
+            if (invoice.job_id) await loadTicketPaymentContext(invoice.job_id);
+          }}
+        />
+      )}
+
+      {/* Standalone Invoice Collect Modal (only when invoice has no linked job) */}
+      <PortalModal
+        open={showStandalonePayModal}
+        title={`Collect Payment — ${invoice.identifier}`}
+        size="sm"
+        onClose={() => setShowStandalonePayModal(false)}
+      >
+        <form onSubmit={handleStandalonePaymentSubmit} class="form-stack">
+          <div class="form-field">
+            <label>Amount ({cur})</label>
+            <input
+              type="number"
+              step="0.01"
+              min="0.01"
+              class="input tabular-nums"
+              value={payAmount}
+              onInput={(e) => setPayAmount((e.target as HTMLInputElement).value)}
+              required
+            />
+          </div>
+          <div class="form-field">
+            <label>Method</label>
+            <select
+              class="input"
+              value={payMethod}
+              onChange={(e) => setPayMethod((e.target as HTMLSelectElement).value as PaymentMethod)}
+            >
+              {STANDALONE_PAYMENT_METHODS.map((m) => (
+                <option key={m.value} value={m.value}>{m.label}</option>
+              ))}
+            </select>
+          </div>
+          <div class="form-field">
+            <label>Paid Date</label>
+            <input
+              type="date"
+              class="input"
+              value={payDate}
+              onInput={(e) => setPayDate((e.target as HTMLInputElement).value)}
+            />
+          </div>
+          <div class="form-field">
+            <label>Reference / Check #</label>
+            <input
+              type="text"
+              class="input"
+              placeholder="e.g., Check #1042"
+              value={payReference}
+              onInput={(e) => setPayReference((e.target as HTMLInputElement).value)}
+            />
+          </div>
+          <div class="form-field">
+            <label>Notes</label>
+            <input
+              type="text"
+              class="input"
+              placeholder="Optional payment memo"
+              value={payNotes}
+              onInput={(e) => setPayNotes((e.target as HTMLInputElement).value)}
+            />
+          </div>
+          <div class="modal-actions">
+            <button type="button" class="btn" onClick={() => setShowStandalonePayModal(false)}>
+              Cancel
+            </button>
+            <button type="submit" class="btn btn-primary" disabled={submittingPay}>
+              {submittingPay ? "Recording..." : "Record Payment"}
+            </button>
+          </div>
+        </form>
+      </PortalModal>
+
+      {/* Soft-Void Manual Payment Confirmation Modal */}
+      <PortalModal
+        open={Boolean(voidTarget)}
+        title="Void Manual Payment"
+        size="sm"
+        onClose={() => {
+          if (!voiding) setVoidTarget(null);
+        }}
+      >
+        {voidTarget && (
+          <form onSubmit={handleConfirmVoidManualPayment} class="form-stack">
+            <p class="text-muted" style={{ margin: 0, fontSize: 13 }}>
+              Void {formatPaymentMethodLabel(voidTarget.method)} payment of{" "}
+              <strong>
+                {cur}
+                {(
+                  (voidTarget.amount_cents != null
+                    ? voidTarget.amount_cents / 100
+                    : Number(voidTarget.amount || 0))
+                ).toFixed(2)}
+              </strong>
+              ? The payment will remain in the audit log as Voided and affected invoice balances
+              will recalculate automatically.
+            </p>
+            <div class="form-field">
+              <label>Void Reason (required)</label>
+              <input
+                type="text"
+                class="input"
+                placeholder="e.g., Entered wrong check number, duplicate cash entry"
+                value={voidReason}
+                onInput={(e) => setVoidReason((e.target as HTMLInputElement).value)}
+                required
+              />
+            </div>
+            <div class="modal-actions">
+              <button
+                type="button"
+                class="btn"
+                disabled={voiding}
+                onClick={() => setVoidTarget(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                class="btn btn-danger"
+                disabled={voiding || voidReason.trim().length < 3}
+              >
+                {voiding ? "Voiding..." : "Void Payment"}
+              </button>
+            </div>
+          </form>
+        )}
+      </PortalModal>
     </div>
   );
 }

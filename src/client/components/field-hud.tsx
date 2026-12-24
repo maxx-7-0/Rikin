@@ -1542,7 +1542,7 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                     return (
                       <button
                         type="button"
-                        disabled={readOnly || busyAction === "invoice"}
+                        disabled={readOnly || busyAction !== null}
                         class="btn btn-sm btn-primary"
                         onClick={() => void handleCreateInvoice()}
                       >
@@ -1662,7 +1662,7 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                         <button
                           type="button"
                           class="btn btn-sm"
-                          disabled={busyAction === "invoice"}
+                          disabled={busyAction !== null}
                           onClick={() => void handleCreateInvoice()}
                         >
                           <Plus size={13} /> Separate Invoice
@@ -2520,6 +2520,15 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                     : `${updated.identifier} cancelled.`,
                 );
               }
+            }}
+            onInvoiceDeleted={() => {
+              const deletedIdentifier = draftModalInvoice?.identifier || "Draft invoice";
+              setDraftModalInvoiceId(null);
+              setDraftModalInvoice(null);
+              setPaymentRefreshKey((k) => k + 1);
+              void refreshAll();
+              void loadFieldQuotes();
+              setHudNotice(`Deleted ${deletedIdentifier}.`);
             }}
             onIssueAndCollect={(issuedInv) => {
               setDraftModalInvoiceId(null);

@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { OpenAPIHono } from "../app-factory.js";
-import { get, query, run } from "../db.js";
+import { get, query, run, runInTransactionSync } from "../db.js";
 import { getWorkspaceSettings } from "../fsm-auth-webhooks.js";
 import {
   checkPermission,
@@ -23,9 +23,14 @@ import {
 import {
   computeTicketPaymentState,
   ensureTicketPaymentsSchema,
+  expireStalePendingStripePayments,
   finalizeVerifiedStripePayment,
+  getPaymentAllocationsMap,
+  planTicketPaymentAllocations,
   recalculateTicketPaymentState,
-  resolveTargetInvoiceForCollection,
+  reconcileUnifiedInvoiceBalance,
+  settlePaymentAllocationsSafelySync,
+  type PlannedAllocation,
   type TicketPaymentRow,
 } from "../lib/ticket-payments-ledger.js";
 
@@ -80,14 +85,25 @@ function formatMethodLabel(method: string): string {
     case "check":
       return "Check";
     case "stripe_card":
-      return "Card (Stripe)";
+      return "Card";
     case "stripe_qr":
-      return "Scan-to-Pay QR (Stripe)";
+      return "Scan QR";
     case "customer_portal":
-      return "Customer Portal (Stripe)";
+      return "Portal";
+    case "external":
+      return "External";
+    case "customer_credit":
+      return "Customer Credit";
     default:
       return method;
   }
+}
+
+function allocationSignature(allocs: Array<{ invoice_id: string; amount_cents: number }>): string {
+  return [...allocs]
+    .sort((a, b) => a.invoice_id.localeCompare(b.invoice_id))
+    .map((a) => `${a.invoice_id}:${a.amount_cents}`)
+    .join("|");
 }
 
 function validateSafeRelativePhotoUrl(raw: string | null | undefined): string | null {
@@ -121,11 +137,12 @@ function saveCheckPhotoBuffer(bytes: Buffer, mimeType: string): { url: string; f
 
 async function fetchTicketPaymentsList(ticketId: string, invoiceIds: string[]): Promise<TicketPaymentRow[]> {
   const uniqueIds = Array.from(new Set(invoiceIds.filter((id) => UUID_RE.test(id))));
+  let rows: TicketPaymentRow[];
   if (uniqueIds.length > 0) {
     const placeholders = uniqueIds.map(() => "?").join(", ");
-    return query<TicketPaymentRow>(
+    rows = await query<TicketPaymentRow>(
       `SELECT tp.id, tp.ticket_id, tp.invoice_id, inv.identifier AS invoice_identifier,
-         tp.method, tp.amount_cents,
+         tp.credit_id, tp.method, tp.amount_cents,
          tp.tendered_cents, tp.change_due_cents, tp.status,
          tp.check_number, tp.check_photo_url,
          tp.stripe_payment_intent_id, tp.stripe_checkout_session_id,
@@ -133,35 +150,64 @@ async function fetchTicketPaymentsList(ticketId: string, invoiceIds: string[]): 
          COALESCE(NULLIF(tp.collected_by_name, ''), u1.display_name, u1.username, 'Staff') AS collected_by_name,
          tp.collected_at, tp.voided_by_user_id,
          COALESCE(u2.display_name, u2.username) AS voided_by_name,
-         tp.voided_at, tp.void_reason, tp.notes, tp.is_demo
+         tp.voided_at, tp.void_reason, tp.notes, tp.is_demo,
+         COALESCE(tp.allocation_mode, 'single') AS allocation_mode,
+         COALESCE(tp.unallocated_excess_cents, 0) AS unallocated_excess_cents,
+         COALESCE(tp.needs_admin_review, 0) AS needs_admin_review
        FROM ticket_payments tp
        LEFT JOIN invoices inv ON inv.id = tp.invoice_id
        LEFT JOIN users u1 ON u1.id = tp.collected_by_user_id
        LEFT JOIN users u2 ON u2.id = tp.voided_by_user_id
-       WHERE tp.ticket_id = ? OR tp.invoice_id IN (${placeholders})
+       WHERE tp.ticket_id = ?
+          OR tp.invoice_id IN (${placeholders})
+          OR EXISTS (
+            SELECT 1 FROM ticket_payment_allocations a
+            WHERE a.payment_id = tp.id AND a.invoice_id IN (${placeholders})
+          )
        ORDER BY tp.collected_at DESC, tp.rowid DESC`,
-      [ticketId, ...uniqueIds],
+      [ticketId, ...uniqueIds, ...uniqueIds],
+    );
+  } else {
+    rows = await query<TicketPaymentRow>(
+      `SELECT tp.id, tp.ticket_id, tp.invoice_id, inv.identifier AS invoice_identifier,
+         tp.credit_id, tp.method, tp.amount_cents,
+         tp.tendered_cents, tp.change_due_cents, tp.status,
+         tp.check_number, tp.check_photo_url,
+         tp.stripe_payment_intent_id, tp.stripe_checkout_session_id,
+         tp.idempotency_key, tp.collected_by_user_id,
+         COALESCE(NULLIF(tp.collected_by_name, ''), u1.display_name, u1.username, 'Staff') AS collected_by_name,
+         tp.collected_at, tp.voided_by_user_id,
+         COALESCE(u2.display_name, u2.username) AS voided_by_name,
+         tp.voided_at, tp.void_reason, tp.notes, tp.is_demo,
+         COALESCE(tp.allocation_mode, 'single') AS allocation_mode,
+         COALESCE(tp.unallocated_excess_cents, 0) AS unallocated_excess_cents,
+         COALESCE(tp.needs_admin_review, 0) AS needs_admin_review
+       FROM ticket_payments tp
+       LEFT JOIN invoices inv ON inv.id = tp.invoice_id
+       LEFT JOIN users u1 ON u1.id = tp.collected_by_user_id
+       LEFT JOIN users u2 ON u2.id = tp.voided_by_user_id
+       WHERE tp.ticket_id = ?
+       ORDER BY tp.collected_at DESC, tp.rowid DESC`,
+      [ticketId],
     );
   }
-  return query<TicketPaymentRow>(
-    `SELECT tp.id, tp.ticket_id, tp.invoice_id, inv.identifier AS invoice_identifier,
-       tp.method, tp.amount_cents,
-       tp.tendered_cents, tp.change_due_cents, tp.status,
-       tp.check_number, tp.check_photo_url,
-       tp.stripe_payment_intent_id, tp.stripe_checkout_session_id,
-       tp.idempotency_key, tp.collected_by_user_id,
-       COALESCE(NULLIF(tp.collected_by_name, ''), u1.display_name, u1.username, 'Staff') AS collected_by_name,
-       tp.collected_at, tp.voided_by_user_id,
-       COALESCE(u2.display_name, u2.username) AS voided_by_name,
-       tp.voided_at, tp.void_reason, tp.notes, tp.is_demo
-     FROM ticket_payments tp
-     LEFT JOIN invoices inv ON inv.id = tp.invoice_id
-     LEFT JOIN users u1 ON u1.id = tp.collected_by_user_id
-     LEFT JOIN users u2 ON u2.id = tp.voided_by_user_id
-     WHERE tp.ticket_id = ?
-     ORDER BY tp.collected_at DESC, tp.rowid DESC`,
-    [ticketId],
-  );
+
+  const allocMap = await getPaymentAllocationsMap(rows.map((r) => r.id));
+  return rows.map((r) => {
+    const allocs = allocMap.get(r.id) || [];
+    const displayInvIdent =
+      r.invoice_identifier ||
+      (allocs.length === 1
+        ? allocs[0].invoice_identifier || null
+        : allocs.length > 1
+          ? allocs.map((a) => a.invoice_identifier).filter(Boolean).join(" + ")
+          : null);
+    return {
+      ...r,
+      invoice_identifier: displayInvIdent,
+      allocations: allocs,
+    };
+  });
 }
 
 // ── 1. GET /api/tickets/:id/payments ─────────────────────────────────
@@ -254,6 +300,8 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/offline", async (c) => {
   let checkPhotoUrl: string | null = null;
   let notes = "";
   let requestedInvoiceId = "";
+  let allocationMode = "";
+  let explicitAllocations: Array<{ invoice_id: string; amount_cents: number }> | null = null;
   let idempotencyKey = (
     c.req.header("X-Idempotency-Key") ||
     c.req.header("X-Mutation-Id") ||
@@ -276,6 +324,17 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/offline", async (c) => {
     notes = String(form.get("notes") || "").trim().slice(0, 500);
     if (form.get("invoice_id")) {
       requestedInvoiceId = String(form.get("invoice_id")).trim();
+    }
+    if (form.get("allocation_mode")) {
+      allocationMode = String(form.get("allocation_mode")).trim().toLowerCase();
+    }
+    if (form.get("allocations")) {
+      try {
+        const parsed = JSON.parse(String(form.get("allocations")));
+        if (Array.isArray(parsed)) explicitAllocations = parsed;
+      } catch {
+        return c.json({ error: "Invalid allocations JSON." }, 400);
+      }
     }
     if (form.get("idempotency_key")) {
       idempotencyKey = String(form.get("idempotency_key")).trim();
@@ -301,6 +360,12 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/offline", async (c) => {
     if (typeof body.invoice_id === "string" && body.invoice_id.trim()) {
       requestedInvoiceId = body.invoice_id.trim();
     }
+    if (typeof body.allocation_mode === "string" && body.allocation_mode.trim()) {
+      allocationMode = body.allocation_mode.trim().toLowerCase();
+    }
+    if (Array.isArray(body.allocations)) {
+      explicitAllocations = body.allocations as Array<{ invoice_id: string; amount_cents: number }>;
+    }
     if (typeof body.idempotency_key === "string" && body.idempotency_key.trim()) {
       idempotencyKey = body.idempotency_key.trim();
     }
@@ -316,7 +381,7 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/offline", async (c) => {
     }
   }
 
-  if (requestedInvoiceId && !UUID_RE.test(requestedInvoiceId)) {
+  if (requestedInvoiceId && requestedInvoiceId !== "all_unpaid" && !UUID_RE.test(requestedInvoiceId)) {
     return c.json({ error: "Invalid invoice_id." }, 400);
   }
 
@@ -338,7 +403,11 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/offline", async (c) => {
   );
   if (existing) {
     const state = await computeTicketPaymentState(ticketId);
-    return c.json({ ok: true, idempotent_replay: true, payment: existing, ...(state || {}) }, 200);
+    const allocMap = await getPaymentAllocationsMap([existing.id]);
+    return c.json(
+      { ok: true, idempotent_replay: true, payment: { ...existing, allocations: allocMap.get(existing.id) || [] }, ...(state || {}) },
+      200,
+    );
   }
 
   if (method !== "cash" && method !== "check") {
@@ -351,20 +420,15 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/offline", async (c) => {
   const stateBefore = await computeTicketPaymentState(ticketId);
   if (!stateBefore) return c.json({ error: "Ticket not found." }, 404);
 
-  // Resolve target invoice (specific invoice_id, oldest unpaid active invoice, or auto-created invoice)
-  const resolved = await resolveTargetInvoiceForCollection(ticketId, requestedInvoiceId || null);
-  if ("error" in resolved) {
-    return c.json({ error: resolved.error }, resolved.status);
-  }
-  const invoice = resolved.invoice;
-
-  if (invoice.total_cents > 0 && amountCents > invoice.balance_due_cents) {
-    return c.json(
-      {
-        error: `Amount exceeds remaining balance of ${formatCents(invoice.balance_due_cents)} on ${invoice.identifier}. For cash overpayment, enter the invoice amount in Amount to Collect and the cash handed over in Amount Received.`,
-      },
-      400,
-    );
+  const plan = await planTicketPaymentAllocations({
+    ticketId,
+    amountCents,
+    allocationMode: allocationMode || (requestedInvoiceId === "all_unpaid" ? "all_unpaid" : "single"),
+    requestedInvoiceId: requestedInvoiceId === "all_unpaid" ? null : requestedInvoiceId || null,
+    explicitAllocations,
+  });
+  if ("error" in plan) {
+    return c.json({ error: plan.error }, plan.status);
   }
 
   let changeDueCents: number | null = null;
@@ -392,32 +456,64 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/offline", async (c) => {
   }
 
   const actor = await getActorAttribution(c);
+  const actorLabel = actor.actorName || actor.username || "Staff";
 
-  let inserted: { id: string } | undefined;
+  let paymentId: string;
   try {
-    inserted = await get<{ id: string }>(
-      `INSERT INTO ticket_payments
-        (ticket_id, invoice_id, method, amount_cents, tendered_cents, change_due_cents,
-         status, check_number, check_photo_url, idempotency_key,
-         collected_by_user_id, collected_by_name, collected_at, notes, is_demo)
-       VALUES (?, ?, ?, ?, ?, ?, 'succeeded', ?, ?, ?, ?, ?, datetime('now'), ?, ?)
-       RETURNING id`,
-      [
-        ticketId,
-        invoice?.id ?? null,
-        method,
-        amountCents,
-        tenderedCents,
-        changeDueCents,
-        method === "check" ? checkNumber : null,
-        method === "check" ? checkPhotoUrl : null,
-        idempotencyKey,
-        session?.userId ?? null,
-        actor.actorName || actor.username || "Staff",
-        notes || null,
-        stateBefore.is_demo ? 1 : 0,
-      ],
-    );
+    paymentId = runInTransactionSync((db) => {
+      const inserted = db
+        .prepare(
+          `INSERT INTO ticket_payments
+            (ticket_id, invoice_id, method, amount_cents, tendered_cents, change_due_cents,
+             status, check_number, check_photo_url, idempotency_key,
+             collected_by_user_id, collected_by_name, collected_at, notes, is_demo, allocation_mode)
+           VALUES (?, ?, ?, ?, ?, ?, 'succeeded', ?, ?, ?, ?, ?, datetime('now'), ?, ?, ?)
+           RETURNING id`,
+        )
+        .get(
+          ticketId,
+          plan.primary_invoice_id,
+          method,
+          amountCents,
+          tenderedCents,
+          changeDueCents,
+          method === "check" ? checkNumber : null,
+          method === "check" ? checkPhotoUrl : null,
+          idempotencyKey,
+          session?.userId ?? null,
+          actorLabel,
+          notes || null,
+          stateBefore.is_demo ? 1 : 0,
+          plan.allocation_mode,
+        ) as { id: string };
+
+      const allocStmt = db.prepare(
+        "INSERT INTO ticket_payment_allocations (payment_id, invoice_id, amount_cents) VALUES (?, ?, ?)",
+      );
+      const mirrorStmt = db.prepare(
+        `INSERT OR IGNORE INTO invoice_payments
+          (invoice_id, amount, method, reference, notes, paid_date, created_by, external_payment_id)
+         VALUES (?, ?, ?, ?, ?, date('now'), ?, ?)`,
+      );
+
+      for (const alloc of plan.allocations) {
+        allocStmt.run(inserted.id, alloc.invoice_id, alloc.amount_cents);
+        if (!stateBefore.is_demo) {
+          const extId =
+            plan.allocations.length === 1 ? `tp_${inserted.id}` : `tp_${inserted.id}_${alloc.invoice_id}`;
+          mirrorStmt.run(
+            alloc.invoice_id,
+            Math.round(alloc.amount_cents) / 100,
+            method,
+            method === "check" ? checkNumber : "",
+            notes || "",
+            actor.actorName || actor.username || "Field",
+            extId,
+          );
+        }
+      }
+      return inserted.id;
+    });
   } catch (err) {
     const msg = (err as Error).message || "";
     if (msg.includes("UNIQUE")) {
@@ -429,24 +525,6 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/offline", async (c) => {
       return c.json({ ok: true, idempotent_replay: true, payment: replay, ...(state || {}) }, 200);
     }
     throw err;
-  }
-
-  // Mirror non-demo payment to invoice_payments for Bigcapital/legacy compatibility
-  if (invoice?.id && inserted?.id && !stateBefore.is_demo) {
-    await run(
-      `INSERT OR IGNORE INTO invoice_payments
-        (invoice_id, amount, method, reference, notes, paid_date, created_by, external_payment_id)
-       VALUES (?, ?, ?, ?, ?, date('now'), ?, ?)`,
-      [
-        invoice.id,
-        Math.round(amountCents) / 100,
-        method,
-        method === "check" ? checkNumber : "",
-        notes || "",
-        actor.actorName || actor.username || "Field",
-        `tp_${inserted.id}`,
-      ],
-    );
   }
 
   const updatedState = await recalculateTicketPaymentState(ticketId, {
@@ -463,8 +541,16 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/offline", async (c) => {
      LEFT JOIN users u1 ON u1.id = tp.collected_by_user_id
      LEFT JOIN users u2 ON u2.id = tp.voided_by_user_id
      WHERE tp.id = ?`,
-    [inserted!.id],
+    [paymentId],
   );
+  const allocMap = await getPaymentAllocationsMap([paymentId]);
+  const enrichedPayment = payment
+    ? {
+        ...payment,
+        invoice_identifier: payment.invoice_identifier || plan.primary_invoice_identifier,
+        allocations: allocMap.get(paymentId) || [],
+      }
+    : null;
 
   await emitRealtimeEvent({
     type: "ticket.updated",
@@ -472,7 +558,7 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/offline", async (c) => {
     actor_mutation_id: idempotencyKey,
   });
 
-  return c.json({ ok: true, payment, ...(updatedState || {}) }, 201);
+  return c.json({ ok: true, payment: enrichedPayment, allocations: plan.allocations, ...(updatedState || {}) }, 201);
 });
 
 // ── 3. Authenticated Check Photo Serving ─────────────────────────────
@@ -515,9 +601,13 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/stripe/intent", async (c) => {
   if (!UUID_RE.test(ticketId)) return c.json({ error: "Invalid ticket id." }, 400);
 
   await ensureTicketPaymentsSchema();
+  await expireStalePendingStripePayments({ ticketId });
+
   const body = (await c.req.json().catch(() => null)) as {
     amount_cents?: number;
     invoice_id?: string;
+    allocation_mode?: string;
+    allocations?: Array<{ invoice_id: string; amount_cents: number }>;
     idempotency_key?: string;
     notes?: string;
   } | null;
@@ -528,61 +618,115 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/stripe/intent", async (c) => {
   }
 
   const requestedInvoiceId = typeof body?.invoice_id === "string" ? body.invoice_id.trim() : "";
-  if (requestedInvoiceId && !UUID_RE.test(requestedInvoiceId)) {
+  if (requestedInvoiceId && requestedInvoiceId !== "all_unpaid" && !UUID_RE.test(requestedInvoiceId)) {
     return c.json({ error: "Invalid invoice_id." }, 400);
   }
 
   const stateBefore = await computeTicketPaymentState(ticketId);
   if (!stateBefore) return c.json({ error: "Ticket not found." }, 404);
 
-  const resolved = await resolveTargetInvoiceForCollection(ticketId, requestedInvoiceId || null);
-  if ("error" in resolved) {
-    return c.json({ error: resolved.error }, resolved.status);
-  }
-  const invoice = resolved.invoice;
-
-  if (invoice.total_cents > 0 && amountCents > invoice.balance_due_cents) {
-    return c.json(
-      { error: `Amount exceeds remaining balance of ${formatCents(invoice.balance_due_cents)} on ${invoice.identifier}.` },
-      400,
-    );
+  const plan = await planTicketPaymentAllocations({
+    ticketId,
+    amountCents,
+    allocationMode: body?.allocation_mode || (requestedInvoiceId === "all_unpaid" ? "all_unpaid" : "single"),
+    requestedInvoiceId: requestedInvoiceId === "all_unpaid" ? null : requestedInvoiceId || null,
+    explicitAllocations: Array.isArray(body?.allocations) ? body!.allocations : null,
+  });
+  if ("error" in plan) {
+    return c.json({ error: plan.error }, plan.status);
   }
 
   const actor = await getActorAttribution(c);
   const notes = (body?.notes || "").trim().slice(0, 500) || null;
-  const idempKey = (body?.idempotency_key || `intent_${ticketId}_${randomUUID()}`).trim().slice(0, 128);
+  const targetSig = allocationSignature(plan.allocations);
+
+  // Check for an existing active pending stripe_card payment on this ticket to reuse (prevents stacking duplicates)
+  const existingPendings = await query<{
+    id: string;
+    amount_cents: number;
+    stripe_payment_intent_id: string | null;
+    is_demo: number;
+  }>(
+    `SELECT id, amount_cents, stripe_payment_intent_id, is_demo
+     FROM ticket_payments
+     WHERE ticket_id = ?
+       AND method = 'stripe_card'
+       AND status = 'pending'
+       AND stripe_payment_intent_id IS NOT NULL
+     ORDER BY collected_at DESC, rowid DESC`,
+    [ticketId],
+  );
+  const existingAllocMap = await getPaymentAllocationsMap(existingPendings.map((p) => p.id));
 
   // Demo mode isolation: NEVER call live Stripe when is_demo = 1
   if (stateBefore.is_demo) {
+    for (const p of existingPendings) {
+      if (p.amount_cents === amountCents) {
+        const pAllocs = existingAllocMap.get(p.id) || [];
+        if (allocationSignature(pAllocs) === targetSig) {
+          return c.json(
+            {
+              payment_id: p.id,
+              invoice_id: plan.primary_invoice_id,
+              invoice_identifier: plan.primary_invoice_identifier,
+              allocation_mode: plan.allocation_mode,
+              allocations: plan.allocations,
+              payment_intent_id: p.stripe_payment_intent_id,
+              client_secret: `${p.stripe_payment_intent_id}_secret_demo`,
+              publishable_key: "pk_test_demo_simulation",
+              amount_cents: amountCents,
+              is_demo: true,
+              reused: true,
+            },
+            200,
+          );
+        }
+      }
+    }
+
+    const paymentId = randomUUID();
     const demoPiId = `pi_demo_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
-    const inserted = await get<{ id: string }>(
-      `INSERT INTO ticket_payments
-        (ticket_id, invoice_id, method, amount_cents, status,
-         stripe_payment_intent_id, idempotency_key,
-         collected_by_user_id, collected_by_name, collected_at, notes, is_demo)
-       VALUES (?, ?, 'stripe_card', ?, 'pending', ?, ?, ?, ?, datetime('now'), ?, 1)
-       RETURNING id`,
-      [
+    const idempKey = (body?.idempotency_key || `intent_${ticketId}_${randomUUID()}`).trim().slice(0, 128);
+    runInTransactionSync((db) => {
+      db.prepare(
+        `INSERT INTO ticket_payments
+          (id, ticket_id, invoice_id, method, amount_cents, status,
+           stripe_payment_intent_id, idempotency_key,
+           collected_by_user_id, collected_by_name, collected_at, notes, is_demo, allocation_mode)
+         VALUES (?, ?, ?, 'stripe_card', ?, 'pending', ?, ?, ?, ?, datetime('now'), ?, 1, ?)`,
+      ).run(
+        paymentId,
         ticketId,
-        invoice.id,
+        plan.primary_invoice_id,
         amountCents,
         demoPiId,
         idempKey,
         session?.userId ?? null,
         actor.actorName || actor.username || "Staff",
         notes || "Demo card payment simulation",
-      ],
-    );
+        plan.allocation_mode,
+      );
+      const allocStmt = db.prepare(
+        "INSERT INTO ticket_payment_allocations (payment_id, invoice_id, amount_cents) VALUES (?, ?, ?)",
+      );
+      for (const alloc of plan.allocations) {
+        allocStmt.run(paymentId, alloc.invoice_id, alloc.amount_cents);
+      }
+    });
+
     return c.json(
       {
-        payment_id: inserted!.id,
-        invoice_id: invoice.id,
-        invoice_identifier: invoice.identifier,
+        payment_id: paymentId,
+        invoice_id: plan.primary_invoice_id,
+        invoice_identifier: plan.primary_invoice_identifier,
+        allocation_mode: plan.allocation_mode,
+        allocations: plan.allocations,
         payment_intent_id: demoPiId,
         client_secret: `${demoPiId}_secret_demo`,
         publishable_key: "pk_test_demo_simulation",
         amount_cents: amountCents,
         is_demo: true,
+        reused: false,
       },
       201,
     );
@@ -607,6 +751,71 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/stripe/intent", async (c) => {
     );
   }
 
+  // Reuse an active live PaymentIntent matching exact target allocations + amount (or settle if already succeeded!)
+  for (const p of existingPendings) {
+    if (!p.stripe_payment_intent_id || p.is_demo) continue;
+    const pAllocs = existingAllocMap.get(p.id) || [];
+    if (p.amount_cents === amountCents && allocationSignature(pAllocs) === targetSig) {
+      try {
+        const liveIntent = await stripe.paymentIntents.retrieve(p.stripe_payment_intent_id);
+        if (liveIntent.status === "succeeded") {
+          const settled = await finalizeVerifiedStripePayment({
+            paymentId: p.id,
+            ticketId,
+            invoiceId: plan.primary_invoice_id,
+            amountCents: Number(liveIntent.amount_received || liveIntent.amount || amountCents),
+            method: "stripe_card",
+            paymentIntentId: liveIntent.id,
+            origin: resolveSafeAppOrigin(c),
+          });
+          await emitRealtimeEvent({ type: "ticket.updated", id: ticketId });
+          return c.json(
+            {
+              already_succeeded: true,
+              payment_id: p.id,
+              invoice_id: plan.primary_invoice_id,
+              invoice_identifier: plan.primary_invoice_identifier,
+              allocation_mode: plan.allocation_mode,
+              allocations: plan.allocations,
+              payment_intent_id: liveIntent.id,
+              amount_cents: amountCents,
+              ...(settled.state || {}),
+            },
+            200,
+          );
+        }
+        if (
+          (liveIntent.status === "requires_payment_method" ||
+            liveIntent.status === "requires_confirmation" ||
+            liveIntent.status === "requires_action") &&
+          liveIntent.client_secret
+        ) {
+          return c.json(
+            {
+              payment_id: p.id,
+              invoice_id: plan.primary_invoice_id,
+              invoice_identifier: plan.primary_invoice_identifier,
+              allocation_mode: plan.allocation_mode,
+              allocations: plan.allocations,
+              payment_intent_id: liveIntent.id,
+              client_secret: liveIntent.client_secret,
+              publishable_key: publishableKey,
+              amount_cents: amountCents,
+              is_demo: false,
+              reused: true,
+            },
+            200,
+          );
+        }
+        if (liveIntent.status === "canceled") {
+          await run("UPDATE ticket_payments SET status = 'expired' WHERE id = ? AND status = 'pending'", [p.id]);
+        }
+      } catch {
+        // Proceed to create a fresh PaymentIntent if the old one cannot be retrieved
+      }
+    }
+  }
+
   const jobMeta = await get<{ identifier: string; customer_name: string | null; customer_email: string | null }>(
     `SELECT j.identifier, c.name AS customer_name, c.email AS customer_email
      FROM jobs j
@@ -615,57 +824,74 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/stripe/intent", async (c) => {
     [ticketId],
   );
 
-  try {
-    const intent = await stripe.paymentIntents.create(
-      {
-        amount: amountCents,
-        currency: resolveStripeCurrency(ws.currency_symbol),
-        automatic_payment_methods: { enabled: true },
-        receipt_email:
-          jobMeta?.customer_email && jobMeta.customer_email.includes("@")
-            ? jobMeta.customer_email
-            : undefined,
-        description: `${ws.company_name} — ${invoice?.identifier || jobMeta?.identifier || "Ticket"} (${jobMeta?.customer_name || "Customer"})`,
-        metadata: {
-          ticket_id: ticketId,
-          invoice_id: invoice?.id || "",
-          collected_by_user_id: session?.userId || "",
-          collected_by_name: actor.actorName || actor.username || "Staff",
-          source: "in_app_card",
-        },
-      },
-      { idempotencyKey: idempKey },
-    );
+  const paymentId = randomUUID();
+  const idempKey = (body?.idempotency_key || `intent_${ticketId}_${paymentId}`).trim().slice(0, 128);
 
-    const inserted = await get<{ id: string }>(
-      `INSERT INTO ticket_payments
-        (ticket_id, invoice_id, method, amount_cents, status,
-         stripe_payment_intent_id, idempotency_key,
-         collected_by_user_id, collected_by_name, collected_at, notes, is_demo)
-       VALUES (?, ?, 'stripe_card', ?, 'pending', ?, ?, ?, ?, datetime('now'), ?, 0)
-       RETURNING id`,
-      [
+  try {
+    // Edge Case 1: Card-only PaymentIntent — pass payment_method_types: ['card'] and omit automatic_payment_methods completely
+    const paymentIntentParams = {
+      amount: amountCents,
+      currency: resolveStripeCurrency(ws.currency_symbol),
+      payment_method_types: ["card"],
+      receipt_email:
+        jobMeta?.customer_email && jobMeta.customer_email.includes("@")
+          ? jobMeta.customer_email
+          : undefined,
+      description: `${ws.company_name} — ${plan.primary_invoice_identifier || jobMeta?.identifier || "Ticket"} (${jobMeta?.customer_name || "Customer"})`,
+      metadata: {
+        payment_id: paymentId,
+        allocation_mode: plan.allocation_mode,
+        ticket_id: ticketId,
+        invoice_id: plan.primary_invoice_id || "",
+        collected_by_user_id: session?.userId || "",
+        collected_by_name: actor.actorName || actor.username || "Staff",
+        source: "in_app_card",
+      },
+    } as Parameters<typeof stripe.paymentIntents.create>[0];
+    const intent = await stripe.paymentIntents.create(paymentIntentParams, {
+      idempotencyKey: idempKey,
+    });
+
+    runInTransactionSync((db) => {
+      db.prepare(
+        `INSERT INTO ticket_payments
+          (id, ticket_id, invoice_id, method, amount_cents, status,
+           stripe_payment_intent_id, idempotency_key,
+           collected_by_user_id, collected_by_name, collected_at, notes, is_demo, allocation_mode)
+         VALUES (?, ?, ?, 'stripe_card', ?, 'pending', ?, ?, ?, ?, datetime('now'), ?, 0, ?)`,
+      ).run(
+        paymentId,
         ticketId,
-        invoice?.id ?? null,
+        plan.primary_invoice_id,
         amountCents,
         intent.id,
         idempKey,
         session?.userId ?? null,
         actor.actorName || actor.username || "Staff",
         notes,
-      ],
-    );
+        plan.allocation_mode,
+      );
+      const allocStmt = db.prepare(
+        "INSERT INTO ticket_payment_allocations (payment_id, invoice_id, amount_cents) VALUES (?, ?, ?)",
+      );
+      for (const alloc of plan.allocations) {
+        allocStmt.run(paymentId, alloc.invoice_id, alloc.amount_cents);
+      }
+    });
 
     return c.json(
       {
-        payment_id: inserted!.id,
-        invoice_id: invoice.id,
-        invoice_identifier: invoice.identifier,
+        payment_id: paymentId,
+        invoice_id: plan.primary_invoice_id,
+        invoice_identifier: plan.primary_invoice_identifier,
+        allocation_mode: plan.allocation_mode,
+        allocations: plan.allocations,
         payment_intent_id: intent.id,
         client_secret: intent.client_secret,
         publishable_key: publishableKey,
         amount_cents: amountCents,
         is_demo: false,
+        reused: false,
       },
       201,
     );
@@ -686,9 +912,13 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/stripe/qr-session", async (c) 
   if (!UUID_RE.test(ticketId)) return c.json({ error: "Invalid ticket id." }, 400);
 
   await ensureTicketPaymentsSchema();
+  await expireStalePendingStripePayments({ ticketId });
+
   const body = (await c.req.json().catch(() => null)) as {
     amount_cents?: number;
     invoice_id?: string;
+    allocation_mode?: string;
+    allocations?: Array<{ invoice_id: string; amount_cents: number }>;
     notes?: string;
   } | null;
 
@@ -698,24 +928,22 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/stripe/qr-session", async (c) 
   }
 
   const requestedInvoiceId = typeof body?.invoice_id === "string" ? body.invoice_id.trim() : "";
-  if (requestedInvoiceId && !UUID_RE.test(requestedInvoiceId)) {
+  if (requestedInvoiceId && requestedInvoiceId !== "all_unpaid" && !UUID_RE.test(requestedInvoiceId)) {
     return c.json({ error: "Invalid invoice_id." }, 400);
   }
 
   const stateBefore = await computeTicketPaymentState(ticketId);
   if (!stateBefore) return c.json({ error: "Ticket not found." }, 404);
 
-  const resolved = await resolveTargetInvoiceForCollection(ticketId, requestedInvoiceId || null);
-  if ("error" in resolved) {
-    return c.json({ error: resolved.error }, resolved.status);
-  }
-  const invoice = resolved.invoice;
-
-  if (invoice.total_cents > 0 && amountCents > invoice.balance_due_cents) {
-    return c.json(
-      { error: `Amount exceeds remaining balance of ${formatCents(invoice.balance_due_cents)} on ${invoice.identifier}.` },
-      400,
-    );
+  const plan = await planTicketPaymentAllocations({
+    ticketId,
+    amountCents,
+    allocationMode: body?.allocation_mode || (requestedInvoiceId === "all_unpaid" ? "all_unpaid" : "single"),
+    requestedInvoiceId: requestedInvoiceId === "all_unpaid" ? null : requestedInvoiceId || null,
+    explicitAllocations: Array.isArray(body?.allocations) ? body!.allocations : null,
+  });
+  if ("error" in plan) {
+    return c.json({ error: plan.error }, plan.status);
   }
 
   const actor = await getActorAttribution(c);
@@ -732,31 +960,42 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/stripe/qr-session", async (c) 
 
   // Demo mode isolation: NEVER call live Stripe when is_demo = 1
   if (stateBefore.is_demo) {
+    const paymentId = randomUUID();
     const demoCsId = `cs_demo_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
-    const inserted = await get<{ id: string }>(
-      `INSERT INTO ticket_payments
-        (ticket_id, invoice_id, method, amount_cents, status,
-         stripe_checkout_session_id, idempotency_key,
-         collected_by_user_id, collected_by_name, collected_at, notes, is_demo)
-       VALUES (?, ?, 'stripe_qr', ?, 'pending', ?, ?, ?, ?, datetime('now'), ?, 1)
-       RETURNING id`,
-      [
+    runInTransactionSync((db) => {
+      db.prepare(
+        `INSERT INTO ticket_payments
+          (id, ticket_id, invoice_id, method, amount_cents, status,
+           stripe_checkout_session_id, idempotency_key,
+           collected_by_user_id, collected_by_name, collected_at, notes, is_demo, allocation_mode)
+         VALUES (?, ?, ?, 'stripe_qr', ?, 'pending', ?, ?, ?, ?, datetime('now'), ?, 1, ?)`,
+      ).run(
+        paymentId,
         ticketId,
-        invoice.id,
+        plan.primary_invoice_id,
         amountCents,
         demoCsId,
-        `qr_${ticketId}_${randomUUID()}`,
+        `qr_${ticketId}_${paymentId}`,
         session?.userId ?? null,
         actor.actorName || actor.username || "Staff",
         notes || "Demo QR checkout simulation",
-      ],
-    );
+        plan.allocation_mode,
+      );
+      const allocStmt = db.prepare(
+        "INSERT INTO ticket_payment_allocations (payment_id, invoice_id, amount_cents) VALUES (?, ?, ?)",
+      );
+      for (const alloc of plan.allocations) {
+        allocStmt.run(paymentId, alloc.invoice_id, alloc.amount_cents);
+      }
+    });
     const checkoutUrl = `${origin}/payment-complete?status=demo&ticket=${encodeURIComponent(jobMeta?.identifier || "")}&session_id=${encodeURIComponent(demoCsId)}`;
     return c.json(
       {
-        payment_id: inserted!.id,
-        invoice_id: invoice.id,
-        invoice_identifier: invoice.identifier,
+        payment_id: paymentId,
+        invoice_id: plan.primary_invoice_id,
+        invoice_identifier: plan.primary_invoice_identifier,
+        allocation_mode: plan.allocation_mode,
+        allocations: plan.allocations,
         session_id: demoCsId,
         checkout_url: checkoutUrl,
         amount_cents: amountCents,
@@ -771,9 +1010,12 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/stripe/qr-session", async (c) 
     return c.json({ error: "Stripe Secret Key is not configured in Settings." }, 503);
   }
 
+  const paymentId = randomUUID();
   const stripeMeta = {
+    payment_id: paymentId,
+    allocation_mode: plan.allocation_mode,
     ticket_id: ticketId,
-    invoice_id: invoice.id,
+    invoice_id: plan.primary_invoice_id || "",
     collected_by_user_id: session?.userId || "",
     collected_by_name: actor.actorName || actor.username || "Staff",
     source: "in_app_qr",
@@ -786,14 +1028,14 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/stripe/qr-session", async (c) 
         jobMeta?.customer_email && jobMeta.customer_email.includes("@")
           ? jobMeta.customer_email
           : undefined,
-      client_reference_id: invoice.id,
+      client_reference_id: plan.primary_invoice_id || ticketId,
       line_items: [
         {
           price_data: {
             currency: resolveStripeCurrency(ws.currency_symbol),
             unit_amount: amountCents,
             product_data: {
-              name: `${ws.company_name} — ${invoice.identifier || jobMeta?.identifier || "Service Ticket"}`,
+              name: `${ws.company_name} — ${plan.primary_invoice_identifier || jobMeta?.identifier || "Service Ticket"}`,
               description: `Service payment for ${jobMeta?.customer_name || "Customer"}`,
             },
           },
@@ -806,30 +1048,40 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/stripe/qr-session", async (c) 
       cancel_url: `${origin}/payment-complete?status=cancelled&ticket=${encodeURIComponent(jobMeta?.identifier || "")}`,
     });
 
-    const inserted = await get<{ id: string }>(
-      `INSERT INTO ticket_payments
-        (ticket_id, invoice_id, method, amount_cents, status,
-         stripe_checkout_session_id, idempotency_key,
-         collected_by_user_id, collected_by_name, collected_at, notes, is_demo)
-       VALUES (?, ?, 'stripe_qr', ?, 'pending', ?, ?, ?, ?, datetime('now'), ?, 0)
-       RETURNING id`,
-      [
+    runInTransactionSync((db) => {
+      db.prepare(
+        `INSERT INTO ticket_payments
+          (id, ticket_id, invoice_id, method, amount_cents, status,
+           stripe_checkout_session_id, idempotency_key,
+           collected_by_user_id, collected_by_name, collected_at, notes, is_demo, allocation_mode)
+         VALUES (?, ?, ?, 'stripe_qr', ?, 'pending', ?, ?, ?, ?, datetime('now'), ?, 0, ?)`,
+      ).run(
+        paymentId,
         ticketId,
-        invoice.id,
+        plan.primary_invoice_id,
         amountCents,
         checkout.id,
         `qr_${checkout.id}`,
         session?.userId ?? null,
         actor.actorName || actor.username || "Staff",
         notes,
-      ],
-    );
+        plan.allocation_mode,
+      );
+      const allocStmt = db.prepare(
+        "INSERT INTO ticket_payment_allocations (payment_id, invoice_id, amount_cents) VALUES (?, ?, ?)",
+      );
+      for (const alloc of plan.allocations) {
+        allocStmt.run(paymentId, alloc.invoice_id, alloc.amount_cents);
+      }
+    });
 
     return c.json(
       {
-        payment_id: inserted!.id,
-        invoice_id: invoice.id,
-        invoice_identifier: invoice.identifier,
+        payment_id: paymentId,
+        invoice_id: plan.primary_invoice_id,
+        invoice_identifier: plan.primary_invoice_identifier,
+        allocation_mode: plan.allocation_mode,
+        allocations: plan.allocations,
         session_id: checkout.id,
         checkout_url: checkout.url,
         amount_cents: amountCents,
@@ -866,11 +1118,21 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/:paymentId/demo-confirm", asyn
     return c.json({ error: "Demo confirmation is only allowed for demo tickets." }, 400);
   }
 
+  let settlement = { unallocated_excess_cents: 0, needs_admin_review: false };
   if (row.status !== "succeeded") {
-    await run(
-      "UPDATE ticket_payments SET status = 'succeeded', collected_at = datetime('now') WHERE id = ?",
-      [paymentId],
-    );
+    settlement = runInTransactionSync((db) => {
+      const res = settlePaymentAllocationsSafelySync(
+        db,
+        paymentId,
+        row.invoice_id,
+        row.amount_cents,
+        ticketId,
+      );
+      db.prepare("UPDATE ticket_payments SET status = 'succeeded', collected_at = datetime('now') WHERE id = ?").run(
+        paymentId,
+      );
+      return res;
+    });
   }
 
   const state = await recalculateTicketPaymentState(ticketId, {
@@ -883,11 +1145,245 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/:paymentId/demo-confirm", asyn
      WHERE tp.id = ?`,
     [paymentId],
   );
+  const allocMap = await getPaymentAllocationsMap([paymentId]);
 
   await emitRealtimeEvent({ type: "ticket.updated", id: ticketId });
 
-  return c.json({ ok: true, payment: updated, ...(state || {}) }, 200);
+  return c.json(
+    {
+      ok: true,
+      payment: updated ? { ...updated, allocations: allocMap.get(paymentId) || [] } : null,
+      unallocated_excess_cents: settlement.unallocated_excess_cents,
+      needs_admin_review: settlement.needs_admin_review,
+      ...(state || {}),
+    },
+    200,
+  );
 });
+
+async function refreshPendingPaymentStatus(payment: TicketPaymentRow, origin: string): Promise<{
+  payment: TicketPaymentRow;
+  settled: boolean;
+}> {
+  let settled = false;
+  if (payment.status === "pending" && !payment.is_demo) {
+    const stripe = await getStripeClient();
+    if (stripe) {
+      try {
+        if (payment.stripe_payment_intent_id) {
+          const intent = await stripe.paymentIntents.retrieve(payment.stripe_payment_intent_id);
+          if (intent.status === "succeeded") {
+            await finalizeVerifiedStripePayment({
+              paymentId: payment.id,
+              ticketId: payment.ticket_id,
+              invoiceId: payment.invoice_id || intent.metadata?.invoice_id || null,
+              amountCents: Number(intent.amount_received || intent.amount || payment.amount_cents),
+              method: "stripe_card",
+              paymentIntentId: intent.id,
+              collectedByUserId: payment.collected_by_user_id,
+              collectedByName: payment.collected_by_name,
+              origin,
+            });
+            settled = true;
+            if (payment.ticket_id) await emitRealtimeEvent({ type: "ticket.updated", id: payment.ticket_id });
+          } else if (intent.status === "canceled") {
+            await run("UPDATE ticket_payments SET status = 'expired' WHERE id = ? AND status = 'pending'", [
+              payment.id,
+            ]);
+          }
+        } else if (payment.stripe_checkout_session_id) {
+          const checkout = await stripe.checkout.sessions.retrieve(payment.stripe_checkout_session_id);
+          if (checkout.payment_status === "paid") {
+            await finalizeVerifiedStripePayment({
+              paymentId: payment.id,
+              ticketId: payment.ticket_id,
+              invoiceId: payment.invoice_id || checkout.metadata?.invoice_id || null,
+              amountCents: Number(checkout.amount_total || payment.amount_cents),
+              method: "stripe_qr",
+              checkoutSessionId: checkout.id,
+              paymentIntentId: typeof checkout.payment_intent === "string" ? checkout.payment_intent : null,
+              collectedByUserId: payment.collected_by_user_id,
+              collectedByName: payment.collected_by_name,
+              origin,
+            });
+            settled = true;
+            if (payment.ticket_id) await emitRealtimeEvent({ type: "ticket.updated", id: payment.ticket_id });
+          } else if (checkout.status === "expired") {
+            await run("UPDATE ticket_payments SET status = 'expired' WHERE id = ? AND status = 'pending'", [
+              payment.id,
+            ]);
+          }
+        }
+      } catch {
+        // Keep returning local status if Stripe API is temporarily unreachable
+      }
+    }
+  }
+
+  const refreshed = (await get<TicketPaymentRow>(
+    `SELECT tp.*, COALESCE(NULLIF(tp.collected_by_name, ''), u1.display_name, u1.username, 'Staff') AS collected_by_name,
+       COALESCE(u2.display_name, u2.username) AS voided_by_name
+     FROM ticket_payments tp
+     LEFT JOIN users u1 ON u1.id = tp.collected_by_user_id
+     LEFT JOIN users u2 ON u2.id = tp.voided_by_user_id
+     WHERE tp.id = ?`,
+    [payment.id],
+  ))!;
+  const allocMap = await getPaymentAllocationsMap([payment.id]);
+  return { payment: { ...refreshed, allocations: allocMap.get(payment.id) || [] }, settled };
+}
+
+/**
+ * Edge Case 2 — Race-safe Cancel Attempt for pending Stripe PaymentIntent or Checkout Session:
+ * Always retrieves live Stripe status first; if Stripe already shows succeeded/paid, settles in ledger
+ * instead of marking expired or voided.
+ */
+async function cancelPendingStripeAttempt(
+  payment: TicketPaymentRow,
+  userId: string | null,
+  origin: string,
+): Promise<{ ok: boolean; settled: boolean; message: string; payment: TicketPaymentRow }> {
+  if (payment.status !== "pending") {
+    return {
+      ok: false,
+      settled: false,
+      message: `Cannot cancel a payment with status '${payment.status}'.`,
+      payment,
+    };
+  }
+  if (payment.method !== "stripe_card" && payment.method !== "stripe_qr") {
+    return {
+      ok: false,
+      settled: false,
+      message: "Cancel Attempt is only valid for pending Stripe Card or Scan QR attempts.",
+      payment,
+    };
+  }
+
+  let nextLocalStatus: "voided" | "expired" = payment.method === "stripe_qr" ? "expired" : "voided";
+  let cancelNote =
+    payment.method === "stripe_qr"
+      ? "Expired/cancelled pending Scan QR session"
+      : "Cancelled pending Stripe card attempt";
+
+  if (!payment.is_demo) {
+    const stripe = await getStripeClient();
+    if (stripe) {
+      if (payment.stripe_payment_intent_id) {
+        try {
+          const liveIntent = await stripe.paymentIntents.retrieve(payment.stripe_payment_intent_id);
+          if (liveIntent.status === "succeeded") {
+            await finalizeVerifiedStripePayment({
+              paymentId: payment.id,
+              ticketId: payment.ticket_id,
+              invoiceId: payment.invoice_id || liveIntent.metadata?.invoice_id || null,
+              amountCents: Number(liveIntent.amount_received || liveIntent.amount || payment.amount_cents),
+              method: "stripe_card",
+              paymentIntentId: liveIntent.id,
+              collectedByUserId: payment.collected_by_user_id,
+              collectedByName: payment.collected_by_name,
+              origin,
+            });
+            if (payment.ticket_id) await emitRealtimeEvent({ type: "ticket.updated", id: payment.ticket_id });
+            const refreshed = (await get<TicketPaymentRow>("SELECT * FROM ticket_payments WHERE id = ?", [
+              payment.id,
+            ]))!;
+            return {
+              ok: true,
+              settled: true,
+              message: "Stripe already completed this payment — settled in ledger instead of cancelling.",
+              payment: refreshed,
+            };
+          }
+          if (liveIntent.status === "canceled") {
+            nextLocalStatus = "expired";
+            cancelNote = "Stripe PaymentIntent already canceled";
+          } else {
+            try {
+              await stripe.paymentIntents.cancel(liveIntent.id);
+              nextLocalStatus = "voided";
+            } catch {
+              // If Stripe cannot cancel (e.g., already expired), still mark local row voided/expired
+              nextLocalStatus = "expired";
+            }
+          }
+        } catch {
+          nextLocalStatus = "voided";
+        }
+      } else if (payment.stripe_checkout_session_id) {
+        try {
+          const liveSession = await stripe.checkout.sessions.retrieve(payment.stripe_checkout_session_id);
+          if (liveSession.payment_status === "paid") {
+            await finalizeVerifiedStripePayment({
+              paymentId: payment.id,
+              ticketId: payment.ticket_id,
+              invoiceId: payment.invoice_id || liveSession.metadata?.invoice_id || null,
+              amountCents: Number(liveSession.amount_total || payment.amount_cents),
+              method: "stripe_qr",
+              checkoutSessionId: liveSession.id,
+              paymentIntentId: typeof liveSession.payment_intent === "string" ? liveSession.payment_intent : null,
+              collectedByUserId: payment.collected_by_user_id,
+              collectedByName: payment.collected_by_name,
+              origin,
+            });
+            if (payment.ticket_id) await emitRealtimeEvent({ type: "ticket.updated", id: payment.ticket_id });
+            const refreshed = (await get<TicketPaymentRow>("SELECT * FROM ticket_payments WHERE id = ?", [
+              payment.id,
+            ]))!;
+            return {
+              ok: true,
+              settled: true,
+              message: "Stripe Checkout Session was already paid — settled in ledger instead of expiring.",
+              payment: refreshed,
+            };
+          }
+          if (liveSession.status === "expired") {
+            nextLocalStatus = "expired";
+            cancelNote = "Stripe Checkout Session already expired";
+          } else if (liveSession.status === "open") {
+            try {
+              await stripe.checkout.sessions.expire(liveSession.id);
+              nextLocalStatus = "expired";
+            } catch {
+              nextLocalStatus = "expired";
+            }
+          }
+        } catch {
+          nextLocalStatus = "expired";
+        }
+      }
+    }
+  }
+
+  await run(
+    `UPDATE ticket_payments
+     SET status = ?,
+         voided_by_user_id = ?,
+         voided_at = datetime('now'),
+         void_reason = ?
+     WHERE id = ? AND status = 'pending'`,
+    [nextLocalStatus, userId, cancelNote, payment.id],
+  );
+  if (payment.ticket_id) {
+    await emitRealtimeEvent({ type: "ticket.updated", id: payment.ticket_id });
+  }
+  const refreshed = (await get<TicketPaymentRow>(
+    `SELECT tp.*, COALESCE(NULLIF(tp.collected_by_name, ''), u1.display_name, u1.username, 'Staff') AS collected_by_name,
+       COALESCE(u2.display_name, u2.username) AS voided_by_name
+     FROM ticket_payments tp
+     LEFT JOIN users u1 ON u1.id = tp.collected_by_user_id
+     LEFT JOIN users u2 ON u2.id = tp.voided_by_user_id
+     WHERE tp.id = ?`,
+    [payment.id],
+  ))!;
+  const allocMap = await getPaymentAllocationsMap([payment.id]);
+  return {
+    ok: true,
+    settled: false,
+    message: nextLocalStatus === "expired" ? "Pending Stripe attempt marked expired." : "Pending Stripe attempt cancelled.",
+    payment: { ...refreshed, allocations: allocMap.get(payment.id) || [] },
+  };
+}
 
 // ── 7. GET /api/tickets/:id/payments/:paymentId/status ───────────────
 ticketPaymentsApp.get("/api/tickets/:id/payments/:paymentId/status", async (c) => {
@@ -905,7 +1401,7 @@ ticketPaymentsApp.get("/api/tickets/:id/payments/:paymentId/status", async (c) =
   }
 
   await ensureTicketPaymentsSchema();
-  let payment = await get<TicketPaymentRow>(
+  const payment = await get<TicketPaymentRow>(
     `SELECT tp.*, COALESCE(NULLIF(tp.collected_by_name, ''), u1.display_name, u1.username, 'Staff') AS collected_by_name,
        COALESCE(u2.display_name, u2.username) AS voided_by_name
      FROM ticket_payments tp
@@ -916,69 +1412,193 @@ ticketPaymentsApp.get("/api/tickets/:id/payments/:paymentId/status", async (c) =
   );
   if (!payment) return c.json({ error: "Payment not found." }, 404);
 
-  if (payment.status === "pending" && !payment.is_demo) {
-    const stripe = await getStripeClient();
-    if (stripe) {
-      try {
-        if (payment.stripe_payment_intent_id) {
-          const intent = await stripe.paymentIntents.retrieve(payment.stripe_payment_intent_id);
-          if (intent.status === "succeeded") {
-            await finalizeVerifiedStripePayment({
-              ticketId,
-              invoiceId: payment.invoice_id || intent.metadata?.invoice_id || null,
-              amountCents: Number(intent.amount_received || intent.amount || payment.amount_cents),
-              method: "stripe_card",
-              paymentIntentId: intent.id,
-              collectedByUserId: payment.collected_by_user_id,
-              collectedByName: payment.collected_by_name,
-              origin: resolveSafeAppOrigin(c),
-            });
-            await emitRealtimeEvent({ type: "ticket.updated", id: ticketId });
-          } else if (intent.status === "canceled") {
-            await run("UPDATE ticket_payments SET status = 'failed' WHERE id = ? AND status = 'pending'", [
-              payment.id,
-            ]);
-          }
-        } else if (payment.stripe_checkout_session_id) {
-          const checkout = await stripe.checkout.sessions.retrieve(payment.stripe_checkout_session_id);
-          if (checkout.payment_status === "paid") {
-            await finalizeVerifiedStripePayment({
-              ticketId,
-              invoiceId: payment.invoice_id || checkout.metadata?.invoice_id || null,
-              amountCents: Number(checkout.amount_total || payment.amount_cents),
-              method: "stripe_qr",
-              checkoutSessionId: checkout.id,
-              paymentIntentId: typeof checkout.payment_intent === "string" ? checkout.payment_intent : null,
-              collectedByUserId: payment.collected_by_user_id,
-              collectedByName: payment.collected_by_name,
-              origin: resolveSafeAppOrigin(c),
-            });
-            await emitRealtimeEvent({ type: "ticket.updated", id: ticketId });
-          } else if (checkout.status === "expired") {
-            await run("UPDATE ticket_payments SET status = 'failed' WHERE id = ? AND status = 'pending'", [
-              payment.id,
-            ]);
-          }
-        }
-      } catch {
-        // Keep returning local status if Stripe API is temporarily unreachable
-      }
+  const refreshed = await refreshPendingPaymentStatus(payment, resolveSafeAppOrigin(c));
+  const state = await computeTicketPaymentState(ticketId);
+  return c.json({ payment: refreshed.payment, settled: refreshed.settled, ...(state || {}) }, 200);
+});
 
-      payment = (await get<TicketPaymentRow>(
-        `SELECT tp.*, COALESCE(NULLIF(tp.collected_by_name, ''), u1.display_name, u1.username, 'Staff') AS collected_by_name,
-           COALESCE(u2.display_name, u2.username) AS voided_by_name
-         FROM ticket_payments tp
-         LEFT JOIN users u1 ON u1.id = tp.collected_by_user_id
-         LEFT JOIN users u2 ON u2.id = tp.voided_by_user_id
-         WHERE tp.id = ? AND tp.ticket_id = ?`,
-        [paymentId, ticketId],
-      ))!;
-    }
+// ── 7b. GET /api/invoices/:id/payments/:paymentId/status ─────────────
+ticketPaymentsApp.get("/api/invoices/:id/payments/:paymentId/status", async (c) => {
+  const { errorResponse } = await checkPermission(c, [
+    "tab.jobs",
+    "action.payments.collect",
+    "action.quotes.create_send",
+  ]);
+  if (errorResponse) return errorResponse;
+
+  const invoiceId = c.req.param("id");
+  const paymentId = c.req.param("paymentId");
+  if (!UUID_RE.test(invoiceId) || !UUID_RE.test(paymentId)) {
+    return c.json({ error: "Invalid identifier." }, 400);
   }
 
-  const state = await computeTicketPaymentState(ticketId);
-  return c.json({ payment, ...(state || {}) }, 200);
+  await ensureTicketPaymentsSchema();
+  const payment = await get<TicketPaymentRow>(
+    `SELECT tp.*, COALESCE(NULLIF(tp.collected_by_name, ''), u1.display_name, u1.username, 'Staff') AS collected_by_name,
+       COALESCE(u2.display_name, u2.username) AS voided_by_name
+     FROM ticket_payments tp
+     LEFT JOIN users u1 ON u1.id = tp.collected_by_user_id
+     LEFT JOIN users u2 ON u2.id = tp.voided_by_user_id
+     WHERE tp.id = ?
+       AND (tp.invoice_id = ? OR EXISTS (SELECT 1 FROM ticket_payment_allocations a WHERE a.payment_id = tp.id AND a.invoice_id = ?))`,
+    [paymentId, invoiceId, invoiceId],
+  );
+  if (!payment) return c.json({ error: "Payment not found on this invoice." }, 404);
+
+  const refreshed = await refreshPendingPaymentStatus(payment, resolveSafeAppOrigin(c));
+  const invSummary = await reconcileUnifiedInvoiceBalance(invoiceId);
+  return c.json({ ok: true, payment: refreshed.payment, settled: refreshed.settled, invoice_summary: invSummary }, 200);
 });
+
+// ── 7c. POST /api/tickets/:id/payments/:paymentId/cancel ─────────────
+ticketPaymentsApp.post("/api/tickets/:id/payments/:paymentId/cancel", async (c) => {
+  const { session, errorResponse } = await checkPermission(c, [
+    "action.payments.collect",
+    "action.quotes.create_send",
+  ]);
+  if (errorResponse) return errorResponse;
+
+  const ticketId = c.req.param("id");
+  const paymentId = c.req.param("paymentId");
+  if (!UUID_RE.test(ticketId) || !UUID_RE.test(paymentId)) {
+    return c.json({ error: "Invalid identifier." }, 400);
+  }
+
+  await ensureTicketPaymentsSchema();
+  const payment = await get<TicketPaymentRow>(
+    "SELECT * FROM ticket_payments WHERE id = ? AND ticket_id = ?",
+    [paymentId, ticketId],
+  );
+  if (!payment) return c.json({ error: "Payment not found." }, 404);
+
+  const result = await cancelPendingStripeAttempt(payment, session?.userId ?? null, resolveSafeAppOrigin(c));
+  if (!result.ok) {
+    return c.json({ error: result.message }, 400);
+  }
+  const state = await computeTicketPaymentState(ticketId);
+  return c.json(
+    {
+      ok: true,
+      status: result.payment?.status,
+      settled: result.settled,
+      settled_instead_of_cancelled: result.settled,
+      message: result.message,
+      payment: result.payment,
+      ...(state || {}),
+    },
+    200,
+  );
+});
+
+// ── 7d. POST /api/invoices/:id/payments/:paymentId/cancel ────────────
+ticketPaymentsApp.post("/api/invoices/:id/payments/:paymentId/cancel", async (c) => {
+  const { session, errorResponse } = await checkPermission(c, [
+    "action.payments.collect",
+    "action.quotes.create_send",
+  ]);
+  if (errorResponse) return errorResponse;
+
+  const invoiceId = c.req.param("id");
+  const paymentId = c.req.param("paymentId");
+  if (!UUID_RE.test(invoiceId) || !UUID_RE.test(paymentId)) {
+    return c.json({ error: "Invalid identifier." }, 400);
+  }
+
+  await ensureTicketPaymentsSchema();
+  const payment = await get<TicketPaymentRow>(
+    `SELECT tp.*
+     FROM ticket_payments tp
+     WHERE tp.id = ?
+       AND (tp.invoice_id = ? OR EXISTS (SELECT 1 FROM ticket_payment_allocations a WHERE a.payment_id = tp.id AND a.invoice_id = ?))`,
+    [paymentId, invoiceId, invoiceId],
+  );
+  if (!payment) return c.json({ error: "Payment not found on this invoice." }, 404);
+
+  const result = await cancelPendingStripeAttempt(payment, session?.userId ?? null, resolveSafeAppOrigin(c));
+  if (!result.ok) {
+    return c.json({ error: result.message }, 400);
+  }
+  const invSummary = await reconcileUnifiedInvoiceBalance(invoiceId);
+  return c.json(
+    {
+      ok: true,
+      status: result.payment?.status,
+      settled: result.settled,
+      settled_instead_of_cancelled: result.settled,
+      message: result.message,
+      payment: result.payment,
+      invoice_summary: invSummary,
+    },
+    200,
+  );
+});
+
+async function executeAtomicPaymentVoid(
+  row: TicketPaymentRow,
+  userId: string | null,
+  voidReason: string,
+): Promise<{ error?: string; affectedInvoiceIds: string[] }> {
+  if (
+    row.method !== "cash" &&
+    row.method !== "check" &&
+    row.method !== "external" &&
+    row.method !== "customer_credit"
+  ) {
+    return {
+      error: "Only Cash, Check, External, and Customer Credit payments can be voided in-app. Process Stripe refunds from your Stripe dashboard.",
+      affectedInvoiceIds: [],
+    };
+  }
+  if (row.status === "voided") {
+    return { error: "This payment has already been voided.", affectedInvoiceIds: [] };
+  }
+  if (row.status !== "succeeded") {
+    return { error: `Cannot void a payment with status '${row.status}'.`, affectedInvoiceIds: [] };
+  }
+
+  const affectedInvoiceIds = runInTransactionSync((db) => {
+    const allocRows = db
+      .prepare("SELECT invoice_id FROM ticket_payment_allocations WHERE payment_id = ?")
+      .all(row.id) as Array<{ invoice_id: string }>;
+    const invIds = new Set<string>(allocRows.map((a) => a.invoice_id));
+    if (row.invoice_id) invIds.add(row.invoice_id);
+
+    db.prepare(
+      `UPDATE ticket_payments
+       SET status = 'voided',
+           voided_by_user_id = ?,
+           voided_at = datetime('now'),
+           void_reason = ?
+       WHERE id = ?`,
+    ).run(userId, voidReason, row.id);
+
+    // Restore customer credit pool balance if voiding a customer_credit payment
+    if (row.method === "customer_credit" && row.credit_id) {
+      db.prepare(
+        `UPDATE customer_credits
+         SET remaining_cents = MIN(amount_cents, remaining_cents + ?)
+         WHERE id = ?`,
+      ).run(row.amount_cents, row.credit_id);
+      db.prepare("DELETE FROM customer_credit_applications WHERE payment_id = ?").run(row.id);
+    }
+
+    // Remove mirrored legacy row(s) so Bigcapital/legacy queries stay accurate
+    db.prepare("DELETE FROM invoice_payments WHERE external_payment_id = ? OR external_payment_id LIKE ?").run(
+      `tp_${row.id}`,
+      `tp_${row.id}_%`,
+    );
+
+    return Array.from(invIds);
+  });
+
+  if (row.ticket_id) {
+    await recalculateTicketPaymentState(row.ticket_id);
+  }
+  for (const invId of affectedInvoiceIds) {
+    await reconcileUnifiedInvoiceBalance(invId);
+  }
+  return { affectedInvoiceIds };
+}
 
 // ── 8. POST /api/tickets/:id/payments/:paymentId/void ────────────────
 ticketPaymentsApp.post("/api/tickets/:id/payments/:paymentId/void", async (c) => {
@@ -1000,8 +1620,8 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/:paymentId/void", async (c) =>
     return c.json({ error: "Invalid identifier." }, 400);
   }
 
-  const body = (await c.req.json().catch(() => null)) as { void_reason?: string } | null;
-  const voidReason = String(body?.void_reason || "").trim().slice(0, 300);
+  const body = (await c.req.json().catch(() => null)) as { void_reason?: string; reason?: string } | null;
+  const voidReason = String(body?.void_reason || body?.reason || "").trim().slice(0, 300);
   if (voidReason.length < 2) {
     return c.json({ error: "A void_reason is required to void a payment." }, 400);
   }
@@ -1013,49 +1633,12 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/:paymentId/void", async (c) =>
   );
   if (!row) return c.json({ error: "Payment not found." }, 404);
 
-  if (
-    row.method !== "cash" &&
-    row.method !== "check" &&
-    row.method !== "external" &&
-    row.method !== "customer_credit"
-  ) {
-    return c.json(
-      { error: "Only Cash, Check, External, and Customer Credit payments can be voided in-app. Process Stripe refunds from your Stripe dashboard." },
-      400,
-    );
-  }
-  if (row.status === "voided") {
-    return c.json({ error: "This payment has already been voided." }, 400);
-  }
-  if (row.status !== "succeeded") {
-    return c.json({ error: `Cannot void a payment with status '${row.status}'.` }, 400);
+  const voidRes = await executeAtomicPaymentVoid(row, session?.userId ?? null, voidReason);
+  if (voidRes.error) {
+    return c.json({ error: voidRes.error }, 400);
   }
 
-  await run(
-    `UPDATE ticket_payments
-     SET status = 'voided',
-         voided_by_user_id = ?,
-         voided_at = datetime('now'),
-         void_reason = ?
-     WHERE id = ?`,
-    [session?.userId ?? null, voidReason, paymentId],
-  );
-
-  // Restore customer credit pool balance if voiding a customer_credit payment
-  if (row.method === "customer_credit" && row.credit_id) {
-    await run(
-      `UPDATE customer_credits
-       SET remaining_cents = MIN(amount_cents, remaining_cents + ?)
-       WHERE id = ?`,
-      [row.amount_cents, row.credit_id],
-    );
-    await run("DELETE FROM customer_credit_applications WHERE payment_id = ?", [paymentId]);
-  }
-
-  // Remove mirrored legacy row if any so Bigcapital/legacy queries stay accurate
-  await run("DELETE FROM invoice_payments WHERE external_payment_id = ?", [`tp_${paymentId}`]);
-
-  const updatedState = await recalculateTicketPaymentState(ticketId);
+  const updatedState = await computeTicketPaymentState(ticketId);
   const updatedPayment = await get<TicketPaymentRow>(
     `SELECT tp.*, COALESCE(NULLIF(tp.collected_by_name, ''), u1.display_name, u1.username, 'Staff') AS collected_by_name,
        COALESCE(u2.display_name, u2.username) AS voided_by_name
@@ -1065,10 +1648,62 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/:paymentId/void", async (c) =>
      WHERE tp.id = ?`,
     [paymentId],
   );
+  const allocMap = await getPaymentAllocationsMap([paymentId]);
 
   await emitRealtimeEvent({ type: "ticket.updated", id: ticketId });
 
-  return c.json({ ok: true, payment: updatedPayment, ...(updatedState || {}) }, 200);
+  return c.json(
+    {
+      ok: true,
+      payment: updatedPayment ? { ...updatedPayment, allocations: allocMap.get(paymentId) || [] } : null,
+      affected_invoice_ids: voidRes.affectedInvoiceIds,
+      ...(updatedState || {}),
+    },
+    200,
+  );
+});
+
+// ── 8b. POST /api/invoices/:id/payments/:paymentId/void ──────────────
+ticketPaymentsApp.post("/api/invoices/:id/payments/:paymentId/void", async (c) => {
+  const session = await getSessionFromContext(c);
+  const agentBypass = isAgentBypassRequest(c);
+  if (!session && !agentBypass) {
+    return c.json({ error: "Authentication required." }, 401);
+  }
+  if (!canSessionVoidPayments(session, agentBypass)) {
+    return c.json({ error: "Only Admins and Dispatchers are permitted to void payments." }, 403);
+  }
+
+  const invoiceId = c.req.param("id");
+  const paymentId = c.req.param("paymentId");
+  if (!UUID_RE.test(invoiceId) || !UUID_RE.test(paymentId)) {
+    return c.json({ error: "Invalid identifier." }, 400);
+  }
+
+  const body = (await c.req.json().catch(() => null)) as { void_reason?: string; reason?: string } | null;
+  const voidReason = String(body?.void_reason || body?.reason || "").trim().slice(0, 300);
+  if (voidReason.length < 2) {
+    return c.json({ error: "A void_reason is required to void a payment." }, 400);
+  }
+
+  await ensureTicketPaymentsSchema();
+  const row = await get<TicketPaymentRow>(
+    `SELECT tp.*
+     FROM ticket_payments tp
+     WHERE tp.id = ?
+       AND (tp.invoice_id = ? OR EXISTS (SELECT 1 FROM ticket_payment_allocations a WHERE a.payment_id = tp.id AND a.invoice_id = ?))`,
+    [paymentId, invoiceId, invoiceId],
+  );
+  if (!row) return c.json({ error: "Payment not found on this invoice." }, 404);
+
+  const voidRes = await executeAtomicPaymentVoid(row, session?.userId ?? null, voidReason);
+  if (voidRes.error) {
+    return c.json({ error: voidRes.error }, 400);
+  }
+  if (row.ticket_id) {
+    await emitRealtimeEvent({ type: "ticket.updated", id: row.ticket_id });
+  }
+  return c.json({ ok: true, affected_invoice_ids: voidRes.affectedInvoiceIds }, 200);
 });
 
 // ── 9. POST /api/tickets/:id/payments/:paymentId/receipt ─────────────
@@ -1269,6 +1904,7 @@ ticketPaymentsApp.get("/api/public/payment-complete", async (c) => {
       if (checkout.payment_status === "paid") {
         const amountCents = Number(checkout.amount_total || existing?.amount_cents || 0);
         await finalizeVerifiedStripePayment({
+          paymentId: existing?.id || checkout.metadata?.payment_id || null,
           ticketId: existing?.ticket_id || checkout.metadata?.ticket_id || null,
           invoiceId: existing?.invoice_id || checkout.metadata?.invoice_id || null,
           amountCents,

@@ -24,9 +24,12 @@ import { CameraCaptureModal } from "./camera-capture-modal";
 import { compressImageFile, type CompressedImageResult } from "../utils/image-compress";
 import { enqueueOfflinePaymentMutation } from "../lib/offline-outbox";
 import { loadStripeJs, type StripeElementsInstance, type StripeJsInstance, type StripePaymentElement } from "../lib/stripe-js-loader";
-import type { CustomerCreditRecord } from "../types";
+import { computeFifoAllocations, sortInvoicesFifo } from "../utils/billing-format";
+import type { CustomerCreditRecord, PaymentAllocationItem } from "../types";
 
 export type CollectPaymentTab = "card" | "qr" | "cash" | "check" | "external" | "credit";
+
+export const ALL_UNPAID_INVOICES_VALUE = "__all_unpaid__";
 
 export interface TicketInvoiceSummary {
   id: string;
@@ -45,11 +48,15 @@ export interface TicketPaymentRecord {
   ticket_id: string | null;
   invoice_id: string | null;
   invoice_identifier?: string | null;
-  method: "cash" | "check" | "stripe_card" | "stripe_qr" | "customer_portal" | "external" | "customer_credit";
+  allocation_mode?: "single" | "all_unpaid" | "custom" | string;
+  allocations?: PaymentAllocationItem[];
+  unallocated_excess_cents?: number;
+  needs_admin_review?: boolean | number;
+  method: "cash" | "check" | "stripe_card" | "stripe_qr" | "customer_portal" | "stripe_portal" | "external" | "customer_credit";
   amount_cents: number;
   tendered_cents: number | null;
   change_due_cents: number | null;
-  status: "pending" | "succeeded" | "failed" | "voided" | "refunded" | "pending_sync";
+  status: "pending" | "succeeded" | "failed" | "voided" | "refunded" | "expired" | "pending_sync";
   check_number: string | null;
   check_photo_url: string | null;
   credit_id?: string | null;
@@ -90,6 +97,7 @@ interface CollectPaymentModalProps {
 interface CompletedSummary {
   paymentId: string | null;
   invoiceIdentifier?: string | null;
+  allocationsSummary?: string | null;
   method: "cash" | "check" | "stripe_card" | "stripe_qr" | "external" | "customer_credit";
   amountCents: number;
   tenderedCents?: number | null;
@@ -100,17 +108,20 @@ interface CompletedSummary {
   queuedOffline: boolean;
 }
 
-function resolveInitialInvoiceId(
+function resolveInitialTarget(
   invoices: TicketInvoiceSummary[] | undefined,
   preferredId: string | null | undefined,
 ): string | null {
   if (!invoices || invoices.length === 0) return null;
-  if (preferredId) {
-    const match = invoices.find((inv) => inv.id === preferredId && inv.balance_due_cents > 0);
+  const unpaid = sortInvoicesFifo(invoices.filter((inv) => inv.balance_due_cents > 0));
+  if (preferredId && preferredId !== ALL_UNPAID_INVOICES_VALUE) {
+    const match = unpaid.find((inv) => inv.id === preferredId);
     if (match) return match.id;
   }
-  const oldestUnpaid = invoices.find((inv) => inv.balance_due_cents > 0);
-  return oldestUnpaid?.id ?? invoices[0]?.id ?? null;
+  if (unpaid.length >= 2) {
+    return ALL_UNPAID_INVOICES_VALUE;
+  }
+  return unpaid[0]?.id ?? invoices[0]?.id ?? null;
 }
 
 function formatMoney(cents: number, symbol = "$"): string {
@@ -139,13 +150,13 @@ function methodLabel(method: CompletedSummary["method"]): string {
     case "check":
       return "Check";
     case "stripe_card":
-      return "Card (Stripe)";
+      return "Card";
     case "stripe_qr":
-      return "Scan-to-Pay QR";
+      return "Scan QR";
     case "external":
-      return "Prior / External";
+      return "External";
     case "customer_credit":
-      return "Account Credit";
+      return "Customer Credit";
   }
 }
 
@@ -171,10 +182,16 @@ export function CollectPaymentModal({
   onClose,
   onPaymentRecorded,
 }: CollectPaymentModalProps) {
-  const defaultTab: CollectPaymentTab = isOffline ? "cash" : stripeCardEnabled || isDemo ? "card" : stripeConfigured ? "qr" : "cash";
+  const defaultTab: CollectPaymentTab = isOffline
+    ? "cash"
+    : stripeCardEnabled || isDemo
+      ? "card"
+      : stripeConfigured
+        ? "qr"
+        : "cash";
   const [activeTab, setActiveTab] = useState<CollectPaymentTab>(defaultTab);
-  const [selectedInvoiceId, setSelectedInvoiceId] = useState<string | null>(() =>
-    resolveInitialInvoiceId(invoices, initialInvoiceId),
+  const [selectedTarget, setSelectedTarget] = useState<string | null>(() =>
+    resolveInitialTarget(invoices, initialInvoiceId),
   );
   const [amountInput, setAmountInput] = useState<string>(((balanceDueCents || 0) / 100).toFixed(2));
   const [error, setError] = useState<string | null>(null);
@@ -209,7 +226,7 @@ export function CollectPaymentModal({
   const [qrPaymentId, setQrPaymentId] = useState<string | null>(null);
   const [qrCheckoutUrl, setQrCheckoutUrl] = useState<string | null>(null);
   const [qrAmountCents, setQrAmountCents] = useState<number>(0);
-  const [qrInvoiceId, setQrInvoiceId] = useState<string | null>(null);
+  const [qrTargetKey, setQrTargetKey] = useState<string | null>(null);
   const [qrDemoMode, setQrDemoMode] = useState(false);
   const [qrCopied, setQrCopied] = useState(false);
 
@@ -238,26 +255,91 @@ export function CollectPaymentModal({
   );
 
   const activeInvoices = useMemo(() => invoices || [], [invoices]);
-  const selectedInvoice = useMemo(
-    () => activeInvoices.find((inv) => inv.id === selectedInvoiceId) || null,
-    [activeInvoices, selectedInvoiceId],
+  const unpaidInvoices = useMemo(
+    () => sortInvoicesFifo(activeInvoices.filter((inv) => inv.balance_due_cents > 0)),
+    [activeInvoices],
   );
+  const isAllUnpaid = selectedTarget === ALL_UNPAID_INVOICES_VALUE && unpaidInvoices.length >= 2;
+  const selectedInvoice = useMemo(
+    () => (!isAllUnpaid ? activeInvoices.find((inv) => inv.id === selectedTarget) || null : null),
+    [activeInvoices, selectedTarget, isAllUnpaid],
+  );
+  const selectedInvoiceId = selectedInvoice?.id ?? null;
+
+  const totalUnpaidCents = useMemo(
+    () => unpaidInvoices.reduce((s, inv) => s + inv.balance_due_cents, 0),
+    [unpaidInvoices],
+  );
+
   const targetTotalCents = selectedInvoice ? selectedInvoice.total_cents : invoiceTotalCents;
   const targetPaidCents = selectedInvoice ? selectedInvoice.amount_paid_cents : amountPaidCents;
-  const targetBalanceCents = selectedInvoice ? selectedInvoice.balance_due_cents : balanceDueCents;
+  const targetBalanceCents = selectedInvoice
+    ? selectedInvoice.balance_due_cents
+    : isAllUnpaid
+      ? totalUnpaidCents
+      : balanceDueCents;
 
   const amountCents = useMemo(() => parseDollarInputToCents(amountInput), [amountInput]);
   const cashTenderedCents = useMemo(() => parseDollarInputToCents(cashTenderedInput), [cashTenderedInput]);
   const changeDueCents = useMemo(() => Math.max(0, cashTenderedCents - amountCents), [cashTenderedCents, amountCents]);
 
+  const plannedAllocations = useMemo(() => {
+    if (isAllUnpaid) {
+      return computeFifoAllocations(unpaidInvoices, amountCents);
+    }
+    if (selectedInvoice && amountCents > 0) {
+      return [
+        {
+          invoice_id: selectedInvoice.id,
+          identifier: selectedInvoice.identifier,
+          amount_cents: Math.min(amountCents, selectedInvoice.balance_due_cents || amountCents),
+          remaining_after_cents: Math.max(0, selectedInvoice.balance_due_cents - amountCents),
+        },
+      ];
+    }
+    return [];
+  }, [isAllUnpaid, unpaidInvoices, selectedInvoice, amountCents]);
+
+  const allocationsSummaryText = useMemo(() => {
+    if (plannedAllocations.length === 0) return null;
+    return plannedAllocations
+      .map((a) => `${a.identifier} (${formatMoney(a.amount_cents, currencySymbol)})`)
+      .join(" + ");
+  }, [plannedAllocations, currencySymbol]);
+
+  const buildAllocationRequestFields = useCallback(() => {
+    if (isAllUnpaid) {
+      return {
+        allocation_mode: "all_unpaid" as const,
+        allocations: plannedAllocations.map((a) => ({
+          invoice_id: a.invoice_id,
+          amount_cents: a.amount_cents,
+        })),
+      };
+    }
+    return {
+      allocation_mode: "single" as const,
+      invoice_id: selectedInvoiceId || undefined,
+      ...(selectedInvoiceId
+        ? {
+            allocations: [{ invoice_id: selectedInvoiceId, amount_cents: amountCents }],
+          }
+        : {}),
+    };
+  }, [isAllUnpaid, plannedAllocations, selectedInvoiceId, amountCents]);
+
   const amountValidationError = useMemo(() => {
     if (amountCents <= 0) return "Enter an amount greater than $0.00.";
-    if (targetTotalCents > 0 && amountCents > targetBalanceCents) {
-      const label = selectedInvoice ? `${selectedInvoice.identifier}'s` : "the";
+    if (targetBalanceCents > 0 && amountCents > targetBalanceCents) {
+      const label = selectedInvoice
+        ? `${selectedInvoice.identifier}'s`
+        : isAllUnpaid
+          ? "the combined unpaid"
+          : "the";
       return `Amount cannot exceed ${label} remaining balance of ${formatMoney(targetBalanceCents, currencySymbol)}.`;
     }
     return null;
-  }, [amountCents, targetTotalCents, targetBalanceCents, selectedInvoice, currencySymbol]);
+  }, [amountCents, targetBalanceCents, selectedInvoice, isAllUnpaid, currencySymbol]);
 
   const cleanupStripeElement = useCallback(() => {
     if (paymentElementRef.current) {
@@ -272,11 +354,16 @@ export function CollectPaymentModal({
     setCardReady(false);
   }, []);
 
-  const handleSelectInvoice = useCallback(
-    (nextInvoiceId: string) => {
-      setSelectedInvoiceId(nextInvoiceId || null);
-      const nextInv = activeInvoices.find((inv) => inv.id === nextInvoiceId) || null;
-      const nextBal = nextInv ? nextInv.balance_due_cents : balanceDueCents;
+  const handleSelectTarget = useCallback(
+    (nextTarget: string) => {
+      setSelectedTarget(nextTarget || null);
+      let nextBal = balanceDueCents;
+      if (nextTarget === ALL_UNPAID_INVOICES_VALUE) {
+        nextBal = totalUnpaidCents;
+      } else {
+        const nextInv = activeInvoices.find((inv) => inv.id === nextTarget) || null;
+        if (nextInv) nextBal = nextInv.balance_due_cents;
+      }
       const nextDollars = ((nextBal || 0) / 100).toFixed(2);
       setAmountInput(nextDollars);
       setCashTenderedInput(nextDollars);
@@ -288,9 +375,9 @@ export function CollectPaymentModal({
       setQrPaymentId(null);
       setQrCheckoutUrl(null);
       setQrAmountCents(0);
-      setQrInvoiceId(null);
+      setQrTargetKey(null);
     },
-    [activeInvoices, balanceDueCents, cleanupStripeElement],
+    [activeInvoices, balanceDueCents, totalUnpaidCents, cleanupStripeElement],
   );
 
   // Reset modal state whenever opened
@@ -299,12 +386,19 @@ export function CollectPaymentModal({
       cleanupStripeElement();
       return;
     }
-    const nextInvoiceId = resolveInitialInvoiceId(activeInvoices, initialInvoiceId);
-    const nextInv = activeInvoices.find((inv) => inv.id === nextInvoiceId) || null;
-    const initialBal = nextInv ? nextInv.balance_due_cents : balanceDueCents;
+    const nextTarget = resolveInitialTarget(activeInvoices, initialInvoiceId);
+    let initialBal = balanceDueCents;
+    if (nextTarget === ALL_UNPAID_INVOICES_VALUE) {
+      initialBal = totalUnpaidCents;
+    } else {
+      const nextInv = activeInvoices.find((inv) => inv.id === nextTarget) || null;
+      if (nextInv) initialBal = nextInv.balance_due_cents;
+    }
     const initialDollars = ((initialBal || 0) / 100).toFixed(2);
-    setSelectedInvoiceId(nextInvoiceId);
-    setActiveTab(isOffline ? "cash" : stripeCardEnabled || isDemo ? "card" : stripeConfigured ? "qr" : "cash");
+    setSelectedTarget(nextTarget);
+    setActiveTab(
+      isOffline ? "cash" : stripeCardEnabled || isDemo ? "card" : stripeConfigured ? "qr" : "cash",
+    );
     setAmountInput(initialDollars);
     setCashTenderedInput(initialDollars);
     setCashTenderedTouched(false);
@@ -319,7 +413,7 @@ export function CollectPaymentModal({
     setQrPaymentId(null);
     setQrCheckoutUrl(null);
     setQrAmountCents(0);
-    setQrInvoiceId(null);
+    setQrTargetKey(null);
     setCardPaymentId(null);
     setCardIntentAmount(0);
     setExternalNotes("");
@@ -332,6 +426,7 @@ export function CollectPaymentModal({
     activeInvoices,
     initialInvoiceId,
     balanceDueCents,
+    totalUnpaidCents,
     isOffline,
     stripeCardEnabled,
     stripeConfigured,
@@ -396,17 +491,35 @@ export function CollectPaymentModal({
     setError(null);
 
     try {
+      const allocFields = buildAllocationRequestFields();
       const res = await api<{
         payment_id: string;
-        client_secret: string;
-        publishable_key: string;
+        client_secret?: string;
+        publishable_key?: string;
         amount_cents: number;
         is_demo: boolean;
+        already_succeeded?: boolean;
+        balance_due_cents?: number;
       }>("POST", `/api/tickets/${encodeURIComponent(ticketId)}/payments/stripe/intent`, {
         amount_cents: amountCents,
-        invoice_id: selectedInvoiceId || undefined,
+        ...allocFields,
         idempotency_key: `card_${ticketId}_${generateUuid()}`,
       });
+
+      if (res.already_succeeded) {
+        setCompleted({
+          paymentId: res.payment_id,
+          invoiceIdentifier: isAllUnpaid ? `${plannedAllocations.length} Invoices` : selectedInvoice?.identifier ?? null,
+          allocationsSummary: isAllUnpaid ? allocationsSummaryText : null,
+          method: "stripe_card",
+          amountCents: res.amount_cents,
+          remainingBalanceCents: res.balance_due_cents ?? Math.max(0, balanceDueCents - res.amount_cents),
+          invoiceRemainingBalanceCents: Math.max(0, targetBalanceCents - res.amount_cents),
+          queuedOffline: false,
+        });
+        await onPaymentRecorded();
+        return;
+      }
 
       setCardPaymentId(res.payment_id);
       setCardIntentAmount(res.amount_cents);
@@ -414,6 +527,11 @@ export function CollectPaymentModal({
 
       if (res.is_demo) {
         setCardReady(true);
+        return;
+      }
+
+      if (!res.publishable_key || !res.client_secret) {
+        setError("Stripe Card form is unavailable. Verify Publishable Key in Settings.");
         return;
       }
 
@@ -441,7 +559,26 @@ export function CollectPaymentModal({
     } finally {
       setCardLoading(false);
     }
-  }, [open, activeTab, isOffline, completed, amountValidationError, amountCents, isDemo, stripeCardEnabled, ticketId, selectedInvoiceId, cleanupStripeElement]);
+  }, [
+    open,
+    activeTab,
+    isOffline,
+    completed,
+    amountValidationError,
+    amountCents,
+    isDemo,
+    stripeCardEnabled,
+    ticketId,
+    buildAllocationRequestFields,
+    cleanupStripeElement,
+    isAllUnpaid,
+    plannedAllocations.length,
+    selectedInvoice?.identifier,
+    allocationsSummaryText,
+    balanceDueCents,
+    targetBalanceCents,
+    onPaymentRecorded,
+  ]);
 
   useEffect(() => {
     if (!open || activeTab !== "card" || isOffline || completed) {
@@ -454,7 +591,19 @@ export function CollectPaymentModal({
       void initializeCardIntent();
     }, 350);
     return () => window.clearTimeout(timer);
-  }, [open, activeTab, amountCents, selectedInvoiceId, isOffline, completed, amountValidationError, isDemo, stripeCardEnabled, initializeCardIntent, cleanupStripeElement]);
+  }, [
+    open,
+    activeTab,
+    amountCents,
+    selectedTarget,
+    isOffline,
+    completed,
+    amountValidationError,
+    isDemo,
+    stripeCardEnabled,
+    initializeCardIntent,
+    cleanupStripeElement,
+  ]);
 
   // Create Stripe QR Checkout Session when on Scan QR tab
   const generateQrSession = useCallback(async () => {
@@ -467,6 +616,7 @@ export function CollectPaymentModal({
     setQrCopied(false);
 
     try {
+      const allocFields = buildAllocationRequestFields();
       const res = await api<{
         payment_id: string;
         session_id: string;
@@ -475,30 +625,56 @@ export function CollectPaymentModal({
         is_demo: boolean;
       }>("POST", `/api/tickets/${encodeURIComponent(ticketId)}/payments/stripe/qr-session`, {
         amount_cents: amountCents,
-        invoice_id: selectedInvoiceId || undefined,
+        ...allocFields,
       });
       setQrPaymentId(res.payment_id);
       setQrCheckoutUrl(res.checkout_url);
       setQrAmountCents(res.amount_cents);
-      setQrInvoiceId(selectedInvoiceId);
+      setQrTargetKey(selectedTarget);
       setQrDemoMode(Boolean(res.is_demo));
     } catch (err) {
       setError((err as Error).message || "Unable to create QR payment link.");
     } finally {
       setQrLoading(false);
     }
-  }, [open, activeTab, isOffline, completed, amountValidationError, amountCents, isDemo, stripeConfigured, ticketId, selectedInvoiceId]);
+  }, [
+    open,
+    activeTab,
+    isOffline,
+    completed,
+    amountValidationError,
+    amountCents,
+    isDemo,
+    stripeConfigured,
+    ticketId,
+    selectedTarget,
+    buildAllocationRequestFields,
+  ]);
 
   useEffect(() => {
     if (!open || activeTab !== "qr" || isOffline || completed) return;
     if (amountValidationError || amountCents < 50) return;
     if (!isDemo && !stripeConfigured) return;
-    if (qrCheckoutUrl && qrAmountCents === amountCents && qrInvoiceId === selectedInvoiceId) return;
+    if (qrCheckoutUrl && qrAmountCents === amountCents && qrTargetKey === selectedTarget) return;
     const timer = window.setTimeout(() => {
       void generateQrSession();
     }, 350);
     return () => window.clearTimeout(timer);
-  }, [open, activeTab, amountCents, selectedInvoiceId, isOffline, completed, amountValidationError, isDemo, stripeConfigured, qrCheckoutUrl, qrAmountCents, qrInvoiceId, generateQrSession]);
+  }, [
+    open,
+    activeTab,
+    amountCents,
+    selectedTarget,
+    isOffline,
+    completed,
+    amountValidationError,
+    isDemo,
+    stripeConfigured,
+    qrCheckoutUrl,
+    qrAmountCents,
+    qrTargetKey,
+    generateQrSession,
+  ]);
 
   // Poll QR payment status every 3 seconds while Scan QR tab is open
   useEffect(() => {
@@ -515,7 +691,10 @@ export function CollectPaymentModal({
         if (res.payment?.status === "succeeded") {
           setCompleted({
             paymentId: res.payment.id,
-            invoiceIdentifier: selectedInvoice?.identifier ?? null,
+            invoiceIdentifier: isAllUnpaid
+              ? `${plannedAllocations.length} Invoices`
+              : selectedInvoice?.identifier ?? null,
+            allocationsSummary: isAllUnpaid ? allocationsSummaryText : null,
             method: "stripe_qr",
             amountCents: res.payment.amount_cents,
             remainingBalanceCents: res.balance_due_cents ?? Math.max(0, balanceDueCents - res.payment.amount_cents),
@@ -537,7 +716,21 @@ export function CollectPaymentModal({
       active = false;
       window.clearInterval(interval);
     };
-  }, [open, activeTab, qrPaymentId, completed, isOffline, ticketId, balanceDueCents, targetBalanceCents, selectedInvoice, onPaymentRecorded]);
+  }, [
+    open,
+    activeTab,
+    qrPaymentId,
+    completed,
+    isOffline,
+    ticketId,
+    balanceDueCents,
+    targetBalanceCents,
+    selectedInvoice,
+    isAllUnpaid,
+    plannedAllocations.length,
+    allocationsSummaryText,
+    onPaymentRecorded,
+  ]);
 
   const handleConfirmCard = async () => {
     if (!cardPaymentId || submitting) return;
@@ -552,7 +745,10 @@ export function CollectPaymentModal({
         );
         setCompleted({
           paymentId: res.payment.id,
-          invoiceIdentifier: selectedInvoice?.identifier ?? null,
+          invoiceIdentifier: isAllUnpaid
+            ? `${plannedAllocations.length} Invoices`
+            : selectedInvoice?.identifier ?? null,
+          allocationsSummary: isAllUnpaid ? allocationsSummaryText : null,
           method: "stripe_card",
           amountCents: res.payment.amount_cents,
           remainingBalanceCents: res.balance_due_cents ?? 0,
@@ -585,7 +781,10 @@ export function CollectPaymentModal({
 
       setCompleted({
         paymentId: statusRes.payment.id,
-        invoiceIdentifier: selectedInvoice?.identifier ?? null,
+        invoiceIdentifier: isAllUnpaid
+          ? `${plannedAllocations.length} Invoices`
+          : selectedInvoice?.identifier ?? null,
+        allocationsSummary: isAllUnpaid ? allocationsSummaryText : null,
         method: "stripe_card",
         amountCents: statusRes.payment.amount_cents,
         remainingBalanceCents: statusRes.balance_due_cents ?? Math.max(0, balanceDueCents - statusRes.payment.amount_cents),
@@ -612,7 +811,10 @@ export function CollectPaymentModal({
       );
       setCompleted({
         paymentId: res.payment.id,
-        invoiceIdentifier: selectedInvoice?.identifier ?? null,
+        invoiceIdentifier: isAllUnpaid
+          ? `${plannedAllocations.length} Invoices`
+          : selectedInvoice?.identifier ?? null,
+        allocationsSummary: isAllUnpaid ? allocationsSummaryText : null,
         method: "stripe_qr",
         amountCents: res.payment.amount_cents,
         remainingBalanceCents: res.balance_due_cents ?? 0,
@@ -641,32 +843,43 @@ export function CollectPaymentModal({
     setSubmitting(true);
     setError(null);
     const idempotencyKey = generateUuid();
+    const allocFields = buildAllocationRequestFields();
+    const targetLabel = isAllUnpaid
+      ? `All Unpaid (${plannedAllocations.length} invoices) on ${jobIdentifier}`
+      : selectedInvoice?.identifier || jobIdentifier;
+
+    const queueCashOffline = async () => {
+      await enqueueOfflinePaymentMutation({
+        ticketId,
+        invoiceId: isAllUnpaid ? null : selectedInvoiceId,
+        allocationMode: allocFields.allocation_mode,
+        allocations: allocFields.allocations,
+        method: "cash",
+        amount_cents: amountCents,
+        tendered_cents: cashTenderedCents,
+        change_due_cents: changeDueCents,
+        notes: cashNotes.trim() || null,
+        idempotencyKey,
+        label: `Cash payment (${formatMoney(amountCents, currencySymbol)}) on ${targetLabel}`,
+      });
+      setCompleted({
+        paymentId: null,
+        invoiceIdentifier: isAllUnpaid ? `${plannedAllocations.length} Invoices` : selectedInvoice?.identifier ?? null,
+        allocationsSummary: isAllUnpaid ? allocationsSummaryText : null,
+        method: "cash",
+        amountCents,
+        tenderedCents: cashTenderedCents,
+        changeDueCents,
+        remainingBalanceCents: Math.max(0, balanceDueCents - amountCents),
+        invoiceRemainingBalanceCents: Math.max(0, targetBalanceCents - amountCents),
+        queuedOffline: true,
+      });
+      await onPaymentRecorded();
+    };
 
     try {
       if (isOffline || (typeof navigator !== "undefined" && navigator.onLine === false)) {
-        await enqueueOfflinePaymentMutation({
-          ticketId,
-          invoiceId: selectedInvoiceId,
-          method: "cash",
-          amount_cents: amountCents,
-          tendered_cents: cashTenderedCents,
-          change_due_cents: changeDueCents,
-          notes: cashNotes.trim() || null,
-          idempotencyKey,
-          label: `Cash payment (${formatMoney(amountCents, currencySymbol)}) on ${selectedInvoice?.identifier || jobIdentifier}`,
-        });
-        setCompleted({
-          paymentId: null,
-          invoiceIdentifier: selectedInvoice?.identifier ?? null,
-          method: "cash",
-          amountCents,
-          tenderedCents: cashTenderedCents,
-          changeDueCents,
-          remainingBalanceCents: Math.max(0, balanceDueCents - amountCents),
-          invoiceRemainingBalanceCents: Math.max(0, targetBalanceCents - amountCents),
-          queuedOffline: true,
-        });
-        await onPaymentRecorded();
+        await queueCashOffline();
         return;
       }
 
@@ -674,7 +887,7 @@ export function CollectPaymentModal({
         "POST",
         `/api/tickets/${encodeURIComponent(ticketId)}/payments/offline`,
         {
-          invoice_id: selectedInvoiceId || undefined,
+          ...allocFields,
           method: "cash",
           amount_cents: amountCents,
           tendered_cents: cashTenderedCents,
@@ -684,7 +897,8 @@ export function CollectPaymentModal({
       );
       setCompleted({
         paymentId: res.payment.id,
-        invoiceIdentifier: selectedInvoice?.identifier ?? null,
+        invoiceIdentifier: isAllUnpaid ? `${plannedAllocations.length} Invoices` : selectedInvoice?.identifier ?? null,
+        allocationsSummary: isAllUnpaid ? allocationsSummaryText : null,
         method: "cash",
         amountCents: res.payment.amount_cents,
         tenderedCents: res.payment.tendered_cents,
@@ -697,29 +911,7 @@ export function CollectPaymentModal({
     } catch (err) {
       const isNetErr = err instanceof TypeError || (typeof navigator !== "undefined" && navigator.onLine === false);
       if (isNetErr) {
-        await enqueueOfflinePaymentMutation({
-          ticketId,
-          invoiceId: selectedInvoiceId,
-          method: "cash",
-          amount_cents: amountCents,
-          tendered_cents: cashTenderedCents,
-          change_due_cents: changeDueCents,
-          notes: cashNotes.trim() || null,
-          idempotencyKey,
-          label: `Cash payment (${formatMoney(amountCents, currencySymbol)}) on ${selectedInvoice?.identifier || jobIdentifier}`,
-        });
-        setCompleted({
-          paymentId: null,
-          invoiceIdentifier: selectedInvoice?.identifier ?? null,
-          method: "cash",
-          amountCents,
-          tenderedCents: cashTenderedCents,
-          changeDueCents,
-          remainingBalanceCents: Math.max(0, balanceDueCents - amountCents),
-          invoiceRemainingBalanceCents: Math.max(0, targetBalanceCents - amountCents),
-          queuedOffline: true,
-        });
-        await onPaymentRecorded();
+        await queueCashOffline();
       } else {
         setError((err as Error).message || "Failed to record cash payment.");
       }
@@ -757,11 +949,17 @@ export function CollectPaymentModal({
     setSubmitting(true);
     setError(null);
     const idempotencyKey = generateUuid();
+    const allocFields = buildAllocationRequestFields();
+    const targetLabel = isAllUnpaid
+      ? `All Unpaid (${plannedAllocations.length} invoices) on ${jobIdentifier}`
+      : selectedInvoice?.identifier || jobIdentifier;
 
     const queueCheckOffline = async () => {
       await enqueueOfflinePaymentMutation({
         ticketId,
-        invoiceId: selectedInvoiceId,
+        invoiceId: isAllUnpaid ? null : selectedInvoiceId,
+        allocationMode: allocFields.allocation_mode,
+        allocations: allocFields.allocations,
         method: "check",
         amount_cents: amountCents,
         check_number: trimmedCheck,
@@ -769,11 +967,12 @@ export function CollectPaymentModal({
         checkPhotoBlob: checkPhoto?.blob ?? null,
         checkPhotoPreviewDataUrl: checkPhoto?.dataUrl ?? null,
         idempotencyKey,
-        label: `Check #${trimmedCheck} (${formatMoney(amountCents, currencySymbol)}) on ${selectedInvoice?.identifier || jobIdentifier}`,
+        label: `Check #${trimmedCheck} (${formatMoney(amountCents, currencySymbol)}) on ${targetLabel}`,
       });
       setCompleted({
         paymentId: null,
-        invoiceIdentifier: selectedInvoice?.identifier ?? null,
+        invoiceIdentifier: isAllUnpaid ? `${plannedAllocations.length} Invoices` : selectedInvoice?.identifier ?? null,
+        allocationsSummary: isAllUnpaid ? allocationsSummaryText : null,
         method: "check",
         amountCents,
         checkNumber: trimmedCheck,
@@ -794,7 +993,11 @@ export function CollectPaymentModal({
       if (checkPhoto?.blob) {
         const form = new FormData();
         const ext = checkPhoto.mimeType.includes("png") ? "png" : checkPhoto.mimeType.includes("webp") ? "webp" : "jpg";
-        if (selectedInvoiceId) form.append("invoice_id", selectedInvoiceId);
+        if (!isAllUnpaid && selectedInvoiceId) form.append("invoice_id", selectedInvoiceId);
+        form.append("allocation_mode", allocFields.allocation_mode);
+        if (allocFields.allocations && allocFields.allocations.length > 0) {
+          form.append("allocations", JSON.stringify(allocFields.allocations));
+        }
         form.append("method", "check");
         form.append("amount_cents", String(amountCents));
         form.append("check_number", trimmedCheck);
@@ -828,7 +1031,7 @@ export function CollectPaymentModal({
           "POST",
           `/api/tickets/${encodeURIComponent(ticketId)}/payments/offline`,
           {
-            invoice_id: selectedInvoiceId || undefined,
+            ...allocFields,
             method: "check",
             amount_cents: amountCents,
             check_number: trimmedCheck,
@@ -840,7 +1043,8 @@ export function CollectPaymentModal({
 
       setCompleted({
         paymentId: data.payment.id,
-        invoiceIdentifier: selectedInvoice?.identifier ?? null,
+        invoiceIdentifier: isAllUnpaid ? `${plannedAllocations.length} Invoices` : selectedInvoice?.identifier ?? null,
+        allocationsSummary: isAllUnpaid ? allocationsSummaryText : null,
         method: "check",
         amountCents: data.payment.amount_cents,
         checkNumber: data.payment.check_number,
@@ -863,7 +1067,7 @@ export function CollectPaymentModal({
 
   const handleRecordExternal = async () => {
     if (submitting || amountValidationError) return;
-    if (!selectedInvoiceId) {
+    if (!isAllUnpaid && !selectedInvoiceId) {
       setError("Select an issued invoice before recording a prior/external payment.");
       return;
     }
@@ -876,11 +1080,12 @@ export function CollectPaymentModal({
     try {
       const idempotencyKey = generateUuid();
       const collectedAt = externalDate ? `${externalDate}T12:00:00.000Z` : undefined;
+      const allocFields = buildAllocationRequestFields();
       const data = await api<{ payment: TicketPaymentRecord; balance_due_cents: number }>(
         "POST",
         `/api/tickets/${encodeURIComponent(ticketId)}/payments/external`,
         {
-          invoice_id: selectedInvoiceId,
+          ...allocFields,
           amount_cents: amountCents,
           notes: externalNotes.trim(),
           collected_at: collectedAt,
@@ -889,7 +1094,8 @@ export function CollectPaymentModal({
       );
       setCompleted({
         paymentId: data.payment.id,
-        invoiceIdentifier: selectedInvoice?.identifier ?? null,
+        invoiceIdentifier: isAllUnpaid ? `${plannedAllocations.length} Invoices` : selectedInvoice?.identifier ?? null,
+        allocationsSummary: isAllUnpaid ? allocationsSummaryText : null,
         method: "external",
         amountCents: data.payment.amount_cents,
         remainingBalanceCents: data.balance_due_cents,
@@ -906,7 +1112,7 @@ export function CollectPaymentModal({
 
   const handleApplyCustomerCredit = async () => {
     if (submitting || amountValidationError) return;
-    if (!selectedInvoiceId) {
+    if (!isAllUnpaid && !selectedInvoiceId) {
       setError("Select an issued invoice before applying an account credit.");
       return;
     }
@@ -923,11 +1129,12 @@ export function CollectPaymentModal({
     setSubmitting(true);
     setError(null);
     try {
+      const allocFields = buildAllocationRequestFields();
       const data = await api<{ payment: TicketPaymentRecord; balance_due_cents: number }>(
         "POST",
         `/api/tickets/${encodeURIComponent(ticketId)}/payments/apply-credit`,
         {
-          invoice_id: selectedInvoiceId,
+          ...allocFields,
           credit_id: selectedCreditId,
           amount_cents: amountCents,
           notes: creditNotes.trim() || undefined,
@@ -935,7 +1142,8 @@ export function CollectPaymentModal({
       );
       setCompleted({
         paymentId: data.payment.id,
-        invoiceIdentifier: selectedInvoice?.identifier ?? null,
+        invoiceIdentifier: isAllUnpaid ? `${plannedAllocations.length} Invoices` : selectedInvoice?.identifier ?? null,
+        allocationsSummary: isAllUnpaid ? allocationsSummaryText : null,
         method: "customer_credit",
         amountCents: data.payment.amount_cents,
         remainingBalanceCents: data.balance_due_cents,
@@ -980,6 +1188,136 @@ export function CollectPaymentModal({
     }
   };
 
+  const renderStickyFooterCta = () => {
+    if (activeTab === "card") {
+      if (!isDemo && !stripeCardEnabled) return null;
+      return (
+        <button
+          type="button"
+          class="btn btn-primary pay-submit-btn"
+          disabled={
+            submitting ||
+            Boolean(amountValidationError) ||
+            (cardDemoMode ? !cardPaymentId : cardLoading || !cardReady)
+          }
+          onClick={() => void handleConfirmCard()}
+        >
+          {submitting ? <Loader2 size={16} class="spin" /> : <CreditCard size={16} />}
+          {submitting
+            ? cardDemoMode
+              ? "Processing..."
+              : "Charging Card..."
+            : cardDemoMode
+              ? `Simulate Card Charge · ${formatMoney(amountCents, currencySymbol)}`
+              : `Charge ${formatMoney(amountCents, currencySymbol)}`}
+        </button>
+      );
+    }
+    if (activeTab === "qr") {
+      if (!isDemo && !stripeConfigured) return null;
+      if (qrCheckoutUrl && qrDemoMode) {
+        return (
+          <button
+            type="button"
+            class="btn btn-primary pay-submit-btn"
+            disabled={submitting}
+            onClick={() => void handleDemoConfirmQr()}
+          >
+            {submitting ? <Loader2 size={16} class="spin" /> : <CheckCircle2 size={16} />}
+            Simulate Customer QR Payment · {formatMoney(qrAmountCents || amountCents, currencySymbol)}
+          </button>
+        );
+      }
+      if (!qrCheckoutUrl && !qrLoading) {
+        return (
+          <button
+            type="button"
+            class="btn btn-primary pay-submit-btn"
+            disabled={Boolean(amountValidationError) || amountCents < 50}
+            onClick={() => void generateQrSession()}
+          >
+            <QrCode size={16} /> Generate QR · {formatMoney(amountCents, currencySymbol)}
+          </button>
+        );
+      }
+      return null;
+    }
+    if (activeTab === "cash") {
+      return (
+        <button
+          type="button"
+          class="btn btn-primary pay-submit-btn"
+          disabled={submitting || Boolean(amountValidationError) || cashTenderedCents < amountCents}
+          onClick={() => void handleRecordCash()}
+        >
+          {submitting ? <Loader2 size={16} class="spin" /> : <Banknote size={16} />}
+          {submitting
+            ? "Recording..."
+            : `Record Cash · ${formatMoney(amountCents, currencySymbol)}`}
+        </button>
+      );
+    }
+    if (activeTab === "check") {
+      return (
+        <button
+          type="button"
+          class="btn btn-primary pay-submit-btn"
+          disabled={submitting || compressingPhoto || Boolean(amountValidationError) || !checkNumber.trim()}
+          onClick={() => void handleRecordCheck()}
+        >
+          {submitting ? <Loader2 size={16} class="spin" /> : <FileCheck2 size={16} />}
+          {submitting
+            ? "Recording..."
+            : `Record Check · ${formatMoney(amountCents, currencySymbol)}`}
+        </button>
+      );
+    }
+    if (activeTab === "external" && showExternalTab) {
+      return (
+        <button
+          type="button"
+          class="btn btn-primary pay-submit-btn"
+          disabled={
+            submitting ||
+            Boolean(amountValidationError) ||
+            externalNotes.trim().length < 2 ||
+            (!isAllUnpaid && !selectedInvoiceId)
+          }
+          onClick={() => void handleRecordExternal()}
+        >
+          {submitting ? <Loader2 size={16} class="spin" /> : <Building2 size={16} />}
+          {submitting
+            ? "Recording..."
+            : `Record External · ${formatMoney(amountCents, currencySymbol)}`}
+        </button>
+      );
+    }
+    if (activeTab === "credit" && showCreditTab && creditMemos.length > 0) {
+      return (
+        <button
+          type="button"
+          class="btn btn-primary pay-submit-btn"
+          disabled={
+            submitting ||
+            Boolean(amountValidationError) ||
+            (!isAllUnpaid && !selectedInvoiceId) ||
+            !selectedCredit ||
+            amountCents > selectedCredit.remaining_cents
+          }
+          onClick={() => void handleApplyCustomerCredit()}
+        >
+          {submitting ? <Loader2 size={16} class="spin" /> : <Wallet size={16} />}
+          {submitting
+            ? "Applying..."
+            : `Apply Credit · ${formatMoney(amountCents, currencySymbol)}`}
+        </button>
+      );
+    }
+    return null;
+  };
+
+  const stickyCta = !completed ? renderStickyFooterCta() : null;
+
   return (
     <>
       <PortalModal
@@ -1023,12 +1361,19 @@ export function CollectPaymentModal({
                 {completed.remainingBalanceCents <= 0
                   ? "Paid in Full"
                   : completed.invoiceIdentifier &&
+                      !completed.allocationsSummary &&
                       completed.invoiceRemainingBalanceCents != null &&
                       completed.invoiceRemainingBalanceCents <= 0
                     ? `${completed.invoiceIdentifier} Paid · Ticket Remaining ${formatMoney(completed.remainingBalanceCents, currencySymbol)}`
                     : `Remaining ${formatMoney(completed.remainingBalanceCents, currencySymbol)}`}
               </span>
             </div>
+
+            {completed.allocationsSummary && (
+              <div class="pay-allocation-preview tabular-nums" style={{ marginTop: 8 }}>
+                <strong>Applied to:</strong> {completed.allocationsSummary}
+              </div>
+            )}
 
             {completed.changeDueCents != null && completed.changeDueCents > 0 && (
               <div class="pay-change-callout tabular-nums">
@@ -1063,234 +1408,241 @@ export function CollectPaymentModal({
             </div>
           </div>
         ) : (
-          <div class="pay-modal-body">
-            {/* Multi-Invoice Selector */}
-            {activeInvoices.length > 1 && (
-              <div class="form-group pay-invoice-selector">
-                <label htmlFor="collect-invoice-select">Apply to Invoice</label>
-                <select
-                  id="collect-invoice-select"
-                  value={selectedInvoiceId || ""}
-                  onChange={(e) => handleSelectInvoice((e.target as HTMLSelectElement).value)}
-                >
-                  {activeInvoices.map((inv) => {
-                    const isPaid = inv.balance_due_cents <= 0;
-                    const suffix = isPaid
-                      ? `Paid (${formatMoney(inv.total_cents, currencySymbol)})`
-                      : `${formatMoney(inv.balance_due_cents, currencySymbol)} due`;
-                    return (
-                      <option key={inv.id} value={inv.id} disabled={isPaid}>
-                        {inv.identifier} — {suffix}
+          <div class="pay-modal-shell">
+            <div class="pay-modal-body pay-modal-scroll">
+              {/* Multi-Invoice Selector (includes All Unpaid Invoices option when 2+ unpaid) */}
+              {activeInvoices.length > 1 && (
+                <div class="form-group pay-invoice-selector">
+                  <label htmlFor="collect-invoice-select">Apply to Invoice</label>
+                  <select
+                    id="collect-invoice-select"
+                    value={selectedTarget || ""}
+                    onChange={(e) => handleSelectTarget((e.target as HTMLSelectElement).value)}
+                  >
+                    {unpaidInvoices.length >= 2 && (
+                      <option value={ALL_UNPAID_INVOICES_VALUE}>
+                        All Unpaid Invoices ({unpaidInvoices.length} · {formatMoney(totalUnpaidCents, currencySymbol)} due)
                       </option>
-                    );
-                  })}
-                </select>
-              </div>
-            )}
-
-            {/* Financial Summary Strip */}
-            <div class="pay-summary-strip">
-              <div class="pay-summary-metric">
-                <span class="pay-metric-label">
-                  {selectedInvoice ? `${selectedInvoice.identifier} Total` : "Invoice Total"}
-                </span>
-                <strong class="pay-metric-val tabular-nums">{formatMoney(targetTotalCents, currencySymbol)}</strong>
-              </div>
-              <div class="pay-summary-metric">
-                <span class="pay-metric-label">Paid</span>
-                <strong class="pay-metric-val tabular-nums">{formatMoney(targetPaidCents, currencySymbol)}</strong>
-              </div>
-              <div class="pay-summary-metric">
-                <span class="pay-metric-label">Balance Due</span>
-                <strong class="pay-metric-val is-due tabular-nums">{formatMoney(targetBalanceCents, currencySymbol)}</strong>
-              </div>
-            </div>
-
-            {/* Editable Amount to Collect */}
-            <div class="pay-amount-row">
-              <div class="form-group" style={{ marginBottom: 0, flex: 1 }}>
-                <label htmlFor="collect-amount-input">Amount to Collect ({currencySymbol})</label>
-                <div class="pay-currency-input">
-                  <span class="pay-currency-prefix">{currencySymbol}</span>
-                  <input
-                    id="collect-amount-input"
-                    type="text"
-                    inputMode="decimal"
-                    value={amountInput}
-                    onInput={(e) => {
-                      setAmountInput((e.target as HTMLInputElement).value);
-                      setError(null);
-                    }}
-                    placeholder="0.00"
-                    class="tabular-nums"
-                  />
-                </div>
-              </div>
-              {targetBalanceCents >= 100 && (
-                <div class="pay-amount-presets">
-                  <button
-                    type="button"
-                    class="btn btn-sm"
-                    onClick={() => {
-                      setAmountInput((targetBalanceCents / 100).toFixed(2));
-                      setError(null);
-                    }}
-                  >
-                    Full
-                  </button>
-                  <button
-                    type="button"
-                    class="btn btn-sm"
-                    onClick={() => {
-                      setAmountInput((Math.round(targetBalanceCents / 2) / 100).toFixed(2));
-                      setError(null);
-                    }}
-                  >
-                    50%
-                  </button>
-                </div>
-              )}
-            </div>
-
-            {isOffline && (
-              <div class="pay-offline-banner" role="status">
-                <WifiOff size={15} />
-                <span>Internet connection required for Stripe. Cash and Check payments work offline.</span>
-              </div>
-            )}
-
-            {isDemo && (
-              <div class="pay-demo-banner" role="status">
-                <span>Demo ticket — Stripe payments simulate confirmation locally and never affect revenue reports.</span>
-              </div>
-            )}
-
-            {/* 4 Payment Method Tabs */}
-            <div class="pay-method-tabs" role="tablist" aria-label="Payment method">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === "card"}
-                disabled={isOffline}
-                class={`pay-tab-btn${activeTab === "card" ? " is-active" : ""}`}
-                onClick={() => {
-                  setError(null);
-                  setActiveTab("card");
-                }}
-              >
-                <CreditCard size={15} />
-                <span>Card</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === "qr"}
-                disabled={isOffline}
-                class={`pay-tab-btn${activeTab === "qr" ? " is-active" : ""}`}
-                onClick={() => {
-                  setError(null);
-                  setActiveTab("qr");
-                }}
-              >
-                <QrCode size={15} />
-                <span>Scan QR</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === "cash"}
-                class={`pay-tab-btn${activeTab === "cash" ? " is-active" : ""}`}
-                onClick={() => {
-                  setError(null);
-                  setActiveTab("cash");
-                }}
-              >
-                <Banknote size={15} />
-                <span>Cash</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === "check"}
-                class={`pay-tab-btn${activeTab === "check" ? " is-active" : ""}`}
-                onClick={() => {
-                  setError(null);
-                  setActiveTab("check");
-                }}
-              >
-                <FileCheck2 size={15} />
-                <span>Check</span>
-              </button>
-              {showExternalTab && (
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={activeTab === "external"}
-                  class={`pay-tab-btn${activeTab === "external" ? " is-active" : ""}`}
-                  onClick={() => {
-                    setError(null);
-                    setActiveTab("external");
-                  }}
-                >
-                  <Building2 size={15} />
-                  <span>External</span>
-                </button>
-              )}
-              {showCreditTab && (
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={activeTab === "credit"}
-                  class={`pay-tab-btn${activeTab === "credit" ? " is-active" : ""}`}
-                  onClick={() => {
-                    setError(null);
-                    setActiveTab("credit");
-                  }}
-                >
-                  <Wallet size={15} />
-                  <span>Credit</span>
-                </button>
-              )}
-            </div>
-
-            {error && <div class="pay-inline-error" role="alert">{error}</div>}
-            {!error && amountValidationError && <div class="pay-inline-error">{amountValidationError}</div>}
-
-            {/* TAB 1: CARD */}
-            {activeTab === "card" && (
-              <div class="pay-tab-panel">
-                {!isDemo && !stripeCardEnabled ? (
-                  <div class="pay-config-notice">
-                    <p>
-                      Embedded Card payments require both a <strong>Stripe Secret Key</strong> and{" "}
-                      <strong>Stripe Publishable Key</strong> in <em>Settings → Field Tools &amp; AI → Stripe Online Payments</em>.
-                    </p>
-                    {stripeConfigured && (
-                      <button type="button" class="btn btn-sm" onClick={() => setActiveTab("qr")}>
-                        Use Scan QR Instead
-                      </button>
                     )}
+                    {activeInvoices.map((inv) => {
+                      const isPaid = inv.balance_due_cents <= 0;
+                      const suffix = isPaid
+                        ? `Paid (${formatMoney(inv.total_cents, currencySymbol)})`
+                        : `${formatMoney(inv.balance_due_cents, currencySymbol)} due`;
+                      return (
+                        <option key={inv.id} value={inv.id} disabled={isPaid}>
+                          {inv.identifier} — {suffix}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+              )}
+
+              {/* Financial Summary Strip */}
+              <div class="pay-summary-strip">
+                <div class="pay-summary-metric">
+                  <span class="pay-metric-label">
+                    {selectedInvoice ? `${selectedInvoice.identifier} Total` : "Ticket Total"}
+                  </span>
+                  <strong class="pay-metric-val tabular-nums">{formatMoney(targetTotalCents, currencySymbol)}</strong>
+                </div>
+                <div class="pay-summary-metric">
+                  <span class="pay-metric-label">Paid</span>
+                  <strong class="pay-metric-val tabular-nums">{formatMoney(targetPaidCents, currencySymbol)}</strong>
+                </div>
+                <div class="pay-summary-metric">
+                  <span class="pay-metric-label">Balance Due</span>
+                  <strong class="pay-metric-val is-due tabular-nums">{formatMoney(targetBalanceCents, currencySymbol)}</strong>
+                </div>
+              </div>
+
+              {/* Editable Amount to Collect */}
+              <div class="pay-amount-row">
+                <div class="form-group" style={{ marginBottom: 0, flex: 1 }}>
+                  <label htmlFor="collect-amount-input">Amount to Collect ({currencySymbol})</label>
+                  <div class="pay-currency-input">
+                    <span class="pay-currency-prefix">{currencySymbol}</span>
+                    <input
+                      id="collect-amount-input"
+                      type="text"
+                      inputMode="decimal"
+                      value={amountInput}
+                      onInput={(e) => {
+                        setAmountInput((e.target as HTMLInputElement).value);
+                        setError(null);
+                      }}
+                      placeholder="0.00"
+                      class="tabular-nums"
+                    />
                   </div>
-                ) : cardDemoMode ? (
-                  <div class="pay-demo-card-box">
-                    <p class="text-muted">
-                      Demo Stripe Card Element ready for{" "}
-                      <strong class="tabular-nums">{formatMoney(cardIntentAmount || amountCents, currencySymbol)}</strong>.
-                    </p>
+                </div>
+                {targetBalanceCents >= 100 && (
+                  <div class="pay-amount-presets">
                     <button
                       type="button"
-                      class="btn btn-primary pay-submit-btn"
-                      disabled={submitting || !cardPaymentId || Boolean(amountValidationError)}
-                      onClick={() => void handleConfirmCard()}
+                      class="btn btn-sm"
+                      onClick={() => {
+                        setAmountInput((targetBalanceCents / 100).toFixed(2));
+                        setError(null);
+                      }}
                     >
-                      {submitting ? <Loader2 size={16} class="spin" /> : <CreditCard size={16} />}
-                      {submitting
-                        ? "Processing..."
-                        : `Simulate Card Charge (${formatMoney(amountCents, currencySymbol)})`}
+                      Full
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      onClick={() => {
+                        setAmountInput((Math.round(targetBalanceCents / 2) / 100).toFixed(2));
+                        setError(null);
+                      }}
+                    >
+                      50%
                     </button>
                   </div>
-                ) : (
-                  <>
+                )}
+              </div>
+
+              {/* Live FIFO Split Preview for All Unpaid */}
+              {isAllUnpaid && plannedAllocations.length > 0 && (
+                <div class="pay-allocation-preview tabular-nums" role="status">
+                  <strong>Applies to:</strong> {allocationsSummaryText}
+                </div>
+              )}
+
+              {isOffline && (
+                <div class="pay-offline-banner" role="status">
+                  <WifiOff size={15} />
+                  <span>Internet connection required for Stripe. Cash and Check payments work offline.</span>
+                </div>
+              )}
+
+              {isDemo && (
+                <div class="pay-demo-banner" role="status">
+                  <span>Demo ticket — Stripe payments simulate confirmation locally and never affect revenue reports.</span>
+                </div>
+              )}
+
+              {/* 4 Core Payment Method Tabs in Single 4-Column Row */}
+              <div class="pay-method-tabs pay-method-tabs-core" role="tablist" aria-label="Payment method">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === "card"}
+                  disabled={isOffline}
+                  class={`pay-tab-btn${activeTab === "card" ? " is-active" : ""}`}
+                  onClick={() => {
+                    setError(null);
+                    setActiveTab("card");
+                  }}
+                >
+                  <CreditCard size={15} />
+                  <span>Card</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === "qr"}
+                  disabled={isOffline}
+                  class={`pay-tab-btn${activeTab === "qr" ? " is-active" : ""}`}
+                  onClick={() => {
+                    setError(null);
+                    setActiveTab("qr");
+                  }}
+                >
+                  <QrCode size={15} />
+                  <span>Scan QR</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === "cash"}
+                  class={`pay-tab-btn${activeTab === "cash" ? " is-active" : ""}`}
+                  onClick={() => {
+                    setError(null);
+                    setActiveTab("cash");
+                  }}
+                >
+                  <Banknote size={15} />
+                  <span>Cash</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === "check"}
+                  class={`pay-tab-btn${activeTab === "check" ? " is-active" : ""}`}
+                  onClick={() => {
+                    setError(null);
+                    setActiveTab("check");
+                  }}
+                >
+                  <FileCheck2 size={15} />
+                  <span>Check</span>
+                </button>
+              </div>
+
+              {/* Compact Secondary Row for Office-Only Methods (External / Account Credit) */}
+              {(showExternalTab || showCreditTab) && (
+                <div class="pay-method-tabs-secondary" role="tablist" aria-label="Office payment options">
+                  {showExternalTab && (
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTab === "external"}
+                      class={`pay-tab-btn pay-tab-btn-secondary${activeTab === "external" ? " is-active" : ""}`}
+                      onClick={() => {
+                        setError(null);
+                        setActiveTab("external");
+                      }}
+                    >
+                      <Building2 size={14} />
+                      <span>External / Prior</span>
+                    </button>
+                  )}
+                  {showCreditTab && (
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTab === "credit"}
+                      class={`pay-tab-btn pay-tab-btn-secondary${activeTab === "credit" ? " is-active" : ""}`}
+                      onClick={() => {
+                        setError(null);
+                        setActiveTab("credit");
+                      }}
+                    >
+                      <Wallet size={14} />
+                      <span>Account Credit</span>
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {error && <div class="pay-inline-error" role="alert">{error}</div>}
+              {!error && amountValidationError && <div class="pay-inline-error">{amountValidationError}</div>}
+
+              {/* TAB 1: CARD */}
+              {activeTab === "card" && (
+                <div class="pay-tab-panel">
+                  {!isDemo && !stripeCardEnabled ? (
+                    <div class="pay-config-notice">
+                      <p>
+                        Embedded Card payments require both a <strong>Stripe Secret Key</strong> and{" "}
+                        <strong>Stripe Publishable Key</strong> in <em>Settings → Field Tools &amp; AI → Stripe Online Payments</em>.
+                      </p>
+                      {stripeConfigured && (
+                        <button type="button" class="btn btn-sm" onClick={() => setActiveTab("qr")}>
+                          Use Scan QR Instead
+                        </button>
+                      )}
+                    </div>
+                  ) : cardDemoMode ? (
+                    <div class="pay-demo-card-box">
+                      <p class="text-muted" style={{ margin: 0 }}>
+                        Demo Stripe Card Element ready for{" "}
+                        <strong class="tabular-nums">{formatMoney(cardIntentAmount || amountCents, currencySymbol)}</strong>.
+                      </p>
+                    </div>
+                  ) : (
                     <div class="pay-stripe-element-wrap">
                       {cardLoading && (
                         <div class="pay-element-loading">
@@ -1300,368 +1652,295 @@ export function CollectPaymentModal({
                       )}
                       <div ref={cardMountRef} />
                     </div>
-                    <button
-                      type="button"
-                      class="btn btn-primary pay-submit-btn"
-                      disabled={submitting || cardLoading || !cardReady || Boolean(amountValidationError)}
-                      onClick={() => void handleConfirmCard()}
-                    >
-                      {submitting ? <Loader2 size={16} class="spin" /> : <CreditCard size={16} />}
-                      {submitting
-                        ? "Charging Card..."
-                        : `Charge ${formatMoney(amountCents, currencySymbol)}`}
-                    </button>
-                  </>
-                )}
-              </div>
-            )}
+                  )}
+                </div>
+              )}
 
-            {/* TAB 2: SCAN QR */}
-            {activeTab === "qr" && (
-              <div class="pay-tab-panel">
-                {!isDemo && !stripeConfigured ? (
-                  <div class="pay-config-notice">
-                    <p>
-                      Stripe Scan-to-Pay QR requires a <strong>Stripe Secret Key</strong> in{" "}
-                      <em>Settings → Field Tools &amp; AI → Stripe Online Payments</em>.
-                    </p>
-                  </div>
-                ) : qrLoading ? (
-                  <div class="pay-element-loading">
-                    <Loader2 size={20} class="spin" />
-                    <span>Generating Stripe Checkout QR…</span>
-                  </div>
-                ) : qrCheckoutUrl ? (
-                  <div class="pay-qr-panel">
-                    <div class="pay-qr-frame">
-                      <InlineQrSvg value={qrCheckoutUrl} size={220} label="Scan to Pay QR Code" />
+              {/* TAB 2: SCAN QR */}
+              {activeTab === "qr" && (
+                <div class="pay-tab-panel">
+                  {!isDemo && !stripeConfigured ? (
+                    <div class="pay-config-notice">
+                      <p>
+                        Stripe Scan-to-Pay QR requires a <strong>Stripe Secret Key</strong> in{" "}
+                        <em>Settings → Field Tools &amp; AI → Stripe Online Payments</em>.
+                      </p>
                     </div>
-                    <div class="pay-qr-caption">
-                      <strong class="tabular-nums">{formatMoney(qrAmountCents || amountCents, currencySymbol)}</strong>
-                      <span class="text-muted">Ask customer to scan with their phone camera. Waiting for payment…</span>
+                  ) : qrLoading ? (
+                    <div class="pay-element-loading">
+                      <Loader2 size={20} class="spin" />
+                      <span>Generating Stripe Checkout QR…</span>
                     </div>
-                    <div class="pay-qr-actions">
-                      <button type="button" class="btn btn-sm" onClick={() => void handleCopyQrLink()}>
-                        {qrCopied ? <Check size={14} /> : <Copy size={14} />}
-                        {qrCopied ? "Copied Link" : "Copy Link"}
-                      </button>
-                      <button
-                        type="button"
-                        class="btn btn-sm"
-                        disabled={qrLoading || Boolean(amountValidationError)}
-                        onClick={() => void generateQrSession()}
-                      >
-                        <RefreshCw size={14} /> Refresh QR
-                      </button>
+                  ) : qrCheckoutUrl ? (
+                    <div class="pay-qr-panel">
+                      <div class="pay-qr-frame">
+                        <InlineQrSvg value={qrCheckoutUrl} size={200} label="Scan to Pay QR Code" />
+                      </div>
+                      <div class="pay-qr-caption">
+                        <strong class="tabular-nums">{formatMoney(qrAmountCents || amountCents, currencySymbol)}</strong>
+                        <span class="text-muted">Ask customer to scan with their phone camera. Waiting for payment…</span>
+                      </div>
+                      <div class="pay-qr-actions">
+                        <button type="button" class="btn btn-sm" onClick={() => void handleCopyQrLink()}>
+                          {qrCopied ? <Check size={14} /> : <Copy size={14} />}
+                          {qrCopied ? "Copied Link" : "Copy Link"}
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          disabled={qrLoading || Boolean(amountValidationError)}
+                          onClick={() => void generateQrSession()}
+                        >
+                          <RefreshCw size={14} /> Refresh QR
+                        </button>
+                      </div>
                     </div>
-                    {qrDemoMode && (
-                      <button
-                        type="button"
-                        class="btn btn-primary pay-submit-btn"
-                        disabled={submitting}
-                        onClick={() => void handleDemoConfirmQr()}
-                      >
-                        {submitting ? <Loader2 size={16} class="spin" /> : <CheckCircle2 size={16} />}
-                        Simulate Customer QR Payment
-                      </button>
-                    )}
-                  </div>
-                ) : (
-                  <div class="pay-element-loading">
-                    <button
-                      type="button"
-                      class="btn btn-primary"
-                      disabled={Boolean(amountValidationError) || amountCents < 50}
-                      onClick={() => void generateQrSession()}
-                    >
-                      <QrCode size={16} /> Generate Scan-to-Pay QR
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
+                  ) : (
+                    <div class="pay-element-loading">
+                      <span class="text-muted">Tap Generate QR below to create a Stripe Checkout link.</span>
+                    </div>
+                  )}
+                </div>
+              )}
 
-            {/* TAB 3: CASH */}
-            {activeTab === "cash" && (
-              <div class="pay-tab-panel">
-                <div class="pay-cash-grid">
+              {/* TAB 3: CASH */}
+              {activeTab === "cash" && (
+                <div class="pay-tab-panel">
+                  <div class="pay-cash-grid">
+                    <div class="form-group" style={{ marginBottom: 0 }}>
+                      <label htmlFor="cash-received-input">Amount Received ({currencySymbol})</label>
+                      <div class="pay-currency-input">
+                        <span class="pay-currency-prefix">{currencySymbol}</span>
+                        <input
+                          id="cash-received-input"
+                          type="text"
+                          inputMode="decimal"
+                          value={cashTenderedInput}
+                          onInput={(e) => {
+                            setCashTenderedTouched(true);
+                            setCashTenderedInput((e.target as HTMLInputElement).value);
+                            setError(null);
+                          }}
+                          placeholder="0.00"
+                          class="tabular-nums"
+                        />
+                      </div>
+                    </div>
+                    <div class="pay-change-box">
+                      <span class="pay-metric-label">Change Due</span>
+                      <strong class={`pay-change-val tabular-nums${changeDueCents > 0 ? " has-change" : ""}`}>
+                        {formatMoney(changeDueCents, currencySymbol)}
+                      </strong>
+                    </div>
+                  </div>
                   <div class="form-group" style={{ marginBottom: 0 }}>
-                    <label htmlFor="cash-received-input">Amount Received ({currencySymbol})</label>
-                    <div class="pay-currency-input">
-                      <span class="pay-currency-prefix">{currencySymbol}</span>
-                      <input
-                        id="cash-received-input"
-                        type="text"
-                        inputMode="decimal"
-                        value={cashTenderedInput}
-                        onInput={(e) => {
-                          setCashTenderedTouched(true);
-                          setCashTenderedInput((e.target as HTMLInputElement).value);
-                          setError(null);
-                        }}
-                        placeholder="0.00"
-                        class="tabular-nums"
-                      />
-                    </div>
-                  </div>
-                  <div class="pay-change-box">
-                    <span class="pay-metric-label">Change Due</span>
-                    <strong class={`pay-change-val tabular-nums${changeDueCents > 0 ? " has-change" : ""}`}>
-                      {formatMoney(changeDueCents, currencySymbol)}
-                    </strong>
+                    <label htmlFor="cash-notes-input">Notes (optional)</label>
+                    <input
+                      id="cash-notes-input"
+                      type="text"
+                      value={cashNotes}
+                      onInput={(e) => setCashNotes((e.target as HTMLInputElement).value)}
+                      placeholder="e.g. Paid on site to technician"
+                      maxLength={300}
+                    />
                   </div>
                 </div>
-                <div class="form-group">
-                  <label htmlFor="cash-notes-input">Notes (optional)</label>
-                  <input
-                    id="cash-notes-input"
-                    type="text"
-                    value={cashNotes}
-                    onInput={(e) => setCashNotes((e.target as HTMLInputElement).value)}
-                    placeholder="e.g. Paid on site to technician"
-                    maxLength={300}
-                  />
-                </div>
-                <button
-                  type="button"
-                  class="btn btn-primary pay-submit-btn"
-                  disabled={submitting || Boolean(amountValidationError) || cashTenderedCents < amountCents}
-                  onClick={() => void handleRecordCash()}
-                >
-                  {submitting ? <Loader2 size={16} class="spin" /> : <Banknote size={16} />}
-                  {submitting
-                    ? "Recording..."
-                    : `Record Cash Payment (${formatMoney(amountCents, currencySymbol)})`}
-                </button>
-              </div>
-            )}
+              )}
 
-            {/* TAB 4: CHECK */}
-            {activeTab === "check" && (
-              <div class="pay-tab-panel">
-                <div class="form-group">
-                  <label htmlFor="check-number-input">Check Number *</label>
-                  <input
-                    id="check-number-input"
-                    type="text"
-                    value={checkNumber}
-                    onInput={(e) => {
-                      setCheckNumber((e.target as HTMLInputElement).value);
-                      setError(null);
-                    }}
-                    placeholder="e.g. 1048"
-                    maxLength={80}
-                  />
-                </div>
-                <div class="form-group">
-                  <label htmlFor="check-notes-input">Bank / Memo Note (optional)</label>
-                  <input
-                    id="check-notes-input"
-                    type="text"
-                    value={checkNotes}
-                    onInput={(e) => setCheckNotes((e.target as HTMLInputElement).value)}
-                    placeholder="e.g. Chase Bank — AC repair"
-                    maxLength={300}
-                  />
-                </div>
-
-                <div class="pay-check-photo-box">
-                  <div class="pay-check-photo-header">
-                    <span class="pay-metric-label">Check Photo (optional)</span>
-                    <div class="pay-check-photo-btns">
-                      <button
-                        type="button"
-                        class="btn btn-sm"
-                        disabled={compressingPhoto}
-                        onClick={() => setShowCameraModal(true)}
-                      >
-                        <Camera size={14} /> Capture Check Photo
-                      </button>
-                      <button
-                        type="button"
-                        class="btn btn-sm"
-                        disabled={compressingPhoto}
-                        onClick={() => checkFileInputRef.current?.click()}
-                      >
-                        <Upload size={14} /> Upload
-                      </button>
-                      <input
-                        ref={checkFileInputRef}
-                        type="file"
-                        accept="image/*"
-                        style={{ display: "none" }}
-                        onChange={(e) => {
-                          const input = e.target as HTMLInputElement;
-                          void handleCheckFileSelected(input.files?.[0]);
-                          input.value = "";
-                        }}
-                      />
-                    </div>
+              {/* TAB 4: CHECK */}
+              {activeTab === "check" && (
+                <div class="pay-tab-panel">
+                  <div class="form-group">
+                    <label htmlFor="check-number-input">Check Number *</label>
+                    <input
+                      id="check-number-input"
+                      type="text"
+                      value={checkNumber}
+                      onInput={(e) => {
+                        setCheckNumber((e.target as HTMLInputElement).value);
+                        setError(null);
+                      }}
+                      placeholder="e.g. 1048"
+                      maxLength={80}
+                    />
                   </div>
-                  {compressingPhoto && (
-                    <div class="text-muted" style={{ fontSize: "12.5px", marginTop: "6px" }}>
-                      Compressing check image…
-                    </div>
-                  )}
-                  {checkPhoto && (
-                    <div class="pay-check-thumb-row">
-                      <img
-                        src={checkPhoto.dataUrl}
-                        alt="Captured check preview"
-                        class="pay-check-thumb"
-                      />
-                      <div class="pay-check-thumb-meta">
-                        <span>Check photo ready ({Math.max(1, Math.round(checkPhoto.sizeBytes / 1024))} KB)</span>
-                        {isOffline && (
-                          <span class="text-muted">Will upload automatically when back online.</span>
-                        )}
+                  <div class="form-group">
+                    <label htmlFor="check-notes-input">Bank / Memo Note (optional)</label>
+                    <input
+                      id="check-notes-input"
+                      type="text"
+                      value={checkNotes}
+                      onInput={(e) => setCheckNotes((e.target as HTMLInputElement).value)}
+                      placeholder="e.g. Chase Bank — AC repair"
+                      maxLength={300}
+                    />
+                  </div>
+
+                  <div class="pay-check-photo-box">
+                    <div class="pay-check-photo-header">
+                      <span class="pay-metric-label">Check Photo (optional)</span>
+                      <div class="pay-check-photo-btns">
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          disabled={compressingPhoto}
+                          onClick={() => setShowCameraModal(true)}
+                        >
+                          <Camera size={14} /> Capture Check Photo
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          disabled={compressingPhoto}
+                          onClick={() => checkFileInputRef.current?.click()}
+                        >
+                          <Upload size={14} /> Upload
+                        </button>
+                        <input
+                          ref={checkFileInputRef}
+                          type="file"
+                          accept="image/*"
+                          style={{ display: "none" }}
+                          onChange={(e) => {
+                            const input = e.target as HTMLInputElement;
+                            void handleCheckFileSelected(input.files?.[0]);
+                            input.value = "";
+                          }}
+                        />
                       </div>
-                      <button
-                        type="button"
-                        class="btn btn-sm"
-                        onClick={() => setCheckPhoto(null)}
-                        aria-label="Remove check photo"
-                      >
-                        <Trash2 size={14} />
-                      </button>
                     </div>
-                  )}
-                </div>
-
-                <button
-                  type="button"
-                  class="btn btn-primary pay-submit-btn"
-                  disabled={submitting || compressingPhoto || Boolean(amountValidationError) || !checkNumber.trim()}
-                  onClick={() => void handleRecordCheck()}
-                >
-                  {submitting ? <Loader2 size={16} class="spin" /> : <FileCheck2 size={16} />}
-                  {submitting
-                    ? "Recording..."
-                    : `Record Check Payment (${formatMoney(amountCents, currencySymbol)})`}
-                </button>
-              </div>
-            )}
-
-            {/* TAB 5: PRIOR / EXTERNAL PAYMENT (Admin & Dispatcher only) */}
-            {activeTab === "external" && showExternalTab && (
-              <div class="pay-tab-panel">
-                <p class="text-muted" style={{ fontSize: "12.5px", margin: "0 0 10px" }}>
-                  Record a verified payment received outside Rikin (Zelle, ACH/wire, office card terminal, or mailed check). Auditable in Payment History.
-                </p>
-                <div class="form-group">
-                  <label htmlFor="external-date-input">Payment Date</label>
-                  <input
-                    id="external-date-input"
-                    type="date"
-                    value={externalDate}
-                    onInput={(e) => setExternalDate((e.target as HTMLInputElement).value)}
-                  />
-                </div>
-                <div class="form-group">
-                  <label htmlFor="external-notes-input">Reference / Notes *</label>
-                  <input
-                    id="external-notes-input"
-                    type="text"
-                    value={externalNotes}
-                    onInput={(e) => {
-                      setExternalNotes((e.target as HTMLInputElement).value);
-                      setError(null);
-                    }}
-                    placeholder="e.g. Zelle confirmation #88412 or office terminal batch"
-                    maxLength={400}
-                  />
-                </div>
-                <button
-                  type="button"
-                  class="btn btn-primary pay-submit-btn"
-                  disabled={submitting || Boolean(amountValidationError) || externalNotes.trim().length < 2 || !selectedInvoiceId}
-                  onClick={() => void handleRecordExternal()}
-                >
-                  {submitting ? <Loader2 size={16} class="spin" /> : <Building2 size={16} />}
-                  {submitting
-                    ? "Recording..."
-                    : `Record Prior / External (${formatMoney(amountCents, currencySymbol)})`}
-                </button>
-              </div>
-            )}
-
-            {/* TAB 6: CUSTOMER ACCOUNT CREDIT (Admin & Dispatcher only, non-demo) */}
-            {activeTab === "credit" && showCreditTab && (
-              <div class="pay-tab-panel">
-                {creditsLoading ? (
-                  <div class="pay-element-loading">
-                    <Loader2 size={18} class="spin" />
-                    <span>Loading available customer credits…</span>
-                  </div>
-                ) : creditMemos.length === 0 ? (
-                  <p class="text-muted" style={{ fontSize: "13px" }}>
-                    No available account credits remaining for this customer.
-                  </p>
-                ) : (
-                  <>
-                    <div class="form-group">
-                      <label htmlFor="credit-memo-select">Credit Memo</label>
-                      <select
-                        id="credit-memo-select"
-                        value={selectedCreditId}
-                        onChange={(e) => {
-                          const id = (e.target as HTMLSelectElement).value;
-                          setSelectedCreditId(id);
-                          const memo = creditMemos.find((c) => c.id === id);
-                          if (memo) {
-                            const maxApply = Math.min(targetBalanceCents, memo.remaining_cents);
-                            if (maxApply > 0) {
-                              setAmountInput((maxApply / 100).toFixed(2));
-                            }
-                          }
-                          setError(null);
-                        }}
-                      >
-                        {creditMemos.map((c) => (
-                          <option key={c.id} value={c.id}>
-                            {c.reason} — {formatMoney(c.remaining_cents, currencySymbol)} available
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    {selectedCredit && (
-                      <div class="text-muted" style={{ fontSize: "12.5px", marginBottom: "10px" }}>
-                        Available on memo: <strong class="tabular-nums">{formatMoney(selectedCredit.remaining_cents, currencySymbol)}</strong>
-                        {selectedCredit.source_invoice_identifier ? ` · From ${selectedCredit.source_invoice_identifier}` : ""}
+                    {compressingPhoto && (
+                      <div class="text-muted" style={{ fontSize: "12.5px", marginTop: "6px" }}>
+                        Compressing check image…
                       </div>
                     )}
-                    <div class="form-group">
-                      <label htmlFor="credit-notes-input">Application Note (optional)</label>
-                      <input
-                        id="credit-notes-input"
-                        type="text"
-                        value={creditNotes}
-                        onInput={(e) => setCreditNotes((e.target as HTMLInputElement).value)}
-                        placeholder="e.g. Applied credit memo to repair balance"
-                        maxLength={300}
-                      />
+                    {checkPhoto && (
+                      <div class="pay-check-thumb-row">
+                        <img
+                          src={checkPhoto.dataUrl}
+                          alt="Captured check preview"
+                          class="pay-check-thumb"
+                        />
+                        <div class="pay-check-thumb-meta">
+                          <span>Check photo ready ({Math.max(1, Math.round(checkPhoto.sizeBytes / 1024))} KB)</span>
+                          {isOffline && (
+                            <span class="text-muted">Will upload automatically when back online.</span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          onClick={() => setCheckPhoto(null)}
+                          aria-label="Remove check photo"
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* TAB 5: PRIOR / EXTERNAL PAYMENT (Admin & Dispatcher only) */}
+              {activeTab === "external" && showExternalTab && (
+                <div class="pay-tab-panel">
+                  <p class="text-muted" style={{ fontSize: "12.5px", margin: "0 0 10px" }}>
+                    Record a verified payment received outside Rikin (Zelle, ACH/wire, office card terminal, or mailed check). Auditable in Payment History.
+                  </p>
+                  <div class="form-group">
+                    <label htmlFor="external-date-input">Payment Date</label>
+                    <input
+                      id="external-date-input"
+                      type="date"
+                      value={externalDate}
+                      onInput={(e) => setExternalDate((e.target as HTMLInputElement).value)}
+                    />
+                  </div>
+                  <div class="form-group" style={{ marginBottom: 0 }}>
+                    <label htmlFor="external-notes-input">Reference / Notes *</label>
+                    <input
+                      id="external-notes-input"
+                      type="text"
+                      value={externalNotes}
+                      onInput={(e) => {
+                        setExternalNotes((e.target as HTMLInputElement).value);
+                        setError(null);
+                      }}
+                      placeholder="e.g. Zelle confirmation #88412 or office terminal batch"
+                      maxLength={400}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* TAB 6: CUSTOMER ACCOUNT CREDIT (Admin & Dispatcher only, non-demo) */}
+              {activeTab === "credit" && showCreditTab && (
+                <div class="pay-tab-panel">
+                  {creditsLoading ? (
+                    <div class="pay-element-loading">
+                      <Loader2 size={18} class="spin" />
+                      <span>Loading available customer credits…</span>
                     </div>
-                    <button
-                      type="button"
-                      class="btn btn-primary pay-submit-btn"
-                      disabled={
-                        submitting ||
-                        Boolean(amountValidationError) ||
-                        !selectedInvoiceId ||
-                        !selectedCredit ||
-                        amountCents > selectedCredit.remaining_cents
-                      }
-                      onClick={() => void handleApplyCustomerCredit()}
-                    >
-                      {submitting ? <Loader2 size={16} class="spin" /> : <Wallet size={16} />}
-                      {submitting
-                        ? "Applying..."
-                        : `Apply Account Credit (${formatMoney(amountCents, currencySymbol)})`}
-                    </button>
-                  </>
-                )}
-              </div>
-            )}
+                  ) : creditMemos.length === 0 ? (
+                    <p class="text-muted" style={{ fontSize: "13px" }}>
+                      No available account credits remaining for this customer.
+                    </p>
+                  ) : (
+                    <>
+                      <div class="form-group">
+                        <label htmlFor="credit-memo-select">Credit Memo</label>
+                        <select
+                          id="credit-memo-select"
+                          value={selectedCreditId}
+                          onChange={(e) => {
+                            const id = (e.target as HTMLSelectElement).value;
+                            setSelectedCreditId(id);
+                            const memo = creditMemos.find((c) => c.id === id);
+                            if (memo) {
+                              const maxApply = Math.min(targetBalanceCents, memo.remaining_cents);
+                              if (maxApply > 0) {
+                                setAmountInput((maxApply / 100).toFixed(2));
+                              }
+                            }
+                            setError(null);
+                          }}
+                        >
+                          {creditMemos.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {c.reason} — {formatMoney(c.remaining_cents, currencySymbol)} available
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      {selectedCredit && (
+                        <div class="text-muted" style={{ fontSize: "12.5px", marginBottom: "10px" }}>
+                          Available on memo:{" "}
+                          <strong class="tabular-nums">
+                            {formatMoney(selectedCredit.remaining_cents, currencySymbol)}
+                          </strong>
+                          {selectedCredit.source_invoice_identifier
+                            ? ` · From ${selectedCredit.source_invoice_identifier}`
+                            : ""}
+                        </div>
+                      )}
+                      <div class="form-group" style={{ marginBottom: 0 }}>
+                        <label htmlFor="credit-notes-input">Application Note (optional)</label>
+                        <input
+                          id="credit-notes-input"
+                          type="text"
+                          value={creditNotes}
+                          onInput={(e) => setCreditNotes((e.target as HTMLInputElement).value)}
+                          placeholder="e.g. Applied credit memo to repair balance"
+                          maxLength={300}
+                        />
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {stickyCta && <div class="pay-modal-sticky-footer">{stickyCta}</div>}
           </div>
         )}
       </PortalModal>

@@ -999,18 +999,55 @@ export interface JobMaterial {
   pending?: boolean;
 }
 
-export type PaymentMethod = "card" | "ach" | "check" | "cash" | "other";
+export type PaymentMethod =
+  | "card"
+  | "ach"
+  | "check"
+  | "cash"
+  | "other"
+  | "stripe_card"
+  | "stripe_qr"
+  | "stripe_portal"
+  | "external"
+  | "customer_credit";
+
+export interface PaymentAllocationItem {
+  invoice_id: string;
+  invoice_identifier?: string | null;
+  amount_cents: number;
+}
 
 export interface InvoicePayment {
   id: string;
-  invoice_id: string;
+  invoice_id: string | null;
   amount: number;
-  method: PaymentMethod;
+  amount_cents?: number;
+  allocated_amount_cents?: number;
+  method: PaymentMethod | string;
+  status?: "succeeded" | "pending" | "failed" | "voided" | "refunded" | "expired" | string;
+  allocation_mode?: "single" | "all_unpaid" | "custom" | string;
+  allocations?: PaymentAllocationItem[];
+  unallocated_excess_cents?: number;
+  needs_admin_review?: boolean | number;
+  stripe_payment_intent_id?: string | null;
+  stripe_checkout_session_id?: string | null;
   reference: string;
   notes: string;
   paid_date: string;
+  collected_at?: string;
   created_by: string;
   created_at: string;
+}
+
+export interface InvoiceUsedPartSummary {
+  line_id: string;
+  description: string;
+  source_part_id?: string | null;
+  source_part_log_id?: string | null;
+  source_box_id?: string | null;
+  source_box_identifier?: string | null;
+  duplicate_of_invoice_id?: string | null;
+  duplicate_of_invoice_identifier?: string | null;
 }
 
 export interface Invoice {
@@ -1031,12 +1068,16 @@ export interface Invoice {
   balance_due?: number;
   balance_due_cents?: number;
   source_quote_id?: string | null;
+  source_quote_identifier?: string | null;
   source_option_id?: string | null;
   cancel_reason?: string;
   cancelled_at?: string;
   is_demo?: boolean;
   has_succeeded_payments?: boolean;
   locked_used_parts_count?: number;
+  duplicate_used_parts?: InvoiceUsedPartSummary[];
+  unbilled_used_parts?: InvoiceUsedPartSummary[];
+  all_locked_parts_are_duplicates?: boolean;
   notes: string;
   due_date: string;
   paid_date: string;
@@ -1073,6 +1114,8 @@ export interface InvoiceLine {
   source_quote_id?: string | null;
   source_invoice_id?: string | null;
   source_invoice_identifier?: string | null;
+  duplicate_of_invoice_id?: string | null;
+  duplicate_of_invoice_identifier?: string | null;
   is_locked_used_part?: number;
   is_taxable?: number;
 }

@@ -15,8 +15,18 @@ export type TicketPaymentMethod =
   | "customer_portal"
   | "external"
   | "customer_credit";
-export type TicketPaymentStatus = "pending" | "succeeded" | "failed" | "voided" | "refunded";
+export type TicketPaymentStatus = "pending" | "succeeded" | "failed" | "voided" | "expired" | "refunded";
 export type TicketBalanceStatus = "unpaid" | "partial" | "paid";
+export type PaymentAllocationMode = "single" | "all_unpaid";
+
+export interface TicketPaymentAllocationRow {
+  id?: string;
+  payment_id?: string;
+  invoice_id: string;
+  invoice_identifier?: string;
+  amount_cents: number;
+  created_at?: string;
+}
 
 export interface TicketPaymentRow {
   id: string;
@@ -43,6 +53,10 @@ export interface TicketPaymentRow {
   void_reason: string | null;
   notes: string | null;
   is_demo: number;
+  allocation_mode?: PaymentAllocationMode;
+  unallocated_excess_cents?: number;
+  needs_admin_review?: number;
+  allocations?: TicketPaymentAllocationRow[];
 }
 
 export interface TicketInvoicePaymentSummary {
@@ -142,7 +156,11 @@ export async function repairTicketPaymentInvoiceLinks(): Promise<void> {
             OR ip.reference = tp.stripe_payment_intent_id
           ))
      JOIN invoices i ON i.id = ip.invoice_id
-     WHERE tp.invoice_id IS NULL OR tp.invoice_id != ip.invoice_id`,
+     WHERE (tp.invoice_id IS NULL OR tp.invoice_id != ip.invoice_id)
+       AND COALESCE(tp.allocation_mode, 'single') != 'all_unpaid'
+       AND NOT EXISTS (
+         SELECT 1 FROM ticket_payment_allocations a WHERE a.payment_id = tp.id
+       )`,
   );
 
   for (const m of ipMatches) {
@@ -169,6 +187,7 @@ export async function repairTicketPaymentInvoiceLinks(): Promise<void> {
      JOIN invoices i ON i.id = tp.invoice_id
      WHERE tp.status = 'succeeded'
        AND tp.ticket_id IS NOT NULL
+       AND COALESCE(tp.allocation_mode, 'single') != 'all_unpaid'
        AND tp.amount_cents > CAST(ROUND(COALESCE(i.total, 0) * 100) AS INTEGER)`,
   );
 
@@ -193,7 +212,7 @@ export async function repairTicketPaymentInvoiceLinks(): Promise<void> {
     }
   }
 
-  // Pass 3: Unlinked ticket_payments (invoice_id IS NULL) — bind ONLY on unambiguous exact amount match
+  // Pass 3: Unlinked ticket_payments (invoice_id IS NULL and not multi-allocated) — bind ONLY on unambiguous exact amount match
   const unlinkedRows = await query<{
     id: string;
     ticket_id: string;
@@ -201,11 +220,15 @@ export async function repairTicketPaymentInvoiceLinks(): Promise<void> {
     collected_at: string;
   }>(
     `SELECT id, ticket_id, amount_cents, collected_at
-     FROM ticket_payments
-     WHERE invoice_id IS NULL
-       AND ticket_id IS NOT NULL
-       AND status IN ('succeeded', 'pending')
-     ORDER BY collected_at ASC, rowid ASC`,
+     FROM ticket_payments tp
+     WHERE tp.invoice_id IS NULL
+       AND tp.ticket_id IS NOT NULL
+       AND tp.status IN ('succeeded', 'pending')
+       AND COALESCE(tp.allocation_mode, 'single') != 'all_unpaid'
+       AND NOT EXISTS (
+         SELECT 1 FROM ticket_payment_allocations a WHERE a.payment_id = tp.id
+       )
+     ORDER BY tp.collected_at ASC, tp.rowid ASC`,
   );
 
   for (const row of unlinkedRows) {
@@ -251,7 +274,7 @@ export async function ensureTicketPaymentsSchema(): Promise<void> {
       amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
       tendered_cents INTEGER,
       change_due_cents INTEGER,
-      status TEXT NOT NULL DEFAULT 'succeeded' CHECK(status IN ('pending', 'succeeded', 'failed', 'voided', 'refunded')),
+      status TEXT NOT NULL DEFAULT 'succeeded' CHECK(status IN ('pending', 'succeeded', 'failed', 'voided', 'expired', 'refunded')),
       check_number TEXT,
       check_photo_url TEXT,
       stripe_payment_intent_id TEXT,
@@ -265,27 +288,38 @@ export async function ensureTicketPaymentsSchema(): Promise<void> {
       void_reason TEXT,
       notes TEXT,
       is_demo INTEGER NOT NULL DEFAULT 0,
-      legacy_invoice_payment_id TEXT UNIQUE
+      legacy_invoice_payment_id TEXT UNIQUE,
+      allocation_mode TEXT NOT NULL DEFAULT 'single',
+      unallocated_excess_cents INTEGER NOT NULL DEFAULT 0,
+      needs_admin_review INTEGER NOT NULL DEFAULT 0
     )
   `);
 
   // Safe idempotent migration for pre-existing databases whose `ticket_payments` CHECK constraint
-  // did not yet include 'external' / 'customer_credit' or `credit_id`.
+  // did not yet include 'external' / 'customer_credit' / 'expired' or new allocation metadata columns.
   const tableDdlRow = await get<{ sql: string }>(
     "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ticket_payments'",
   );
   const existingDdl = tableDdlRow?.sql || "";
-  if (existingDdl && (!existingDdl.includes("'external'") || !existingDdl.includes("'customer_credit'"))) {
+  if (
+    existingDdl &&
+    (!existingDdl.includes("'external'") ||
+      !existingDdl.includes("'customer_credit'") ||
+      !existingDdl.includes("'expired'"))
+  ) {
     runInTransactionSync((rawDb) => {
       const existingCols = (rawDb.prepare("PRAGMA table_info(ticket_payments)").all() as Array<{ name: string }>).map(
         (c) => c.name,
       );
       const hasCreditId = existingCols.includes("credit_id");
+      const hasAllocMode = existingCols.includes("allocation_mode");
+      const hasExcessCents = existingCols.includes("unallocated_excess_cents");
+      const hasNeedsReview = existingCols.includes("needs_admin_review");
 
       rawDb.exec("PRAGMA foreign_keys = OFF");
-      rawDb.exec("DROP TABLE IF EXISTS ticket_payments_v2_tmp");
+      rawDb.exec("DROP TABLE IF EXISTS ticket_payments_v3_tmp");
       rawDb.exec(`
-        CREATE TABLE ticket_payments_v2_tmp (
+        CREATE TABLE ticket_payments_v3_tmp (
           id TEXT PRIMARY KEY NOT NULL DEFAULT ${UUID_DEFAULT_EXPR},
           ticket_id TEXT REFERENCES jobs(id) ON DELETE CASCADE,
           invoice_id TEXT REFERENCES invoices(id) ON DELETE SET NULL,
@@ -294,7 +328,7 @@ export async function ensureTicketPaymentsSchema(): Promise<void> {
           amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
           tendered_cents INTEGER,
           change_due_cents INTEGER,
-          status TEXT NOT NULL DEFAULT 'succeeded' CHECK(status IN ('pending', 'succeeded', 'failed', 'voided', 'refunded')),
+          status TEXT NOT NULL DEFAULT 'succeeded' CHECK(status IN ('pending', 'succeeded', 'failed', 'voided', 'expired', 'refunded')),
           check_number TEXT,
           check_photo_url TEXT,
           stripe_payment_intent_id TEXT,
@@ -308,30 +342,54 @@ export async function ensureTicketPaymentsSchema(): Promise<void> {
           void_reason TEXT,
           notes TEXT,
           is_demo INTEGER NOT NULL DEFAULT 0,
-          legacy_invoice_payment_id TEXT UNIQUE
+          legacy_invoice_payment_id TEXT UNIQUE,
+          allocation_mode TEXT NOT NULL DEFAULT 'single',
+          unallocated_excess_cents INTEGER NOT NULL DEFAULT 0,
+          needs_admin_review INTEGER NOT NULL DEFAULT 0
         )
       `);
       rawDb.exec(`
-        INSERT INTO ticket_payments_v2_tmp (
+        INSERT INTO ticket_payments_v3_tmp (
           id, ticket_id, invoice_id, credit_id, method, amount_cents, tendered_cents, change_due_cents,
           status, check_number, check_photo_url, stripe_payment_intent_id, stripe_checkout_session_id,
           idempotency_key, collected_by_user_id, collected_by_name, collected_at,
-          voided_by_user_id, voided_at, void_reason, notes, is_demo, legacy_invoice_payment_id
+          voided_by_user_id, voided_at, void_reason, notes, is_demo, legacy_invoice_payment_id,
+          allocation_mode, unallocated_excess_cents, needs_admin_review
         )
         SELECT
           id, ticket_id, invoice_id, ${hasCreditId ? "credit_id" : "NULL"}, method, amount_cents, tendered_cents, change_due_cents,
           status, check_number, check_photo_url, stripe_payment_intent_id, stripe_checkout_session_id,
           idempotency_key, collected_by_user_id, collected_by_name, collected_at,
-          voided_by_user_id, voided_at, void_reason, notes, is_demo, legacy_invoice_payment_id
+          voided_by_user_id, voided_at, void_reason, notes, is_demo, legacy_invoice_payment_id,
+          ${hasAllocMode ? "COALESCE(allocation_mode, 'single')" : "'single'"},
+          ${hasExcessCents ? "COALESCE(unallocated_excess_cents, 0)" : "0"},
+          ${hasNeedsReview ? "COALESCE(needs_admin_review, 0)" : "0"}
         FROM ticket_payments
       `);
       rawDb.exec("DROP TABLE ticket_payments");
-      rawDb.exec("ALTER TABLE ticket_payments_v2_tmp RENAME TO ticket_payments");
+      rawDb.exec("ALTER TABLE ticket_payments_v3_tmp RENAME TO ticket_payments");
       rawDb.exec("PRAGMA foreign_keys = ON");
     });
   } else {
     await ensureColumn("ticket_payments", "credit_id", "TEXT REFERENCES customer_credits(id) ON DELETE SET NULL");
+    await ensureColumn("ticket_payments", "allocation_mode", "TEXT NOT NULL DEFAULT 'single'");
+    await ensureColumn("ticket_payments", "unallocated_excess_cents", "INTEGER NOT NULL DEFAULT 0");
+    await ensureColumn("ticket_payments", "needs_admin_review", "INTEGER NOT NULL DEFAULT 0");
   }
+
+  // Multi-invoice payment allocations (1-to-many from ticket_payments -> invoices)
+  await run(`
+    CREATE TABLE IF NOT EXISTS ticket_payment_allocations (
+      id TEXT PRIMARY KEY NOT NULL DEFAULT ${UUID_DEFAULT_EXPR},
+      payment_id TEXT NOT NULL REFERENCES ticket_payments(id) ON DELETE CASCADE,
+      invoice_id TEXT NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+      amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(payment_id, invoice_id)
+    )
+  `);
+  await run("CREATE INDEX IF NOT EXISTS idx_tpa_payment ON ticket_payment_allocations(payment_id)");
+  await run("CREATE INDEX IF NOT EXISTS idx_tpa_invoice ON ticket_payment_allocations(invoice_id)");
 
   await run("CREATE INDEX IF NOT EXISTS idx_ticket_payments_ticket ON ticket_payments(ticket_id, collected_at DESC)");
   await run("CREATE INDEX IF NOT EXISTS idx_ticket_payments_invoice ON ticket_payments(invoice_id, collected_at DESC)");
@@ -419,7 +477,480 @@ export async function ensureTicketPaymentsSchema(): Promise<void> {
   // Repair any NULL or misbound invoice_id values using exact conservative matching
   await repairTicketPaymentInvoiceLinks();
 
+  // Idempotent backfill of existing single-invoice ticket_payments into ticket_payment_allocations
+  await run(`
+    INSERT OR IGNORE INTO ticket_payment_allocations (payment_id, invoice_id, amount_cents, created_at)
+    SELECT tp.id, tp.invoice_id, tp.amount_cents, tp.collected_at
+    FROM ticket_payments tp
+    JOIN invoices i ON i.id = tp.invoice_id
+    WHERE tp.invoice_id IS NOT NULL
+      AND tp.amount_cents > 0
+      AND NOT EXISTS (
+        SELECT 1 FROM ticket_payment_allocations a WHERE a.payment_id = tp.id
+      )
+  `);
+
   paymentsSchemaDbRef = db;
+}
+
+/**
+ * Parses numeric suffix from invoice identifier for FIFO tie-breaking (`INV-0011` -> 11, `INV-15` -> 15).
+ */
+export function parseNumericInvoiceSeq(identifier: string | null | undefined): number {
+  const m = String(identifier || "").match(/(\d+)$/);
+  if (!m) return Number.MAX_SAFE_INTEGER;
+  const n = parseInt(m[1], 10);
+  return Number.isFinite(n) ? n : Number.MAX_SAFE_INTEGER;
+}
+
+/**
+ * Auto-expires uncompleted pending Stripe intents / QR checkout sessions older than 24 hours.
+ */
+export async function expireStalePendingStripePayments(filter?: {
+  ticketId?: string | null;
+  invoiceId?: string | null;
+}): Promise<number> {
+  await ensureTicketPaymentsSchema();
+  if (filter?.ticketId) {
+    const res = await run(
+      `UPDATE ticket_payments
+       SET status = 'expired',
+           notes = CASE WHEN COALESCE(notes, '') = '' THEN 'Expired after 24 hours without completion' ELSE notes END
+       WHERE status = 'pending'
+         AND method IN ('stripe_card', 'stripe_qr')
+         AND ticket_id = ?
+         AND datetime(collected_at) <= datetime('now', '-24 hours')`,
+      [filter.ticketId],
+    );
+    return Number((res as { changes?: number })?.changes || 0);
+  }
+  if (filter?.invoiceId) {
+    const res = await run(
+      `UPDATE ticket_payments
+       SET status = 'expired',
+           notes = CASE WHEN COALESCE(notes, '') = '' THEN 'Expired after 24 hours without completion' ELSE notes END
+       WHERE status = 'pending'
+         AND method IN ('stripe_card', 'stripe_qr')
+         AND (
+           invoice_id = ?
+           OR EXISTS (SELECT 1 FROM ticket_payment_allocations a WHERE a.payment_id = ticket_payments.id AND a.invoice_id = ?)
+         )
+         AND datetime(collected_at) <= datetime('now', '-24 hours')`,
+      [filter.invoiceId, filter.invoiceId],
+    );
+    return Number((res as { changes?: number })?.changes || 0);
+  }
+  const res = await run(
+    `UPDATE ticket_payments
+     SET status = 'expired',
+         notes = CASE WHEN COALESCE(notes, '') = '' THEN 'Expired after 24 hours without completion' ELSE notes END
+     WHERE status = 'pending'
+       AND method IN ('stripe_card', 'stripe_qr')
+       AND datetime(collected_at) <= datetime('now', '-24 hours')`,
+  );
+  return Number((res as { changes?: number })?.changes || 0);
+}
+
+/**
+ * Fetches allocations grouped by payment_id for enriching payment history lists.
+ */
+export async function getPaymentAllocationsMap(
+  paymentIds: string[],
+): Promise<Map<string, TicketPaymentAllocationRow[]>> {
+  const map = new Map<string, TicketPaymentAllocationRow[]>();
+  const cleanIds = Array.from(new Set(paymentIds.filter(Boolean)));
+  if (cleanIds.length === 0) return map;
+
+  const placeholders = cleanIds.map(() => "?").join(", ");
+  const rows = await query<{
+    id: string;
+    payment_id: string;
+    invoice_id: string;
+    invoice_identifier: string;
+    amount_cents: number;
+    created_at: string;
+  }>(
+    `SELECT tpa.id, tpa.payment_id, tpa.invoice_id, COALESCE(i.identifier, '') AS invoice_identifier,
+            tpa.amount_cents, tpa.created_at
+     FROM ticket_payment_allocations tpa
+     LEFT JOIN invoices i ON i.id = tpa.invoice_id
+     WHERE tpa.payment_id IN (${placeholders})
+     ORDER BY CASE WHEN COALESCE(i.due_date, '') = '' THEN 1 ELSE 0 END ASC,
+              COALESCE(i.due_date, '') ASC,
+              tpa.rowid ASC`,
+    cleanIds,
+  );
+  for (const r of rows) {
+    const list = map.get(r.payment_id) || [];
+    list.push({
+      id: r.id,
+      payment_id: r.payment_id,
+      invoice_id: r.invoice_id,
+      invoice_identifier: r.invoice_identifier,
+      amount_cents: Number(r.amount_cents || 0),
+      created_at: r.created_at,
+    });
+    map.set(r.payment_id, list);
+  }
+  return map;
+}
+
+/**
+ * Sorts unpaid issued invoices in FIFO order: due_date ascending (empty last),
+ * then numeric invoice sequence ascending, then created_at / id ascending.
+ */
+export function sortInvoicesFifo<T extends { id: string; identifier: string; due_date?: string | null; created_at?: string | null }>(
+  invoices: T[],
+): T[] {
+  return [...invoices].sort((a, b) => {
+    const da = (a.due_date || "").trim();
+    const db = (b.due_date || "").trim();
+    if (da && db && da !== db) return da.localeCompare(db);
+    if (da && !db) return -1;
+    if (!da && db) return 1;
+    const seqA = parseNumericInvoiceSeq(a.identifier);
+    const seqB = parseNumericInvoiceSeq(b.identifier);
+    if (seqA !== seqB) return seqA - seqB;
+    const ca = (a.created_at || "").trim();
+    const cb = (b.created_at || "").trim();
+    if (ca !== cb) return ca.localeCompare(cb);
+    return a.id.localeCompare(b.id);
+  });
+}
+
+export interface PlannedAllocation {
+  invoice_id: string;
+  invoice_identifier: string;
+  amount_cents: number;
+  balance_due_cents: number;
+}
+
+/**
+ * Plans and validates single-invoice or multi-invoice ("all_unpaid") FIFO allocations for a payment.
+ */
+export async function planTicketPaymentAllocations(params: {
+  ticketId: string;
+  amountCents: number;
+  allocationMode?: string | null;
+  requestedInvoiceId?: string | null;
+  explicitAllocations?: Array<{ invoice_id: string; amount_cents: number }> | null;
+}): Promise<
+  | {
+      allocation_mode: PaymentAllocationMode;
+      primary_invoice_id: string | null;
+      primary_invoice_identifier: string;
+      allocations: PlannedAllocation[];
+      total_balance_due_cents: number;
+    }
+  | { error: string; status: 400 | 404 }
+> {
+  await ensureTicketPaymentsSchema();
+  const state = await computeTicketPaymentState(params.ticketId);
+  if (!state) return { error: "Ticket not found.", status: 404 };
+
+  const amountCents = Math.round(Number(params.amountCents || 0));
+  if (!Number.isFinite(amountCents) || amountCents <= 0) {
+    return { error: "Payment amount must be greater than $0.00.", status: 400 };
+  }
+
+  const rawMode = String(params.allocationMode || "").trim().toLowerCase();
+  const rawInvId = String(params.requestedInvoiceId || "").trim();
+  const isAllUnpaidRequested =
+    rawMode === "all_unpaid" || rawInvId === "all_unpaid" || (Array.isArray(params.explicitAllocations) && params.explicitAllocations.length > 1);
+
+  // Explicit allocations supplied by client (e.g., offline queue or pre-computed FIFO split)
+  if (Array.isArray(params.explicitAllocations) && params.explicitAllocations.length > 0) {
+    const byId = new Map(state.invoices.map((inv) => [inv.id, inv]));
+    const dedup = new Map<string, number>();
+    for (const item of params.explicitAllocations) {
+      const invId = String(item?.invoice_id || "").trim();
+      const cents = Math.round(Number(item?.amount_cents || 0));
+      if (!invId || !Number.isFinite(cents) || cents <= 0) {
+        return { error: "Each invoice allocation must specify a valid invoice_id and positive amount_cents.", status: 400 };
+      }
+      dedup.set(invId, (dedup.get(invId) || 0) + cents);
+    }
+
+    let sumCents = 0;
+    let totalBal = 0;
+    const planned: PlannedAllocation[] = [];
+    for (const [invId, cents] of dedup.entries()) {
+      const inv = byId.get(invId);
+      if (!inv) {
+        return { error: "One or more allocated invoices are not active issued invoices on this ticket.", status: 400 };
+      }
+      if (cents > inv.balance_due_cents) {
+        return {
+          error: `Allocated amount ($${(cents / 100).toFixed(2)}) exceeds remaining balance ($${(inv.balance_due_cents / 100).toFixed(2)}) on ${inv.identifier}.`,
+          status: 400,
+        };
+      }
+      sumCents += cents;
+      totalBal += inv.balance_due_cents;
+      planned.push({
+        invoice_id: inv.id,
+        invoice_identifier: inv.identifier,
+        amount_cents: cents,
+        balance_due_cents: inv.balance_due_cents,
+      });
+    }
+
+    if (sumCents !== amountCents) {
+      return {
+        error: `Allocated invoice amounts ($${(sumCents / 100).toFixed(2)}) must equal payment total ($${(amountCents / 100).toFixed(2)}).`,
+        status: 400,
+      };
+    }
+
+    const mode: PaymentAllocationMode = planned.length > 1 || isAllUnpaidRequested ? "all_unpaid" : "single";
+    return {
+      allocation_mode: mode,
+      primary_invoice_id: planned.length === 1 ? planned[0].invoice_id : null,
+      primary_invoice_identifier:
+        planned.length === 1
+          ? planned[0].invoice_identifier
+          : planned.map((p) => p.invoice_identifier).join(" + "),
+      allocations: planned,
+      total_balance_due_cents: totalBal,
+    };
+  }
+
+  // Automatic FIFO All-Unpaid split across all issued unpaid invoices
+  if (isAllUnpaidRequested) {
+    const unpaid = sortInvoicesFifo(state.invoices.filter((inv) => inv.balance_due_cents > 0));
+    if (unpaid.length === 0) {
+      return { error: "There are no unpaid issued invoices remaining on this ticket.", status: 400 };
+    }
+    const totalUnpaidCents = unpaid.reduce((sum, inv) => sum + inv.balance_due_cents, 0);
+    if (amountCents > totalUnpaidCents) {
+      return {
+        error: `Amount ($${(amountCents / 100).toFixed(2)}) exceeds total unpaid balance ($${(totalUnpaidCents / 100).toFixed(2)}) across active invoices.`,
+        status: 400,
+      };
+    }
+
+    let remaining = amountCents;
+    const planned: PlannedAllocation[] = [];
+    for (const inv of unpaid) {
+      if (remaining <= 0) break;
+      const take = Math.min(remaining, inv.balance_due_cents);
+      if (take > 0) {
+        planned.push({
+          invoice_id: inv.id,
+          invoice_identifier: inv.identifier,
+          amount_cents: take,
+          balance_due_cents: inv.balance_due_cents,
+        });
+        remaining -= take;
+      }
+    }
+
+    return {
+      allocation_mode: planned.length > 1 ? "all_unpaid" : "single",
+      primary_invoice_id: planned.length === 1 ? planned[0].invoice_id : null,
+      primary_invoice_identifier:
+        planned.length === 1
+          ? planned[0].invoice_identifier
+          : planned.map((p) => p.invoice_identifier).join(" + "),
+      allocations: planned,
+      total_balance_due_cents: totalUnpaidCents,
+    };
+  }
+
+  // Single-invoice target resolution
+  const resolved = await resolveTargetInvoiceForCollection(params.ticketId, rawInvId || null);
+  if ("error" in resolved) return resolved;
+  const inv = resolved.invoice;
+
+  if (inv.total_cents > 0 && amountCents > inv.balance_due_cents) {
+    return {
+      error: `Amount exceeds remaining balance of $${(inv.balance_due_cents / 100).toFixed(2)} on ${inv.identifier}.`,
+      status: 400,
+    };
+  }
+
+  return {
+    allocation_mode: "single",
+    primary_invoice_id: inv.id,
+    primary_invoice_identifier: inv.identifier,
+    allocations: [
+      {
+        invoice_id: inv.id,
+        invoice_identifier: inv.identifier,
+        amount_cents: amountCents,
+        balance_due_cents: inv.balance_due_cents,
+      },
+    ],
+    total_balance_due_cents: inv.balance_due_cents,
+  };
+}
+
+/**
+ * Sync helper to compute an invoice's live succeeded paid cents & balance due using
+ * `ticket_payment_allocations` with legacy fallback for single-invoice rows.
+ */
+export function getInvoiceLiveBalanceSync(
+  db: ReturnType<typeof getRawDatabase>,
+  invoiceId: string,
+  excludePaymentId?: string | null,
+): { total_cents: number; paid_cents: number; balance_due_cents: number; identifier: string; status: string } | null {
+  const inv = db
+    .prepare("SELECT id, identifier, status, COALESCE(total, 0) AS total FROM invoices WHERE id = ?")
+    .get(invoiceId) as { id: string; identifier: string; status: string; total: number } | undefined;
+  if (!inv) return null;
+
+  const totalCents = Math.max(0, Math.round(Number(inv.total || 0) * 100));
+  const row = db
+    .prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN src.status = 'succeeded' THEN src.alloc_cents ELSE 0 END), 0) AS paid_cents,
+         COUNT(*) AS total_cnt
+       FROM (
+         SELECT tp.id, tp.status, tpa.amount_cents AS alloc_cents
+         FROM ticket_payment_allocations tpa
+         JOIN ticket_payments tp ON tp.id = tpa.payment_id
+         WHERE tpa.invoice_id = ?
+           AND (? IS NULL OR tp.id != ?)
+         UNION ALL
+         SELECT tp.id, tp.status, tp.amount_cents AS alloc_cents
+         FROM ticket_payments tp
+         WHERE tp.invoice_id = ?
+           AND (? IS NULL OR tp.id != ?)
+           AND NOT EXISTS (SELECT 1 FROM ticket_payment_allocations a WHERE a.payment_id = tp.id)
+       ) src`,
+    )
+    .get(
+      invoiceId,
+      excludePaymentId ?? null,
+      excludePaymentId ?? null,
+      invoiceId,
+      excludePaymentId ?? null,
+      excludePaymentId ?? null,
+    ) as { paid_cents: number; total_cnt: number } | undefined;
+
+  let paidCents = Math.max(0, Math.round(Number(row?.paid_cents || 0)));
+  if (Number(row?.total_cnt || 0) === 0 && inv.status === "paid" && totalCents > 0) {
+    paidCents = totalCents;
+  }
+
+  return {
+    identifier: inv.identifier,
+    status: inv.status,
+    total_cents: totalCents,
+    paid_cents: paidCents,
+    balance_due_cents: Math.max(0, totalCents - paidCents),
+  };
+}
+
+/**
+ * Edge Case 3 — Race-safe atomic settlement of payment allocations:
+ * Validates each planned allocation against each invoice's live remaining balance inside the transaction.
+ * Never overpays an invoice whose balance dropped concurrently (e.g., paid simultaneously via Customer Portal).
+ * Clamps allocations to live remaining balances and flags any unallocated excess cents for Admin review.
+ */
+export function settlePaymentAllocationsSafelySync(
+  db: ReturnType<typeof getRawDatabase>,
+  paymentId: string,
+  fallbackInvoiceId: string | null,
+  paymentAmountCents: number,
+  ticketId: string | null,
+): {
+  settled_allocations: Array<{ invoice_id: string; invoice_identifier: string; amount_cents: number }>;
+  unallocated_excess_cents: number;
+  needs_admin_review: boolean;
+} {
+  let planned = db
+    .prepare(
+      `SELECT tpa.id, tpa.invoice_id, tpa.amount_cents, COALESCE(i.identifier, '') AS invoice_identifier
+       FROM ticket_payment_allocations tpa
+       LEFT JOIN invoices i ON i.id = tpa.invoice_id
+       WHERE tpa.payment_id = ?
+       ORDER BY tpa.rowid ASC`,
+    )
+    .all(paymentId) as Array<{ id: string; invoice_id: string; amount_cents: number; invoice_identifier: string }>;
+
+  if (planned.length === 0 && fallbackInvoiceId) {
+    db.prepare(
+      "INSERT OR IGNORE INTO ticket_payment_allocations (payment_id, invoice_id, amount_cents) VALUES (?, ?, ?)",
+    ).run(paymentId, fallbackInvoiceId, Math.max(1, paymentAmountCents));
+    planned = db
+      .prepare(
+        `SELECT tpa.id, tpa.invoice_id, tpa.amount_cents, COALESCE(i.identifier, '') AS invoice_identifier
+         FROM ticket_payment_allocations tpa
+         LEFT JOIN invoices i ON i.id = tpa.invoice_id
+         WHERE tpa.payment_id = ?
+         ORDER BY tpa.rowid ASC`,
+      )
+      .all(paymentId) as Array<{ id: string; invoice_id: string; amount_cents: number; invoice_identifier: string }>;
+  }
+
+  const settled: Array<{ invoice_id: string; invoice_identifier: string; amount_cents: number }> = [];
+  let excessCents = 0;
+
+  for (const alloc of planned) {
+    const live = getInvoiceLiveBalanceSync(db, alloc.invoice_id, paymentId);
+    const liveBal = live ? live.balance_due_cents : 0;
+    const isBillable = live && live.status !== "cancelled" && live.status !== "draft";
+    const applied = isBillable ? Math.min(alloc.amount_cents, liveBal) : 0;
+
+    if (applied <= 0) {
+      db.prepare("DELETE FROM ticket_payment_allocations WHERE id = ?").run(alloc.id);
+      excessCents += alloc.amount_cents;
+    } else if (applied < alloc.amount_cents) {
+      db.prepare("UPDATE ticket_payment_allocations SET amount_cents = ? WHERE id = ?").run(applied, alloc.id);
+      excessCents += alloc.amount_cents - applied;
+      settled.push({
+        invoice_id: alloc.invoice_id,
+        invoice_identifier: live?.identifier || alloc.invoice_identifier,
+        amount_cents: applied,
+      });
+    } else {
+      settled.push({
+        invoice_id: alloc.invoice_id,
+        invoice_identifier: live?.identifier || alloc.invoice_identifier,
+        amount_cents: applied,
+      });
+    }
+  }
+
+  const needsAdminReview = excessCents > 0;
+  if (needsAdminReview) {
+    const alertNote = `Admin Review Required: $${(excessCents / 100).toFixed(2)} of this $${(paymentAmountCents / 100).toFixed(2)} payment could not be allocated because an invoice balance changed before settlement (overpayment prevented). Issue a refund or Customer Account Credit.`;
+    db.prepare(
+      `UPDATE ticket_payments
+       SET unallocated_excess_cents = ?,
+           needs_admin_review = 1,
+           notes = CASE
+             WHEN COALESCE(notes, '') = '' THEN ?
+             WHEN instr(notes, 'Admin Review Required:') > 0 THEN notes
+             ELSE notes || ' · ' || ?
+           END
+       WHERE id = ?`,
+    ).run(excessCents, alertNote, alertNote, paymentId);
+
+    if (ticketId) {
+      db.prepare("INSERT INTO job_notes (job_id, content, created_by) VALUES (?, ?, ?)").run(
+        ticketId,
+        alertNote,
+        "System",
+      );
+    }
+  }
+
+  // Keep ticket_payments.invoice_id clean: single invoice if 1 settled allocation, NULL if split across multiple
+  if (settled.length === 1) {
+    db.prepare("UPDATE ticket_payments SET invoice_id = ? WHERE id = ?").run(settled[0].invoice_id, paymentId);
+  } else if (settled.length > 1) {
+    db.prepare("UPDATE ticket_payments SET invoice_id = NULL, allocation_mode = 'all_unpaid' WHERE id = ?").run(
+      paymentId,
+    );
+  }
+
+  return {
+    settled_allocations: settled,
+    unallocated_excess_cents: excessCents,
+    needs_admin_review: needsAdminReview,
+  };
 }
 
 async function nextInvoiceIdentifier(): Promise<string> {
@@ -559,10 +1090,19 @@ export async function ensureTicketInvoice(ticketId: string): Promise<{
       );
     }
     // Link any unlinked payments on this zero-invoice ticket to the newly created invoice
-    await run(
-      "UPDATE ticket_payments SET invoice_id = ? WHERE ticket_id = ? AND invoice_id IS NULL",
-      [created.id, ticketId],
+    const unlinked = await query<{ id: string; amount_cents: number }>(
+      `SELECT id, amount_cents FROM ticket_payments
+       WHERE ticket_id = ? AND invoice_id IS NULL
+         AND NOT EXISTS (SELECT 1 FROM ticket_payment_allocations a WHERE a.payment_id = ticket_payments.id)`,
+      [ticketId],
     );
+    for (const u of unlinked) {
+      await run("UPDATE ticket_payments SET invoice_id = ? WHERE id = ?", [created.id, u.id]);
+      await run(
+        "INSERT OR IGNORE INTO ticket_payment_allocations (payment_id, invoice_id, amount_cents) VALUES (?, ?, ?)",
+        [u.id, created.id, u.amount_cents],
+      );
+    }
   }
 
   return created ?? null;
@@ -641,6 +1181,7 @@ export async function resolveTargetInvoiceForCollection(
  */
 export async function computeTicketPaymentState(ticketId: string): Promise<TicketPaymentState | null> {
   await ensureTicketPaymentsSchema();
+  await expireStalePendingStripePayments({ ticketId });
 
   const job = await get<{ id: string; price: number; is_demo: number }>(
     "SELECT id, COALESCE(price, 0) AS price, COALESCE(is_demo, 0) AS is_demo FROM jobs WHERE id = ?",
@@ -694,7 +1235,10 @@ export async function computeTicketPaymentState(ticketId: string): Promise<Ticke
       `SELECT tp.*, NULL AS invoice_identifier, u.display_name AS voided_by_name
        FROM ticket_payments tp
        LEFT JOIN users u ON u.id = tp.voided_by_user_id
-       WHERE tp.ticket_id = ? AND tp.invoice_id IS NULL AND tp.status = 'succeeded'
+       WHERE tp.ticket_id = ?
+         AND tp.invoice_id IS NULL
+         AND tp.status = 'succeeded'
+         AND NOT EXISTS (SELECT 1 FROM ticket_payment_allocations a WHERE a.payment_id = tp.id)
        ORDER BY tp.collected_at DESC`,
       [ticketId],
     ),
@@ -721,12 +1265,21 @@ export async function computeTicketPaymentState(ticketId: string): Promise<Ticke
       const totalCents = Math.max(0, Math.round(Number(inv.total || 0) * 100));
       const payRow = await get<{ paid_cents: number; succeeded_cnt: number; total_cnt: number }>(
         `SELECT
-           COALESCE(SUM(CASE WHEN status = 'succeeded' THEN amount_cents ELSE 0 END), 0) AS paid_cents,
-           COALESCE(SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END), 0) AS succeeded_cnt,
+           COALESCE(SUM(CASE WHEN src.status = 'succeeded' THEN src.alloc_cents ELSE 0 END), 0) AS paid_cents,
+           COALESCE(SUM(CASE WHEN src.status = 'succeeded' THEN 1 ELSE 0 END), 0) AS succeeded_cnt,
            COUNT(*) AS total_cnt
-         FROM ticket_payments
-         WHERE invoice_id = ?`,
-        [inv.id],
+         FROM (
+           SELECT tp.id, tp.status, tpa.amount_cents AS alloc_cents
+           FROM ticket_payment_allocations tpa
+           JOIN ticket_payments tp ON tp.id = tpa.payment_id
+           WHERE tpa.invoice_id = ?
+           UNION ALL
+           SELECT tp.id, tp.status, tp.amount_cents AS alloc_cents
+           FROM ticket_payments tp
+           WHERE tp.invoice_id = ?
+             AND NOT EXISTS (SELECT 1 FROM ticket_payment_allocations a WHERE a.payment_id = tp.id)
+         ) src`,
+        [inv.id, inv.id],
       );
 
       const totalCnt = Number(payRow?.total_cnt || 0);
@@ -969,12 +1522,21 @@ export async function getUnifiedInvoicePaymentSummary(
 
   const row = await get<{ paid_cents: number; succeeded_cnt: number; total_cnt: number }>(
     `SELECT
-       COALESCE(SUM(CASE WHEN status = 'succeeded' THEN amount_cents ELSE 0 END), 0) AS paid_cents,
-       COALESCE(SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END), 0) AS succeeded_cnt,
+       COALESCE(SUM(CASE WHEN src.status = 'succeeded' THEN src.alloc_cents ELSE 0 END), 0) AS paid_cents,
+       COALESCE(SUM(CASE WHEN src.status = 'succeeded' THEN 1 ELSE 0 END), 0) AS succeeded_cnt,
        COUNT(*) AS total_cnt
-     FROM ticket_payments
-     WHERE invoice_id = ?`,
-    [invoiceId],
+     FROM (
+       SELECT tp.id, tp.status, tpa.amount_cents AS alloc_cents
+       FROM ticket_payment_allocations tpa
+       JOIN ticket_payments tp ON tp.id = tpa.payment_id
+       WHERE tpa.invoice_id = ?
+       UNION ALL
+       SELECT tp.id, tp.status, tp.amount_cents AS alloc_cents
+       FROM ticket_payments tp
+       WHERE tp.invoice_id = ?
+         AND NOT EXISTS (SELECT 1 FROM ticket_payment_allocations a WHERE a.payment_id = tp.id)
+     ) src`,
+    [invoiceId, invoiceId],
   );
 
   const succeededCnt = Number(row?.succeeded_cnt || 0);
@@ -1077,6 +1639,7 @@ export async function reconcileUnifiedInvoiceBalance(
  * across BOTH in-app ticket payments (`stripe_card`, `stripe_qr`) and Customer Portal payments (`customer_portal`).
  */
 export async function finalizeVerifiedStripePayment(params: {
+  paymentId?: string | null;
   ticketId?: string | null;
   invoiceId?: string | null;
   amountCents: number;
@@ -1087,29 +1650,43 @@ export async function finalizeVerifiedStripePayment(params: {
   collectedByName?: string;
   notes?: string;
   origin?: string;
-}): Promise<{ paymentId: string | null; state: TicketPaymentState | null }> {
+}): Promise<{
+  paymentId: string | null;
+  state: TicketPaymentState | null;
+  unallocated_excess_cents?: number;
+  needs_admin_review?: boolean;
+}> {
   await ensureTicketPaymentsSchema();
 
   const piId = (params.paymentIntentId || "").trim() || null;
   const csId = (params.checkoutSessionId || "").trim() || null;
+  const explicitPaymentId = (params.paymentId || "").trim() || null;
 
-  // 1. Check if a row already exists matching PaymentIntent or Checkout Session
-  let existing: { id: string; ticket_id: string | null; invoice_id: string | null; status: string } | undefined;
-  if (piId && csId) {
+  // 1. Check if a row already exists matching payment_id, PaymentIntent, or Checkout Session
+  let existing:
+    | { id: string; ticket_id: string | null; invoice_id: string | null; status: string; amount_cents: number; allocation_mode: string | null }
+    | undefined;
+  if (explicitPaymentId) {
     existing = await get(
-      `SELECT id, ticket_id, invoice_id, status FROM ticket_payments
+      "SELECT id, ticket_id, invoice_id, status, amount_cents, allocation_mode FROM ticket_payments WHERE id = ? LIMIT 1",
+      [explicitPaymentId],
+    );
+  }
+  if (!existing && piId && csId) {
+    existing = await get(
+      `SELECT id, ticket_id, invoice_id, status, amount_cents, allocation_mode FROM ticket_payments
        WHERE stripe_payment_intent_id = ? OR stripe_checkout_session_id = ?
        LIMIT 1`,
       [piId, csId],
     );
-  } else if (piId) {
+  } else if (!existing && piId) {
     existing = await get(
-      "SELECT id, ticket_id, invoice_id, status FROM ticket_payments WHERE stripe_payment_intent_id = ? LIMIT 1",
+      "SELECT id, ticket_id, invoice_id, status, amount_cents, allocation_mode FROM ticket_payments WHERE stripe_payment_intent_id = ? LIMIT 1",
       [piId],
     );
-  } else if (csId) {
+  } else if (!existing && csId) {
     existing = await get(
-      "SELECT id, ticket_id, invoice_id, status FROM ticket_payments WHERE stripe_checkout_session_id = ? LIMIT 1",
+      "SELECT id, ticket_id, invoice_id, status, amount_cents, allocation_mode FROM ticket_payments WHERE stripe_checkout_session_id = ? LIMIT 1",
       [csId],
     );
   }
@@ -1121,25 +1698,58 @@ export async function finalizeVerifiedStripePayment(params: {
     const inv = await get<{ job_id: string | null }>("SELECT job_id FROM invoices WHERE id = ?", [invoiceId]);
     if (inv?.job_id) ticketId = inv.job_id;
   }
-  if (!invoiceId && ticketId) {
+  const hasExistingAllocs = existing
+    ? Boolean(
+        await get<{ c: number }>("SELECT COUNT(*) AS c FROM ticket_payment_allocations WHERE payment_id = ?", [
+          existing.id,
+        ]).then((r) => Number(r?.c || 0) > 0),
+      )
+    : false;
+
+  if (!invoiceId && !hasExistingAllocs && ticketId) {
     const inv = await ensureTicketInvoice(ticketId);
     if (inv) invoiceId = inv.id;
   }
 
   let paymentId = existing?.id || null;
+  let unallocatedExcessCents = 0;
+  let needsAdminReview = false;
+  let settledAllocations: Array<{ invoice_id: string; invoice_identifier: string; amount_cents: number }> = [];
 
   if (existing) {
-    await run(
-      `UPDATE ticket_payments
-       SET status = 'succeeded',
-           invoice_id = COALESCE(invoice_id, ?),
-           ticket_id = COALESCE(ticket_id, ?),
-           stripe_payment_intent_id = COALESCE(stripe_payment_intent_id, ?),
-           stripe_checkout_session_id = COALESCE(stripe_checkout_session_id, ?),
-           collected_at = CASE WHEN status != 'succeeded' THEN datetime('now') ELSE collected_at END
-       WHERE id = ?`,
-      [invoiceId, ticketId, piId, csId, existing.id],
-    );
+    if (existing.status === "succeeded") {
+      // Idempotent replay: already settled
+      const currentRow = await get<{ unallocated_excess_cents: number; needs_admin_review: number }>(
+        "SELECT COALESCE(unallocated_excess_cents, 0) AS unallocated_excess_cents, COALESCE(needs_admin_review, 0) AS needs_admin_review FROM ticket_payments WHERE id = ?",
+        [existing.id],
+      );
+      unallocatedExcessCents = Number(currentRow?.unallocated_excess_cents || 0);
+      needsAdminReview = Boolean(currentRow?.needs_admin_review);
+    } else {
+      // Edge Case 3: Atomically validate allocations against live balances inside BEGIN IMMEDIATE transaction
+      const settlement = runInTransactionSync((db) => {
+        const res = settlePaymentAllocationsSafelySync(
+          db,
+          existing!.id,
+          invoiceId,
+          Math.max(1, Math.round(params.amountCents || existing!.amount_cents)),
+          ticketId,
+        );
+        db.prepare(
+          `UPDATE ticket_payments
+           SET status = 'succeeded',
+               ticket_id = COALESCE(ticket_id, ?),
+               stripe_payment_intent_id = COALESCE(stripe_payment_intent_id, ?),
+               stripe_checkout_session_id = COALESCE(stripe_checkout_session_id, ?),
+               collected_at = datetime('now')
+           WHERE id = ?`,
+        ).run(ticketId, piId, csId, existing!.id);
+        return res;
+      });
+      settledAllocations = settlement.settled_allocations;
+      unallocatedExcessCents = settlement.unallocated_excess_cents;
+      needsAdminReview = settlement.needs_admin_review;
+    }
   } else if (params.amountCents > 0 && (ticketId || invoiceId)) {
     let isDemo = 0;
     if (ticketId) {
@@ -1150,37 +1760,51 @@ export async function finalizeVerifiedStripePayment(params: {
     }
     const idempKey = piId ? `stripe_pi_${piId}` : csId ? `stripe_cs_${csId}` : null;
     try {
-      const inserted = await get<{ id: string }>(
-        `INSERT INTO ticket_payments
-          (ticket_id, invoice_id, method, amount_cents, status,
-           stripe_payment_intent_id, stripe_checkout_session_id, idempotency_key,
-           collected_by_user_id, collected_by_name, collected_at, notes, is_demo)
-         VALUES (?, ?, ?, ?, 'succeeded', ?, ?, ?, ?, ?, datetime('now'), ?, ?)
-         RETURNING id`,
-        [
-          ticketId,
+      const created = runInTransactionSync((db) => {
+        const inserted = db
+          .prepare(
+            `INSERT INTO ticket_payments
+              (ticket_id, invoice_id, method, amount_cents, status,
+               stripe_payment_intent_id, stripe_checkout_session_id, idempotency_key,
+               collected_by_user_id, collected_by_name, collected_at, notes, is_demo)
+             VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, datetime('now'), ?, ?)
+             RETURNING id`,
+          )
+          .get(
+            ticketId,
+            invoiceId,
+            params.method,
+            Math.round(params.amountCents),
+            piId,
+            csId,
+            idempKey,
+            params.collectedByUserId || null,
+            params.collectedByName || (params.method === "customer_portal" ? "Customer Portal (Stripe)" : "Stripe"),
+            params.notes || (params.method === "customer_portal" ? "Online balance payment via Customer Portal" : null),
+            isDemo,
+          ) as { id: string };
+        const res = settlePaymentAllocationsSafelySync(
+          db,
+          inserted.id,
           invoiceId,
-          params.method,
           Math.round(params.amountCents),
-          piId,
-          csId,
-          idempKey,
-          params.collectedByUserId || null,
-          params.collectedByName || (params.method === "customer_portal" ? "Customer Portal (Stripe)" : "Stripe"),
-          params.notes || (params.method === "customer_portal" ? "Online balance payment via Customer Portal" : null),
-          isDemo,
-        ],
-      );
-      paymentId = inserted?.id ?? null;
+          ticketId,
+        );
+        db.prepare("UPDATE ticket_payments SET status = 'succeeded' WHERE id = ?").run(inserted.id);
+        return { id: inserted.id, ...res };
+      });
+      paymentId = created.id;
+      settledAllocations = created.settled_allocations;
+      unallocatedExcessCents = created.unallocated_excess_cents;
+      needsAdminReview = created.needs_admin_review;
     } catch (err) {
       const msg = (err as Error).message || "";
       if (!msg.includes("UNIQUE")) throw err;
     }
   }
 
-  // Mirror into legacy invoice_payments for Bigcapital/legacy compatibility if an invoice exists and not demo
-  if (invoiceId && params.amountCents > 0) {
-    const extId = piId || csId || (paymentId ? `tp_${paymentId}` : "");
+  // Mirror into legacy invoice_payments for Bigcapital/legacy compatibility (per allocated invoice, non-demo only)
+  if (paymentId && params.amountCents > 0) {
     let isDemo = 0;
     if (ticketId) {
       const j = await get<{ is_demo: number }>("SELECT COALESCE(is_demo, 0) AS is_demo FROM jobs WHERE id = ?", [
@@ -1188,20 +1812,30 @@ export async function finalizeVerifiedStripePayment(params: {
       ]);
       isDemo = Number(j?.is_demo || 0) ? 1 : 0;
     }
-    if (!isDemo && extId) {
-      await run(
-        `INSERT OR IGNORE INTO invoice_payments
-          (invoice_id, amount, method, reference, notes, paid_date, created_by, external_payment_id)
-         VALUES (?, ?, 'card', ?, ?, date('now'), ?, ?)`,
-        [
-          invoiceId,
-          Math.round(params.amountCents) / 100,
-          csId || piId || "",
-          params.notes || "Stripe payment",
-          params.collectedByName || (params.method === "customer_portal" ? "Customer Portal (Stripe)" : "In-App Stripe"),
-          extId,
-        ],
-      );
+    if (!isDemo) {
+      const mirrorList =
+        settledAllocations.length > 0
+          ? settledAllocations
+          : invoiceId
+            ? [{ invoice_id: invoiceId, invoice_identifier: "", amount_cents: Math.round(params.amountCents) }]
+            : [];
+      for (const alloc of mirrorList) {
+        const baseExt = piId || csId || `tp_${paymentId}`;
+        const extId = mirrorList.length === 1 ? baseExt : `${baseExt}_${alloc.invoice_id}`;
+        await run(
+          `INSERT OR IGNORE INTO invoice_payments
+            (invoice_id, amount, method, reference, notes, paid_date, created_by, external_payment_id)
+           VALUES (?, ?, 'card', ?, ?, date('now'), ?, ?)`,
+          [
+            alloc.invoice_id,
+            Math.round(alloc.amount_cents) / 100,
+            csId || piId || "",
+            params.notes || "Stripe payment",
+            params.collectedByName || (params.method === "customer_portal" ? "Customer Portal (Stripe)" : "In-App Stripe"),
+            extId,
+          ],
+        );
+      }
     }
   }
 
@@ -1238,5 +1872,10 @@ export async function finalizeVerifiedStripePayment(params: {
     }
   }
 
-  return { paymentId, state };
+  return {
+    paymentId,
+    state,
+    unallocated_excess_cents: unallocatedExcessCents,
+    needs_admin_review: needsAdminReview,
+  };
 }

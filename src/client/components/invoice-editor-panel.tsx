@@ -15,6 +15,7 @@ import {
 import { api } from "../api";
 import { useApp } from "../context";
 import { PortalModal } from "./portal-modal";
+import { DraftDeleteDialog } from "./draft-delete-dialog";
 import type {
   EligibleFeeCreditInvoice,
   Invoice,
@@ -27,6 +28,7 @@ export interface InvoiceEditorPanelProps {
   currencySymbol?: string;
   compact?: boolean;
   onInvoiceUpdated: (updated: Invoice) => void;
+  onInvoiceDeleted?: (deletedId: string) => void;
   onIssueAndCollect?: (issuedInvoice: Invoice) => void;
   onRequestCollectPayment?: (issuedInvoice: Invoice) => void;
 }
@@ -36,6 +38,7 @@ export function InvoiceEditorPanel({
   currencySymbol = "$",
   compact = false,
   onInvoiceUpdated,
+  onInvoiceDeleted,
   onIssueAndCollect,
   onRequestCollectPayment,
 }: InvoiceEditorPanelProps) {
@@ -55,6 +58,8 @@ export function InvoiceEditorPanel({
     Boolean(perms?.["action.jobs.assign_dispatch"]);
   const canApplyFeeCredit =
     !authStatus.rbacEnabled || isSystemAdmin || Boolean(perms?.["action.invoice.apply_credit"]);
+  const canDeleteDraft =
+    !authStatus.rbacEnabled || isSystemAdmin || Boolean(perms?.["action.jobs.delete"]);
 
   const computedPaid = invoice.amount_paid ?? (isPaid ? invoice.total : 0);
   const computedBalance =
@@ -98,6 +103,9 @@ export function InvoiceEditorPanel({
   // Lifecycle action busy states
   const [issuing, setIssuing] = useState(false);
   const [reopening, setReopening] = useState(false);
+  const [showDeleteDraftModal, setShowDeleteDraftModal] = useState(false);
+  const [dueDateValue, setDueDateValue] = useState(invoice.due_date || "");
+  const [savingDueDate, setSavingDueDate] = useState(false);
 
   // Cancel / Void modal (with Safeguard #3 warning confirmation)
   const [showCancelModal, setShowCancelModal] = useState(false);
@@ -114,8 +122,9 @@ export function InvoiceEditorPanel({
 
   useEffect(() => {
     setTaxRateInput(String(invoice.tax_rate ?? 0));
+    setDueDateValue(invoice.due_date || "");
     setEditingLineId(null);
-  }, [invoice.id, invoice.tax_rate]);
+  }, [invoice.id, invoice.tax_rate, invoice.due_date]);
 
   useEffect(() => {
     if (!showAddLine || addMode !== "pricebook" || pricebookItems.length > 0) return;
@@ -215,6 +224,21 @@ export function InvoiceEditorPanel({
       setEditingTaxRate(false);
     } catch (err) {
       setError((err as Error).message);
+    }
+  };
+
+  const handleDueDateChange = async (nextDate: string) => {
+    setDueDateValue(nextDate);
+    if (!isDraft) return;
+    setSavingDueDate(true);
+    try {
+      await api("PUT", `/api/invoices/${invoice.id}`, { due_date: nextDate });
+      const res = await api<{ invoice: Invoice }>("GET", `/api/invoices/${invoice.id}`);
+      if (res.invoice) onInvoiceUpdated(res.invoice);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSavingDueDate(false);
     }
   };
 
@@ -401,6 +425,18 @@ export function InvoiceEditorPanel({
             <span class="text-muted">
               Review line items, adjust pricing, or apply a diagnostic fee credit before issuing.
             </span>
+            {compact && (
+              <label class="draft-compact-due-row">
+                <span class="text-muted">Due Date</span>
+                <input
+                  type="date"
+                  class="input input-sm"
+                  value={dueDateValue}
+                  disabled={savingDueDate}
+                  onChange={(e) => void handleDueDateChange((e.target as HTMLInputElement).value)}
+                />
+              </label>
+            )}
           </div>
           <div class="draft-notice-actions">
             {canApplyFeeCredit && (
@@ -426,6 +462,16 @@ export function InvoiceEditorPanel({
             >
               <CreditCard size={14} /> {issuing ? "Issuing..." : "Issue & Collect"}
             </button>
+            {canDeleteDraft && !invoice.has_succeeded_payments && !hasAnyPayment && (
+              <button
+                type="button"
+                class="btn btn-sm btn-danger"
+                disabled={issuing}
+                onClick={() => setShowDeleteDraftModal(true)}
+              >
+                <Trash2 size={14} /> Delete Draft
+              </button>
+            )}
           </div>
         </div>
       ) : (
@@ -691,7 +737,7 @@ export function InvoiceEditorPanel({
                 <th style={{ width: 72 }}>Qty</th>
                 <th style={{ width: 110 }}>Unit Price</th>
                 <th class="text-right" style={{ width: 100 }}>Total</th>
-                {isDraft && <th class="no-print text-right" style={{ width: 108 }}>Edit</th>}
+                {isDraft && <th class="no-print text-right" style={{ width: 112 }}>Actions</th>}
               </tr>
             </thead>
             <tbody>
@@ -723,6 +769,11 @@ export function InvoiceEditorPanel({
                               <span>
                                 Used Part{line.source_box_identifier ? ` · ${line.source_box_identifier}` : ""}
                               </span>
+                              {line.duplicate_of_invoice_identifier && (
+                                <span class="duplicate-part-badge">
+                                  Duplicate of {line.duplicate_of_invoice_identifier}
+                                </span>
+                              )}
                             </div>
                           )}
                           {isCreditLine && (
@@ -1108,6 +1159,17 @@ export function InvoiceEditorPanel({
           </div>
         </form>
       </PortalModal>
+
+      {/* Modal 4: Guarded Draft Invoice Deletion */}
+      <DraftDeleteDialog
+        open={showDeleteDraftModal}
+        invoice={invoice}
+        onClose={() => setShowDeleteDraftModal(false)}
+        onDeleted={(deletedId) => {
+          onInvoiceDeleted?.(deletedId);
+        }}
+        onError={(msg) => setError(msg)}
+      />
     </div>
   );
 }

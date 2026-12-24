@@ -18,6 +18,7 @@ import { ServiceReportModal } from "./service-report-modal";
 import { BrandLogo } from "./brand-logo";
 import { syncDocumentBranding } from "../branding";
 import { usePortalRealtime } from "../hooks/use-realtime";
+import { formatLocalDateTime } from "../utils/billing-format";
 import type { ChecklistItem, InvoiceStatus, JobPhoto, JobStatus, QuoteRecord, WorkspaceSettings } from "../types";
 
 interface PortalMessage {
@@ -448,7 +449,7 @@ export function CustomerPortalView({ token }: { token: string }) {
                         <div class="portal-signature-head">
                           <CheckCircle2 size={14} /> Signed off by <strong>{job.signature.signer_name}</strong>
                           {job.signature.signed_at && (
-                            <span class="text-muted"> · {new Date(job.signature.signed_at).toLocaleDateString()}</span>
+                            <span class="text-muted"> · {formatLocalDateTime(job.signature.signed_at, { dateOnly: true })}</span>
                           )}
                         </div>
                         <div class="signature-preview-img-wrap is-compact">
@@ -518,9 +519,7 @@ export function CustomerPortalView({ token }: { token: string }) {
                           )}
                           <span aria-hidden="true">·</span>
                           <span class="tabular-nums">
-                            {new Date(
-                              msg.created_at.includes("T") ? msg.created_at : `${msg.created_at.replace(" ", "T")}Z`,
-                            ).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}
+                            {formatLocalDateTime(msg.created_at)}
                           </span>
                         </div>
                       </div>
@@ -569,7 +568,7 @@ export function CustomerPortalView({ token }: { token: string }) {
                       <strong>{q.title}</strong> <span class="text-muted">({q.identifier})</span>
                       {isApproved && q.approved_at && (
                         <div class="text-muted" style={{ fontSize: 12, marginTop: 2 }}>
-                          Approved {new Date(q.approved_at).toLocaleDateString()}
+                          Approved {formatLocalDateTime(q.approved_at, { dateOnly: true })}
                         </div>
                       )}
                     </div>
@@ -645,7 +644,9 @@ export function CustomerPortalView({ token }: { token: string }) {
                     <div>
                       <strong><FileText size={14} /> {inv.identifier}</strong>
                       <span class="text-muted" style={{ marginLeft: 8 }}>
-                        {inv.due_date ? `Due ${inv.due_date}` : inv.created_at.slice(0, 10)}
+                        {inv.due_date
+                          ? `Due ${formatLocalDateTime(inv.due_date, { dateOnly: true })}`
+                          : formatLocalDateTime(inv.created_at, { dateOnly: true })}
                       </span>
                     </div>
                     <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>

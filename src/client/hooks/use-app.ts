@@ -1179,10 +1179,11 @@ export function useAppState(
 
   const setInvoicesPage = useCallback((page: number) => setInvoicesPag((p) => ({ ...p, page })), []);
 
-  const addInvoice = useCallback(async (data: { customer_id: string; job_id?: string | null; tax_rate?: number; notes?: string; due_date?: string; lines: { description: string; quantity: number; unit_price: number }[] }) => {
-    await api("POST", "/api/invoices", data);
+  const addInvoice = useCallback(async (data: { customer_id: string; job_id?: string | null; tax_rate?: number; notes?: string; due_date?: string; lines?: { description: string; quantity: number; unit_price: number }[] }) => {
+    const created = await api<Invoice>("POST", "/api/invoices", { ...data, lines: data.lines ?? [] });
     await fetchInvoices(invoicesPag, invoicesStatusFilter);
     await fetchStats();
+    return created || null;
   }, [invoicesPag, invoicesStatusFilter, fetchInvoices, fetchStats]);
 
   const updateInvoice = useCallback(async (id: string, data: Partial<Invoice>) => {
@@ -1195,8 +1196,11 @@ export function useAppState(
     await fetchStats();
   }, [invoicesPag, invoicesStatusFilter, selectedInvoice, fetchInvoices, fetchStats]);
 
-  const deleteInvoice = useCallback(async (id: string) => {
-    await api("DELETE", `/api/invoices/${id}`);
+  const deleteInvoice = useCallback(async (id: string, options?: { unlinkUsedParts?: boolean; skipApi?: boolean }) => {
+    if (!options?.skipApi) {
+      const qs = options?.unlinkUsedParts ? "?unlink_used_parts=true" : "";
+      await api("DELETE", `/api/invoices/${id}${qs}`);
+    }
     if (selectedInvoice && selectedInvoice.id === id) { setSelectedInvoice(null); navigate("/invoices"); }
     await fetchInvoices(invoicesPag, invoicesStatusFilter);
     await fetchStats();

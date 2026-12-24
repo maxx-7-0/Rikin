@@ -152,9 +152,9 @@ export interface AppContextValue {
   setInvoicesStatusFilter: (s: string) => void;
   selectedInvoice: Invoice | null;
   selectInvoice: (id: string | null) => Promise<void>;
-  addInvoice: (data: { customer_id: string; job_id?: string | null; tax_rate?: number; notes?: string; due_date?: string; lines: { description: string; quantity: number; unit_price: number }[] }) => Promise<void>;
+  addInvoice: (data: { customer_id: string; job_id?: string | null; tax_rate?: number; notes?: string; due_date?: string; lines?: { description: string; quantity: number; unit_price: number }[] }) => Promise<Invoice | null>;
   updateInvoice: (id: string, data: Partial<Invoice>) => Promise<void>;
-  deleteInvoice: (id: string) => Promise<void>;
+  deleteInvoice: (id: string, options?: { unlinkUsedParts?: boolean; skipApi?: boolean }) => Promise<void>;
   addInvoicePayment: (
     invoiceId: string,
     payload: { amount: number; method: PaymentMethod; reference?: string; notes?: string; paid_date?: string },

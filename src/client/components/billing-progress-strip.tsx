@@ -29,10 +29,10 @@ export function BillingProgressStrip({
   const paidDone = isFullyPaid;
 
   const steps = [
-    { key: "quote", label: "Quote", done: quoteDone, active: quoteActive },
-    { key: "draft", label: "Draft Invoice", done: draftDone, active: draftActive },
-    { key: "sent", label: "Sent / Due", done: sentDone, active: sentActive },
-    { key: "paid", label: "Paid", done: paidDone, active: false },
+    { key: "quote", label: "Quote", shortLabel: "Quote", done: quoteDone, active: quoteActive },
+    { key: "draft", label: "Draft Invoice", shortLabel: "Draft", done: draftDone, active: draftActive },
+    { key: "sent", label: "Sent / Due", shortLabel: "Sent", done: sentDone, active: sentActive },
+    { key: "paid", label: "Paid", shortLabel: "Paid", done: paidDone, active: false },
   ];
 
   return (
@@ -49,9 +49,11 @@ export function BillingProgressStrip({
         return (
           <div key={step.key} class={`billing-step ${stateClass}`}>
             <span class="billing-step-dot" aria-hidden="true">
-              {step.done ? <Check size={11} strokeWidth={3} /> : idx + 1}
+              {step.done ? <Check size={10} strokeWidth={3} /> : idx + 1}
             </span>
-            <span class="billing-step-label">{step.label}</span>
+            <span class="billing-step-label">
+              {compact ? step.shortLabel : step.label}
+            </span>
             {idx < steps.length - 1 && (
               <span
                 class={`billing-step-line${step.done ? " is-done" : ""}`}

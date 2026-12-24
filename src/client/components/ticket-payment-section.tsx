@@ -8,6 +8,9 @@ import {
   FileEdit,
   Loader2,
   Mail,
+  RefreshCw,
+  Trash2,
+  XCircle,
 } from "lucide-preact";
 import { api } from "../api";
 import { useApp } from "../context";
@@ -18,11 +21,19 @@ import {
   type PendingOfflineTicketPayment,
 } from "../lib/offline-outbox";
 import { PortalModal } from "./portal-modal";
+import { DraftDeleteDialog } from "./draft-delete-dialog";
 import {
   CollectPaymentModal,
   type TicketInvoiceSummary,
   type TicketPaymentRecord,
 } from "./collect-payment-modal";
+import {
+  formatLocalDateTime,
+  formatPaymentMethodLabel,
+  formatPaymentStatusLabel,
+  isManualVoidableMethod,
+  isStripeMethod,
+} from "../utils/billing-format";
 
 export interface DraftInvoiceSummary {
   id: string;
@@ -72,44 +83,9 @@ function formatMoney(cents: number, symbol = "$"): string {
   return `${symbol}${(Math.max(0, cents) / 100).toFixed(2)}`;
 }
 
-function formatMethodLabel(method: TicketPaymentRecord["method"]): string {
-  switch (method) {
-    case "cash":
-      return "Cash";
-    case "check":
-      return "Check";
-    case "stripe_card":
-      return "Card";
-    case "stripe_qr":
-      return "Scan QR";
-    case "customer_portal":
-      return "Portal";
-    case "external":
-      return "Prior / External";
-    case "customer_credit":
-      return "Account Credit";
-    default:
-      return method;
-  }
-}
-
-function formatStatusLabel(status: TicketPaymentRecord["status"]): string {
-  switch (status) {
-    case "succeeded":
-      return "Paid";
-    case "pending":
-      return "Pending";
-    case "pending_sync":
-      return "Pending Sync";
-    case "voided":
-      return "Voided";
-    case "failed":
-      return "Failed";
-    case "refunded":
-      return "Refunded";
-    default:
-      return status;
-  }
+function formatTicketStatusLabel(status: TicketPaymentRecord["status"]): string {
+  if (status === "pending_sync") return "Pending Sync";
+  return formatPaymentStatusLabel(status);
 }
 
 export function TicketPaymentSection({
@@ -139,7 +115,7 @@ export function TicketPaymentSection({
   onPaymentsChanged?: () => void;
   onReviewDraft?: (invoiceId: string) => void;
 }) {
-  const { navigate } = useApp();
+  const { navigate, authStatus } = useApp();
   const { isOffline } = useConnectivity();
   const [data, setData] = useState<TicketPaymentsApiResponse | null>(null);
   const [pendingOffline, setPendingOffline] = useState<PendingOfflineTicketPayment[]>([]);
@@ -154,9 +130,16 @@ export function TicketPaymentSection({
   const [voidBusy, setVoidBusy] = useState(false);
   const [voidError, setVoidError] = useState<string | null>(null);
   const [receiptBusyId, setReceiptBusyId] = useState<string | null>(null);
+  const [stripeActionBusyId, setStripeActionBusyId] = useState<string | null>(null);
   const [receiptToast, setReceiptToast] = useState<string | null>(null);
   const [assignTargets, setAssignTargets] = useState<Record<string, string>>({});
   const [assignBusyId, setAssignBusyId] = useState<string | null>(null);
+  const [deleteDraftTarget, setDeleteDraftTarget] = useState<DraftInvoiceSummary | null>(null);
+
+  const perms = authStatus.user?.effectivePermissions;
+  const isSystemAdmin = Boolean(authStatus.user?.isSystemAdmin || authStatus.user?.role === "admin");
+  const canDeleteDraft =
+    !authStatus.rbacEnabled || isSystemAdmin || Boolean(perms?.["action.jobs.delete"]);
 
   const loadPayments = useCallback(async () => {
     if (!ticketId) return;
@@ -223,18 +206,29 @@ export function TicketPaymentSection({
     [unsyncedOffline],
   );
 
-  // Per-invoice effective summaries incorporating locally queued offline payments
+  // Per-invoice effective summaries incorporating locally queued offline payments (single & multi-invoice)
   const effectiveInvoices = useMemo<TicketInvoiceSummary[]>(() => {
     const baseInvoices = data?.invoices || [];
     if (baseInvoices.length === 0) return [];
     const queuedByInvoice = new Map<string, number>();
     let unassignedQueuedCents = 0;
     for (const p of unsyncedOffline) {
-      const amt = Math.max(0, p.amount_cents);
-      if (p.invoice_id && baseInvoices.some((inv) => inv.id === p.invoice_id)) {
-        queuedByInvoice.set(p.invoice_id, (queuedByInvoice.get(p.invoice_id) || 0) + amt);
+      if (Array.isArray(p.allocations) && p.allocations.length > 0) {
+        for (const a of p.allocations) {
+          if (a.invoice_id && baseInvoices.some((inv) => inv.id === a.invoice_id)) {
+            queuedByInvoice.set(
+              a.invoice_id,
+              (queuedByInvoice.get(a.invoice_id) || 0) + Math.max(0, a.amount_cents),
+            );
+          }
+        }
       } else {
-        unassignedQueuedCents += amt;
+        const amt = Math.max(0, p.amount_cents);
+        if (p.invoice_id && baseInvoices.some((inv) => inv.id === p.invoice_id)) {
+          queuedByInvoice.set(p.invoice_id, (queuedByInvoice.get(p.invoice_id) || 0) + amt);
+        } else {
+          unassignedQueuedCents += amt;
+        }
       }
     }
     const defaultUnpaidId = baseInvoices.find((inv) => inv.balance_due_cents > 0)?.id ?? null;
@@ -291,7 +285,6 @@ export function TicketPaymentSection({
     return data?.payment_status || "unpaid";
   }, [effectivePaidCents, effectiveBalanceCents, invoiceTotalCents, data?.payment_status]);
 
-  // Display unpaid invoices first (oldest-unpaid first), then paid invoices
   const orderedBreakdownInvoices = useMemo(() => {
     const unpaid = effectiveInvoices.filter((inv) => inv.balance_due_cents > 0);
     const paid = effectiveInvoices.filter((inv) => inv.balance_due_cents <= 0);
@@ -315,6 +308,12 @@ export function TicketPaymentSection({
         ticket_id: p.ticket_id,
         invoice_id: invId,
         invoice_identifier: invId ? invoiceIdentifierMap.get(invId) ?? null : null,
+        allocation_mode: p.allocation_mode,
+        allocations: p.allocations?.map((a) => ({
+          invoice_id: a.invoice_id,
+          invoice_identifier: invoiceIdentifierMap.get(a.invoice_id) ?? null,
+          amount_cents: a.amount_cents,
+        })),
         method: p.method,
         amount_cents: p.amount_cents,
         tendered_cents: p.tendered_cents,
@@ -335,6 +334,11 @@ export function TicketPaymentSection({
   const canVoid = Boolean(data?.can_void && !isOffline);
   const hasCollectibleBalance =
     effectiveBalanceCents > 0 || effectiveInvoices.some((inv) => inv.balance_due_cents > 0);
+
+  const showToast = (msg: string) => {
+    setReceiptToast(msg);
+    window.setTimeout(() => setReceiptToast(null), 5000);
+  };
 
   const handleConfirmVoid = async () => {
     if (!voidTarget || voidBusy) return;
@@ -362,6 +366,69 @@ export function TicketPaymentSection({
     }
   };
 
+  const handleCheckPendingStripe = async (paymentId: string) => {
+    if (stripeActionBusyId) return;
+    setStripeActionBusyId(paymentId);
+    setError(null);
+    try {
+      const res = await api<{
+        payment?: TicketPaymentRecord;
+        status?: string;
+        settled?: boolean;
+        message?: string;
+      }>(
+        "GET",
+        `/api/tickets/${encodeURIComponent(ticketId)}/payments/${encodeURIComponent(paymentId)}/status`,
+      );
+      await loadPayments();
+      onPaymentsChanged?.();
+      const st = res.payment?.status || res.status;
+      if (res.settled || st === "succeeded") {
+        showToast("Stripe confirmed payment succeeded — balances updated.");
+      } else if (st === "expired") {
+        showToast("Pending Stripe payment attempt expired.");
+      } else {
+        showToast(res.message || `Latest Stripe status: ${formatPaymentStatusLabel(st)}.`);
+      }
+    } catch (err) {
+      setError((err as Error).message || "Unable to check Stripe payment status.");
+    } finally {
+      setStripeActionBusyId(null);
+    }
+  };
+
+  const handleCancelPendingStripe = async (paymentId: string) => {
+    if (stripeActionBusyId) return;
+    setStripeActionBusyId(paymentId);
+    setError(null);
+    try {
+      const res = await api<{
+        ok?: boolean;
+        status?: string;
+        settled_instead_of_cancelled?: boolean;
+        message?: string;
+      }>(
+        "POST",
+        `/api/tickets/${encodeURIComponent(ticketId)}/payments/${encodeURIComponent(paymentId)}/cancel`,
+        {},
+      );
+      await loadPayments();
+      onPaymentsChanged?.();
+      if (res.settled_instead_of_cancelled) {
+        showToast(
+          res.message ||
+            "Stripe already settled this payment — recorded as Paid instead of canceling.",
+        );
+      } else {
+        showToast(res.message || "Pending Stripe attempt canceled.");
+      }
+    } catch (err) {
+      setError((err as Error).message || "Unable to cancel pending Stripe attempt.");
+    } finally {
+      setStripeActionBusyId(null);
+    }
+  };
+
   const handleSendRowReceipt = async (paymentId: string) => {
     if (receiptBusyId) return;
     setReceiptBusyId(paymentId);
@@ -373,8 +440,7 @@ export function TicketPaymentSection({
         `/api/tickets/${encodeURIComponent(ticketId)}/payments/${encodeURIComponent(paymentId)}/receipt`,
         {},
       );
-      setReceiptToast(res.message || "Receipt sent.");
-      window.setTimeout(() => setReceiptToast(null), 4000);
+      showToast(res.message || "Receipt sent.");
     } catch (err) {
       setError((err as Error).message || "Unable to send receipt.");
     } finally {
@@ -525,19 +591,31 @@ export function TicketPaymentSection({
                       {formatMoney(d.total_cents, sym)} (not yet due)
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    class="btn btn-sm"
-                    onClick={() => {
-                      if (onReviewDraft) {
-                        onReviewDraft(d.id);
-                      } else {
-                        navigate(`/invoices/${encodeURIComponent(d.id)}`);
-                      }
-                    }}
-                  >
-                    <FileEdit size={13} /> Review &amp; Issue
-                  </button>
+                  <div class="ticket-pay-draft-actions">
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      onClick={() => {
+                        if (onReviewDraft) {
+                          onReviewDraft(d.id);
+                        } else {
+                          navigate(`/invoices/${encodeURIComponent(d.id)}`);
+                        }
+                      }}
+                    >
+                      <FileEdit size={13} /> Review &amp; Issue
+                    </button>
+                    {canDeleteDraft && !isOffline && (
+                      <button
+                        type="button"
+                        class="btn btn-sm btn-danger"
+                        onClick={() => setDeleteDraftTarget(d)}
+                        title={`Delete Draft ${d.identifier}`}
+                      >
+                        <Trash2 size={13} /> Delete Draft
+                      </button>
+                    )}
+                  </div>
                 </div>
               ))}
             </div>
@@ -555,8 +633,8 @@ export function TicketPaymentSection({
                 {unassignedPayments.map((up) => (
                   <div key={up.id} class="ticket-pay-unassigned-item">
                     <span class="tabular-nums">
-                      <strong>{formatMoney(up.amount_cents, sym)}</strong> · {formatMethodLabel(up.method)} ·{" "}
-                      {new Date(up.collected_at).toLocaleDateString()}
+                      <strong>{formatMoney(up.amount_cents, sym)}</strong> · {formatPaymentMethodLabel(up.method)} ·{" "}
+                      {formatLocalDateTime(up.collected_at)}
                     </span>
                     <div class="ticket-pay-unassigned-ctrl">
                       <select
@@ -608,46 +686,70 @@ export function TicketPaymentSection({
                 <div class="ticket-pay-list">
                   {combinedHistory.map((p) => {
                     const isVoided = p.status === "voided";
+                    const isExpiredOrFailed = p.status === "expired" || p.status === "failed";
+                    const isPending = p.status === "pending";
                     const isPendingSync = p.status === "pending_sync";
+                    const canManagePendingStripe = !isOffline && isPending && isStripeMethod(p.method);
                     const canVoidRow =
                       canVoid &&
                       !isPendingSync &&
                       p.status === "succeeded" &&
-                      (p.method === "cash" ||
-                        p.method === "check" ||
-                        p.method === "external" ||
-                        p.method === "customer_credit");
+                      isManualVoidableMethod(p.method);
                     const canEmailReceipt =
                       !isOffline &&
                       !isPendingSync &&
                       p.status === "succeeded" &&
                       Boolean(data?.customer_email || customerEmail);
+                    const isSplitMulti = Array.isArray(p.allocations) && p.allocations.length > 1;
+                    const needsReview = Boolean(p.needs_admin_review);
 
                     return (
-                      <div key={p.id} class={`ticket-pay-row${isVoided ? " is-voided" : ""}`}>
+                      <div
+                        key={p.id}
+                        class={`ticket-pay-row${isVoided || isExpiredOrFailed ? " is-voided" : isPending ? " is-pending-muted" : ""}`}
+                      >
                         <div class="ticket-pay-row-main">
                           <div class="ticket-pay-row-top">
-                            <strong class={`ticket-pay-row-amt tabular-nums${isVoided ? " is-strike" : ""}`}>
+                            <strong
+                              class={`ticket-pay-row-amt tabular-nums${isVoided || isExpiredOrFailed ? " is-strike" : ""}`}
+                            >
                               {formatMoney(p.amount_cents, sym)}
                             </strong>
                             <span class="ticket-pay-row-method">
-                              {formatMethodLabel(p.method)}
+                              {formatPaymentMethodLabel(p.method)}
                               {p.check_number ? ` #${p.check_number}` : ""}
                             </span>
                             <span class={`ticket-pay-row-state is-${p.status}`}>
-                              {formatStatusLabel(p.status)}
+                              {formatTicketStatusLabel(p.status)}
                             </span>
+                            {needsReview && (
+                              <span class="pay-admin-review-tag">
+                                <AlertTriangle size={11} /> Admin Review
+                              </span>
+                            )}
                           </div>
                           <div class="ticket-pay-row-meta">
-                            {p.invoice_identifier && (
+                            {isSplitMulti && p.allocations ? (
+                              <>
+                                <span class="tabular-nums">
+                                  {p.allocations
+                                    .map(
+                                      (a) =>
+                                        `${a.invoice_identifier || invoiceIdentifierMap.get(a.invoice_id) || "Invoice"} ${formatMoney(a.amount_cents, sym)}`,
+                                    )
+                                    .join(" + ")}
+                                </span>
+                                <span aria-hidden="true">·</span>
+                              </>
+                            ) : p.invoice_identifier ? (
                               <>
                                 <span class="tabular-nums">{p.invoice_identifier}</span>
                                 <span aria-hidden="true">·</span>
                               </>
-                            )}
+                            ) : null}
                             <span>{p.collected_by_name}</span>
                             <span aria-hidden="true">·</span>
-                            <span>{new Date(p.collected_at).toLocaleString()}</span>
+                            <span>{formatLocalDateTime(p.collected_at)}</span>
                             {p.change_due_cents != null && p.change_due_cents > 0 && (
                               <>
                                 <span aria-hidden="true">·</span>
@@ -658,6 +760,11 @@ export function TicketPaymentSection({
                             )}
                           </div>
                           {p.notes && <div class="ticket-pay-row-note">{p.notes}</div>}
+                          {needsReview && (p.unallocated_excess_cents || 0) > 0 && (
+                            <div class="ticket-pay-void-note" style={{ color: "var(--warning)" }}>
+                              Excess unallocated: {formatMoney(p.unallocated_excess_cents || 0, sym)} (Admin review required)
+                            </div>
+                          )}
                           {isVoided && (
                             <div class="ticket-pay-void-note">
                               Voided{p.voided_by_name ? ` by ${p.voided_by_name}` : ""}
@@ -680,6 +787,28 @@ export function TicketPaymentSection({
                                 class="ticket-pay-row-thumb"
                               />
                             </button>
+                          )}
+                          {canManagePendingStripe && (
+                            <>
+                              <button
+                                type="button"
+                                class="btn btn-sm"
+                                disabled={stripeActionBusyId === p.id}
+                                onClick={() => void handleCheckPendingStripe(p.id)}
+                                title="Poll Stripe for latest status"
+                              >
+                                <RefreshCw size={12} /> Check Status
+                              </button>
+                              <button
+                                type="button"
+                                class="btn btn-sm btn-danger"
+                                disabled={stripeActionBusyId === p.id}
+                                onClick={() => void handleCancelPendingStripe(p.id)}
+                                title="Verify with Stripe and cancel if still pending"
+                              >
+                                <XCircle size={12} /> Cancel Attempt
+                              </button>
+                            </>
                           )}
                           {canEmailReceipt && (
                             <button
@@ -745,6 +874,27 @@ export function TicketPaymentSection({
         }}
       />
 
+      {/* Safe Draft Delete Dialog */}
+      <DraftDeleteDialog
+        open={Boolean(deleteDraftTarget)}
+        invoice={
+          deleteDraftTarget
+            ? {
+                id: deleteDraftTarget.id,
+                identifier: deleteDraftTarget.identifier,
+                status: "draft",
+                total: deleteDraftTarget.total_cents / 100,
+              }
+            : null
+        }
+        onClose={() => setDeleteDraftTarget(null)}
+        onDeleted={async () => {
+          await loadPayments();
+          onPaymentsChanged?.();
+        }}
+        onError={(msg) => setError(msg)}
+      />
+
       {/* Check Photo Preview Modal */}
       <PortalModal
         open={Boolean(previewPhotoUrl)}
@@ -765,7 +915,7 @@ export function TicketPaymentSection({
         title="Void Payment"
         subtitle={
           voidTarget
-            ? `${formatMethodLabel(voidTarget.method)} · ${formatMoney(voidTarget.amount_cents, sym)}`
+            ? `${formatPaymentMethodLabel(voidTarget.method)} · ${formatMoney(voidTarget.amount_cents, sym)}`
             : undefined
         }
         onClose={() => {
@@ -775,7 +925,7 @@ export function TicketPaymentSection({
         size="sm"
       >
         <p class="text-muted" style={{ marginBottom: "12px", fontSize: "13.5px" }}>
-          Voiding marks this payment as voided without deleting the audit record and restores the ticket&apos;s balance due.
+          Voiding marks this payment as voided without deleting the audit record and restores the affected invoice balances.
         </p>
         <div class="form-group">
           <label htmlFor="void-reason-input">Void Reason *</label>

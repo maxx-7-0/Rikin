@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import Stripe from "stripe";
 import { OpenAPIHono, createRoute, z } from "./app-factory.js";
-import { query, get, run } from "./db.js";
+import { query, get, run, runInTransactionSync } from "./db.js";
 import {
   deleteAppSetting,
   emitWebhookEvent,
@@ -33,6 +33,7 @@ import { emitRealtimeEvent } from "./lib/realtime-bus.js";
 import { ensureServiceReportSchema } from "./lib/service-report-pdf.js";
 import {
   ensureBillingPipelineSchema,
+  getAlreadyBilledPartRefsSync,
   nextPaddedInvoiceIdentifier,
   recalculateInvoiceTotals,
 } from "./lib/billing-pipeline.js";
@@ -1436,8 +1437,12 @@ fsmSuiteApp.openapi(
       ],
     );
 
-    // Load any parts already marked Used on the linked job so matching quote lines link & lock cleanly (zero duplicates!)
-    const usedJobMats = linkedJobId
+    // Load any parts already marked Used on the linked job that are NOT already billed on another active invoice!
+    const alreadyBilledOnJob = linkedJobId
+      ? runInTransactionSync((db) => getAlreadyBilledPartRefsSync(db, linkedJobId, inv!.id))
+      : null;
+
+    const rawUsedJobMats = linkedJobId
       ? await query<{
           id: string;
           material_id: string;
@@ -1459,6 +1464,13 @@ fsmSuiteApp.openapi(
           [linkedJobId],
         )
       : [];
+    const usedJobMats = rawUsedJobMats.filter((um) => {
+      if (!alreadyBilledOnJob) return true;
+      if (alreadyBilledOnJob.byLogId.has(um.id)) return false;
+      const byPart = alreadyBilledOnJob.byPartId.get(um.material_id);
+      if (byPart && byPart.total_qty >= Number(um.quantity || 0) - 0.001) return false;
+      return true;
+    });
     const matchedUsedMaterialIds = new Set<string>();
 
     if (items.length > 0) {
@@ -1474,7 +1486,16 @@ fsmSuiteApp.openapi(
         }
 
         const matchedUsed = item.material_id
-          ? usedJobMats.find((um) => um.material_id === item.material_id)
+          ? rawUsedJobMats.find((um) => {
+              if (um.material_id !== item.material_id) return false;
+              const byLog = alreadyBilledOnJob?.byLogId.get(um.id);
+              if (byLog && byLog.status !== "draft") return false;
+              const byPart = alreadyBilledOnJob?.byPartId.get(um.material_id);
+              if (byPart && byPart.primary.status !== "draft" && byPart.total_qty >= Number(um.quantity || 0) - 0.001) {
+                return false;
+              }
+              return true;
+            })
           : undefined;
         if (matchedUsed && item.material_id) {
           matchedUsedMaterialIds.add(item.material_id);
@@ -1519,7 +1540,7 @@ fsmSuiteApp.openapi(
       );
     }
 
-    // Append any already-used parts on the job that were NOT already included in the quote option
+    // Append any already-used parts on the job that were NOT already included in the quote option or another active invoice
     for (const um of usedJobMats) {
       if (matchedUsedMaterialIds.has(um.material_id)) continue;
       const unitPrice =
@@ -4485,6 +4506,7 @@ fsmSuiteApp.post("/api/webhooks/stripe", async (c) => {
     const amountCents = Number(pi.amount_received || pi.amount || 0);
     if (amountCents > 0) {
       const result = await finalizeVerifiedStripePayment({
+        paymentId: pi.metadata?.payment_id || null,
         ticketId: pi.metadata?.ticket_id || null,
         invoiceId: pi.metadata?.invoice_id || null,
         amountCents,
@@ -4504,6 +4526,7 @@ fsmSuiteApp.post("/api/webhooks/stripe", async (c) => {
       if (amountCents > 0) {
         const isInAppQr = session.metadata?.source === "in_app_qr";
         const result = await finalizeVerifiedStripePayment({
+          paymentId: session.metadata?.payment_id || null,
           ticketId: session.metadata?.ticket_id || null,
           invoiceId: session.metadata?.invoice_id || null,
           amountCents,
@@ -4512,8 +4535,8 @@ fsmSuiteApp.post("/api/webhooks/stripe", async (c) => {
           paymentIntentId: typeof session.payment_intent === "string" ? session.payment_intent : null,
           collectedByUserId: session.metadata?.collected_by_user_id || null,
           collectedByName:
-            session.metadata?.collected_by_name || (isInAppQr ? "Scan-to-Pay QR" : "Customer Portal (Stripe)"),
-          notes: isInAppQr ? "Paid via Scan-to-Pay QR" : "Online balance payment via Customer Portal",
+            session.metadata?.collected_by_name || (isInAppQr ? "Scan QR" : "Portal"),
+          notes: isInAppQr ? "Paid via Scan QR" : "Online balance payment via Customer Portal",
           origin: resolveSafeAppOrigin(c),
         });
         const tid = result.state?.ticket_id || session.metadata?.ticket_id;

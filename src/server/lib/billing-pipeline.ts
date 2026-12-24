@@ -390,12 +390,21 @@ export function getInvoiceUncreditedCentsSync(
   const payRow = db
     .prepare(
       `SELECT
-         COALESCE(SUM(CASE WHEN status = 'succeeded' THEN amount_cents ELSE 0 END), 0) AS paid_cents,
+         COALESCE(SUM(CASE WHEN src.status = 'succeeded' THEN src.alloc_cents ELSE 0 END), 0) AS paid_cents,
          COUNT(*) AS total_cnt
-       FROM ticket_payments
-       WHERE invoice_id = ?`,
+       FROM (
+         SELECT tp.id, tp.status, tpa.amount_cents AS alloc_cents
+         FROM ticket_payment_allocations tpa
+         JOIN ticket_payments tp ON tp.id = tpa.payment_id
+         WHERE tpa.invoice_id = ?
+         UNION ALL
+         SELECT tp.id, tp.status, tp.amount_cents AS alloc_cents
+         FROM ticket_payments tp
+         WHERE tp.invoice_id = ?
+           AND NOT EXISTS (SELECT 1 FROM ticket_payment_allocations a WHERE a.payment_id = tp.id)
+       ) src`,
     )
-    .get(sourceInvoiceId) as { paid_cents: number; total_cnt: number } | undefined;
+    .get(sourceInvoiceId, sourceInvoiceId) as { paid_cents: number; total_cnt: number } | undefined;
 
   let paidCents = Math.max(0, Math.round(Number(payRow?.paid_cents || 0)));
   if (Number(payRow?.total_cnt || 0) === 0 && inv.status === "paid" && totalCents > 0) {
@@ -442,10 +451,111 @@ export function getInvoiceUncreditedCentsSync(
   };
 }
 
+export interface BilledPartRef {
+  invoice_id: string;
+  invoice_identifier: string;
+  status: string;
+  quantity: number;
+  source_part_id: string | null;
+  source_part_log_id: string | null;
+  source_box_id: string | null;
+}
+
 /**
- * Safeguard #3 — Cancel / Void & Delete Safety Inspector:
- * Checks whether an invoice has succeeded payments or locked used_part rows so
- * silent cancellation/deletion is blocked until the admin explicitly acknowledges.
+ * Inspects ALL non-cancelled invoices on a ticket (both issued AND other drafts)
+ * for locked `used_part` lines so parts cannot be double-billed across active invoices.
+ */
+export function getAlreadyBilledPartRefsSync(
+  db: RawDb,
+  jobId: string,
+  excludeInvoiceId?: string | null,
+): {
+  byLogId: Map<string, BilledPartRef>;
+  byPartAndBox: Map<string, BilledPartRef>;
+  byPartId: Map<string, { total_qty: number; primary: BilledPartRef }>;
+} {
+  const rows = db
+    .prepare(
+      `SELECT il.invoice_id, i.identifier AS invoice_identifier, i.status,
+              il.quantity, il.source_part_id, il.source_part_log_id, il.source_box_id
+       FROM invoice_lines il
+       JOIN invoices i ON i.id = il.invoice_id
+       WHERE i.job_id = ?
+         AND i.status != 'cancelled'
+         AND il.is_locked_used_part = 1
+         AND (? IS NULL OR i.id != ?)
+       ORDER BY CASE WHEN i.status != 'draft' THEN 0 ELSE 1 END ASC, i.created_at ASC, il.rowid ASC`,
+    )
+    .all(jobId, excludeInvoiceId ?? null, excludeInvoiceId ?? null) as unknown as BilledPartRef[];
+
+  const byLogId = new Map<string, BilledPartRef>();
+  const byPartAndBox = new Map<string, BilledPartRef>();
+  const byPartId = new Map<string, { total_qty: number; primary: BilledPartRef }>();
+
+  for (const r of rows) {
+    if (r.source_part_log_id && !byLogId.has(r.source_part_log_id)) {
+      byLogId.set(r.source_part_log_id, r);
+    }
+    if (r.source_part_id && r.source_box_id) {
+      const key = `${r.source_part_id}::${r.source_box_id}`;
+      if (!byPartAndBox.has(key)) byPartAndBox.set(key, r);
+    }
+    if (r.source_part_id) {
+      const existing = byPartId.get(r.source_part_id);
+      if (existing) {
+        existing.total_qty = Math.round((existing.total_qty + Number(r.quantity || 0)) * 100) / 100;
+      } else {
+        byPartId.set(r.source_part_id, { total_qty: Number(r.quantity || 0), primary: r });
+      }
+    }
+  }
+
+  return { byLogId, byPartAndBox, byPartId };
+}
+
+export function findDuplicateBillingRef(
+  refs: ReturnType<typeof getAlreadyBilledPartRefsSync>,
+  line: {
+    source_part_id?: string | null;
+    source_part_log_id?: string | null;
+    source_box_id?: string | null;
+  },
+): BilledPartRef | null {
+  if (line.source_part_log_id) {
+    const byLog = refs.byLogId.get(line.source_part_log_id);
+    if (byLog) return byLog;
+  }
+  if (line.source_part_id && line.source_box_id) {
+    const byBox = refs.byPartAndBox.get(`${line.source_part_id}::${line.source_box_id}`);
+    if (byBox) return byBox;
+  }
+  if (line.source_part_id) {
+    const byPart = refs.byPartId.get(line.source_part_id);
+    if (byPart) return byPart.primary;
+  }
+  return null;
+}
+
+export interface DuplicateUsedPartInfo {
+  line_id: string;
+  description: string;
+  billed_on_invoice_id: string;
+  billed_on_invoice_identifier: string;
+  duplicate_of_invoice_id: string;
+  duplicate_of_invoice_identifier: string;
+}
+
+export interface UnbilledUsedPartInfo {
+  line_id: string;
+  description: string;
+  source_part_id: string | null;
+  source_part_log_id: string | null;
+}
+
+/**
+ * Safeguard #3 — Cancel / Void & Safe Draft Delete Inspector:
+ * Checks whether an invoice has succeeded payments or locked used_part rows, and classifies
+ * locked used_parts into duplicates (already billed on another active invoice) vs unbilled parts.
  */
 export async function inspectInvoiceSafetyGuards(invoiceId: string): Promise<{
   has_succeeded_payments: boolean;
@@ -454,29 +564,109 @@ export async function inspectInvoiceSafetyGuards(invoiceId: string): Promise<{
   has_locked_used_parts: boolean;
   locked_used_parts_count: number;
   locked_part_descriptions: string[];
+  duplicate_used_parts: DuplicateUsedPartInfo[];
+  unbilled_used_parts: UnbilledUsedPartInfo[];
+  all_locked_parts_are_duplicates: boolean;
 }> {
   await ensureBillingPipelineSchema();
-  const payRow = await get<{ paid_cents: number; cnt: number }>(
-    `SELECT COALESCE(SUM(amount_cents), 0) AS paid_cents, COUNT(*) AS cnt
-     FROM ticket_payments
-     WHERE invoice_id = ? AND status = 'succeeded'`,
-    [invoiceId],
-  );
-  const lockedRows = await query<{ description: string }>(
-    `SELECT description FROM invoice_lines
-     WHERE invoice_id = ? AND is_locked_used_part = 1`,
-    [invoiceId],
-  );
-  const paidCents = Math.max(0, Number(payRow?.paid_cents || 0));
-  const succeededCount = Number(payRow?.cnt || 0);
-  return {
-    has_succeeded_payments: paidCents > 0 || succeededCount > 0,
-    paid_cents: paidCents,
-    succeeded_payment_count: succeededCount,
-    has_locked_used_parts: lockedRows.length > 0,
-    locked_used_parts_count: lockedRows.length,
-    locked_part_descriptions: lockedRows.map((r) => r.description),
-  };
+  return runInTransactionSync((db) => {
+    const inv = db
+      .prepare("SELECT id, job_id FROM invoices WHERE id = ?")
+      .get(invoiceId) as { id: string; job_id: string | null } | undefined;
+
+    const hasAllocTable = Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ticket_payment_allocations'").get(),
+    );
+
+    const payRow = hasAllocTable
+      ? (db
+          .prepare(
+            `SELECT COALESCE(SUM(src.alloc_cents), 0) AS paid_cents, COUNT(*) AS cnt
+             FROM (
+               SELECT tp.id, tpa.amount_cents AS alloc_cents
+               FROM ticket_payment_allocations tpa
+               JOIN ticket_payments tp ON tp.id = tpa.payment_id
+               WHERE tpa.invoice_id = ? AND tp.status = 'succeeded'
+               UNION ALL
+               SELECT tp.id, tp.amount_cents AS alloc_cents
+               FROM ticket_payments tp
+               WHERE tp.invoice_id = ? AND tp.status = 'succeeded'
+                 AND NOT EXISTS (SELECT 1 FROM ticket_payment_allocations a WHERE a.payment_id = tp.id)
+             ) src`,
+          )
+          .get(invoiceId, invoiceId) as { paid_cents: number; cnt: number } | undefined)
+      : (db
+          .prepare(
+            `SELECT COALESCE(SUM(amount_cents), 0) AS paid_cents, COUNT(*) AS cnt
+             FROM ticket_payments
+             WHERE invoice_id = ? AND status = 'succeeded'`,
+          )
+          .get(invoiceId) as { paid_cents: number; cnt: number } | undefined);
+
+    const lockedRows = db
+      .prepare(
+        `SELECT id, description, source_part_id, source_part_log_id, source_box_id
+         FROM invoice_lines
+         WHERE invoice_id = ? AND is_locked_used_part = 1`,
+      )
+      .all(invoiceId) as Array<{
+      id: string;
+      description: string;
+      source_part_id: string | null;
+      source_part_log_id: string | null;
+      source_box_id: string | null;
+    }>;
+
+    const duplicateUsedParts: DuplicateUsedPartInfo[] = [];
+    const unbilledUsedParts: UnbilledUsedPartInfo[] = [];
+
+    if (lockedRows.length > 0 && inv?.job_id) {
+      const otherRefs = getAlreadyBilledPartRefsSync(db, inv.job_id, invoiceId);
+      for (const row of lockedRows) {
+        const dup = findDuplicateBillingRef(otherRefs, row);
+        if (dup) {
+          duplicateUsedParts.push({
+            line_id: row.id,
+            description: row.description,
+            billed_on_invoice_id: dup.invoice_id,
+            billed_on_invoice_identifier: dup.invoice_identifier,
+            duplicate_of_invoice_id: dup.invoice_id,
+            duplicate_of_invoice_identifier: dup.invoice_identifier,
+          });
+        } else {
+          unbilledUsedParts.push({
+            line_id: row.id,
+            description: row.description,
+            source_part_id: row.source_part_id,
+            source_part_log_id: row.source_part_log_id,
+          });
+        }
+      }
+    } else {
+      for (const row of lockedRows) {
+        unbilledUsedParts.push({
+          line_id: row.id,
+          description: row.description,
+          source_part_id: row.source_part_id,
+          source_part_log_id: row.source_part_log_id,
+        });
+      }
+    }
+
+    const paidCents = Math.max(0, Number(payRow?.paid_cents || 0));
+    const succeededCount = Number(payRow?.cnt || 0);
+    return {
+      has_succeeded_payments: paidCents > 0 || succeededCount > 0,
+      paid_cents: paidCents,
+      succeeded_payment_count: succeededCount,
+      has_locked_used_parts: lockedRows.length > 0,
+      locked_used_parts_count: lockedRows.length,
+      locked_part_descriptions: lockedRows.map((r) => r.description),
+      duplicate_used_parts: duplicateUsedParts,
+      unbilled_used_parts: unbilledUsedParts,
+      all_locked_parts_are_duplicates: lockedRows.length > 0 && unbilledUsedParts.length === 0,
+    };
+  });
 }
 
 export interface UsedPartSyncInput {
@@ -502,7 +692,7 @@ export interface UsedPartSyncInput {
 export async function syncUsedPartToDraftInvoice(input: UsedPartSyncInput): Promise<{
   invoice_id: string;
   invoice_identifier: string;
-  action: "linked_existing_line" | "incremented_used_part" | "added_to_draft" | "created_draft";
+  action: "linked_existing_line" | "incremented_used_part" | "added_to_draft" | "created_draft" | "already_billed";
 } | null> {
   await ensureBillingPipelineSchema();
   const qty = Math.max(0.01, Number(input.quantity || 1));
@@ -514,6 +704,56 @@ export async function syncUsedPartToDraftInvoice(input: UsedPartSyncInput): Prom
       .prepare("SELECT id, identifier, customer_id FROM jobs WHERE id = ?")
       .get(input.jobId) as { id: string; identifier: string; customer_id: string } | undefined;
     if (!job) return null;
+
+    // Part 2: Check ALL non-cancelled invoices on this ticket (issued AND drafts)
+    // before attaching or locking a used_part so the exact same part log / box is never double-billed!
+    const allBilled = getAlreadyBilledPartRefsSync(db, input.jobId);
+    if (input.sourcePartLogId) {
+      const existingByLog = allBilled.byLogId.get(input.sourcePartLogId);
+      if (existingByLog) {
+        if (existingByLog.status !== "draft") {
+          return {
+            invoice_id: existingByLog.invoice_id,
+            invoice_identifier: existingByLog.invoice_identifier,
+            action: "already_billed",
+          };
+        }
+        // If it's already locked on a Draft with the exact same log id and same quantity, keep idempotent
+        if (Math.abs(Number(existingByLog.quantity || 0) - qty) <= 0.001) {
+          return {
+            invoice_id: existingByLog.invoice_id,
+            invoice_identifier: existingByLog.invoice_identifier,
+            action: "already_billed",
+          };
+        }
+      }
+    }
+    if (input.sourceBoxId) {
+      const existingByBox = allBilled.byPartAndBox.get(`${input.materialId}::${input.sourceBoxId}`);
+      if (existingByBox) {
+        return {
+          invoice_id: existingByBox.invoice_id,
+          invoice_identifier: existingByBox.invoice_identifier,
+          action: "already_billed",
+        };
+      }
+    }
+    // Also check if total billed quantity across issued/active invoices for this material already covers total job_materials qty
+    const totalLoggedRow = db
+      .prepare("SELECT COALESCE(SUM(quantity), 0) AS logged_qty FROM job_materials WHERE job_id = ? AND material_id = ?")
+      .get(input.jobId, input.materialId) as { logged_qty: number } | undefined;
+    const billedForPart = allBilled.byPartId.get(input.materialId);
+    if (
+      billedForPart &&
+      Number(totalLoggedRow?.logged_qty || 0) > 0 &&
+      billedForPart.total_qty >= Number(totalLoggedRow?.logged_qty || 0) - 0.001
+    ) {
+      return {
+        invoice_id: billedForPart.primary.invoice_id,
+        invoice_identifier: billedForPart.primary.invoice_identifier,
+        action: "already_billed",
+      };
+    }
 
     // Look for an open Draft invoice on this ticket
     const openDraft = db

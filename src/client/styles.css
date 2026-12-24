@@ -2139,7 +2139,21 @@ button.stat-card:hover { background: var(--surface-sunken); box-shadow: var(--sh
   align-items: center;
   gap: 7px;
 }
-.field-section-head, .field-sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.field-section-head, .field-sheet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.field-section-head > h3, .field-sheet-head > h3 {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.field-section-head > .action-btns {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
 .field-sheet textarea, .field-part-row select, .field-part-row input, .field-inline-form input {
   width: 100%;
   min-height: 44px;
@@ -10583,6 +10597,22 @@ tr.is-selected-row,
     display: flex !important;
   }
 
+  .doc-print-only.doc-print-draft-watermark {
+    display: block !important;
+    position: fixed;
+    top: 42%;
+    left: 50%;
+    transform: translate(-50%, -50%) rotate(-32deg);
+    font-size: 46px;
+    font-weight: 800;
+    letter-spacing: 0.1em;
+    color: rgba(180, 83, 9, 0.14) !important;
+    background: transparent !important;
+    pointer-events: none;
+    white-space: nowrap;
+    z-index: 999;
+  }
+
   body:has(.invoice-print-page) .sidebar,
   body:has(.invoice-print-page) .mobile-topbar,
   body:has(.invoice-print-page) .detail-sidebar,
@@ -14809,14 +14839,207 @@ body.rikin-scroll-locked {
   }
 
   .billing-progress-strip {
-    gap: 4px;
-    padding: 8px 10px;
+    gap: 3px;
+    padding: 8px 8px;
+    overflow-x: hidden;
   }
 
   .billing-step {
-    font-size: 11.5px;
+    font-size: 11px;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .billing-step-dot {
+    width: 18px;
+    height: 18px;
+    font-size: 10px;
+  }
+
+  .billing-step-line {
+    min-width: 6px;
+    margin: 0 1px;
   }
 }
+
+/* =========================================================================
+   BILLING & COLLECT PAYMENT QA POLISH (4-Col Tabs, Sticky Footer, Ledger Badges)
+   ========================================================================= */
+
+.pay-modal-shell {
+  display: flex;
+  flex-direction: column;
+  max-height: min(76vh, 640px);
+  min-height: 0;
+}
+
+.pay-modal-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.pay-modal-sticky-footer {
+  flex-shrink: 0;
+  padding-top: 12px;
+  margin-top: 12px;
+  border-top: 1px solid var(--border);
+  background: var(--card-bg);
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+}
+
+.pay-method-tabs.pay-method-tabs-core {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.pay-method-tabs.pay-method-tabs-core .pay-tab-btn {
+  padding: 8px 4px;
+  font-size: 12.5px;
+  gap: 5px;
+  min-width: 0;
+  justify-content: center;
+  white-space: nowrap;
+}
+
+.pay-method-tabs-secondary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.pay-tab-btn.pay-tab-btn-secondary {
+  padding: 6px 10px;
+  font-size: 12px;
+  min-height: 32px;
+}
+
+.pay-allocation-preview {
+  font-size: 12.5px;
+  line-height: 1.45;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border));
+  background: color-mix(in srgb, var(--accent) 7%, var(--card-bg));
+  color: var(--text);
+}
+
+.draft-due-date-editor {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.draft-due-date-editor .input-sm {
+  max-width: 155px;
+}
+
+.draft-compact-due-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  font-size: 12px;
+}
+
+.draft-compact-due-row .input-sm {
+  max-width: 150px;
+}
+
+.due-saved-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--success);
+}
+
+.duplicate-part-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--warning, #d97706) 15%, transparent);
+  color: var(--warning, #d97706);
+}
+
+.ticket-pay-draft-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.payment-row-muted td {
+  opacity: 0.62;
+}
+
+.ticket-pay-row.is-pending-muted {
+  opacity: 0.78;
+}
+
+.pay-status-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.pay-status-pill.pay-status-succeeded,
+.pay-status-pill.pay-status-paid {
+  background: color-mix(in srgb, var(--success) 14%, transparent);
+  color: var(--success);
+}
+
+.pay-status-pill.pay-status-pending {
+  background: color-mix(in srgb, var(--warning, #d97706) 14%, transparent);
+  color: var(--warning, #d97706);
+}
+
+.pay-status-pill.pay-status-expired,
+.pay-status-pill.pay-status-voided,
+.pay-status-pill.pay-status-failed,
+.pay-status-pill.pay-status-refunded {
+  background: color-mix(in srgb, var(--text-muted) 14%, transparent);
+  color: var(--text-muted);
+}
+
+.ticket-pay-row-state.is-expired {
+  color: var(--text-muted);
+}
+
+.pay-admin-review-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 3px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--warning, #d97706) 16%, transparent);
+  color: var(--warning, #d97706);
+}
+
+.inline-error-banner {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--danger, #dc2626) 40%, var(--border));
+  background: color-mix(in srgb, var(--danger, #dc2626) 10%, var(--card-bg));
+  color: var(--danger, #dc2626);
+}
+
 
 
 

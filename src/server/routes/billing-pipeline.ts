@@ -11,6 +11,8 @@ import { triggerCustomerNotification } from "../fsm-comms.js";
 import { resolveRequestPublicOrigin, scheduleReviewRequestForInvoice } from "./reviews.js";
 import {
   ensureBillingPipelineSchema,
+  findDuplicateBillingRef,
+  getAlreadyBilledPartRefsSync,
   getInvoiceUncreditedCentsSync,
   inspectInvoiceSafetyGuards,
   recalculateInvoiceTotals,
@@ -18,6 +20,9 @@ import {
 } from "../lib/billing-pipeline.js";
 import {
   ensureTicketPaymentsSchema,
+  expireStalePendingStripePayments,
+  getPaymentAllocationsMap,
+  planTicketPaymentAllocations,
   recalculateTicketPaymentState,
   reconcileUnifiedInvoiceBalance,
 } from "../lib/ticket-payments-ledger.js";
@@ -46,18 +51,21 @@ function isAgentBypassRequest(c: { req: { header: (name: string) => string | und
 export async function loadEnrichedInvoiceDetail(invoiceId: string) {
   await ensureBillingPipelineSchema();
   await ensureTicketPaymentsSchema();
+  await expireStalePendingStripePayments({ invoiceId });
 
   const invoice = await get<Record<string, unknown>>(
-    `SELECT i.*, c.name AS customer_name, j.identifier AS job_identifier, COALESCE(j.is_demo, 0) AS job_is_demo
+    `SELECT i.*, c.name AS customer_name, j.identifier AS job_identifier, COALESCE(j.is_demo, 0) AS job_is_demo,
+            q.identifier AS source_quote_identifier
      FROM invoices i
      LEFT JOIN customers c ON i.customer_id = c.id
      LEFT JOIN jobs j ON i.job_id = j.id
+     LEFT JOIN quotes q ON q.id = i.source_quote_id
      WHERE i.id = ?`,
     [invoiceId],
   );
   if (!invoice) return null;
 
-  const [lines, payments, summary, guards] = await Promise.all([
+  const [rawLines, rawPayments, summary, guards] = await Promise.all([
     query<Record<string, unknown>>(
       `SELECT il.*,
          pb.identifier AS source_box_identifier,
@@ -71,23 +79,67 @@ export async function loadEnrichedInvoiceDetail(invoiceId: string) {
     ),
     query<Record<string, unknown>>(
       `SELECT tp.id, tp.invoice_id, tp.ticket_id, tp.credit_id,
-         ROUND(tp.amount_cents / 100.0, 2) AS amount,
+         ROUND(COALESCE(tpa.amount_cents, tp.amount_cents) / 100.0, 2) AS amount,
+         COALESCE(tpa.amount_cents, tp.amount_cents) AS allocated_amount_cents,
          tp.amount_cents, tp.method, tp.status,
+         tp.stripe_payment_intent_id, tp.stripe_checkout_session_id,
+         COALESCE(tp.allocation_mode, 'single') AS allocation_mode,
+         COALESCE(tp.unallocated_excess_cents, 0) AS unallocated_excess_cents,
+         COALESCE(tp.needs_admin_review, 0) AS needs_admin_review,
          COALESCE(tp.check_number, tp.stripe_checkout_session_id, tp.stripe_payment_intent_id, '') AS reference,
          COALESCE(tp.notes, '') AS notes,
          substr(tp.collected_at, 1, 10) AS paid_date,
          COALESCE(NULLIF(tp.collected_by_name, ''), u.display_name, u.username, 'Staff') AS created_by,
          tp.collected_at AS created_at,
-         tp.check_photo_url, tp.void_reason, tp.voided_at
+         tp.collected_at,
+         tp.check_photo_url, tp.void_reason, tp.voided_at, tp.is_demo
        FROM ticket_payments tp
+       LEFT JOIN ticket_payment_allocations tpa
+         ON tpa.payment_id = tp.id AND tpa.invoice_id = ?
        LEFT JOIN users u ON u.id = tp.collected_by_user_id
-       WHERE tp.invoice_id = ?
-       ORDER BY tp.collected_at DESC`,
-      [invoiceId],
+       WHERE tpa.invoice_id = ?
+          OR (tp.invoice_id = ? AND NOT EXISTS (SELECT 1 FROM ticket_payment_allocations a WHERE a.payment_id = tp.id))
+       ORDER BY tp.collected_at DESC, tp.rowid DESC`,
+      [invoiceId, invoiceId, invoiceId],
     ),
     getInvoicePaymentSummary(invoiceId, Number(invoice.total || 0), String(invoice.status || "draft")),
     inspectInvoiceSafetyGuards(invoiceId),
   ]);
+
+  const allocMap = await getPaymentAllocationsMap(rawPayments.map((p) => String(p.id || "")));
+  const payments = rawPayments.map((p) => ({
+    ...p,
+    allocations: allocMap.get(String(p.id || "")) || [],
+  }));
+
+  // Annotate locked used_part lines that duplicate another active non-cancelled invoice on the same ticket
+  const jobId = typeof invoice.job_id === "string" ? invoice.job_id : null;
+  const lines = jobId
+    ? runInTransactionSync((db) => {
+        const otherRefs = getAlreadyBilledPartRefsSync(db, jobId, invoiceId);
+        return rawLines.map((line) => {
+          if (Number(line.is_locked_used_part || 0) === 1) {
+            const dup = findDuplicateBillingRef(otherRefs, {
+              source_part_id: (line.source_part_id as string | null) ?? null,
+              source_part_log_id: (line.source_part_log_id as string | null) ?? null,
+              source_box_id: (line.source_box_id as string | null) ?? null,
+            });
+            if (dup) {
+              return {
+                ...line,
+                duplicate_of_invoice_id: dup.invoice_id,
+                duplicate_of_invoice_identifier: dup.invoice_identifier,
+              };
+            }
+          }
+          return {
+            ...line,
+            duplicate_of_invoice_id: null,
+            duplicate_of_invoice_identifier: null,
+          };
+        });
+      })
+    : rawLines;
 
   const subtotalCents = Math.round(Number(invoice.subtotal || 0) * 100);
   const taxCents = Math.round(Number(invoice.tax_amount || 0) * 100);
@@ -106,6 +158,9 @@ export async function loadEnrichedInvoiceDetail(invoiceId: string) {
     is_demo: Boolean(invoice.job_is_demo),
     has_succeeded_payments: guards.has_succeeded_payments,
     locked_used_parts_count: guards.locked_used_parts_count,
+    duplicate_used_parts: guards.duplicate_used_parts,
+    unbilled_used_parts: guards.unbilled_used_parts,
+    all_locked_parts_are_duplicates: guards.all_locked_parts_are_duplicates,
     lines,
     payments,
   };
@@ -368,8 +423,9 @@ billingPipelineApp.get("/api/invoices/:id/eligible-fee-credits", async (c) => {
      WHERE i.customer_id = ?
        AND i.id != ?
        AND i.status IN ('paid', 'partial')
+       AND COALESCE(j.is_demo, 0) = ?
      ORDER BY CASE WHEN i.job_id = ? THEN 0 ELSE 1 END, i.created_at DESC`,
-    [target.customer_id, target.id, target.job_id ?? ""],
+    [target.customer_id, target.id, Number(target.is_demo || 0) ? 1 : 0, target.job_id ?? ""],
   );
 
   const ws = await getWorkspaceSettings();
@@ -902,9 +958,14 @@ billingPipelineApp.post("/api/tickets/:id/payments/external", async (c) => {
     return c.json({ error: "Invalid JSON body." }, 400);
   }
 
-  const invoiceId = String(body.invoice_id || "").trim();
-  if (!UUID_RE.test(invoiceId)) {
-    return c.json({ error: "An issued invoice must be selected." }, 400);
+  const rawInvoiceId = String(body.invoice_id || "").trim();
+  const allocationMode = String(body.allocation_mode || (rawInvoiceId === "all_unpaid" ? "all_unpaid" : "single")).trim().toLowerCase();
+  const explicitAllocations = Array.isArray(body.allocations)
+    ? (body.allocations as Array<{ invoice_id: string; amount_cents: number }>)
+    : null;
+
+  if (rawInvoiceId && rawInvoiceId !== "all_unpaid" && !UUID_RE.test(rawInvoiceId)) {
+    return c.json({ error: "Invalid invoice_id." }, 400);
   }
   const amountCents = Math.round(Number(body.amount_cents || 0));
   if (!Number.isFinite(amountCents) || amountCents <= 0) {
@@ -918,45 +979,58 @@ billingPipelineApp.post("/api/tickets/:id/payments/external", async (c) => {
     ? body.paid_date.trim()
     : new Date().toISOString().split("T")[0];
 
-  const inv = await get<{ id: string; identifier: string; job_id: string | null; status: string; total: number }>(
-    "SELECT id, identifier, job_id, status, total FROM invoices WHERE id = ? AND job_id = ?",
-    [invoiceId, ticketId],
-  );
-  if (!inv) return c.json({ error: "Selected invoice does not belong to this ticket." }, 404);
-  if (inv.status === "draft" || inv.status === "cancelled") {
-    return c.json({ error: "Payments can only be applied to issued (Sent/Overdue/Partial) invoices." }, 400);
-  }
-
-  const summary = await getInvoicePaymentSummary(invoiceId, Number(inv.total || 0), inv.status);
-  const balanceDueCents = Math.max(0, Math.round(Number(summary.balance_due || 0) * 100));
-  if (amountCents > balanceDueCents) {
-    return c.json(
-      { error: `Amount exceeds remaining balance ($${(balanceDueCents / 100).toFixed(2)}) on ${inv.identifier}.` },
-      400,
-    );
+  const plan = await planTicketPaymentAllocations({
+    ticketId,
+    amountCents,
+    allocationMode,
+    requestedInvoiceId: rawInvoiceId === "all_unpaid" ? null : rawInvoiceId || null,
+    explicitAllocations,
+  });
+  if ("error" in plan) {
+    return c.json({ error: plan.error }, plan.status);
   }
 
   const job = await get<{ is_demo: number }>("SELECT COALESCE(is_demo, 0) AS is_demo FROM jobs WHERE id = ?", [ticketId]);
+  const isDemo = Number(job?.is_demo || 0) ? 1 : 0;
   const paymentId = randomUUID();
   const collectedAt = `${paidDate}T12:00:00Z`;
   const actorName = session?.displayName || session?.username || "Office";
 
-  await run(
-    `INSERT INTO ticket_payments
-       (id, ticket_id, invoice_id, method, amount_cents, status,
-        collected_by_user_id, collected_by_name, collected_at, notes, is_demo)
-     VALUES (?, ?, ?, 'external', ?, 'succeeded', ?, ?, ?, ?, ?)`,
-    [paymentId, ticketId, invoiceId, amountCents, session?.userId ?? null, actorName, collectedAt, notes, Number(job?.is_demo || 0) ? 1 : 0],
-  );
+  runInTransactionSync((db) => {
+    db.prepare(
+      `INSERT INTO ticket_payments
+         (id, ticket_id, invoice_id, method, amount_cents, status,
+          collected_by_user_id, collected_by_name, collected_at, notes, is_demo, allocation_mode)
+       VALUES (?, ?, ?, 'external', ?, 'succeeded', ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      paymentId,
+      ticketId,
+      plan.primary_invoice_id,
+      amountCents,
+      session?.userId ?? null,
+      actorName,
+      collectedAt,
+      notes,
+      isDemo,
+      plan.allocation_mode,
+    );
 
-  if (!Number(job?.is_demo || 0)) {
-    await run(
+    const allocStmt = db.prepare(
+      "INSERT INTO ticket_payment_allocations (payment_id, invoice_id, amount_cents) VALUES (?, ?, ?)",
+    );
+    const mirrorStmt = db.prepare(
       `INSERT OR IGNORE INTO invoice_payments
          (invoice_id, amount, method, reference, notes, paid_date, created_by, external_payment_id)
        VALUES (?, ?, 'other', 'external', ?, ?, ?, ?)`,
-      [invoiceId, amountCents / 100, notes, paidDate, actorName, `tp_${paymentId}`],
     );
-  }
+    for (const alloc of plan.allocations) {
+      allocStmt.run(paymentId, alloc.invoice_id, alloc.amount_cents);
+      if (!isDemo) {
+        const extId = plan.allocations.length === 1 ? `tp_${paymentId}` : `tp_${paymentId}_${alloc.invoice_id}`;
+        mirrorStmt.run(alloc.invoice_id, alloc.amount_cents / 100, notes, paidDate, actorName, extId);
+      }
+    }
+  });
 
   const state = await recalculateTicketPaymentState(ticketId, {
     latestPaidDate: paidDate,
@@ -965,15 +1039,13 @@ billingPipelineApp.post("/api/tickets/:id/payments/external", async (c) => {
   });
   void emitRealtimeEvent({ type: "ticket.updated", id: ticketId });
 
-  const paymentRow = await get<Record<string, unknown>>(
-    `SELECT * FROM ticket_payments WHERE id = ?`,
-    [paymentId],
-  );
+  const paymentRow = await get<Record<string, unknown>>("SELECT * FROM ticket_payments WHERE id = ?", [paymentId]);
 
   return c.json(
     {
       ok: true,
       payment_id: paymentId,
+      allocations: plan.allocations,
       payment: paymentRow ?? { id: paymentId, amount_cents: amountCents, method: "external", status: "succeeded" },
       balance_due_cents: state?.balance_due_cents ?? 0,
       state,
@@ -1004,15 +1076,33 @@ billingPipelineApp.post("/api/tickets/:id/payments/apply-credit", async (c) => {
     return c.json({ error: "Invalid JSON body." }, 400);
   }
 
-  const invoiceId = String(body.invoice_id || "").trim();
+  const rawInvoiceId = String(body.invoice_id || "").trim();
+  const allocationMode = String(body.allocation_mode || (rawInvoiceId === "all_unpaid" ? "all_unpaid" : "single")).trim().toLowerCase();
+  const explicitAllocations = Array.isArray(body.allocations)
+    ? (body.allocations as Array<{ invoice_id: string; amount_cents: number }>)
+    : null;
   const creditId = String(body.credit_id || "").trim();
   const amountCents = Math.round(Number(body.amount_cents || 0));
 
-  if (!UUID_RE.test(invoiceId) || !UUID_RE.test(creditId)) {
-    return c.json({ error: "Valid invoice_id and credit_id are required." }, 400);
+  if (!UUID_RE.test(creditId)) {
+    return c.json({ error: "A valid credit_id is required." }, 400);
+  }
+  if (rawInvoiceId && rawInvoiceId !== "all_unpaid" && !UUID_RE.test(rawInvoiceId)) {
+    return c.json({ error: "Invalid invoice_id." }, 400);
   }
   if (!Number.isFinite(amountCents) || amountCents <= 0) {
     return c.json({ error: "Credit application amount must be greater than $0.00." }, 400);
+  }
+
+  const plan = await planTicketPaymentAllocations({
+    ticketId,
+    amountCents,
+    allocationMode,
+    requestedInvoiceId: rawInvoiceId === "all_unpaid" ? null : rawInvoiceId || null,
+    explicitAllocations,
+  });
+  if ("error" in plan) {
+    return c.json({ error: plan.error }, plan.status);
   }
 
   const actorName = session?.displayName || session?.username || "Office";
@@ -1029,48 +1119,16 @@ billingPipelineApp.post("/api/tickets/:id/payments/apply-credit", async (c) => {
       return { error: "Demo tickets cannot redeem real Customer Account Credits.", status: 400 as const };
     }
 
-    const inv = db
-      .prepare("SELECT id, identifier, customer_id, job_id, status, total FROM invoices WHERE id = ? AND job_id = ?")
-      .get(invoiceId, ticketId) as
-      | { id: string; identifier: string; customer_id: string; job_id: string; status: string; total: number }
-      | undefined;
-    if (!inv) return { error: "Selected invoice does not belong to this ticket.", status: 404 as const };
-    if (inv.status === "draft" || inv.status === "cancelled") {
-      return { error: "Account credits can only be applied to issued invoices.", status: 400 as const };
-    }
-
     const credit = db
       .prepare("SELECT id, customer_id, remaining_cents, reason FROM customer_credits WHERE id = ?")
       .get(creditId) as { id: string; customer_id: string; remaining_cents: number; reason: string } | undefined;
     if (!credit) return { error: "Customer credit memo not found.", status: 404 as const };
-    if (credit.customer_id !== inv.customer_id) {
+    if (credit.customer_id !== job.customer_id) {
       return { error: "Credit memo belongs to a different customer.", status: 400 as const };
     }
     if (amountCents > Number(credit.remaining_cents || 0)) {
       return {
         error: `Amount exceeds available credit balance ($${(Number(credit.remaining_cents || 0) / 100).toFixed(2)}).`,
-        status: 400 as const,
-      };
-    }
-
-    const paidRow = db
-      .prepare(
-        `SELECT COALESCE(SUM(CASE WHEN status = 'succeeded' THEN amount_cents ELSE 0 END), 0) AS paid_cents,
-                COUNT(*) AS total_cnt
-         FROM ticket_payments
-         WHERE invoice_id = ?`,
-      )
-      .get(invoiceId) as { paid_cents: number; total_cnt: number } | undefined;
-
-    const totalCents = Math.max(0, Math.round(Number(inv.total || 0) * 100));
-    let alreadyPaidCents = Math.max(0, Number(paidRow?.paid_cents || 0));
-    if (Number(paidRow?.total_cnt || 0) === 0 && inv.status === "paid" && totalCents > 0) {
-      alreadyPaidCents = totalCents;
-    }
-    const balanceDueCents = Math.max(0, totalCents - alreadyPaidCents);
-    if (amountCents > balanceDueCents) {
-      return {
-        error: `Credit application exceeds invoice balance due ($${(balanceDueCents / 100).toFixed(2)}) on ${inv.identifier}.`,
         status: 400 as const,
       };
     }
@@ -1089,21 +1147,40 @@ billingPipelineApp.post("/api/tickets/:id/payments/apply-credit", async (c) => {
     db.prepare(
       `INSERT INTO ticket_payments
          (id, ticket_id, invoice_id, credit_id, method, amount_cents, status,
-          collected_by_user_id, collected_by_name, collected_at, notes, is_demo)
-       VALUES (?, ?, ?, ?, 'customer_credit', ?, 'succeeded', ?, ?, datetime('now'), ?, 0)`,
-    ).run(paymentId, ticketId, invoiceId, creditId, amountCents, session?.userId ?? null, actorName, notes);
+          collected_by_user_id, collected_by_name, collected_at, notes, is_demo, allocation_mode)
+       VALUES (?, ?, ?, ?, 'customer_credit', ?, 'succeeded', ?, ?, datetime('now'), ?, 0, ?)`,
+    ).run(
+      paymentId,
+      ticketId,
+      plan.primary_invoice_id,
+      creditId,
+      amountCents,
+      session?.userId ?? null,
+      actorName,
+      notes,
+      plan.allocation_mode,
+    );
 
-    db.prepare(
+    const allocStmt = db.prepare(
+      "INSERT INTO ticket_payment_allocations (payment_id, invoice_id, amount_cents) VALUES (?, ?, ?)",
+    );
+    const appStmt = db.prepare(
       `INSERT INTO customer_credit_applications
          (credit_id, invoice_id, payment_id, amount_cents, applied_by_user_id)
        VALUES (?, ?, ?, ?, ?)`,
-    ).run(creditId, invoiceId, paymentId, amountCents, session?.userId ?? null);
-
-    db.prepare(
+    );
+    const mirrorStmt = db.prepare(
       `INSERT OR IGNORE INTO invoice_payments
          (invoice_id, amount, method, reference, notes, paid_date, created_by, external_payment_id)
        VALUES (?, ?, 'other', 'customer_credit', ?, ?, ?, ?)`,
-    ).run(invoiceId, amountCents / 100, notes, todayIso, actorName, `tp_${paymentId}`);
+    );
+
+    for (const alloc of plan.allocations) {
+      allocStmt.run(paymentId, alloc.invoice_id, alloc.amount_cents);
+      appStmt.run(creditId, alloc.invoice_id, paymentId, alloc.amount_cents, session?.userId ?? null);
+      const extId = plan.allocations.length === 1 ? `tp_${paymentId}` : `tp_${paymentId}_${alloc.invoice_id}`;
+      mirrorStmt.run(alloc.invoice_id, alloc.amount_cents / 100, notes, todayIso, actorName, extId);
+    }
 
     return { ok: true as const, payment_id: paymentId };
   });
@@ -1119,15 +1196,15 @@ billingPipelineApp.post("/api/tickets/:id/payments/apply-credit", async (c) => {
   });
   void emitRealtimeEvent({ type: "ticket.updated", id: ticketId });
 
-  const paymentRow = await get<Record<string, unknown>>(
-    `SELECT * FROM ticket_payments WHERE id = ?`,
-    [txResult.payment_id],
-  );
+  const paymentRow = await get<Record<string, unknown>>("SELECT * FROM ticket_payments WHERE id = ?", [
+    txResult.payment_id,
+  ]);
 
   return c.json(
     {
       ok: true,
       payment_id: txResult.payment_id,
+      allocations: plan.allocations,
       payment: paymentRow ?? { id: txResult.payment_id, amount_cents: amountCents, method: "customer_credit", status: "succeeded" },
       balance_due_cents: state?.balance_due_cents ?? 0,
       state,
@@ -1163,8 +1240,8 @@ billingPipelineApp.post("/api/tickets/:id/payments/:paymentId/assign-invoice", a
   if (!UUID_RE.test(invoiceId)) return c.json({ error: "Valid invoice_id is required." }, 400);
 
   await ensureTicketPaymentsSchema();
-  const payment = await get<{ id: string; invoice_id: string | null }>(
-    "SELECT id, invoice_id FROM ticket_payments WHERE id = ? AND ticket_id = ?",
+  const payment = await get<{ id: string; invoice_id: string | null; amount_cents: number }>(
+    "SELECT id, invoice_id, amount_cents FROM ticket_payments WHERE id = ? AND ticket_id = ?",
     [paymentId, ticketId],
   );
   if (!payment) return c.json({ error: "Payment not found on this ticket." }, 404);
@@ -1175,7 +1252,18 @@ billingPipelineApp.post("/api/tickets/:id/payments/:paymentId/assign-invoice", a
   );
   if (!inv) return c.json({ error: "Target issued invoice not found on this ticket." }, 404);
 
-  await run("UPDATE ticket_payments SET invoice_id = ? WHERE id = ?", [invoiceId, paymentId]);
+  runInTransactionSync((db) => {
+    db.prepare("UPDATE ticket_payments SET invoice_id = ?, allocation_mode = 'single' WHERE id = ?").run(
+      invoiceId,
+      paymentId,
+    );
+    db.prepare("DELETE FROM ticket_payment_allocations WHERE payment_id = ?").run(paymentId);
+    db.prepare("INSERT INTO ticket_payment_allocations (payment_id, invoice_id, amount_cents) VALUES (?, ?, ?)").run(
+      paymentId,
+      invoiceId,
+      payment.amount_cents,
+    );
+  });
   const state = await recalculateTicketPaymentState(ticketId);
   await reconcileUnifiedInvoiceBalance(invoiceId);
   void emitRealtimeEvent({ type: "ticket.updated", id: ticketId });

@@ -67,8 +67,15 @@ export interface EnqueuePhotoMutationInput {
   owner?: string;
 }
 
+export interface OfflinePaymentAllocationItem {
+  invoice_id: string;
+  amount_cents: number;
+}
+
 export interface OfflineTicketPaymentPayload {
   invoice_id?: string | null;
+  allocation_mode?: "single" | "all_unpaid" | "custom";
+  allocations?: OfflinePaymentAllocationItem[];
   method: "cash" | "check";
   amount_cents: number;
   tendered_cents?: number | null;
@@ -81,6 +88,8 @@ export interface OfflineTicketPaymentPayload {
 export interface EnqueueOfflinePaymentInput {
   ticketId: string;
   invoiceId?: string | null;
+  allocationMode?: "single" | "all_unpaid" | "custom";
+  allocations?: OfflinePaymentAllocationItem[];
   method: "cash" | "check";
   amount_cents: number;
   tendered_cents?: number | null;
@@ -99,6 +108,8 @@ export interface PendingOfflineTicketPayment {
   idempotencyKey: string;
   ticket_id: string;
   invoice_id: string | null;
+  allocation_mode?: "single" | "all_unpaid" | "custom";
+  allocations?: OfflinePaymentAllocationItem[];
   method: "cash" | "check";
   amount_cents: number;
   tendered_cents: number | null;
@@ -401,6 +412,8 @@ export async function enqueueOfflinePaymentMutation(
   const owner = input.owner ?? (await readCurrentOfflineOwner(opts?.cachePrefix));
   const payload: OfflineTicketPaymentPayload = {
     ...(input.invoiceId ? { invoice_id: input.invoiceId } : {}),
+    ...(input.allocationMode ? { allocation_mode: input.allocationMode } : {}),
+    ...(input.allocations && input.allocations.length > 0 ? { allocations: input.allocations } : {}),
     method: input.method,
     amount_cents: Math.round(input.amount_cents),
     tendered_cents: input.tendered_cents ?? null,
@@ -481,6 +494,8 @@ export async function listPendingTicketPayments(
       idempotencyKey: m.idempotencyKey,
       ticket_id: ticketId,
       invoice_id: b.invoice_id ?? null,
+      allocation_mode: b.allocation_mode,
+      allocations: Array.isArray(b.allocations) ? b.allocations : undefined,
       method: b.method,
       amount_cents: Number(b.amount_cents || 0),
       tendered_cents: b.tendered_cents ?? null,
@@ -744,7 +759,10 @@ async function runFlushUnlocked(opts?: FlushOutboxOptions): Promise<FlushOutboxR
         const pay = item.body as Record<string, unknown>;
         form.append("file", blobRecord.blob, `check-photo-${item.id}.${ext}`);
         for (const [k, v] of Object.entries(pay)) {
-          if (v !== null && v !== undefined && String(v) !== "") {
+          if (v === null || v === undefined) continue;
+          if (Array.isArray(v) || typeof v === "object") {
+            form.append(k, JSON.stringify(v));
+          } else if (String(v) !== "") {
             form.append(k, String(v));
           }
         }

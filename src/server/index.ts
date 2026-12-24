@@ -1,6 +1,6 @@
 import { createApp, createRoute, z } from "./app-factory.js";
 import type { DBEnv } from "./db.js";
-import { query, get, run } from "./db.js";
+import { query, get, run, runInTransactionSync } from "./db.js";
 import { equipmentApp } from "./equipment.js";
 import { fsmExtensionsApp, ensureFsmMigrations } from "./fsm-extensions.js";
 import {
@@ -45,6 +45,7 @@ import { ensureServiceReportSchema, markServiceReportUpdatedIfPublished } from "
 import { ensureTicketPaymentsSchema, recalculateTicketPaymentState } from "./lib/ticket-payments-ledger.js";
 import {
   ensureBillingPipelineSchema,
+  getAlreadyBilledPartRefsSync,
   inspectInvoiceSafetyGuards,
   nextPaddedInvoiceIdentifier,
   recalculateInvoiceTotals,
@@ -2647,7 +2648,7 @@ const createInvoice = createRoute({
         description: z.string(),
         quantity: z.number(),
         unit_price: z.number(),
-      })),
+      })).default([]),
     }) } } },
   },
   responses: {
@@ -2812,34 +2813,103 @@ const deleteInvoice = createRoute({
 });
 
 app.openapi(deleteInvoice, async (c) => {
-  const { errorResponse } = await checkPermission(c, "action.jobs.delete");
+  const { session, errorResponse } = await checkPermission(c, "action.jobs.delete");
   if (errorResponse) return errorResponse as never;
   const { id } = c.req.valid("param");
 
-  // Safeguard #3: Block silent deletion if invoice has succeeded payments or locked used_part rows
+  const existing = await get<{
+    id: string;
+    identifier: string;
+    status: string;
+    job_id: string | null;
+    source_quote_id: string | null;
+  }>("SELECT id, identifier, status, job_id, source_quote_id FROM invoices WHERE id = ?", [id]);
+  if (!existing) return c.json({ error: "Invoice not found." }, 404) as never;
+
   const guards = await inspectInvoiceSafetyGuards(id);
-  if (guards.has_succeeded_payments || guards.has_locked_used_parts) {
-    const reasons: string[] = [];
-    if (guards.has_succeeded_payments) {
-      reasons.push(`$${(guards.paid_cents / 100).toFixed(2)} in succeeded payments`);
-    }
-    if (guards.has_locked_used_parts) {
-      reasons.push(`${guards.locked_used_parts_count} locked Used Part line(s)`);
-    }
+
+  // Part 1.2: Allow deleting ONLY when status = 'draft' AND amount_paid_cents === 0
+  if (existing.status !== "draft") {
     return c.json(
       {
-        error: `Cannot delete this invoice because it has ${reasons.join(" and ")}. Cancel / Void the invoice with a reason instead so payments and parts inventory can be reconciled.`,
+        error: `Only Draft invoices can be deleted (${existing.identifier} is ${existing.status}). Cancel / Void issued invoices instead so billing history stays auditable.`,
+      },
+      409,
+    ) as never;
+  }
+  if (guards.has_succeeded_payments) {
+    return c.json(
+      {
+        error: `Cannot delete ${existing.identifier} because it has $${(guards.paid_cents / 100).toFixed(2)} in succeeded payments.`,
       },
       409,
     ) as never;
   }
 
-  const existing = await get<{ job_id: string | null }>("SELECT job_id FROM invoices WHERE id = ?", [id]);
-  await run("DELETE FROM invoices WHERE id = ?", [id]);
-  if (existing?.job_id) {
+  // Part 1.3: Used-part guard on Draft deletion
+  const unlinkConfirmed =
+    c.req.query("unlink_used_parts") === "true" ||
+    c.req.query("confirm_unlink_used_parts") === "true";
+
+  if (guards.unbilled_used_parts.length > 0 && !unlinkConfirmed) {
+    return c.json(
+      {
+        error: `This Draft contains ${guards.unbilled_used_parts.length} locked Used Part(s) (${guards.unbilled_used_parts.map((p) => p.description).slice(0, 3).join(", ")}) not billed on any other invoice. Return/un-use the part in Parts first, or confirm deleting the Draft and unlinking the part back to unbilled Used status for office review.`,
+        requires_confirmation: true,
+        requires_unlink_confirmation: true,
+        unbilled_used_parts: guards.unbilled_used_parts,
+        duplicate_used_parts: guards.duplicate_used_parts,
+      },
+      409,
+    ) as never;
+  }
+
+  let revertedQuoteId: string | null = null;
+  runInTransactionSync((db) => {
+    // Part 1.4: Clear quote link & revert converted quote cleanly back to approved
+    const linkedQuote = db
+      .prepare("SELECT id, status FROM quotes WHERE converted_invoice_id = ? OR (? IS NOT NULL AND id = ?) LIMIT 1")
+      .get(id, existing.source_quote_id ?? null, existing.source_quote_id ?? null) as
+      | { id: string; status: string }
+      | undefined;
+
+    if (linkedQuote) {
+      db.prepare(
+        `UPDATE quotes
+         SET converted_invoice_id = NULL,
+             status = CASE WHEN status = 'converted' THEN 'approved' ELSE status END,
+             updated_at = datetime('now')
+         WHERE id = ?`,
+      ).run(linkedQuote.id);
+      revertedQuoteId = linkedQuote.id;
+    }
+
+    if (existing.job_id && guards.unbilled_used_parts.length > 0 && unlinkConfirmed) {
+      const partNames = guards.unbilled_used_parts.map((p) => p.description).slice(0, 4).join(", ");
+      db.prepare("INSERT INTO job_notes (job_id, content, created_by) VALUES (?, ?, ?)").run(
+        existing.job_id,
+        `Office Review: Draft ${existing.identifier} deleted; ${guards.unbilled_used_parts.length} used part(s) (${partNames}) unlinked back to unbilled Used status.`,
+        session?.displayName || session?.username || "Office",
+      );
+    }
+
+    db.prepare("DELETE FROM invoices WHERE id = ?").run(id);
+  });
+
+  if (existing.job_id) {
     await recalculateTicketPaymentState(existing.job_id);
   }
-  return c.json({ ok: true }, 200);
+  return c.json(
+    {
+      ok: true,
+      deleted_identifier: existing.identifier,
+      reverted_quote_id: revertedQuoteId,
+      unlinked_used_parts: guards.unbilled_used_parts.length,
+      unlinked_used_parts_count: guards.unbilled_used_parts.length,
+      duplicate_used_parts: guards.duplicate_used_parts,
+    },
+    200,
+  );
 });
 
 // ── Create invoice from job ────────────────────────────────────────
@@ -2902,9 +2972,19 @@ app.openapi(invoiceFromJob, async (c) => {
     subtotal += svcPrice;
   }
 
+  const alreadyBilled = runInTransactionSync((db) => getAlreadyBilledPartRefsSync(db, id));
+
   for (const m of mats) {
     const qty = Number(m.quantity || 0);
     if (qty <= 0) continue;
+    const matId = m.material_id ? String(m.material_id) : null;
+    const logId = m.id ? String(m.id) : null;
+    // Part 2: Skip parts already locked/billed on any other non-cancelled invoice on this ticket
+    if (logId && alreadyBilled.byLogId.has(logId)) continue;
+    if (matId && alreadyBilled.byPartId.has(matId)) {
+      const billedQty = alreadyBilled.byPartId.get(matId)!.total_qty;
+      if (billedQty >= qty - 0.001) continue;
+    }
     const retailSnap = Number(m.retail_price_snapshot || 0);
     const matRetail = Number(m.material_retail_price || 0);
     const unitPrice =
@@ -2922,7 +3002,7 @@ app.openapi(invoiceFromJob, async (c) => {
       unit_price: unitPrice,
       total: lineTotal,
       source_type: "used_part",
-      source_part_id: m.material_id ? String(m.material_id) : null,
+      source_part_id: matId,
       source_part_log_id: m.id ? String(m.id) : null,
       is_locked_used_part: 1,
     });

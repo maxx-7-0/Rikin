@@ -220,6 +220,13 @@ export function CollectPaymentModal({
   const stripeRef = useRef<StripeJsInstance | null>(null);
   const elementsRef = useRef<StripeElementsInstance | null>(null);
   const paymentElementRef = useRef<StripePaymentElement | null>(null);
+  const inFlightKeyRef = useRef<string | null>(null);
+  const mountedKeyRef = useRef<string | null>(null);
+  const cardDemoMountedRef = useRef<boolean>(false);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const cardGenRef = useRef<number>(0);
+  const wasOpenRef = useRef<boolean>(false);
+  const openedKeyRef = useRef<string>("");
 
   // Stripe QR state
   const [qrLoading, setQrLoading] = useState(false);
@@ -341,12 +348,72 @@ export function CollectPaymentModal({
     return null;
   }, [amountCents, targetBalanceCents, selectedInvoice, isAllUnpaid, currencySymbol]);
 
+  const allocationKey = useMemo(() => {
+    if (isAllUnpaid) {
+      return `all:${plannedAllocations.map((a) => `${a.invoice_id}:${a.amount_cents}`).join(",")}`;
+    }
+    return `single:${selectedInvoiceId || selectedTarget || ""}:${amountCents}`;
+  }, [isAllUnpaid, plannedAllocations, selectedInvoiceId, selectedTarget, amountCents]);
+  const hasCompleted = Boolean(completed);
+
+  const latestRef = useRef({
+    onPaymentRecorded,
+    buildAllocationRequestFields,
+    plannedAllocations,
+    allocationsSummaryText,
+    selectedInvoice,
+    isAllUnpaid,
+    balanceDueCents,
+    targetBalanceCents,
+    activeInvoices,
+    totalUnpaidCents,
+    isOffline,
+    stripeCardEnabled,
+    stripeConfigured,
+    isDemo,
+    initialInvoiceId,
+  });
+  latestRef.current = {
+    onPaymentRecorded,
+    buildAllocationRequestFields,
+    plannedAllocations,
+    allocationsSummaryText,
+    selectedInvoice,
+    isAllUnpaid,
+    balanceDueCents,
+    targetBalanceCents,
+    activeInvoices,
+    totalUnpaidCents,
+    isOffline,
+    stripeCardEnabled,
+    stripeConfigured,
+    isDemo,
+    initialInvoiceId,
+  };
+
   const cleanupStripeElement = useCallback(() => {
+    cardGenRef.current += 1;
+    if (abortControllerRef.current) {
+      try {
+        abortControllerRef.current.abort();
+      } catch {
+        // ignore abort error
+      }
+      abortControllerRef.current = null;
+    }
+    inFlightKeyRef.current = null;
+    mountedKeyRef.current = null;
+    cardDemoMountedRef.current = false;
     if (paymentElementRef.current) {
+      try {
+        paymentElementRef.current.unmount();
+      } catch {
+        // ignore unmount error
+      }
       try {
         paymentElementRef.current.destroy();
       } catch {
-        // ignore cleanup error
+        // ignore destroy error
       }
       paymentElementRef.current = null;
     }
@@ -372,6 +439,7 @@ export function CollectPaymentModal({
       cleanupStripeElement();
       setCardPaymentId(null);
       setCardIntentAmount(0);
+      setCardDemoMode(false);
       setQrPaymentId(null);
       setQrCheckoutUrl(null);
       setQrAmountCents(0);
@@ -380,24 +448,37 @@ export function CollectPaymentModal({
     [activeInvoices, balanceDueCents, totalUnpaidCents, cleanupStripeElement],
   );
 
-  // Reset modal state whenever opened
+  // Reset modal state ONLY when opening transitions false -> true or target ticket/initial invoice changes
   useEffect(() => {
     if (!open) {
+      wasOpenRef.current = false;
+      openedKeyRef.current = "";
       cleanupStripeElement();
+      setCardLoading(false);
+      setCardDemoMode(false);
       return;
     }
-    const nextTarget = resolveInitialTarget(activeInvoices, initialInvoiceId);
-    let initialBal = balanceDueCents;
+    const nextOpenKey = `${ticketId}|${initialInvoiceId || ""}`;
+    if (wasOpenRef.current && openedKeyRef.current === nextOpenKey) {
+      return;
+    }
+    wasOpenRef.current = true;
+    openedKeyRef.current = nextOpenKey;
+
+    const latest = latestRef.current;
+    const nextTarget = resolveInitialTarget(latest.activeInvoices, latest.initialInvoiceId);
+    let initialBal = latest.balanceDueCents;
     if (nextTarget === ALL_UNPAID_INVOICES_VALUE) {
-      initialBal = totalUnpaidCents;
+      initialBal = latest.totalUnpaidCents;
     } else {
-      const nextInv = activeInvoices.find((inv) => inv.id === nextTarget) || null;
+      const nextInv = latest.activeInvoices.find((inv) => inv.id === nextTarget) || null;
       if (nextInv) initialBal = nextInv.balance_due_cents;
     }
     const initialDollars = ((initialBal || 0) / 100).toFixed(2);
+    cleanupStripeElement();
     setSelectedTarget(nextTarget);
     setActiveTab(
-      isOffline ? "cash" : stripeCardEnabled || isDemo ? "card" : stripeConfigured ? "qr" : "cash",
+      latest.isOffline ? "cash" : latest.stripeCardEnabled || latest.isDemo ? "card" : latest.stripeConfigured ? "qr" : "cash",
     );
     setAmountInput(initialDollars);
     setCashTenderedInput(initialDollars);
@@ -416,23 +497,14 @@ export function CollectPaymentModal({
     setQrTargetKey(null);
     setCardPaymentId(null);
     setCardIntentAmount(0);
+    setCardDemoMode(false);
+    setCardLoading(false);
     setExternalNotes("");
     setExternalDate(new Date().toISOString().slice(0, 10));
     setCreditNotes("");
     setSelectedCreditId("");
     setCreditMemos([]);
-  }, [
-    open,
-    activeInvoices,
-    initialInvoiceId,
-    balanceDueCents,
-    totalUnpaidCents,
-    isOffline,
-    stripeCardEnabled,
-    stripeConfigured,
-    isDemo,
-    cleanupStripeElement,
-  ]);
+  }, [open, ticketId, initialInvoiceId, cleanupStripeElement]);
 
   // Load available customer credit memos when Account Credit tab is available
   useEffect(() => {
@@ -480,132 +552,271 @@ export function CollectPaymentModal({
     }
   }, [amountInput, cashTenderedTouched]);
 
-  // Initialize Stripe Payment Element when on Card tab
-  const initializeCardIntent = useCallback(async () => {
-    if (!open || activeTab !== "card" || isOffline || completed) return;
-    if (amountValidationError || amountCents < 50) return;
-    if (!isDemo && !stripeCardEnabled) return;
-
-    cleanupStripeElement();
-    setCardLoading(true);
-    setError(null);
-
-    try {
-      const allocFields = buildAllocationRequestFields();
-      const res = await api<{
-        payment_id: string;
-        client_secret?: string;
-        publishable_key?: string;
-        amount_cents: number;
-        is_demo: boolean;
-        already_succeeded?: boolean;
-        balance_due_cents?: number;
-      }>("POST", `/api/tickets/${encodeURIComponent(ticketId)}/payments/stripe/intent`, {
-        amount_cents: amountCents,
-        ...allocFields,
-        idempotency_key: `card_${ticketId}_${generateUuid()}`,
-      });
-
-      if (res.already_succeeded) {
-        setCompleted({
-          paymentId: res.payment_id,
-          invoiceIdentifier: isAllUnpaid ? `${plannedAllocations.length} Invoices` : selectedInvoice?.identifier ?? null,
-          allocationsSummary: isAllUnpaid ? allocationsSummaryText : null,
-          method: "stripe_card",
-          amountCents: res.amount_cents,
-          remainingBalanceCents: res.balance_due_cents ?? Math.max(0, balanceDueCents - res.amount_cents),
-          invoiceRemainingBalanceCents: Math.max(0, targetBalanceCents - res.amount_cents),
-          queuedOffline: false,
-        });
-        await onPaymentRecorded();
-        return;
-      }
-
-      setCardPaymentId(res.payment_id);
-      setCardIntentAmount(res.amount_cents);
-      setCardDemoMode(Boolean(res.is_demo));
-
-      if (res.is_demo) {
-        setCardReady(true);
-        return;
-      }
-
-      if (!res.publishable_key || !res.client_secret) {
-        setError("Stripe Card form is unavailable. Verify Publishable Key in Settings.");
-        return;
-      }
-
-      const stripe = await loadStripeJs(res.publishable_key);
-      stripeRef.current = stripe;
-      const isDark = document.documentElement.getAttribute("data-theme") === "dark";
-      const elements = stripe.elements({
-        clientSecret: res.client_secret,
-        appearance: {
-          theme: isDark ? "night" : "stripe",
-        },
-      });
-      elementsRef.current = elements;
-      const paymentEl = elements.create("payment", {
-        layout: "tabs",
-        paymentMethodOrder: ["card"],
-        wallets: { link: "never" },
-      });
-      paymentElementRef.current = paymentEl;
-      paymentEl.on("ready", () => setCardReady(true));
-      paymentEl.on("loaderror", () => {
-        setError("Unable to load Stripe Card form. Verify your Publishable Key in Settings.");
-      });
-      if (cardMountRef.current) {
-        paymentEl.mount(cardMountRef.current);
-      }
-    } catch (err) {
-      setError((err as Error).message || "Unable to start Stripe card payment.");
-    } finally {
-      setCardLoading(false);
-    }
-  }, [
-    open,
-    activeTab,
-    isOffline,
-    completed,
-    amountValidationError,
-    amountCents,
-    isDemo,
-    stripeCardEnabled,
-    ticketId,
-    buildAllocationRequestFields,
-    cleanupStripeElement,
-    isAllUnpaid,
-    plannedAllocations.length,
-    selectedInvoice?.identifier,
-    allocationsSummaryText,
-    balanceDueCents,
-    targetBalanceCents,
-    onPaymentRecorded,
-  ]);
-
+  // Initialize Stripe Payment Element strictly from primitive dependency keys with deduplication & AbortController
   useEffect(() => {
-    if (!open || activeTab !== "card" || isOffline || completed) {
+    if (!open || activeTab !== "card" || isOffline || hasCompleted) {
       cleanupStripeElement();
+      setCardLoading(false);
       return;
     }
-    if (amountValidationError || amountCents < 50) return;
-    if (!isDemo && !stripeCardEnabled) return;
+    if (amountValidationError || amountCents < 50) {
+      cleanupStripeElement();
+      setCardLoading(false);
+      return;
+    }
+    if (!isDemo && !stripeCardEnabled) {
+      cleanupStripeElement();
+      setCardLoading(false);
+      return;
+    }
+
+    const requestKey = `${ticketId}|${allocationKey}|${amountCents}|${isDemo ? 1 : 0}`;
+    if (
+      mountedKeyRef.current === requestKey &&
+      (cardDemoMountedRef.current || paymentElementRef.current)
+    ) {
+      return;
+    }
+    if (inFlightKeyRef.current === requestKey) {
+      return;
+    }
+
+    let cancelled = false;
     const timer = window.setTimeout(() => {
-      void initializeCardIntent();
+      if (cancelled) return;
+      if (
+        mountedKeyRef.current === requestKey &&
+        (cardDemoMountedRef.current || paymentElementRef.current)
+      ) {
+        return;
+      }
+      if (inFlightKeyRef.current === requestKey) {
+        return;
+      }
+
+      cleanupStripeElement();
+      const gen = cardGenRef.current;
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+      inFlightKeyRef.current = requestKey;
+      setCardLoading(true);
+      setError(null);
+
+      void (async () => {
+        let waitingForElementReady = false;
+        try {
+          const latest = latestRef.current;
+          const allocFields = latest.buildAllocationRequestFields();
+          const res = await api<{
+            payment_id: string;
+            client_secret?: string;
+            publishable_key?: string;
+            amount_cents: number;
+            is_demo: boolean;
+            already_succeeded?: boolean;
+            balance_due_cents?: number;
+          }>(
+            "POST",
+            `/api/tickets/${encodeURIComponent(ticketId)}/payments/stripe/intent`,
+            {
+              amount_cents: amountCents,
+              ...allocFields,
+              idempotency_key: `card_${ticketId}_${generateUuid()}`,
+            },
+            { signal: controller.signal },
+          );
+
+          if (cancelled || controller.signal.aborted || gen !== cardGenRef.current) return;
+
+          if (res.already_succeeded) {
+            inFlightKeyRef.current = null;
+            mountedKeyRef.current = null;
+            setCardLoading(false);
+            setCompleted({
+              paymentId: res.payment_id,
+              invoiceIdentifier: latest.isAllUnpaid
+                ? `${latest.plannedAllocations.length} Invoices`
+                : latest.selectedInvoice?.identifier ?? null,
+              allocationsSummary: latest.isAllUnpaid ? latest.allocationsSummaryText : null,
+              method: "stripe_card",
+              amountCents: res.amount_cents,
+              remainingBalanceCents:
+                res.balance_due_cents ?? Math.max(0, latest.balanceDueCents - res.amount_cents),
+              invoiceRemainingBalanceCents: Math.max(0, latest.targetBalanceCents - res.amount_cents),
+              queuedOffline: false,
+            });
+            await latest.onPaymentRecorded();
+            return;
+          }
+
+          setCardPaymentId(res.payment_id);
+          setCardIntentAmount(res.amount_cents);
+          setCardDemoMode(Boolean(res.is_demo));
+
+          if (res.is_demo) {
+            inFlightKeyRef.current = null;
+            mountedKeyRef.current = requestKey;
+            cardDemoMountedRef.current = true;
+            setCardReady(true);
+            setCardLoading(false);
+            return;
+          }
+
+          const pubKey = (res.publishable_key || "").trim();
+          const clientSecret = (res.client_secret || "").trim();
+          if (!pubKey || !clientSecret) {
+            inFlightKeyRef.current = null;
+            mountedKeyRef.current = null;
+            setCardLoading(false);
+            setError("Stripe Card form is unavailable. Missing publishable key or client secret.");
+            return;
+          }
+
+          let stripe: StripeJsInstance;
+          try {
+            stripe = await loadStripeJs(pubKey);
+          } catch (loadErr) {
+            if (cancelled || controller.signal.aborted || gen !== cardGenRef.current) return;
+            throw new Error((loadErr as Error)?.message || "Failed to load Stripe.js.");
+          }
+
+          if (cancelled || controller.signal.aborted || gen !== cardGenRef.current) return;
+          stripeRef.current = stripe;
+
+          let paymentEl: StripePaymentElement;
+          try {
+            const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+            const elements = stripe.elements({
+              clientSecret,
+              appearance: {
+                theme: isDark ? "night" : "stripe",
+              },
+            });
+            elementsRef.current = elements;
+            paymentEl = elements.create("payment", {
+              layout: "tabs",
+              paymentMethodOrder: ["card"],
+              wallets: { link: "never" },
+            });
+          } catch (createErr) {
+            if (cancelled || controller.signal.aborted || gen !== cardGenRef.current) return;
+            elementsRef.current = null;
+            throw new Error(
+              (createErr as Error)?.message || "Unable to initialize Stripe Payment Element.",
+            );
+          }
+
+          if (cancelled || controller.signal.aborted || gen !== cardGenRef.current) {
+            try {
+              paymentEl.destroy();
+            } catch {
+              // ignore cleanup error
+            }
+            return;
+          }
+
+          paymentElementRef.current = paymentEl;
+          mountedKeyRef.current = requestKey;
+          waitingForElementReady = true;
+
+          paymentEl.on("ready", () => {
+            if (cancelled || controller.signal.aborted || gen !== cardGenRef.current) return;
+            inFlightKeyRef.current = null;
+            setCardReady(true);
+            setCardLoading(false);
+          });
+
+          paymentEl.on("loaderror", (event?: unknown) => {
+            if (cancelled || controller.signal.aborted || gen !== cardGenRef.current) return;
+            const errMsg =
+              (event as { error?: { message?: string; code?: string } } | undefined)?.error?.message ||
+              "Unable to load Stripe Card form. Check your Stripe configuration and network.";
+            inFlightKeyRef.current = null;
+            mountedKeyRef.current = null;
+            if (paymentElementRef.current === paymentEl) {
+              try {
+                paymentEl.unmount();
+              } catch {
+                // ignore unmount error
+              }
+              try {
+                paymentEl.destroy();
+              } catch {
+                // ignore destroy error
+              }
+              paymentElementRef.current = null;
+            }
+            elementsRef.current = null;
+            setCardReady(false);
+            setCardLoading(false);
+            setError(errMsg);
+          });
+
+          try {
+            if (!cardMountRef.current) {
+              throw new Error("Stripe Card mount container is not ready. Please reopen the Card tab.");
+            }
+            paymentEl.mount(cardMountRef.current);
+          } catch (mountErr) {
+            waitingForElementReady = false;
+            try {
+              paymentEl.destroy();
+            } catch {
+              // ignore destroy error
+            }
+            if (paymentElementRef.current === paymentEl) {
+              paymentElementRef.current = null;
+            }
+            elementsRef.current = null;
+            mountedKeyRef.current = null;
+            throw new Error(
+              (mountErr as Error)?.message || "Unable to mount Stripe Card input field.",
+            );
+          }
+        } catch (err) {
+          if (
+            cancelled ||
+            controller.signal.aborted ||
+            gen !== cardGenRef.current ||
+            (err as { name?: string } | null)?.name === "AbortError"
+          ) {
+            return;
+          }
+          inFlightKeyRef.current = null;
+          mountedKeyRef.current = null;
+          setCardReady(false);
+          setCardLoading(false);
+          setError((err as Error)?.message || "Unable to start Stripe card payment.");
+        } finally {
+          if (
+            !waitingForElementReady &&
+            !cancelled &&
+            !controller.signal.aborted &&
+            gen === cardGenRef.current
+          ) {
+            inFlightKeyRef.current = null;
+            setCardLoading(false);
+          }
+        }
+      })();
     }, 350);
-    return () => window.clearTimeout(timer);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      cleanupStripeElement();
+    };
   }, [
     open,
     activeTab,
-    amountCents,
-    selectedTarget,
     isOffline,
-    completed,
-    amountValidationError,
     isDemo,
     stripeCardEnabled,
-    initializeCardIntent,
+    hasCompleted,
+    ticketId,
+    amountCents,
+    amountValidationError,
+    allocationKey,
     cleanupStripeElement,
   ]);
 

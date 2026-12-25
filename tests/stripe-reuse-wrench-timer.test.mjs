@@ -172,6 +172,38 @@ test("Stripe Checkout reuse, Payment Attempts drawer, and Wrench Time timer life
       "Customer Portal Pay Online must record pending customer_portal attempts and reuse open Stripe sessions",
     );
 
+    // Card tab reload-loop & mount error regression invariants
+    const apiSrc = readFileSync(join(process.cwd(), "src/client/api.ts"), "utf8");
+    assert.ok(
+      apiSrc.includes("signal?: AbortSignal") && apiSrc.includes('name === "AbortError"'),
+      "Client api() must accept AbortSignal and re-throw AbortError without wrapping as OfflineError",
+    );
+    const modalSrc = readFileSync(join(process.cwd(), "src/client/components/collect-payment-modal.tsx"), "utf8");
+    assert.ok(
+      modalSrc.includes("inFlightKeyRef") &&
+        modalSrc.includes("mountedKeyRef") &&
+        modalSrc.includes("new AbortController()") &&
+        modalSrc.includes("allocationKey"),
+      "CollectPaymentModal must guard Card intent calls with primitive allocationKey, inFlightKeyRef, mountedKeyRef, and AbortController",
+    );
+    assert.equal(
+      modalSrc.includes("initializeCardIntent"),
+      false,
+      "CollectPaymentModal must NOT re-introduce unstable initializeCardIntent callback dependency",
+    );
+    assert.ok(
+      modalSrc.includes('paymentEl.on("loaderror", (event?: unknown)') &&
+        modalSrc.includes("error?.message") &&
+        modalSrc.includes("if (!cardMountRef.current)"),
+      "CollectPaymentModal must surface exact Stripe loaderror message and verify mount container",
+    );
+    assert.ok(
+      tpSrc.includes("REUSABLE_PI_STATUSES") &&
+        tpSrc.includes("liveClientSecret.length > 0") &&
+        tpSrc.includes("resource_missing"),
+      "Backend PaymentIntent reuse must verify strict status + non-empty client_secret and expire dead rows",
+    );
+
     // =========================================================================
     // PART 1B: PAYMENT ATTEMPTS DRAWER & SAFEGUARD #2 (ADMIN REVIEW INDICATOR)
     // =========================================================================

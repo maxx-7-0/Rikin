@@ -52,7 +52,12 @@ function shouldBroadcastAuthExpired(path: string): boolean {
   return true;
 }
 
-export async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
+export async function api<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  options?: { signal?: AbortSignal },
+): Promise<T> {
   const upperMethod = method.toUpperCase();
   const canUseSavedData = isOfflineDataRequest(upperMethod, path);
   if (upperMethod !== "GET" && !navigator.onLine) {
@@ -66,6 +71,9 @@ export async function api<T>(method: string, path: string, body?: unknown): Prom
     headers["Authorization"] = `Bearer ${inMemoryAuthToken}`;
   }
   const opts: RequestInit = { method, headers, credentials: "include" };
+  if (options?.signal) {
+    opts.signal = options.signal;
+  }
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
@@ -74,7 +82,10 @@ export async function api<T>(method: string, path: string, body?: unknown): Prom
   let usedSavedData = false;
   try {
     r = await fetch(path, opts);
-  } catch {
+  } catch (err) {
+    if ((err as { name?: string } | null)?.name === "AbortError" || options?.signal?.aborted) {
+      throw err;
+    }
     if (!canUseSavedData) {
       if (upperMethod === "GET") {
         announceOfflineData();

@@ -752,6 +752,11 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/stripe/intent", async (c) => {
   }
 
   // Reuse an active live PaymentIntent matching exact target allocations + amount (or settle if already succeeded!)
+  const REUSABLE_PI_STATUSES = new Set([
+    "requires_payment_method",
+    "requires_confirmation",
+    "requires_action",
+  ]);
   for (const p of existingPendings) {
     if (!p.stripe_payment_intent_id || p.is_demo) continue;
     const pAllocs = existingAllocMap.get(p.id) || [];
@@ -784,12 +789,9 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/stripe/intent", async (c) => {
             200,
           );
         }
-        if (
-          (liveIntent.status === "requires_payment_method" ||
-            liveIntent.status === "requires_confirmation" ||
-            liveIntent.status === "requires_action") &&
-          liveIntent.client_secret
-        ) {
+        const liveClientSecret =
+          typeof liveIntent.client_secret === "string" ? liveIntent.client_secret.trim() : "";
+        if (REUSABLE_PI_STATUSES.has(liveIntent.status) && liveClientSecret.length > 0) {
           return c.json(
             {
               payment_id: p.id,
@@ -798,7 +800,7 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/stripe/intent", async (c) => {
               allocation_mode: plan.allocation_mode,
               allocations: plan.allocations,
               payment_intent_id: liveIntent.id,
-              client_secret: liveIntent.client_secret,
+              client_secret: liveClientSecret,
               publishable_key: publishableKey,
               amount_cents: amountCents,
               is_demo: false,
@@ -807,10 +809,17 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/stripe/intent", async (c) => {
             200,
           );
         }
-        if (liveIntent.status === "canceled") {
+        if (
+          liveIntent.status === "canceled" ||
+          (REUSABLE_PI_STATUSES.has(liveIntent.status) && !liveClientSecret)
+        ) {
           await run("UPDATE ticket_payments SET status = 'expired' WHERE id = ? AND status = 'pending'", [p.id]);
         }
-      } catch {
+      } catch (retrieveErr) {
+        const stripeErr = retrieveErr as { code?: string; statusCode?: number } | null;
+        if (stripeErr?.code === "resource_missing" || stripeErr?.statusCode === 404) {
+          await run("UPDATE ticket_payments SET status = 'expired' WHERE id = ? AND status = 'pending'", [p.id]);
+        }
         // Proceed to create a fresh PaymentIntent if the old one cannot be retrieved
       }
     }

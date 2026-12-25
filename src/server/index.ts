@@ -107,6 +107,7 @@ import { ensureMobileSchema, mobileApp } from "./routes/mobile.js";
 import { emitRealtimeEvent, ensureRealtimeSchema, realtimeEventsApp } from "./lib/realtime-bus.js";
 import {
   closeOpenTicketTimers,
+  ensureOpenTicketTimerStart,
   ensureTicketWorkflowSchema,
   loadNormalizedTicketTimerLogs,
   mapLegacyStatusToDefaultKey,
@@ -1120,8 +1121,12 @@ app.openapi(updateJob, async (c) => {
   if (payload.status === "in_progress" && !payload.started_at && !existing.started_at) {
     payload.started_at = nowIso;
   }
-  if (payload.status === "completed" && !payload.completed_at && !existing.completed_at) {
-    payload.completed_at = nowIso;
+  if (payload.status === "completed") {
+    if (!payload.completed_at && !existing.completed_at) {
+      payload.completed_at = nowIso;
+    }
+  } else if (payload.status !== undefined && payload.status !== "completed") {
+    payload.completed_at = null;
   }
   if (payload.lat != null && payload.lng != null) {
     payload.geocoded_at = nowIso;
@@ -1167,12 +1172,17 @@ app.openapi(updateJob, async (c) => {
     fields.push("version = COALESCE(version, 1) + 1");
     fields.push("updated_at = datetime('now')");
     await run(`UPDATE jobs SET ${fields.join(", ")} WHERE id = ?`, [...vals, id]);
-    if (
-      payload.status === "completed" ||
-      (typeof payload.completed_at === "string" && payload.completed_at.trim().length > 0)
-    ) {
+    if (payload.status === "completed") {
       const stopAt = String(payload.completed_at || existing.completed_at || nowIso);
       await closeOpenTicketTimers(id, stopAt, "Auto-stopped on job completion");
+    } else if (payload.status === "in_progress" && existing.status !== "in_progress") {
+      const actor = await resolveActorFromContext(c);
+      await ensureOpenTicketTimerStart(
+        id,
+        nowIso,
+        nextLeadTechId ? String(nextLeadTechId) : null,
+        actor.actorName || "Staff",
+      );
     }
     if (
       (payload.notes !== undefined && payload.notes !== existing.notes) ||

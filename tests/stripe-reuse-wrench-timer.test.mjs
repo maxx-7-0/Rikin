@@ -208,8 +208,8 @@ test("Stripe Checkout reuse, Payment Attempts drawer, and Wrench Time timer life
         modalSrc.includes('key="stripe-card-mount"') &&
         modalSrc.includes("pay-element-loading is-overlay") &&
         modalSrc.includes("hidden={!cardLoading}") &&
-        modalSrc.includes('console.log("[StripeCard]"'),
-      "CollectPaymentModal must lock Card effect to [cardMountKey], keep cardMountRef permanently mounted behind CSS overlay, and emit [StripeCard] logs",
+        !modalSrc.includes('console.log("[StripeCard]"'),
+      "CollectPaymentModal must lock Card effect to [cardMountKey], keep cardMountRef permanently mounted behind CSS overlay, and have temporary [StripeCard] logs removed",
     );
 
     // =========================================================================
@@ -486,6 +486,97 @@ test("Stripe Checkout reuse, Payment Attempts drawer, and Wrench Time timer life
     );
     assert.equal(utcCheck.wrenchLive, true);
     assert.equal(utcCheck.wrenchMins, 25, "SQLite UTC timestamp must compute exact 25m elapsed with no timezone jump");
+
+    // =========================================================================
+    // PART 2E: REOPENED JOB (E.G. JOB-10) CLEARS completed_at & TICKS PAST 0m
+    // =========================================================================
+    const reopenJobId = randomUUID();
+    await run(
+      `INSERT INTO jobs (id, identifier, notes, customer_id, status, scheduled_date, started_at, completed_at, price)
+       VALUES (?, 'JOB-10-REOPEN', 'Reopened Completed Job', ?, 'completed', '2026-12-23', '2026-12-23T17:00:00.000Z', '2026-12-23T18:56:00.000Z', 300.00)`,
+      [reopenJobId, customerId],
+    );
+    await run(
+      `INSERT INTO ticket_timer_logs (id, ticket_id, action, started_at, ended_at, duration_seconds, occurred_at, synced_at)
+       VALUES (?, ?, 'start', '2026-12-23T17:00:00.000Z', '2026-12-23T18:56:00.000Z', 6960, '2026-12-23T17:00:00.000Z', '2026-12-23T18:56:00.000Z')`,
+      [randomUUID(), reopenJobId],
+    );
+
+    // 1. Even if a non-completed job synthetically still has yesterday's completed_at,
+    //    computeWrenchTimeMetrics MUST treat isCompleted = false (never hide toggle or clamp to 0m)
+    const staleOpenMetrics = computeWrenchTimeMetrics(
+      {
+        status: "open",
+        en_route_at: null,
+        started_at: "2026-12-24T17:00:00.000Z",
+        completed_at: "2026-12-23T18:56:00.000Z",
+        drive_minutes: 0,
+        timer_logs: [
+          {
+            id: "r-open",
+            ticket_id: reopenJobId,
+            technician_id: null,
+            action: "start",
+            started_at: "2026-12-24T17:00:00.000Z",
+            ended_at: "",
+            stopped_at: null,
+            duration_seconds: 0,
+            duration_minutes: 0,
+            note: "",
+            client_mutation_id: null,
+            occurred_at: "2026-12-24T17:00:00.000Z",
+            synced_at: "",
+          },
+        ],
+      },
+      Date.parse("2026-12-24T17:18:00.000Z"),
+    );
+    assert.equal(staleOpenMetrics.isCompleted, false, "Reopened job must NOT be treated as completed due to stale completed_at");
+    assert.equal(staleOpenMetrics.wrenchLive, true, "Active timer must tick live on reopened job");
+    assert.equal(staleOpenMetrics.wrenchMins, 18, "Elapsed time must tick past 0m (18m)");
+
+    // 2. Reopening via PUT /api/jobs/:id clears completed_at to NULL in SQLite
+    const reopenRes = await reqJson("PUT", `/api/jobs/${reopenJobId}`, { status: "open" }, adminToken);
+    assert.equal(reopenRes.status, 200);
+    const reopenRow = await get("SELECT status, completed_at FROM jobs WHERE id = ?", [reopenJobId]);
+    assert.equal(reopenRow.status, "open");
+    assert.equal(reopenRow.completed_at, null, "Reopening a completed job must clear completed_at");
+
+    // 3. Transitioning to in_progress (Start Job) opens a fresh UTC ISO 'start' row ending in 'Z'
+    const startJobRes = await reqJson("PUT", `/api/jobs/${reopenJobId}`, { status: "in_progress" }, adminToken);
+    assert.equal(startJobRes.status, 200);
+    const afterStartJob = await reqJson("GET", `/api/jobs/${reopenJobId}`, undefined, adminToken);
+    const openTimerAfterStartJob = findActiveTimerLog(afterStartJob.data.job.timer_logs, false);
+    assert.ok(openTimerAfterStartJob, "Start Job must create an active open 'start' row in ticket_timer_logs");
+    assert.ok(
+      String(openTimerAfterStartJob.started_at).endsWith("Z"),
+      `Start Job timer started_at must be canonical UTC ISO ending in Z, got ${openTimerAfterStartJob.started_at}`,
+    );
+
+    // 4. Stopping the reopened timer with EST/UTC SQLite normalization preserves exact elapsed minutes (no 0m clamp)
+    const estTestJobId = randomUUID();
+    await run(
+      `INSERT INTO jobs (id, identifier, notes, customer_id, status, scheduled_date, started_at, completed_at, price)
+       VALUES (?, 'JOB-EST1', 'EST Offset Timer Test', ?, 'in_progress', '2026-12-24', '2026-12-24 17:00:00', NULL, 200.00)`,
+      [estTestJobId, customerId],
+    );
+    await run(
+      `INSERT INTO ticket_timer_logs (id, ticket_id, action, started_at, ended_at, duration_seconds, occurred_at, synced_at)
+       VALUES (?, ?, 'start', '2026-12-24 17:00:00', '', 0, '2026-12-24 17:00:00', '2026-12-24 17:00:00')`,
+      [randomUUID(), estTestJobId],
+    );
+    const estStopRes = await reqJson(
+      "POST",
+      `/api/tickets/${estTestJobId}/timer`,
+      { action: "stop", occurred_at: "2026-12-24T17:42:00.000Z" },
+      adminToken,
+    );
+    assert.equal(estStopRes.status, 201);
+    const estClosedRow = await get(
+      "SELECT duration_seconds FROM ticket_timer_logs WHERE ticket_id = ? AND action = 'start'",
+      [estTestJobId],
+    );
+    assert.equal(Number(estClosedRow.duration_seconds), 2520, "SQLite UTC string stopped 42m later must save 2520s (42m)");
 
     closeLocalDatabase();
   } finally {

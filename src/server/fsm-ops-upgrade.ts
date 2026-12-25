@@ -405,7 +405,11 @@ fsmOpsUpgradeApp.openapi(
         const payload: Record<string, unknown> = { status: body.status };
         if (body.status === "en_route" && !existing.en_route_at) payload.en_route_at = nowIso;
         if (body.status === "in_progress" && !existing.started_at) payload.started_at = nowIso;
-        if (body.status === "completed" && !existing.completed_at) payload.completed_at = nowIso;
+        if (body.status === "completed") {
+          if (!existing.completed_at) payload.completed_at = nowIso;
+        } else if (existing.completed_at) {
+          payload.completed_at = null;
+        }
 
         const diff = await buildJobFieldDiffs(existing, payload);
         const cols = Object.keys(payload).map((k) => `${k} = ?`);

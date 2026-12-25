@@ -227,7 +227,6 @@ export function CollectPaymentModal({
   const cardGenRef = useRef<number>(0);
   const wasOpenRef = useRef<boolean>(false);
   const openedKeyRef = useRef<string>("");
-  const prevCardMountKeyRef = useRef<string>("");
 
   // Stripe QR state
   const [qrLoading, setQrLoading] = useState(false);
@@ -392,23 +391,8 @@ export function CollectPaymentModal({
     initialInvoiceId,
   };
 
-  const cleanupStripeElement = useCallback((reason = "manual") => {
-    const activeKey = mountedKeyRef.current || inFlightKeyRef.current || prevCardMountKeyRef.current || "";
-    const hadResources = Boolean(
-      paymentElementRef.current ||
-      abortControllerRef.current ||
-      inFlightKeyRef.current ||
-      mountedKeyRef.current ||
-      cardDemoMountedRef.current,
-    );
+  const cleanupStripeElement = useCallback((_reason = "manual") => {
     cardGenRef.current += 1;
-    if (hadResources) {
-      console.log("[StripeCard]", `cleanup:${reason}`, {
-        key: activeKey,
-        hadElement: Boolean(paymentElementRef.current),
-        hadAbort: Boolean(abortControllerRef.current),
-      });
-    }
     if (abortControllerRef.current) {
       try {
         abortControllerRef.current.abort();
@@ -480,7 +464,6 @@ export function CollectPaymentModal({
     }
     wasOpenRef.current = true;
     openedKeyRef.current = nextOpenKey;
-    console.log("[StripeCard]", "modal_open_reset", { key: nextOpenKey });
 
     const latest = latestRef.current;
     const nextTarget = resolveInitialTarget(latest.activeInvoices, latest.initialInvoiceId);
@@ -584,19 +567,13 @@ export function CollectPaymentModal({
 
   // Final teardown only when CollectPaymentModal itself unmounts
   useEffect(() => {
-    console.log("[StripeCard]", "modal_component_mount", { ticketId });
     return () => {
-      console.log("[StripeCard]", "modal_component_unmount", { key: prevCardMountKeyRef.current });
       cleanupStripeElement("component_unmount");
     };
   }, [cleanupStripeElement]);
 
   // Initialize Stripe Payment Element strictly once per unique primitive cardMountKey
   useEffect(() => {
-    const prevKey = prevCardMountKeyRef.current;
-    prevCardMountKeyRef.current = cardMountKey;
-    console.log("[StripeCard]", "effect_run", { prevKey, key: cardMountKey });
-
     if (!cardMountKey) {
       cleanupStripeElement("inactive");
       setCardLoading(false);
@@ -607,11 +584,9 @@ export function CollectPaymentModal({
       mountedKeyRef.current === cardMountKey &&
       (cardDemoMountedRef.current || paymentElementRef.current)
     ) {
-      console.log("[StripeCard]", "skip_already_mounted", { key: cardMountKey });
       return;
     }
     if (inFlightKeyRef.current === cardMountKey) {
-      console.log("[StripeCard]", "skip_in_flight", { key: cardMountKey });
       return;
     }
 
@@ -624,11 +599,9 @@ export function CollectPaymentModal({
         mountedKeyRef.current === cardMountKey &&
         (cardDemoMountedRef.current || paymentElementRef.current)
       ) {
-        console.log("[StripeCard]", "timer_skip_already_mounted", { key: cardMountKey });
         return;
       }
       if (inFlightKeyRef.current === cardMountKey) {
-        console.log("[StripeCard]", "timer_skip_in_flight", { key: cardMountKey });
         return;
       }
 
@@ -639,7 +612,6 @@ export function CollectPaymentModal({
       inFlightKeyRef.current = cardMountKey;
       setCardLoading(true);
       setError(null);
-      console.log("[StripeCard]", "intent_request_start", { key: cardMountKey });
 
       void (async () => {
         let waitingForElementReady = false;
@@ -666,12 +638,6 @@ export function CollectPaymentModal({
           );
 
           if (cancelled || controller.signal.aborted || gen !== cardGenRef.current) return;
-          console.log("[StripeCard]", "intent_response", {
-            key: cardMountKey,
-            paymentId: res.payment_id,
-            isDemo: Boolean(res.is_demo),
-            alreadySucceeded: Boolean(res.already_succeeded),
-          });
 
           if (res.already_succeeded) {
             inFlightKeyRef.current = null;
@@ -766,7 +732,6 @@ export function CollectPaymentModal({
 
           paymentEl.on("ready", () => {
             if (cancelled || controller.signal.aborted || gen !== cardGenRef.current) return;
-            console.log("[StripeCard]", "element_ready", { key: cardMountKey });
             inFlightKeyRef.current = null;
             setCardReady(true);
             setCardLoading(false);
@@ -777,7 +742,6 @@ export function CollectPaymentModal({
             const errMsg =
               (event as { error?: { message?: string; code?: string } } | undefined)?.error?.message ||
               "Unable to load Stripe Card form. Check your Stripe configuration and network.";
-            console.log("[StripeCard]", "element_loaderror", { key: cardMountKey, error: errMsg });
             inFlightKeyRef.current = null;
             mountedKeyRef.current = null;
             if (paymentElementRef.current === paymentEl) {
@@ -803,7 +767,6 @@ export function CollectPaymentModal({
             if (!cardMountRef.current) {
               throw new Error("Stripe Card mount container is not ready. Please reopen the Card tab.");
             }
-            console.log("[StripeCard]", "element_mount", { key: cardMountKey });
             paymentEl.mount(cardMountRef.current);
           } catch (mountErr) {
             waitingForElementReady = false;
@@ -830,10 +793,6 @@ export function CollectPaymentModal({
           ) {
             return;
           }
-          console.log("[StripeCard]", "element_error", {
-            key: cardMountKey,
-            error: (err as Error)?.message,
-          });
           inFlightKeyRef.current = null;
           mountedKeyRef.current = null;
           setCardReady(false);
@@ -856,7 +815,6 @@ export function CollectPaymentModal({
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
-      console.log("[StripeCard]", "effect_cleanup", { key: cardMountKey });
       cleanupStripeElement("effect_key_change");
     };
   }, [cardMountKey]);

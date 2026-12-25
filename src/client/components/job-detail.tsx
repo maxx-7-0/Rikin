@@ -334,7 +334,11 @@ export function JobDetail() {
     const patch: Partial<typeof job> = { status };
     if (status === "en_route" && !job.en_route_at) patch.en_route_at = nowIso;
     if (status === "in_progress" && !job.started_at) patch.started_at = nowIso;
-    if (status === "completed" && !job.completed_at) patch.completed_at = nowIso;
+    if (status === "completed") {
+      if (!job.completed_at) patch.completed_at = nowIso;
+    } else if (job.completed_at) {
+      patch.completed_at = null;
+    }
     await updateJob(job.id, patch);
     await selectJob(job.id);
     await loadReviewStatus();

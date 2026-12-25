@@ -396,6 +396,11 @@ export function parseTimerIsoMs(raw?: string | null): number | null {
   return Number.isNaN(ts) ? null : ts;
 }
 
+export function normalizeToUtcIso(raw?: string | null): string {
+  const ms = parseTimerIsoMs(raw);
+  return ms != null ? new Date(ms).toISOString() : new Date().toISOString();
+}
+
 export interface NormalizedTicketTimerLog {
   id: string;
   ticket_id: string;
@@ -550,17 +555,15 @@ export function repairTicketTimersSync(
     }
   }
 
-  // 2. If the job is already completed (status = 'completed' OR completed_at set), auto-close any still-open 'start' rows
+  // 2. If the job is currently completed (strictly status = 'completed'), auto-close any still-open 'start' rows
   if (openStarts.length > 0) {
     const job = db
       .prepare("SELECT status, completed_at FROM jobs WHERE id = ?")
       .get(ticketId) as { status?: string; completed_at?: string | null } | undefined;
-    const isCompleted =
-      job?.status === "completed" || Boolean(job?.completed_at && String(job.completed_at).trim());
-    if (isCompleted) {
+    if (job?.status === "completed") {
       const stopTs =
         job?.completed_at && String(job.completed_at).trim()
-          ? String(job.completed_at).trim()
+          ? normalizeToUtcIso(String(job.completed_at).trim())
           : new Date().toISOString();
       repaired += closeOpenTicketTimersSync(db, ticketId, stopTs, "Auto-stopped on job completion");
     }
@@ -570,6 +573,15 @@ export function repairTicketTimersSync(
 }
 
 function repairAllOrphanedTicketTimersSync(db: ReturnType<typeof getRawDatabase>): void {
+  // Clear stale completed_at timestamps left behind on reopened non-completed jobs (e.g. JOB-10)
+  db.prepare(
+    `UPDATE jobs
+     SET completed_at = NULL
+     WHERE status != 'completed'
+       AND completed_at IS NOT NULL
+       AND TRIM(completed_at) != ''`,
+  ).run();
+
   const candidates = db
     .prepare(
       `SELECT DISTINCT t.ticket_id
@@ -587,13 +599,61 @@ function repairAllOrphanedTicketTimersSync(db: ReturnType<typeof getRawDatabase>
   }
 }
 
+export function ensureOpenTicketTimerStartSync(
+  db: ReturnType<typeof getRawDatabase>,
+  ticketId: string,
+  startedAtRaw: string,
+  technicianId: string | null,
+  createdBy: string,
+  note = "",
+): Record<string, unknown> {
+  const existingOpen = db
+    .prepare(
+      `SELECT * FROM ticket_timer_logs
+       WHERE ticket_id = ? AND action = 'start' AND (ended_at IS NULL OR TRIM(ended_at) = '')
+       ORDER BY occurred_at DESC, rowid DESC LIMIT 1`,
+    )
+    .get(ticketId) as Record<string, unknown> | undefined;
+  if (existingOpen) return existingOpen;
+
+  const startedAtUtc = normalizeToUtcIso(startedAtRaw);
+  const syncedAtUtc = new Date().toISOString();
+  return db
+    .prepare(
+      `INSERT INTO ticket_timer_logs (ticket_id, technician_id, action, started_at, ended_at, duration_seconds, note, created_by, client_mutation_id, occurred_at, synced_at)
+       VALUES (?, ?, 'start', ?, '', 0, ?, ?, NULL, ?, ?) RETURNING *`,
+    )
+    .get(
+      ticketId,
+      technicianId,
+      startedAtUtc,
+      note,
+      createdBy,
+      startedAtUtc,
+      syncedAtUtc,
+    ) as Record<string, unknown>;
+}
+
+export async function ensureOpenTicketTimerStart(
+  ticketId: string,
+  startedAtRaw: string,
+  technicianId: string | null,
+  createdBy: string,
+  note = "",
+): Promise<Record<string, unknown>> {
+  await ensureTicketWorkflowSchema();
+  return runInTransactionSync((db) =>
+    ensureOpenTicketTimerStartSync(db, ticketId, startedAtRaw, technicianId, createdBy, note),
+  );
+}
+
 export async function closeOpenTicketTimers(
   ticketId: string,
   stopIso?: string | null,
   noteAppend?: string,
 ): Promise<number> {
   await ensureTicketWorkflowSchema();
-  const effectiveStop = stopIso && String(stopIso).trim() ? String(stopIso).trim() : new Date().toISOString();
+  const effectiveStop = stopIso && String(stopIso).trim() ? normalizeToUtcIso(String(stopIso).trim()) : new Date().toISOString();
   return runInTransactionSync((db) => closeOpenTicketTimersSync(db, ticketId, effectiveStop, noteAppend));
 }
 
@@ -1340,24 +1400,35 @@ async function handleStatusTransition(c: import("hono").Context) {
     ];
     const params: Array<string | number | null> = [targetStatus.id, legacyStatus];
 
-    if (targetStatus.system_effect === "in_progress" && !fresh.started_at) {
-      updates.push("started_at = ?");
-      params.push(occurredAt);
+    if (targetStatus.system_effect === "in_progress") {
+      if (!fresh.started_at) {
+        updates.push("started_at = ?");
+        params.push(normalizeToUtcIso(occurredAt));
+      }
+      ensureOpenTicketTimerStartSync(
+        db,
+        ticketId,
+        occurredAt,
+        fresh.technician_id ? String(fresh.technician_id) : null,
+        actorAttr.username,
+      );
     }
     if (targetStatus.system_effect === "completed") {
       const effectiveCompletedAt =
         fresh.completed_at && String(fresh.completed_at).trim()
-          ? String(fresh.completed_at).trim()
-          : occurredAt;
+          ? normalizeToUtcIso(String(fresh.completed_at).trim())
+          : normalizeToUtcIso(occurredAt);
       if (!fresh.completed_at) {
         updates.push("completed_at = ?");
-        params.push(occurredAt);
+        params.push(effectiveCompletedAt);
       }
       if (note) {
         updates.push("completion_notes = ?");
         params.push(note);
       }
       closeOpenTicketTimersSync(db, ticketId, effectiveCompletedAt, "Auto-stopped on job completion");
+    } else if (fresh.completed_at && String(fresh.completed_at).trim()) {
+      updates.push("completed_at = NULL");
     }
     if (targetStatus.system_effect === "rescheduled" && rescheduleDate) {
       updates.push("scheduled_date = ?");
@@ -1521,9 +1592,17 @@ async function handleResolveStatusConflict(c: import("hono").Context) {
         "updated_at = datetime('now')",
       ];
       const vals: Array<string | number | null> = [targetStatus.id, legacyStatus, hasMoreConflicts];
-      if (targetStatus.system_effect === "completed" && !existingJob.completed_at) {
-        updates.push("completed_at = ?");
-        vals.push(historyRow.occurred_at || nowIso);
+      if (targetStatus.system_effect === "completed") {
+        const effDone = existingJob.completed_at
+          ? normalizeToUtcIso(String(existingJob.completed_at))
+          : normalizeToUtcIso(historyRow.occurred_at || nowIso);
+        if (!existingJob.completed_at) {
+          updates.push("completed_at = ?");
+          vals.push(effDone);
+        }
+        closeOpenTicketTimersSync(db, ticketId, effDone, "Auto-stopped on job completion");
+      } else if (existingJob.completed_at) {
+        updates.push("completed_at = NULL");
       }
       if (targetStatus.system_effect === "rescheduled" && historyRow.reschedule_date) {
         updates.push("scheduled_date = ?", "reschedule_date = ?");
@@ -1844,13 +1923,13 @@ ticketWorkflowsApp.post("/api/tickets/:id/timer", async (c) => {
 
   const rawAction = String(body.action || "log").trim().toLowerCase();
   const action = ["start", "stop", "pause", "log"].includes(rawAction) ? rawAction : "log";
-  const occurredAt = String(body.occurred_at || new Date().toISOString()).trim() || new Date().toISOString();
+  const occurredAt = normalizeToUtcIso(String(body.occurred_at || new Date().toISOString()).trim());
   const syncedAt = new Date().toISOString();
   const note = String(body.note || "").trim().slice(0, 300);
   const techId = (body.technician_id ? String(body.technician_id) : null) || session?.technicianId || job.technician_id || null;
   const actor = await getActorAttribution(c);
 
-  const isCompletedJob = job.status === "completed" || Boolean(job.completed_at && String(job.completed_at).trim());
+  const isCompletedJob = job.status === "completed";
   if (action === "start" && isCompletedJob) {
     return c.json({ error: "Cannot start Wrench Time on a completed job." }, 400);
   }
@@ -1872,7 +1951,7 @@ ticketWorkflowsApp.post("/api/tickets/:id/timer", async (c) => {
         return { log: existingOpen, closedCount: 0, alreadyRunning: true };
       }
 
-      const startedAt = String(body.started_at || occurredAt).trim() || occurredAt;
+      const startedAt = normalizeToUtcIso(String(body.started_at || occurredAt).trim());
       const inserted = db
         .prepare(
           `INSERT INTO ticket_timer_logs (ticket_id, technician_id, action, started_at, ended_at, duration_seconds, note, created_by, client_mutation_id, occurred_at, synced_at)
@@ -1899,7 +1978,7 @@ ticketWorkflowsApp.post("/api/tickets/:id/timer", async (c) => {
     }
 
     if (action === "stop" || action === "pause") {
-      const stopAt = String(body.ended_at || occurredAt).trim() || occurredAt;
+      const stopAt = normalizeToUtcIso(String(body.ended_at || occurredAt).trim());
       // Atomically close every open 'start' session row with ended_at & exact duration_seconds
       const closedCount = closeOpenTicketTimersSync(db, ticketId, stopAt);
       // Record an audit marker row with duration_seconds = 0 (Safeguard #1: duration lives ONLY on the closed 'start' row)

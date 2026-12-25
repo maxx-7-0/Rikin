@@ -56,7 +56,7 @@ export function computeWrenchTimeMetrics(
   const enRouteMs = toMs(job.en_route_at);
   const startMs = toMs(job.started_at);
   const doneMs = toMs(job.completed_at);
-  const isCompleted = job.status === "completed" || doneMs != null;
+  const isCompleted = job.status === "completed";
 
   let driveMins = 0;
   let driveLive = false;
@@ -133,10 +133,10 @@ export function computeWrenchTimeMetrics(
       }
     }
   } else if (startMs != null) {
-    const endWrench = doneMs ?? (job.status === "in_progress" ? nowMs : null);
+    const endWrench = isCompleted ? (doneMs ?? nowMs) : job.status === "in_progress" ? nowMs : null;
     if (endWrench != null && endWrench >= startMs) {
       wrenchSeconds = Math.round((endWrench - startMs) / 1000);
-      wrenchLive = !isCompleted && doneMs == null && job.status === "in_progress";
+      wrenchLive = !isCompleted && job.status === "in_progress";
     }
   }
 

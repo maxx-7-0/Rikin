@@ -203,6 +203,14 @@ test("Stripe Checkout reuse, Payment Attempts drawer, and Wrench Time timer life
         tpSrc.includes("resource_missing"),
       "Backend PaymentIntent reuse must verify strict status + non-empty client_secret and expire dead rows",
     );
+    assert.ok(
+      modalSrc.includes("}, [cardMountKey]);") &&
+        modalSrc.includes('key="stripe-card-mount"') &&
+        modalSrc.includes("pay-element-loading is-overlay") &&
+        modalSrc.includes("hidden={!cardLoading}") &&
+        modalSrc.includes('console.log("[StripeCard]"'),
+      "CollectPaymentModal must lock Card effect to [cardMountKey], keep cardMountRef permanently mounted behind CSS overlay, and emit [StripeCard] logs",
+    );
 
     // =========================================================================
     // PART 1B: PAYMENT ATTEMPTS DRAWER & SAFEGUARD #2 (ADMIN REVIEW INDICATOR)

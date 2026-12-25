@@ -13310,11 +13310,16 @@ body.rikin-scroll-locked {
 }
 
 .pay-stripe-element-wrap {
+  position: relative;
   min-height: 110px;
   padding: 12px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   background: var(--bg);
+}
+
+.pay-stripe-mount-target {
+  min-height: 84px;
 }
 
 .pay-element-loading {
@@ -13325,6 +13330,22 @@ body.rikin-scroll-locked {
   padding: 20px 12px;
   color: var(--text-muted);
   font-size: 13.5px;
+}
+
+.pay-element-loading.is-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  background: var(--bg);
+  border-radius: inherit;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.15s ease;
+}
+
+.pay-element-loading.is-overlay.is-visible {
+  opacity: 1;
+  pointer-events: auto;
 }
 
 .pay-demo-card-box {

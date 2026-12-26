@@ -80,6 +80,9 @@ export function formatPaymentMethodLabel(method: string | null | undefined): str
     case "stripe_qr":
     case "scan_qr":
       return "Scan QR";
+    case "stripe_terminal":
+    case "tap_to_pay":
+      return "Tap to Pay";
     case "stripe_portal":
     case "customer_portal":
     case "portal":
@@ -137,6 +140,7 @@ export function isStripeMethod(method: string | null | undefined): boolean {
   return (
     m === "stripe_card" ||
     m === "stripe_qr" ||
+    m === "stripe_terminal" ||
     m === "stripe_portal" ||
     m === "customer_portal"
   );

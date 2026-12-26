@@ -14,9 +14,7 @@ import {
 import { emitRealtimeEvent } from "../lib/realtime-bus.js";
 import { deliverEmailWithFallback } from "../lib/notifications.js";
 import {
-  getStripeClient,
-  getStripePublishableKey,
-  getStripeSecretKey,
+  getStripeClientContext,
   resolveSafeAppOrigin,
   resolveStripeCurrency,
 } from "../lib/stripe-config.js";
@@ -88,6 +86,8 @@ function formatMethodLabel(method: string): string {
       return "Card";
     case "stripe_qr":
       return "Scan QR";
+    case "stripe_terminal":
+      return "Tap to Pay";
     case "customer_portal":
       return "Portal";
     case "external":
@@ -240,11 +240,10 @@ ticketPaymentsApp.get("/api/tickets/:id/payments", async (c) => {
   );
 
   const invoiceIds = state.invoices.map((inv) => inv.id);
-  const [payments, ws, stripeSecret, stripePublishable] = await Promise.all([
+  const [payments, ws, stripeCtx] = await Promise.all([
     fetchTicketPaymentsList(ticketId, invoiceIds),
     getWorkspaceSettings(),
-    getStripeSecretKey(),
-    getStripePublishableKey(),
+    getStripeClientContext(),
   ]);
 
   const agentBypass = isAgentBypassRequest(c);
@@ -269,8 +268,10 @@ ticketPaymentsApp.get("/api/tickets/:id/payments", async (c) => {
       customer_name: jobMeta?.customer_name || "",
       customer_email: jobMeta?.customer_email || "",
       currency_symbol: ws.currency_symbol || "$",
-      stripe_configured: Boolean(stripeSecret),
-      stripe_card_enabled: Boolean(stripeSecret && stripePublishable),
+      stripe_configured: Boolean(stripeCtx.stripe),
+      stripe_card_enabled: Boolean(stripeCtx.stripe && stripeCtx.publishableKey),
+      stripe_mode: stripeCtx.mode,
+      stripe_terminal_location_id: stripeCtx.terminalLocationId,
       can_collect: canCollect,
       can_void: canVoid,
       can_external_payment: canVoid,
@@ -732,20 +733,32 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/stripe/intent", async (c) => {
     );
   }
 
-  const [stripe, publishableKey, ws] = await Promise.all([
-    getStripeClient(),
-    getStripePublishableKey(),
+  const [stripeCtx, ws] = await Promise.all([
+    getStripeClientContext(),
     getWorkspaceSettings(),
   ]);
+  const stripe = stripeCtx.stripe;
+  const publishableKey = stripeCtx.publishableKey;
+  const stripeReqOpts = stripeCtx.requestOptions;
 
   if (!stripe) {
-    return c.json({ error: "Stripe Secret Key is not configured in Settings." }, 503);
+    return c.json(
+      {
+        error:
+          stripeCtx.mode === "connect"
+            ? "Stripe Connect platform credentials are not configured on the server."
+            : "Stripe Secret Key is not configured in Settings.",
+      },
+      503,
+    );
   }
   if (!publishableKey) {
     return c.json(
       {
         error:
-          "Stripe Publishable Key is not configured. Add your pk_test_ or pk_live_ key in Settings → Field Tools & AI → Stripe Online Payments.",
+          stripeCtx.mode === "connect"
+            ? "Stripe Connect Publishable Key (RIKIN_STRIPE_PUBLISHABLE_KEY) is not configured on the server."
+            : "Stripe Publishable Key is not configured. Add your pk_test_ or pk_live_ key in Settings → Field Tools & AI → Stripe Online Payments.",
       },
       503,
     );
@@ -762,7 +775,9 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/stripe/intent", async (c) => {
     const pAllocs = existingAllocMap.get(p.id) || [];
     if (p.amount_cents === amountCents && allocationSignature(pAllocs) === targetSig) {
       try {
-        const liveIntent = await stripe.paymentIntents.retrieve(p.stripe_payment_intent_id);
+        const liveIntent = stripeReqOpts
+          ? await stripe.paymentIntents.retrieve(p.stripe_payment_intent_id, {}, stripeReqOpts)
+          : await stripe.paymentIntents.retrieve(p.stripe_payment_intent_id);
         if (liveIntent.status === "succeeded") {
           const settled = await finalizeVerifiedStripePayment({
             paymentId: p.id,
@@ -802,6 +817,8 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/stripe/intent", async (c) => {
               payment_intent_id: liveIntent.id,
               client_secret: liveClientSecret,
               publishable_key: publishableKey,
+              stripe_account: stripeCtx.stripeAccount || null,
+              stripe_mode: stripeCtx.mode,
               amount_cents: amountCents,
               is_demo: false,
               reused: true,
@@ -862,9 +879,10 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/stripe/intent", async (c) => {
         source: "in_app_card",
       },
     } as Parameters<typeof stripe.paymentIntents.create>[0];
-    const intent = await stripe.paymentIntents.create(paymentIntentParams, {
-      idempotencyKey: idempKey,
-    });
+    const createOpts = stripeReqOpts
+      ? { idempotencyKey: idempKey, ...stripeReqOpts }
+      : { idempotencyKey: idempKey };
+    const intent = await stripe.paymentIntents.create(paymentIntentParams, createOpts);
 
     runInTransactionSync((db) => {
       db.prepare(
@@ -903,6 +921,8 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/stripe/intent", async (c) => {
         payment_intent_id: intent.id,
         client_secret: intent.client_secret,
         publishable_key: publishableKey,
+        stripe_account: stripeCtx.stripeAccount || null,
+        stripe_mode: stripeCtx.mode,
         amount_cents: amountCents,
         is_demo: false,
         reused: false,
@@ -1055,9 +1075,19 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/stripe/qr-session", async (c) 
     );
   }
 
-  const [stripe, ws] = await Promise.all([getStripeClient(), getWorkspaceSettings()]);
+  const [stripeCtx, ws] = await Promise.all([getStripeClientContext(), getWorkspaceSettings()]);
+  const stripe = stripeCtx.stripe;
+  const stripeReqOpts = stripeCtx.requestOptions;
   if (!stripe) {
-    return c.json({ error: "Stripe Secret Key is not configured in Settings." }, 503);
+    return c.json(
+      {
+        error:
+          stripeCtx.mode === "connect"
+            ? "Stripe Connect platform credentials are not configured on the server."
+            : "Stripe Secret Key is not configured in Settings.",
+      },
+      503,
+    );
   }
 
   // Reuse an existing open Stripe Checkout Session matching exact amount, allocation_mode, and target invoice set
@@ -1070,7 +1100,9 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/stripe/qr-session", async (c) 
       allocationSignature(pAllocs) === targetSig
     ) {
       try {
-        const liveSession = await stripe.checkout.sessions.retrieve(p.stripe_checkout_session_id);
+        const liveSession = stripeReqOpts
+          ? await stripe.checkout.sessions.retrieve(p.stripe_checkout_session_id, {}, stripeReqOpts)
+          : await stripe.checkout.sessions.retrieve(p.stripe_checkout_session_id);
         if (liveSession.payment_status === "paid") {
           const settled = await finalizeVerifiedStripePayment({
             paymentId: p.id,
@@ -1142,8 +1174,8 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/stripe/qr-session", async (c) 
   };
 
   try {
-    const checkout = await stripe.checkout.sessions.create({
-      mode: "payment",
+    const checkoutParams = {
+      mode: "payment" as const,
       customer_email:
         jobMeta?.customer_email && jobMeta.customer_email.includes("@")
           ? jobMeta.customer_email
@@ -1166,7 +1198,10 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/stripe/qr-session", async (c) 
       payment_intent_data: { metadata: stripeMeta },
       success_url: `${origin}/payment-complete?status=success&ticket=${encodeURIComponent(jobMeta?.identifier || "")}&session_id={CHECKOUT_SESSION_ID}`,
       cancel_url: `${origin}/payment-complete?status=cancelled&ticket=${encodeURIComponent(jobMeta?.identifier || "")}`,
-    });
+    };
+    const checkout = stripeReqOpts
+      ? await stripe.checkout.sessions.create(checkoutParams, stripeReqOpts)
+      : await stripe.checkout.sessions.create(checkoutParams);
 
     runInTransactionSync((db) => {
       db.prepare(
@@ -1287,18 +1322,22 @@ async function refreshPendingPaymentStatus(payment: TicketPaymentRow, origin: st
 }> {
   let settled = false;
   if (payment.status === "pending" && !payment.is_demo) {
-    const stripe = await getStripeClient();
+    const stripeCtx = await getStripeClientContext();
+    const stripe = stripeCtx.stripe;
+    const stripeReqOpts = stripeCtx.requestOptions;
     if (stripe) {
       try {
         if (payment.stripe_payment_intent_id) {
-          const intent = await stripe.paymentIntents.retrieve(payment.stripe_payment_intent_id);
+          const intent = stripeReqOpts
+            ? await stripe.paymentIntents.retrieve(payment.stripe_payment_intent_id, {}, stripeReqOpts)
+            : await stripe.paymentIntents.retrieve(payment.stripe_payment_intent_id);
           if (intent.status === "succeeded") {
             await finalizeVerifiedStripePayment({
               paymentId: payment.id,
               ticketId: payment.ticket_id,
               invoiceId: payment.invoice_id || intent.metadata?.invoice_id || null,
               amountCents: Number(intent.amount_received || intent.amount || payment.amount_cents),
-              method: "stripe_card",
+              method: payment.method === "stripe_terminal" ? "stripe_terminal" : "stripe_card",
               paymentIntentId: intent.id,
               collectedByUserId: payment.collected_by_user_id,
               collectedByName: payment.collected_by_name,
@@ -1312,7 +1351,9 @@ async function refreshPendingPaymentStatus(payment: TicketPaymentRow, origin: st
             ]);
           }
         } else if (payment.stripe_checkout_session_id) {
-          const checkout = await stripe.checkout.sessions.retrieve(payment.stripe_checkout_session_id);
+          const checkout = stripeReqOpts
+            ? await stripe.checkout.sessions.retrieve(payment.stripe_checkout_session_id, {}, stripeReqOpts)
+            : await stripe.checkout.sessions.retrieve(payment.stripe_checkout_session_id);
           if (checkout.payment_status === "paid") {
             await finalizeVerifiedStripePayment({
               paymentId: payment.id,
@@ -1376,11 +1417,16 @@ async function cancelPendingStripeAttempt(
   }
   const isCancelablePortal =
     payment.method === "customer_portal" && Boolean(payment.stripe_checkout_session_id);
-  if (payment.method !== "stripe_card" && payment.method !== "stripe_qr" && !isCancelablePortal) {
+  if (
+    payment.method !== "stripe_card" &&
+    payment.method !== "stripe_qr" &&
+    payment.method !== "stripe_terminal" &&
+    !isCancelablePortal
+  ) {
     return {
       ok: false,
       settled: false,
-      message: "Cancel Attempt is only valid for pending Stripe Card, Scan QR, or Portal Checkout attempts.",
+      message: "Cancel Attempt is only valid for pending Stripe Card, Tap to Pay, Scan QR, or Portal Checkout attempts.",
       payment,
     };
   }
@@ -1392,21 +1438,27 @@ async function cancelPendingStripeAttempt(
       ? "Expired/cancelled pending Customer Portal checkout session"
       : payment.method === "stripe_qr"
         ? "Expired/cancelled pending Scan QR session"
-        : "Cancelled pending Stripe card attempt";
+        : payment.method === "stripe_terminal"
+          ? "Cancelled pending Tap to Pay attempt"
+          : "Cancelled pending Stripe card attempt";
 
   if (!payment.is_demo) {
-    const stripe = await getStripeClient();
+    const stripeCtx = await getStripeClientContext();
+    const stripe = stripeCtx.stripe;
+    const stripeReqOpts = stripeCtx.requestOptions;
     if (stripe) {
       if (payment.stripe_payment_intent_id) {
         try {
-          const liveIntent = await stripe.paymentIntents.retrieve(payment.stripe_payment_intent_id);
+          const liveIntent = stripeReqOpts
+            ? await stripe.paymentIntents.retrieve(payment.stripe_payment_intent_id, {}, stripeReqOpts)
+            : await stripe.paymentIntents.retrieve(payment.stripe_payment_intent_id);
           if (liveIntent.status === "succeeded") {
             await finalizeVerifiedStripePayment({
               paymentId: payment.id,
               ticketId: payment.ticket_id,
               invoiceId: payment.invoice_id || liveIntent.metadata?.invoice_id || null,
               amountCents: Number(liveIntent.amount_received || liveIntent.amount || payment.amount_cents),
-              method: "stripe_card",
+              method: payment.method === "stripe_terminal" ? "stripe_terminal" : "stripe_card",
               paymentIntentId: liveIntent.id,
               collectedByUserId: payment.collected_by_user_id,
               collectedByName: payment.collected_by_name,
@@ -1428,7 +1480,11 @@ async function cancelPendingStripeAttempt(
             cancelNote = "Stripe PaymentIntent already canceled";
           } else {
             try {
-              await stripe.paymentIntents.cancel(liveIntent.id);
+              if (stripeReqOpts) {
+                await stripe.paymentIntents.cancel(liveIntent.id, {}, stripeReqOpts);
+              } else {
+                await stripe.paymentIntents.cancel(liveIntent.id);
+              }
               nextLocalStatus = "voided";
             } catch {
               // If Stripe cannot cancel (e.g., already expired), still mark local row voided/expired
@@ -1440,7 +1496,9 @@ async function cancelPendingStripeAttempt(
         }
       } else if (payment.stripe_checkout_session_id) {
         try {
-          const liveSession = await stripe.checkout.sessions.retrieve(payment.stripe_checkout_session_id);
+          const liveSession = stripeReqOpts
+            ? await stripe.checkout.sessions.retrieve(payment.stripe_checkout_session_id, {}, stripeReqOpts)
+            : await stripe.checkout.sessions.retrieve(payment.stripe_checkout_session_id);
           if (liveSession.payment_status === "paid") {
             await finalizeVerifiedStripePayment({
               paymentId: payment.id,
@@ -1470,7 +1528,11 @@ async function cancelPendingStripeAttempt(
             cancelNote = "Stripe Checkout Session already expired";
           } else if (liveSession.status === "open") {
             try {
-              await stripe.checkout.sessions.expire(liveSession.id);
+              if (stripeReqOpts) {
+                await stripe.checkout.sessions.expire(liveSession.id, {}, stripeReqOpts);
+              } else {
+                await stripe.checkout.sessions.expire(liveSession.id);
+              }
               nextLocalStatus = "expired";
             } catch {
               nextLocalStatus = "expired";
@@ -2025,10 +2087,13 @@ ticketPaymentsApp.get("/api/public/payment-complete", async (c) => {
     );
   }
 
-  const stripe = await getStripeClient();
+  const stripeCtx = await getStripeClientContext();
+  const stripe = stripeCtx.stripe;
   if (stripe) {
     try {
-      const checkout = await stripe.checkout.sessions.retrieve(sessionId);
+      const checkout = stripeCtx.requestOptions
+        ? await stripe.checkout.sessions.retrieve(sessionId, {}, stripeCtx.requestOptions)
+        : await stripe.checkout.sessions.retrieve(sessionId);
       if (checkout.payment_status === "paid") {
         const amountCents = Number(checkout.amount_total || existing?.amount_cents || 0);
         await finalizeVerifiedStripePayment({

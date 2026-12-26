@@ -12,6 +12,7 @@ export type TicketPaymentMethod =
   | "check"
   | "stripe_card"
   | "stripe_qr"
+  | "stripe_terminal"
   | "customer_portal"
   | "external"
   | "customer_credit";
@@ -270,7 +271,7 @@ export async function ensureTicketPaymentsSchema(): Promise<void> {
       ticket_id TEXT REFERENCES jobs(id) ON DELETE CASCADE,
       invoice_id TEXT REFERENCES invoices(id) ON DELETE SET NULL,
       credit_id TEXT REFERENCES customer_credits(id) ON DELETE SET NULL,
-      method TEXT NOT NULL CHECK(method IN ('cash', 'check', 'stripe_card', 'stripe_qr', 'customer_portal', 'external', 'customer_credit')),
+      method TEXT NOT NULL CHECK(method IN ('cash', 'check', 'stripe_card', 'stripe_qr', 'stripe_terminal', 'customer_portal', 'external', 'customer_credit')),
       amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
       tendered_cents INTEGER,
       change_due_cents INTEGER,
@@ -296,14 +297,15 @@ export async function ensureTicketPaymentsSchema(): Promise<void> {
   `);
 
   // Safe idempotent migration for pre-existing databases whose `ticket_payments` CHECK constraint
-  // did not yet include 'external' / 'customer_credit' / 'expired' or new allocation metadata columns.
+  // did not yet include 'stripe_terminal' / 'external' / 'customer_credit' / 'expired' or allocation columns.
   const tableDdlRow = await get<{ sql: string }>(
     "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ticket_payments'",
   );
   const existingDdl = tableDdlRow?.sql || "";
   if (
     existingDdl &&
-    (!existingDdl.includes("'external'") ||
+    (!existingDdl.includes("'stripe_terminal'") ||
+      !existingDdl.includes("'external'") ||
       !existingDdl.includes("'customer_credit'") ||
       !existingDdl.includes("'expired'"))
   ) {
@@ -324,7 +326,7 @@ export async function ensureTicketPaymentsSchema(): Promise<void> {
           ticket_id TEXT REFERENCES jobs(id) ON DELETE CASCADE,
           invoice_id TEXT REFERENCES invoices(id) ON DELETE SET NULL,
           credit_id TEXT REFERENCES customer_credits(id) ON DELETE SET NULL,
-          method TEXT NOT NULL CHECK(method IN ('cash', 'check', 'stripe_card', 'stripe_qr', 'customer_portal', 'external', 'customer_credit')),
+          method TEXT NOT NULL CHECK(method IN ('cash', 'check', 'stripe_card', 'stripe_qr', 'stripe_terminal', 'customer_portal', 'external', 'customer_credit')),
           amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
           tendered_cents INTEGER,
           change_due_cents INTEGER,
@@ -517,7 +519,7 @@ export async function expireStalePendingStripePayments(filter?: {
        SET status = 'expired',
            notes = CASE WHEN COALESCE(notes, '') = '' THEN 'Expired after 24 hours without completion' ELSE notes END
        WHERE status = 'pending'
-         AND method IN ('stripe_card', 'stripe_qr', 'customer_portal')
+         AND method IN ('stripe_card', 'stripe_qr', 'stripe_terminal', 'customer_portal')
          AND ticket_id = ?
          AND datetime(collected_at) <= datetime('now', '-24 hours')`,
       [filter.ticketId],
@@ -530,7 +532,7 @@ export async function expireStalePendingStripePayments(filter?: {
        SET status = 'expired',
            notes = CASE WHEN COALESCE(notes, '') = '' THEN 'Expired after 24 hours without completion' ELSE notes END
        WHERE status = 'pending'
-         AND method IN ('stripe_card', 'stripe_qr', 'customer_portal')
+         AND method IN ('stripe_card', 'stripe_qr', 'stripe_terminal', 'customer_portal')
          AND (
            invoice_id = ?
            OR EXISTS (SELECT 1 FROM ticket_payment_allocations a WHERE a.payment_id = ticket_payments.id AND a.invoice_id = ?)
@@ -545,7 +547,7 @@ export async function expireStalePendingStripePayments(filter?: {
      SET status = 'expired',
          notes = CASE WHEN COALESCE(notes, '') = '' THEN 'Expired after 24 hours without completion' ELSE notes END
      WHERE status = 'pending'
-       AND method IN ('stripe_card', 'stripe_qr', 'customer_portal')
+       AND method IN ('stripe_card', 'stripe_qr', 'stripe_terminal', 'customer_portal')
        AND datetime(collected_at) <= datetime('now', '-24 hours')`,
   );
   return Number((res as { changes?: number })?.changes || 0);
@@ -1643,7 +1645,7 @@ export async function finalizeVerifiedStripePayment(params: {
   ticketId?: string | null;
   invoiceId?: string | null;
   amountCents: number;
-  method: "stripe_card" | "stripe_qr" | "customer_portal";
+  method: "stripe_card" | "stripe_qr" | "stripe_terminal" | "customer_portal";
   paymentIntentId?: string | null;
   checkoutSessionId?: string | null;
   collectedByUserId?: string | null;

@@ -14,6 +14,7 @@ import {
 } from "./offline";
 import { AUTH_EXPIRED_EVENT, api, setAuthToken } from "./api";
 import { clearCachedSession, loadCachedSession, saveCachedSession } from "./offline-auth";
+import { resetNativeTerminalSafely } from "./lib/rikin-terminal-bridge";
 import { getDefaultLandingRoute } from "../shared/permissions";
 import { NeedsReviewDrawer } from "./components/needs-review-drawer";
 import { PortalModal } from "./components/portal-modal";
@@ -176,6 +177,7 @@ export function App() {
 
   const forceSignOutToLogin = useCallback(
     async (notice?: string) => {
+      await resetNativeTerminalSafely();
       await purgeCostReadCachesOnly();
       await clearCachedSession();
       setAuthToken(null);

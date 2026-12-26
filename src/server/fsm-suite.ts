@@ -39,11 +39,17 @@ import {
 } from "./lib/billing-pipeline.js";
 import {
   getPaymentSettingsSummary,
-  getStripeClient,
+  getPlatformStripeSecretKey,
+  getPlatformStripeWebhookSecret,
+  getStripeClientContext,
+  getStripeConnectSettings,
   getStripeSecretKey,
   getStripeWebhookSecret,
   resolveSafeAppOrigin,
   resolveStripeCurrency,
+  setStripeMode,
+  setStripeTerminalLocationId,
+  updateStripeConnectStatus,
 } from "./lib/stripe-config.js";
 import {
   ensureTicketPaymentsSchema,
@@ -1752,10 +1758,10 @@ fsmSuiteApp.get("/api/portal/:token", async (c) => {
   }
 
   const branding = await getWorkspaceSettings();
-  const stripeKey = await getStripeSecretKey();
+  const stripeCtx = await getStripeClientContext();
   return c.json(
     {
-      stripe_enabled: Boolean(stripeKey),
+      stripe_enabled: Boolean(stripeCtx.stripe),
       branding: {
         company_name: branding.company_name,
         company_tagline: branding.company_tagline,
@@ -4316,13 +4322,16 @@ fsmSuiteApp.openapi(
             clear_stripe_key: z.boolean().optional(),
             clear_publishable_key: z.boolean().optional(),
             clear_webhook_secret: z.boolean().optional(),
+            stripe_mode: z.enum(["byok", "connect"]).optional(),
+            stripe_terminal_location_id: z.string().trim().max(128).nullable().optional(),
+            clear_terminal_location_id: z.boolean().optional(),
           }),
         ),
       },
     },
     responses: {
       200: { description: "Encrypted Stripe payment settings saved", content: json(z.any()) },
-      400: { description: "Invalid key format", content: json(ErrorSchema) },
+      400: { description: "Invalid key format or mode switch", content: json(ErrorSchema) },
       401: { description: "Unauthorized", content: json(ErrorSchema) },
       403: { description: "Forbidden", content: json(ErrorSchema) },
     },
@@ -4362,6 +4371,37 @@ fsmSuiteApp.openapi(
       await setEncryptedAppSetting("stripe_webhook_secret", b.stripe_webhook_secret);
     }
 
+    if (b.clear_terminal_location_id) {
+      await setStripeTerminalLocationId(null);
+    } else if (b.stripe_terminal_location_id !== undefined) {
+      const locId = (b.stripe_terminal_location_id || "").trim();
+      if (!locId) {
+        await setStripeTerminalLocationId(null);
+      } else {
+        if (!/^tml_[A-Za-z0-9_]+$/.test(locId)) {
+          return c.json({ error: "Stripe Terminal Location ID must start with tml_." }, 400);
+        }
+        await setStripeTerminalLocationId(locId);
+      }
+    }
+
+    if (b.stripe_mode === "connect") {
+      const connect = await getStripeConnectSettings();
+      if (!connect.connectAccountId) {
+        return c.json({ error: "Complete Stripe Connect onboarding before switching to Connect mode." }, 400);
+      }
+      if (!getPlatformStripeSecretKey()) {
+        return c.json({ error: "Platform Stripe Connect key (RIKIN_STRIPE_SECRET_KEY) is not configured on the server." }, 400);
+      }
+      await setStripeMode("connect");
+    } else if (b.stripe_mode === "byok") {
+      const byokKey = await getStripeSecretKey();
+      if (!byokKey) {
+        return c.json({ error: "Save a manual Stripe Secret Key before switching to Manual API Keys (BYOK) mode." }, 400);
+      }
+      await setStripeMode("byok");
+    }
+
     return c.json({ ok: true, ...(await getPaymentSettingsSummary()) }, 200);
   },
 );
@@ -4381,7 +4421,9 @@ fsmSuiteApp.post("/api/portal/:token/invoices/:invoiceId/checkout", async (c) =>
     return c.json({ error: "This customer link has expired." }, 410);
   }
 
-  const stripe = await getStripeClient();
+  const stripeCtx = await getStripeClientContext();
+  const stripe = stripeCtx.stripe;
+  const stripeReqOpts = stripeCtx.requestOptions;
   if (!stripe) {
     return c.json({ error: "Online card payments are not configured on the server yet." }, 503);
   }
@@ -4439,7 +4481,9 @@ fsmSuiteApp.post("/api/portal/:token/invoices/:invoiceId/checkout", async (c) =>
   for (const p of existingPortalPendings) {
     if (!p.stripe_checkout_session_id) continue;
     try {
-      const liveSession = await stripe.checkout.sessions.retrieve(p.stripe_checkout_session_id);
+      const liveSession = stripeReqOpts
+        ? await stripe.checkout.sessions.retrieve(p.stripe_checkout_session_id, {}, stripeReqOpts)
+        : await stripe.checkout.sessions.retrieve(p.stripe_checkout_session_id);
       if (liveSession.payment_status === "paid") {
         const updatedSummary = await recordVerifiedStripePayment({
           paymentId: p.id,
@@ -4505,8 +4549,8 @@ fsmSuiteApp.post("/api/portal/:token/invoices/:invoiceId/checkout", async (c) =>
   };
 
   try {
-    const session = await stripe.checkout.sessions.create({
-      mode: "payment",
+    const portalSessionParams = {
+      mode: "payment" as const,
       customer_email: customer?.email && customer.email.includes("@") ? customer.email : undefined,
       client_reference_id: inv.id,
       line_items: [
@@ -4526,7 +4570,10 @@ fsmSuiteApp.post("/api/portal/:token/invoices/:invoiceId/checkout", async (c) =>
       payment_intent_data: { metadata: portalMeta },
       success_url: `${origin}/portal/${encodeURIComponent(token)}?payment=success&session_id={CHECKOUT_SESSION_ID}`,
       cancel_url: `${origin}/portal/${encodeURIComponent(token)}?payment=cancelled`,
-    });
+    };
+    const session = stripeReqOpts
+      ? await stripe.checkout.sessions.create(portalSessionParams, stripeReqOpts)
+      : await stripe.checkout.sessions.create(portalSessionParams);
 
     runInTransactionSync((db) => {
       db.prepare(
@@ -4575,11 +4622,14 @@ fsmSuiteApp.get("/api/portal/:token/checkout-status", async (c) => {
   );
   if (!link || link.revoked) return c.json({ error: "Invalid portal link" }, 404);
 
-  const stripe = await getStripeClient();
+  const stripeCtx = await getStripeClientContext();
+  const stripe = stripeCtx.stripe;
   if (!stripe) return c.json({ error: "Stripe is not configured" }, 503);
 
   try {
-    const session = await stripe.checkout.sessions.retrieve(sessionId);
+    const session = stripeCtx.requestOptions
+      ? await stripe.checkout.sessions.retrieve(sessionId, {}, stripeCtx.requestOptions)
+      : await stripe.checkout.sessions.retrieve(sessionId);
     if (session.metadata?.portal_token !== token || session.metadata?.customer_id !== link.customer_id) {
       return c.json({ error: "Session does not belong to this portal link" }, 403);
     }
@@ -4601,9 +4651,12 @@ fsmSuiteApp.get("/api/portal/:token/checkout-status", async (c) => {
 });
 
 fsmSuiteApp.post("/api/webhooks/stripe", async (c) => {
-  const stripe = await getStripeClient();
-  const webhookSecret = await getStripeWebhookSecret();
-  if (!stripe || !webhookSecret) {
+  const [byokWebhookSecret, connectSettings] = await Promise.all([
+    getStripeWebhookSecret(),
+    getStripeConnectSettings(),
+  ]);
+  const connectWebhookSecret = getPlatformStripeWebhookSecret();
+  if (!byokWebhookSecret && !connectWebhookSecret) {
     return c.json({ error: "Stripe webhook secret not configured" }, 503);
   }
   const sig = c.req.header("stripe-signature");
@@ -4612,26 +4665,77 @@ fsmSuiteApp.post("/api/webhooks/stripe", async (c) => {
   }
 
   const rawBody = await c.req.text();
-  let event: Stripe.Event;
-  try {
-    event = stripe.webhooks.constructEvent(rawBody, sig, webhookSecret);
-  } catch (err) {
-    return c.json({ error: `Webhook signature verification failed: ${(err as Error).message}` }, 400);
+  let event: Stripe.Event | null = null;
+  let verifiedVia: "connect" | "byok" | null = null;
+  let lastError: Error | null = null;
+
+  // Determine verification order: if Connect webhook secret is configured and payload indicates a Connect account event, try Connect secret first.
+  const looksLikeConnectEvent = /"account"\s*:\s*"acct_/.test(rawBody);
+  const verificationOrder: Array<{ kind: "connect" | "byok"; secret: string }> = [];
+  if (looksLikeConnectEvent) {
+    if (connectWebhookSecret) verificationOrder.push({ kind: "connect", secret: connectWebhookSecret });
+    if (byokWebhookSecret) verificationOrder.push({ kind: "byok", secret: byokWebhookSecret });
+  } else {
+    if (byokWebhookSecret) verificationOrder.push({ kind: "byok", secret: byokWebhookSecret });
+    if (connectWebhookSecret) verificationOrder.push({ kind: "connect", secret: connectWebhookSecret });
   }
 
-  if (event.type === "payment_intent.succeeded") {
+  for (const candidate of verificationOrder) {
+    try {
+      event = Stripe.webhooks.constructEvent(rawBody, sig, candidate.secret);
+      verifiedVia = candidate.kind;
+      break;
+    } catch (err) {
+      lastError = err as Error;
+    }
+  }
+
+  if (!event || !verifiedVia) {
+    return c.json(
+      { error: `Webhook signature verification failed: ${lastError?.message || "Invalid signature"}` },
+      400,
+    );
+  }
+
+  // Enforce strict connected-account isolation on Connect webhook events
+  if (verifiedVia === "connect") {
+    if (!event.account || !connectSettings.connectAccountId || event.account !== connectSettings.connectAccountId) {
+      return c.json({ error: "Connected Stripe account mismatch for this workspace." }, 400);
+    }
+  } else if (event.account && event.account !== connectSettings.connectAccountId) {
+    return c.json({ error: "Unexpected connected account header on direct BYOK webhook." }, 400);
+  }
+
+  if (event.type === "account.updated" && verifiedVia === "connect") {
+    const acct = event.data.object as Stripe.Account;
+    if (acct?.id && acct.id === connectSettings.connectAccountId) {
+      await updateStripeConnectStatus({
+        detailsSubmitted: Boolean(acct.details_submitted),
+        chargesEnabled: Boolean(acct.charges_enabled),
+      });
+    }
+  } else if (event.type === "payment_intent.succeeded") {
     const pi = event.data.object as Stripe.PaymentIntent;
     const amountCents = Number(pi.amount_received || pi.amount || 0);
     if (amountCents > 0) {
+      const source = pi.metadata?.source || "";
+      const mappedMethod =
+        source === "in_app_terminal"
+          ? "stripe_terminal"
+          : source === "in_app_qr"
+            ? "stripe_qr"
+            : "stripe_card";
+      const defaultCollector =
+        source === "in_app_terminal" ? "Tap to Pay" : source === "in_app_qr" ? "Scan QR" : "Stripe Card";
       const result = await finalizeVerifiedStripePayment({
         paymentId: pi.metadata?.payment_id || null,
         ticketId: pi.metadata?.ticket_id || null,
         invoiceId: pi.metadata?.invoice_id || null,
         amountCents,
-        method: pi.metadata?.source === "in_app_qr" ? "stripe_qr" : "stripe_card",
+        method: mappedMethod,
         paymentIntentId: pi.id,
         collectedByUserId: pi.metadata?.collected_by_user_id || null,
-        collectedByName: pi.metadata?.collected_by_name || "Stripe Card",
+        collectedByName: pi.metadata?.collected_by_name || defaultCollector,
         origin: resolveSafeAppOrigin(c),
       });
       const tid = result.state?.ticket_id || pi.metadata?.ticket_id;

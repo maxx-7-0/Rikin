@@ -14912,6 +14912,111 @@ body.rikin-scroll-locked {
   z-index: 2;
 }
 
+.pay-method-tabs-tap-row {
+  display: flex;
+  margin-bottom: 6px;
+}
+
+.pay-tab-btn.pay-tab-btn-tap-primary {
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 14px;
+  font-size: 14px;
+  font-weight: 600;
+  gap: 8px;
+  justify-content: center;
+  white-space: nowrap;
+}
+
+.pay-tap-ready-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 16px;
+  border-radius: var(--radius-md, 10px);
+  border: 1px solid var(--border);
+  background: var(--bg-subtle, var(--surface-alt, rgba(148, 163, 184, 0.08)));
+}
+
+.pay-tap-ready-icon {
+  width: 42px;
+  height: 42px;
+  border-radius: 10px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--card-bg));
+}
+
+.pay-tap-ready-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13.5px;
+  line-height: 1.45;
+}
+
+.pay-tap-ready-copy p {
+  margin: 0;
+  font-size: 12.5px;
+}
+
+.pay-tap-status-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+  padding: 20px 16px;
+  border-radius: var(--radius-md, 10px);
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
+  background: color-mix(in srgb, var(--accent) 6%, var(--card-bg));
+}
+
+.pay-tap-status-icon {
+  width: 56px;
+  height: 56px;
+  border-radius: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, var(--card-bg));
+}
+
+.pay-tap-status-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pay-tap-status-title {
+  font-size: 15px;
+  color: var(--text);
+}
+
+.pay-tap-status-sub {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  max-width: 34ch;
+}
+
+.pay-tap-status-amount {
+  margin-top: 4px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.pay-tap-inline-cancel {
+  min-height: 36px;
+  padding: 6px 16px;
+}
+
 .pay-method-tabs.pay-method-tabs-core {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));

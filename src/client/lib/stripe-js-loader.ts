@@ -25,7 +25,7 @@ export interface StripeJsInstance {
 
 declare global {
   interface Window {
-    Stripe?: (publishableKey: string) => StripeJsInstance;
+    Stripe?: (publishableKey: string, options?: { stripeAccount?: string }) => StripeJsInstance;
   }
 }
 
@@ -63,17 +63,22 @@ function ensureStripeScriptLoaded(): Promise<void> {
 
 const instanceCache = new Map<string, StripeJsInstance>();
 
-export async function loadStripeJs(publishableKey: string): Promise<StripeJsInstance> {
+export async function loadStripeJs(
+  publishableKey: string,
+  stripeAccount?: string | null,
+): Promise<StripeJsInstance> {
   const key = publishableKey.trim();
   if (!key) throw new Error("Missing Stripe Publishable Key.");
-  const cached = instanceCache.get(key);
+  const acct = (stripeAccount || "").trim();
+  const cacheKey = acct ? `${key}|${acct}` : key;
+  const cached = instanceCache.get(cacheKey);
   if (cached) return cached;
 
   await ensureStripeScriptLoaded();
   if (typeof window.Stripe !== "function") {
     throw new Error("Stripe.js loaded but window.Stripe is unavailable.");
   }
-  const instance = window.Stripe(key);
-  instanceCache.set(key, instance);
+  const instance = acct ? window.Stripe(key, { stripeAccount: acct }) : window.Stripe(key);
+  instanceCache.set(cacheKey, instance);
   return instance;
 }

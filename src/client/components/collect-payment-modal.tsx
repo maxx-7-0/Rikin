@@ -10,24 +10,33 @@ import {
   FileCheck2,
   Loader2,
   Mail,
+  Nfc,
   QrCode,
   RefreshCw,
   Trash2,
   Upload,
   Wallet,
   WifiOff,
+  X,
 } from "lucide-preact";
-import { api } from "../api";
+import { api, getAuthToken } from "../api";
 import { PortalModal } from "./portal-modal";
 import { InlineQrSvg } from "./inline-qr-svg";
 import { CameraCaptureModal } from "./camera-capture-modal";
 import { compressImageFile, type CompressedImageResult } from "../utils/image-compress";
 import { enqueueOfflinePaymentMutation } from "../lib/offline-outbox";
 import { loadStripeJs, type StripeElementsInstance, type StripeJsInstance, type StripePaymentElement } from "../lib/stripe-js-loader";
+import {
+  getTapToPayStageCopy,
+  isNativeTapToPaySupported,
+  parseRikinTerminalEvent,
+  RIKIN_TERMINAL_EVENT_NAME,
+  type RikinTerminalStage,
+} from "../lib/rikin-terminal-bridge";
 import { computeFifoAllocations, sortInvoicesFifo } from "../utils/billing-format";
 import type { CustomerCreditRecord, PaymentAllocationItem } from "../types";
 
-export type CollectPaymentTab = "card" | "qr" | "cash" | "check" | "external" | "credit";
+export type CollectPaymentTab = "tap_to_pay" | "card" | "qr" | "cash" | "check" | "external" | "credit";
 
 export const ALL_UNPAID_INVOICES_VALUE = "__all_unpaid__";
 
@@ -52,7 +61,7 @@ export interface TicketPaymentRecord {
   allocations?: PaymentAllocationItem[];
   unallocated_excess_cents?: number;
   needs_admin_review?: boolean | number;
-  method: "cash" | "check" | "stripe_card" | "stripe_qr" | "customer_portal" | "stripe_portal" | "external" | "customer_credit";
+  method: "cash" | "check" | "stripe_card" | "stripe_qr" | "stripe_terminal" | "customer_portal" | "stripe_portal" | "external" | "customer_credit";
   amount_cents: number;
   tendered_cents: number | null;
   change_due_cents: number | null;
@@ -98,7 +107,7 @@ interface CompletedSummary {
   paymentId: string | null;
   invoiceIdentifier?: string | null;
   allocationsSummary?: string | null;
-  method: "cash" | "check" | "stripe_card" | "stripe_qr" | "external" | "customer_credit";
+  method: "cash" | "check" | "stripe_card" | "stripe_qr" | "stripe_terminal" | "external" | "customer_credit";
   amountCents: number;
   tenderedCents?: number | null;
   changeDueCents?: number | null;
@@ -153,6 +162,8 @@ function methodLabel(method: CompletedSummary["method"]): string {
       return "Card";
     case "stripe_qr":
       return "Scan QR";
+    case "stripe_terminal":
+      return "Tap to Pay";
     case "external":
       return "External";
     case "customer_credit":
@@ -182,13 +193,16 @@ export function CollectPaymentModal({
   onClose,
   onPaymentRecorded,
 }: CollectPaymentModalProps) {
+  const [tapToPaySupported, setTapToPaySupported] = useState<boolean>(() => isNativeTapToPaySupported());
   const defaultTab: CollectPaymentTab = isOffline
     ? "cash"
-    : stripeCardEnabled || isDemo
-      ? "card"
-      : stripeConfigured
-        ? "qr"
-        : "cash";
+    : tapToPaySupported
+      ? "tap_to_pay"
+      : stripeCardEnabled || isDemo
+        ? "card"
+        : stripeConfigured
+          ? "qr"
+          : "cash";
   const [activeTab, setActiveTab] = useState<CollectPaymentTab>(defaultTab);
   const [selectedTarget, setSelectedTarget] = useState<string | null>(() =>
     resolveInitialTarget(invoices, initialInvoiceId),
@@ -196,6 +210,12 @@ export function CollectPaymentModal({
   const [amountInput, setAmountInput] = useState<string>(((balanceDueCents || 0) / 100).toFixed(2));
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  // Native Android Tap to Pay state (window.RikinTerminal)
+  const [tapActive, setTapActive] = useState(false);
+  const [tapCanceling, setTapCanceling] = useState(false);
+  const [tapStage, setTapStage] = useState<RikinTerminalStage>("idle");
+  const [tapStatusMessage, setTapStatusMessage] = useState<string | null>(null);
 
   // Cash state
   const [cashTenderedInput, setCashTenderedInput] = useState<string>(((balanceDueCents || 0) / 100).toFixed(2));
@@ -456,6 +476,10 @@ export function CollectPaymentModal({
       cleanupStripeElement("modal_closed");
       setCardLoading(false);
       setCardDemoMode(false);
+      setTapActive(false);
+      setTapCanceling(false);
+      setTapStage("idle");
+      setTapStatusMessage(null);
       return;
     }
     const nextOpenKey = `${ticketId}|${initialInvoiceId || ""}`;
@@ -464,6 +488,9 @@ export function CollectPaymentModal({
     }
     wasOpenRef.current = true;
     openedKeyRef.current = nextOpenKey;
+
+    const nativeTapSupported = isNativeTapToPaySupported();
+    setTapToPaySupported(nativeTapSupported);
 
     const latest = latestRef.current;
     const nextTarget = resolveInitialTarget(latest.activeInvoices, latest.initialInvoiceId);
@@ -478,7 +505,15 @@ export function CollectPaymentModal({
     cleanupStripeElement("modal_open_reset");
     setSelectedTarget(nextTarget);
     setActiveTab(
-      latest.isOffline ? "cash" : latest.stripeCardEnabled || latest.isDemo ? "card" : latest.stripeConfigured ? "qr" : "cash",
+      latest.isOffline
+        ? "cash"
+        : nativeTapSupported
+          ? "tap_to_pay"
+          : latest.stripeCardEnabled || latest.isDemo
+            ? "card"
+            : latest.stripeConfigured
+              ? "qr"
+              : "cash",
     );
     setAmountInput(initialDollars);
     setCashTenderedInput(initialDollars);
@@ -489,6 +524,10 @@ export function CollectPaymentModal({
     setCheckPhoto(null);
     setError(null);
     setSubmitting(false);
+    setTapActive(false);
+    setTapCanceling(false);
+    setTapStage("idle");
+    setTapStatusMessage(null);
     setCompleted(null);
     setReceiptFeedback(null);
     setQrPaymentId(null);
@@ -505,6 +544,25 @@ export function CollectPaymentModal({
     setSelectedCreditId("");
     setCreditMemos([]);
   }, [open, ticketId, initialInvoiceId, cleanupStripeElement]);
+
+  // Listen to native Rikin Field Android Tap to Pay lifecycle events while modal is mounted
+  useEffect(() => {
+    if (!open || !tapToPaySupported || typeof window === "undefined") return;
+    const onTerminalEvent = (event: Event) => {
+      const parsed = parseRikinTerminalEvent(event);
+      if (!parsed) return;
+      setTapStage(parsed.stage);
+      if (parsed.message) {
+        setTapStatusMessage(parsed.message);
+      } else {
+        setTapStatusMessage(null);
+      }
+    };
+    window.addEventListener(RIKIN_TERMINAL_EVENT_NAME, onTerminalEvent);
+    return () => {
+      window.removeEventListener(RIKIN_TERMINAL_EVENT_NAME, onTerminalEvent);
+    };
+  }, [open, tapToPaySupported]);
 
   // Load available customer credit memos when Account Credit tab is available
   useEffect(() => {
@@ -538,7 +596,11 @@ export function CollectPaymentModal({
   useEffect(() => {
     if (
       isOffline &&
-      (activeTab === "card" || activeTab === "qr" || activeTab === "external" || activeTab === "credit")
+      (activeTab === "tap_to_pay" ||
+        activeTab === "card" ||
+        activeTab === "qr" ||
+        activeTab === "external" ||
+        activeTab === "credit")
     ) {
       cleanupStripeElement("went_offline");
       setActiveTab("cash");
@@ -622,6 +684,7 @@ export function CollectPaymentModal({
             payment_id: string;
             client_secret?: string;
             publishable_key?: string;
+            stripe_account?: string | null;
             amount_cents: number;
             is_demo: boolean;
             already_succeeded?: boolean;
@@ -685,7 +748,7 @@ export function CollectPaymentModal({
 
           let stripe: StripeJsInstance;
           try {
-            stripe = await loadStripeJs(pubKey);
+            stripe = await loadStripeJs(pubKey, res.stripe_account);
           } catch (loadErr) {
             if (cancelled || controller.signal.aborted || gen !== cardGenRef.current) return;
             throw new Error((loadErr as Error)?.message || "Failed to load Stripe.js.");
@@ -1420,7 +1483,195 @@ export function CollectPaymentModal({
     }
   };
 
+  const handleCancelTapToPay = async () => {
+    if (!tapActive || tapCanceling) return;
+    setTapCanceling(true);
+    try {
+      await window.RikinTerminal?.cancelTapToPay?.();
+    } catch {
+      // Ignore bridge cancellation errors; startTapToPay promise settles the session
+    } finally {
+      setTapCanceling(false);
+    }
+  };
+
+  const handleTapToCharge = async () => {
+    if (submitting || tapActive) return;
+    if (amountValidationError) {
+      setError(amountValidationError);
+      return;
+    }
+    if (amountCents < 50) {
+      setError("Tap to Pay payments must be at least $0.50.");
+      return;
+    }
+    if (!isDemo && !stripeConfigured) {
+      setError("Stripe is not configured. Ask an Admin to connect Stripe in Settings → Payments.");
+      return;
+    }
+
+    setSubmitting(true);
+    setTapActive(true);
+    setTapCanceling(false);
+    setTapStage("initializing");
+    setTapStatusMessage(null);
+    setError(null);
+
+    try {
+      const authToken = getAuthToken();
+      const allocFields = buildAllocationRequestFields();
+
+      // 1. Warm-init native Terminal bridge on live tickets
+      if (!isDemo && typeof window.RikinTerminal?.initTerminal === "function") {
+        await window.RikinTerminal.initTerminal(window.location.origin, authToken || "");
+      }
+
+      // 2. Create server-side Stripe Terminal PaymentIntent (with credentials: 'include')
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        "X-Requested-With": "Rikin",
+      };
+      if (authToken) {
+        headers.Authorization = `Bearer ${authToken}`;
+      }
+      const res = await fetch("/api/terminal/payment-intent", {
+        method: "POST",
+        credentials: "include",
+        headers,
+        body: JSON.stringify({
+          ticket_id: ticketId,
+          invoice_id: isAllUnpaid ? "all_unpaid" : selectedInvoiceId || undefined,
+          allocation_mode: allocFields.allocation_mode,
+          allocations: allocFields.allocations,
+          amount_cents: amountCents,
+          idempotency_key: `terminal_${ticketId}_${generateUuid()}`,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        payment_id?: string;
+        payment_intent_id?: string;
+        client_secret?: string;
+        location_id?: string | null;
+        amount_cents?: number;
+        is_demo?: boolean;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || `Unable to start Tap to Pay (${res.status}).`);
+      }
+
+      // Demo ticket isolation: simulate locally via demo-confirm without invoking the native NFC reader
+      if (isDemo || data.is_demo) {
+        if (!data.payment_id) {
+          throw new Error("Demo payment could not be initialized.");
+        }
+        setTapStage("processing");
+        await api<{ payment: TicketPaymentRecord; balance_due_cents: number }>(
+          "POST",
+          `/api/tickets/${encodeURIComponent(ticketId)}/payments/${encodeURIComponent(data.payment_id)}/demo-confirm`,
+          {},
+        );
+        await onPaymentRecorded();
+        onClose();
+        return;
+      }
+
+      // 3. Require configured Terminal Location ID from server settings
+      if (!data.location_id) {
+        setError(
+          "No Stripe Terminal Location is configured yet. Ask an Admin to set a Terminal Location in Settings → Payments.",
+        );
+        return;
+      }
+
+      if (!data.client_secret) {
+        throw new Error("Stripe Terminal client secret was not returned by the server.");
+      }
+
+      if (typeof window.RikinTerminal?.startTapToPay !== "function") {
+        throw new Error("Tap to Pay is not available on this device.");
+      }
+
+      // 4. Hand off to native Rikin Field Android Tap to Pay reader
+      setTapStage((prev) => (prev === "idle" ? "discovering" : prev));
+      const result = await window.RikinTerminal.startTapToPay(
+        String(data.payment_id || ""),
+        data.client_secret,
+        data.location_id,
+        false,
+      );
+
+      // 5. Refresh ticket payments and close modal immediately upon succeeded status
+      if (result?.status === "succeeded") {
+        setTapStage("processing");
+        if (data.payment_id) {
+          try {
+            await api<{ payment: TicketPaymentRecord; balance_due_cents: number }>(
+              "GET",
+              `/api/tickets/${encodeURIComponent(ticketId)}/payments/${encodeURIComponent(data.payment_id)}/status`,
+            );
+          } catch {
+            // Webhook will also settle the ledger; proceed with ticket refresh
+          }
+        }
+        await onPaymentRecorded();
+        onClose();
+        return;
+      }
+
+      if (result?.status === "canceled") {
+        return;
+      }
+
+      if (result?.message) {
+        setError(result.message);
+      }
+    } catch (err) {
+      const bridgeErr = err as { canceled?: boolean; cancelled?: boolean; message?: string } | null;
+      // 6. On user cancellation, reset silently without an error banner
+      if (bridgeErr?.canceled || bridgeErr?.cancelled) {
+        return;
+      }
+      setError(bridgeErr?.message || "Tap to Pay could not be completed. Please try again.");
+    } finally {
+      setTapActive(false);
+      setTapCanceling(false);
+      setTapStage("idle");
+      setTapStatusMessage(null);
+      setSubmitting(false);
+    }
+  };
+
   const renderStickyFooterCta = () => {
+    if (activeTab === "tap_to_pay" && tapToPaySupported) {
+      if (!isDemo && !stripeConfigured) return null;
+      if (tapActive) {
+        return (
+          <button
+            type="button"
+            class="btn pay-submit-btn"
+            disabled={tapCanceling}
+            onClick={() => void handleCancelTapToPay()}
+          >
+            {tapCanceling ? <Loader2 size={16} class="spin" /> : <X size={16} />}
+            {tapCanceling ? "Canceling Tap to Pay..." : "Cancel"}
+          </button>
+        );
+      }
+      return (
+        <button
+          type="button"
+          class="btn btn-primary pay-submit-btn"
+          disabled={submitting || Boolean(amountValidationError) || amountCents < 50}
+          onClick={() => void handleTapToCharge()}
+        >
+          <Nfc size={17} />
+          {isDemo
+            ? `Simulate Tap to Pay · ${formatMoney(amountCents, currencySymbol)}`
+            : `Tap to Charge ${formatMoney(amountCents, currencySymbol)}`}
+        </button>
+      );
+    }
     if (activeTab === "card") {
       if (!isDemo && !stripeCardEnabled) return null;
       return (
@@ -1557,9 +1808,9 @@ export function CollectPaymentModal({
         title={completed ? "Payment Recorded" : `Collect Payment · ${jobIdentifier}`}
         subtitle={customerName || undefined}
         onClose={() => {
-          if (!submitting) onClose();
+          if (!submitting && !tapActive) onClose();
         }}
-        busy={submitting}
+        busy={submitting || tapActive}
         size="md"
         testId="collect-payment-modal"
       >
@@ -1649,6 +1900,7 @@ export function CollectPaymentModal({
                   <select
                     id="collect-invoice-select"
                     value={selectedTarget || ""}
+                    disabled={tapActive}
                     onChange={(e) => handleSelectTarget((e.target as HTMLSelectElement).value)}
                   >
                     {unpaidInvoices.length >= 2 && (
@@ -1699,6 +1951,7 @@ export function CollectPaymentModal({
                       id="collect-amount-input"
                       type="text"
                       inputMode="decimal"
+                      disabled={tapActive}
                       value={amountInput}
                       onInput={(e) => {
                         setAmountInput((e.target as HTMLInputElement).value);
@@ -1714,6 +1967,7 @@ export function CollectPaymentModal({
                     <button
                       type="button"
                       class="btn btn-sm"
+                      disabled={tapActive}
                       onClick={() => {
                         setAmountInput((targetBalanceCents / 100).toFixed(2));
                         setError(null);
@@ -1724,6 +1978,7 @@ export function CollectPaymentModal({
                     <button
                       type="button"
                       class="btn btn-sm"
+                      disabled={tapActive}
                       onClick={() => {
                         setAmountInput((Math.round(targetBalanceCents / 2) / 100).toFixed(2));
                         setError(null);
@@ -1755,13 +2010,34 @@ export function CollectPaymentModal({
                 </div>
               )}
 
+              {/* Prominent Native Tap to Pay Tab (shown ONLY when window.RikinTerminal is supported) */}
+              {tapToPaySupported && (
+                <div class="pay-method-tabs-tap-row" role="tablist" aria-label="Contactless Tap to Pay">
+                  <button
+                    type="button"
+                    role="tab"
+                    data-testid="pay-tab-tap-to-pay"
+                    aria-selected={activeTab === "tap_to_pay"}
+                    disabled={isOffline || tapActive}
+                    class={`pay-tab-btn pay-tab-btn-tap-primary${activeTab === "tap_to_pay" ? " is-active" : ""}`}
+                    onClick={() => {
+                      setError(null);
+                      setActiveTab("tap_to_pay");
+                    }}
+                  >
+                    <Nfc size={17} />
+                    <span>Tap to Pay</span>
+                  </button>
+                </div>
+              )}
+
               {/* 4 Core Payment Method Tabs in Single 4-Column Row */}
               <div class="pay-method-tabs pay-method-tabs-core" role="tablist" aria-label="Payment method">
                 <button
                   type="button"
                   role="tab"
                   aria-selected={activeTab === "card"}
-                  disabled={isOffline}
+                  disabled={isOffline || tapActive}
                   class={`pay-tab-btn${activeTab === "card" ? " is-active" : ""}`}
                   onClick={() => {
                     setError(null);
@@ -1775,7 +2051,7 @@ export function CollectPaymentModal({
                   type="button"
                   role="tab"
                   aria-selected={activeTab === "qr"}
-                  disabled={isOffline}
+                  disabled={isOffline || tapActive}
                   class={`pay-tab-btn${activeTab === "qr" ? " is-active" : ""}`}
                   onClick={() => {
                     setError(null);
@@ -1789,6 +2065,7 @@ export function CollectPaymentModal({
                   type="button"
                   role="tab"
                   aria-selected={activeTab === "cash"}
+                  disabled={tapActive}
                   class={`pay-tab-btn${activeTab === "cash" ? " is-active" : ""}`}
                   onClick={() => {
                     setError(null);
@@ -1802,6 +2079,7 @@ export function CollectPaymentModal({
                   type="button"
                   role="tab"
                   aria-selected={activeTab === "check"}
+                  disabled={tapActive}
                   class={`pay-tab-btn${activeTab === "check" ? " is-active" : ""}`}
                   onClick={() => {
                     setError(null);
@@ -1821,6 +2099,7 @@ export function CollectPaymentModal({
                       type="button"
                       role="tab"
                       aria-selected={activeTab === "external"}
+                      disabled={tapActive}
                       class={`pay-tab-btn pay-tab-btn-secondary${activeTab === "external" ? " is-active" : ""}`}
                       onClick={() => {
                         setError(null);
@@ -1836,6 +2115,7 @@ export function CollectPaymentModal({
                       type="button"
                       role="tab"
                       aria-selected={activeTab === "credit"}
+                      disabled={tapActive}
                       class={`pay-tab-btn pay-tab-btn-secondary${activeTab === "credit" ? " is-active" : ""}`}
                       onClick={() => {
                         setError(null);
@@ -1851,6 +2131,63 @@ export function CollectPaymentModal({
 
               {error && <div class="pay-inline-error" role="alert">{error}</div>}
               {!error && amountValidationError && <div class="pay-inline-error">{amountValidationError}</div>}
+
+              {/* TAB 0: NATIVE ANDROID TAP TO PAY */}
+              {activeTab === "tap_to_pay" && tapToPaySupported && (
+                <div class="pay-tab-panel" data-testid="pay-panel-tap-to-pay">
+                  {!isDemo && !stripeConfigured ? (
+                    <div class="pay-config-notice">
+                      <p>
+                        Tap to Pay requires Stripe to be connected in{" "}
+                        <em>Settings → Payments</em> along with a configured Terminal Location.
+                      </p>
+                    </div>
+                  ) : tapActive ? (
+                    <div class="pay-tap-status-card" role="status" aria-live="polite">
+                      <div class="pay-tap-status-icon">
+                        {tapStage === "waiting_for_tap" ? (
+                          <Nfc size={30} />
+                        ) : (
+                          <Loader2 size={28} class="spin" />
+                        )}
+                      </div>
+                      <div class="pay-tap-status-copy">
+                        <strong class="pay-tap-status-title">
+                          {getTapToPayStageCopy(tapStage).title}
+                        </strong>
+                        <p class="pay-tap-status-sub">
+                          {tapStatusMessage || getTapToPayStageCopy(tapStage).subtitle}
+                        </p>
+                        <div class="pay-tap-status-amount tabular-nums">
+                          Charging {formatMoney(amountCents, currencySymbol)}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        class="btn btn-sm pay-tap-inline-cancel"
+                        disabled={tapCanceling}
+                        onClick={() => void handleCancelTapToPay()}
+                      >
+                        {tapCanceling ? "Canceling…" : "Cancel"}
+                      </button>
+                    </div>
+                  ) : (
+                    <div class="pay-tap-ready-card">
+                      <div class="pay-tap-ready-icon">
+                        <Nfc size={24} />
+                      </div>
+                      <div class="pay-tap-ready-copy">
+                        <strong>{getTapToPayStageCopy("idle").title}</strong>
+                        <p class="text-muted">
+                          {isDemo
+                            ? "Demo ticket — tapping below simulates a contactless Tap to Pay charge locally without using the NFC reader."
+                            : getTapToPayStageCopy("idle").subtitle}
+                        </p>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* TAB 1: CARD */}
               <div class="pay-tab-panel" hidden={activeTab !== "card"}>

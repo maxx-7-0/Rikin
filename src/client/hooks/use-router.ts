@@ -37,6 +37,8 @@ const VIEW_ROUTES: Record<string, View> = {
   "payment-complete": "payment-complete",
   "settings": "settings",
   "users": "users",
+  "users-roles": "users-roles",
+  "audit-log": "audit-log",
   "accounting": "accounting",
   "login": "login",
   "reset-password": "reset-password",
@@ -47,7 +49,12 @@ function parseRoute(path: string): RouteState {
   const segments = clean.split("/");
   const viewKey = segments[0] || "";
   const view = VIEW_ROUTES[viewKey] || "dashboard";
-  const id = view === "accounting" ? null : (segments[1] || null);
+  const id =
+    view === "accounting"
+      ? null
+      : view === "settings"
+        ? segments.slice(1).join("/") || null
+        : segments[1] || null;
   return { view, id };
 }
 

@@ -146,13 +146,135 @@ export function isStripeMethod(method: string | null | undefined): boolean {
   );
 }
 
+const USD_CURRENCY_FORMATTER = new Intl.NumberFormat("en-US", {
+  style: "currency",
+  currency: "USD",
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+
+const NUMBER_TWO_DECIMALS = new Intl.NumberFormat("en-US", {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+
 /**
- * Returns true for transient/unsettled attempt statuses that belong in the
- * collapsed "Payment Attempts" drawer rather than the primary Payments ledger.
+ * Formats a dollar/major-unit numeric amount with proper thousands separators
+ * (e.g., `$4,547.50`). Uses Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' })
+ * for default `$` workspaces, and preserves custom currency symbols cleanly.
  */
-export function isPaymentAttemptStatus(status: string | null | undefined): boolean {
-  const s = String(status || "").toLowerCase().trim();
-  return s === "pending" || s === "expired" || s === "failed";
+export function formatCurrency(amount: number, currencySymbol = "$"): string {
+  const safe = Number.isFinite(amount) ? amount : 0;
+  const sym = (currencySymbol || "$").trim() || "$";
+  if (sym === "$") {
+    return USD_CURRENCY_FORMATTER.format(safe);
+  }
+  const absFormatted = NUMBER_TWO_DECIMALS.format(Math.abs(safe));
+  return safe < 0 ? `-${sym}${absFormatted}` : `${sym}${absFormatted}`;
+}
+
+export function formatCents(cents: number, currencySymbol = "$"): string {
+  const safeCents = Number.isFinite(cents) ? cents : 0;
+  return formatCurrency(safeCents / 100, currencySymbol);
+}
+
+export interface ClassifiablePaymentLike {
+  status?: string | null;
+  method?: string | null;
+  void_reason?: string | null;
+  notes?: string | null;
+  stripe_payment_intent_id?: string | null;
+  stripe_checkout_session_id?: string | null;
+}
+
+export type PaymentLedgerSection = "pending" | "payments" | "incomplete";
+export type PaymentLedgerBucket = "pending" | "paid" | "refunded_voided" | "cancelled" | "expired";
+
+export interface PaymentClassification {
+  section: PaymentLedgerSection;
+  bucket: PaymentLedgerBucket;
+}
+
+const CANCELLED_PENDING_REASON_RE =
+  /cancelled\s+pending|canceled\s+pending|expired\/cancelled\s+pending|paymentintent\s+already\s+canceled|checkout\s+session\s+already\s+expired|pending\s+stripe\s+attempt\s+cancelled|abandoned\s+attempt/i;
+
+const SETTLED_REFUND_REASON_RE = /refund|chargeback|dispute|settled|captured/i;
+
+/**
+ * Distinguishes cancelled *pending* Stripe/Tap-to-Pay/Card/QR attempts (where money
+ * was never captured) from genuine voids/refunds of settled payments.
+ */
+export function isCancelledPendingAttempt(payment: ClassifiablePaymentLike): boolean {
+  const status = String(payment.status || "").toLowerCase().trim();
+  if (status === "canceled" || status === "cancelled") {
+    return true;
+  }
+  if (status !== "voided") {
+    return false;
+  }
+  const reasonText = `${payment.void_reason || ""} ${payment.notes || ""}`.trim();
+  if (CANCELLED_PENDING_REASON_RE.test(reasonText)) {
+    return true;
+  }
+  // Stripe card/terminal/QR/portal methods cannot be manually soft-voided after settlement
+  // in Rikin; `status='voided'` on a Stripe method without a refund/settled marker is a
+  // cancelled pending attempt.
+  if (isStripeMethod(payment.method) && !SETTLED_REFUND_REASON_RE.test(reasonText)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Classifies every payment/attempt record into:
+ * - `pending`: active pending Stripe/offline-sync attempts pinned above Payments
+ * - `payments` (`paid` | `refunded_voided`): settled money ledger
+ * - `incomplete` (`cancelled` | `expired`): collapsed Incomplete Attempts drawer
+ */
+export function classifyPaymentRecord(payment: ClassifiablePaymentLike): PaymentClassification {
+  const status = String(payment.status || "succeeded").toLowerCase().trim();
+  if (status === "pending" || status === "pending_sync") {
+    return { section: "pending", bucket: "pending" };
+  }
+  if (status === "succeeded" || status === "paid") {
+    return { section: "payments", bucket: "paid" };
+  }
+  if (status === "refunded") {
+    return { section: "payments", bucket: "refunded_voided" };
+  }
+  if (isCancelledPendingAttempt(payment)) {
+    return { section: "incomplete", bucket: "cancelled" };
+  }
+  if (status === "expired" || status === "failed") {
+    return { section: "incomplete", bucket: "expired" };
+  }
+  if (status === "voided") {
+    return { section: "payments", bucket: "refunded_voided" };
+  }
+  return { section: "payments", bucket: "paid" };
+}
+
+export function formatClassifiedStatusLabel(payment: ClassifiablePaymentLike): string {
+  const cls = classifyPaymentRecord(payment);
+  if (cls.bucket === "cancelled") return "Cancelled";
+  const raw = String(payment.status || "succeeded").toLowerCase().trim();
+  if (raw === "pending_sync") return "Pending Sync";
+  return formatPaymentStatusLabel(raw);
+}
+
+/**
+ * Returns true for transient/unsettled attempt statuses that belong outside
+ * the primary settled Payments ledger.
+ */
+export function isPaymentAttemptStatus(
+  statusOrPayment: string | ClassifiablePaymentLike | null | undefined,
+): boolean {
+  if (statusOrPayment && typeof statusOrPayment === "object") {
+    const cls = classifyPaymentRecord(statusOrPayment);
+    return cls.section !== "payments";
+  }
+  const s = String(statusOrPayment || "").toLowerCase().trim();
+  return s === "pending" || s === "expired" || s === "failed" || s === "canceled" || s === "cancelled";
 }
 
 export function parseInvoiceSeq(identifier: string): number {

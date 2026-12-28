@@ -1,6 +1,74 @@
 import { get, getRawDatabase, run } from "../db.js";
 import { getRuntimeConfig } from "../config.js";
-import { setEncryptedAppSetting } from "../fsm-auth-webhooks.js";
+import {
+  auditEncryptedVaultRowsOnce,
+  setEncryptedAppSetting,
+  validateWebhookUrl,
+} from "../fsm-auth-webhooks.js";
+
+const PLACEHOLDER_EXACT_VALUES = new Set([
+  "na",
+  "n/a",
+  "none",
+  "null",
+  "undefined",
+  "nil",
+  "test",
+  "changeme",
+  "change_me",
+  "change-me",
+  "placeholder",
+  "your_api_key",
+  "replace_me",
+  "replace-me",
+  "todo",
+  "xxx",
+  "unset",
+  "false",
+  "disabled",
+]);
+
+export function isObviousPlaceholder(raw: string): boolean {
+  const clean = (raw || "").trim().toLowerCase();
+  if (!clean) return true;
+  return PLACEHOLDER_EXACT_VALUES.has(clean);
+}
+
+export function isValidFirstBootStripeSecretKey(raw: string): boolean {
+  const clean = (raw || "").trim();
+  return clean.length >= 20 && (clean.startsWith("sk_") || clean.startsWith("rk_")) && !isObviousPlaceholder(clean);
+}
+
+export function isValidFirstBootStripePublishableKey(raw: string): boolean {
+  const clean = (raw || "").trim();
+  return clean.length >= 20 && clean.startsWith("pk_") && !isObviousPlaceholder(clean);
+}
+
+export function isValidFirstBootStripeWebhookSecret(raw: string): boolean {
+  const clean = (raw || "").trim();
+  return clean.length >= 20 && clean.startsWith("whsec_") && !isObviousPlaceholder(clean);
+}
+
+export function isValidFirstBootApiKey(raw: string): boolean {
+  const clean = (raw || "").trim();
+  return clean.length >= 12 && !isObviousPlaceholder(clean);
+}
+
+export function isValidFirstBootHttpUrl(raw: string): boolean {
+  const clean = (raw || "").trim();
+  if (!clean || clean.length < 8 || isObviousPlaceholder(clean)) return false;
+  try {
+    const parsed = new URL(clean);
+    return (parsed.protocol === "http:" || parsed.protocol === "https:") && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+export function isValidFirstBootToken(raw: string): boolean {
+  const clean = (raw || "").trim();
+  return clean.length >= 8 && !isObviousPlaceholder(clean);
+}
 
 const SHOP_PROFILE_KEYS_SQL = `'company_name','company_tagline','support_phone','support_email','default_tax_rate','credit_before_tax_default','default_payment_terms_days','currency_symbol','brand_accent_color','browser_title_suffix','stripe_mode','stripe_connect_account_id','stripe_terminal_location_id','stripe_secret_key','stripe_publishable_key'`;
 
@@ -73,6 +141,7 @@ export async function ensureFirstBootProvisioning(wasFreshBeforeAuthSeed: boolea
 
     if (!wasFreshBeforeAuthSeed) {
       console.info("[config] Existing database detected; skipping first-boot seed.");
+      await auditEncryptedVaultRowsOnce();
       provisionedDbRef = currentDb;
       provisioningPromise = null;
       return false;
@@ -181,58 +250,115 @@ export async function ensureFirstBootProvisioning(wasFreshBeforeAuthSeed: boolea
       }
     }
 
-    // 4. Stripe first-boot defaults (BYOK keys strictly encrypted at rest!)
-    if (cfg.stripeMode) {
+    // 4. Stripe first-boot defaults (BYOK keys strictly validated & encrypted at rest!)
+    const hasValidStripeSecret = isValidFirstBootStripeSecretKey(cfg.stripeSecretKey);
+    if (cfg.stripeSecretKey && !hasValidStripeSecret) {
+      console.warn("[config] Skipping invalid/placeholder STRIPE_SECRET_KEY during first-boot provisioning.");
+    }
+    if (cfg.stripeMode && !isObviousPlaceholder(cfg.stripeMode)) {
       await upsertPlainAppSetting("stripe_mode", cfg.stripeMode);
-    } else if (cfg.stripeSecretKey) {
+    } else if (hasValidStripeSecret) {
       await upsertPlainAppSetting("stripe_mode", "byok");
     }
-    if (cfg.stripeTerminalLocationId) {
+    if (cfg.stripeTerminalLocationId && !isObviousPlaceholder(cfg.stripeTerminalLocationId)) {
       await upsertPlainAppSetting("stripe_terminal_location_id", cfg.stripeTerminalLocationId);
     }
-    if (cfg.stripeSecretKey) {
+    if (hasValidStripeSecret) {
       await setEncryptedAppSetting("stripe_secret_key", cfg.stripeSecretKey);
     }
     if (cfg.stripePublishableKey) {
-      await setEncryptedAppSetting("stripe_publishable_key", cfg.stripePublishableKey);
+      if (isValidFirstBootStripePublishableKey(cfg.stripePublishableKey)) {
+        await setEncryptedAppSetting("stripe_publishable_key", cfg.stripePublishableKey);
+      } else {
+        console.warn("[config] Skipping invalid/placeholder STRIPE_PUBLISHABLE_KEY during first-boot provisioning.");
+      }
     }
     if (cfg.stripeWebhookSecret) {
-      await setEncryptedAppSetting("stripe_webhook_secret", cfg.stripeWebhookSecret);
+      if (isValidFirstBootStripeWebhookSecret(cfg.stripeWebhookSecret)) {
+        await setEncryptedAppSetting("stripe_webhook_secret", cfg.stripeWebhookSecret);
+      } else {
+        console.warn("[config] Skipping invalid/placeholder STRIPE_WEBHOOK_SECRET during first-boot provisioning.");
+      }
     }
 
-    // 5. Maps & AI first-boot defaults (API key encrypted at rest)
+    // 5. Maps & AI first-boot defaults (strictly validated; API keys encrypted at rest)
     if (cfg.googleMapsApiKey) {
-      await setEncryptedAppSetting("google_maps_api_key", cfg.googleMapsApiKey);
+      if (isValidFirstBootApiKey(cfg.googleMapsApiKey)) {
+        await setEncryptedAppSetting("google_maps_api_key", cfg.googleMapsApiKey);
+      } else {
+        console.warn("[config] Skipping invalid/placeholder GOOGLE_MAPS_API_KEY during first-boot provisioning.");
+      }
     }
-    if (cfg.aiProviderMode) await upsertPlainAppSetting("ai_provider_mode", cfg.aiProviderMode);
-    if (cfg.aiBaseUrl) await upsertPlainAppSetting("ai_base_url", cfg.aiBaseUrl);
-    if (cfg.aiModel) await upsertPlainAppSetting("ai_model", cfg.aiModel);
-    if (cfg.aiCliCommand) await upsertPlainAppSetting("ai_cli_command", cfg.aiCliCommand);
+    if (cfg.aiProviderMode && !isObviousPlaceholder(cfg.aiProviderMode)) {
+      await upsertPlainAppSetting("ai_provider_mode", cfg.aiProviderMode);
+    }
+    if (cfg.aiBaseUrl) {
+      if (isValidFirstBootHttpUrl(cfg.aiBaseUrl)) {
+        await upsertPlainAppSetting("ai_base_url", cfg.aiBaseUrl);
+      } else {
+        console.warn("[config] Skipping invalid AI_BASE_URL during first-boot provisioning.");
+      }
+    }
+    if (cfg.aiModel && !isObviousPlaceholder(cfg.aiModel)) {
+      await upsertPlainAppSetting("ai_model", cfg.aiModel);
+    }
+    if (cfg.aiCliCommand && !isObviousPlaceholder(cfg.aiCliCommand)) {
+      await upsertPlainAppSetting("ai_cli_command", cfg.aiCliCommand);
+    }
     if (cfg.aiApiKey) {
-      await setEncryptedAppSetting("ai_api_key", cfg.aiApiKey);
+      if (isValidFirstBootApiKey(cfg.aiApiKey)) {
+        await setEncryptedAppSetting("ai_api_key", cfg.aiApiKey);
+      } else {
+        console.warn("[config] Skipping invalid/placeholder AI_API_KEY during first-boot provisioning.");
+      }
     }
 
-    // 6. Comms / webhooks / SMTP first-boot defaults (URLs, tokens, SMTP pass encrypted at rest)
+    // 6. Comms / webhooks / SMTP first-boot defaults (URLs validated via validateWebhookUrl; secrets encrypted at rest)
     if (cfg.webhookUrl) {
-      await setEncryptedAppSetting("webhook_url", cfg.webhookUrl);
+      const check = validateWebhookUrl(cfg.webhookUrl);
+      if (check.valid && check.normalized) {
+        await setEncryptedAppSetting("webhook_url", check.normalized);
+      } else {
+        console.warn("[config] Skipping invalid/placeholder WEBHOOK_URL during first-boot provisioning.");
+      }
     }
     if (cfg.smsWebhookUrl) {
-      await setEncryptedAppSetting("sms_webhook_url", cfg.smsWebhookUrl);
+      const check = validateWebhookUrl(cfg.smsWebhookUrl);
+      if (check.valid && check.normalized) {
+        await setEncryptedAppSetting("sms_webhook_url", check.normalized);
+      } else {
+        console.warn("[config] Skipping invalid/placeholder SMS_WEBHOOK_URL during first-boot provisioning.");
+      }
     }
     if (cfg.smsWebhookToken) {
-      await setEncryptedAppSetting("sms_webhook_token", cfg.smsWebhookToken);
+      if (isValidFirstBootToken(cfg.smsWebhookToken)) {
+        await setEncryptedAppSetting("sms_webhook_token", cfg.smsWebhookToken);
+      } else {
+        console.warn("[config] Skipping invalid/placeholder SMS_WEBHOOK_TOKEN during first-boot provisioning.");
+      }
     }
-    if (cfg.smsFromNumber) await upsertPlainAppSetting("sms_from_number", cfg.smsFromNumber);
+    if (cfg.smsFromNumber && !isObviousPlaceholder(cfg.smsFromNumber)) {
+      await upsertPlainAppSetting("sms_from_number", cfg.smsFromNumber);
+    }
     if (cfg.emailWebhookUrl) {
-      await setEncryptedAppSetting("email_webhook_url", cfg.emailWebhookUrl);
+      const check = validateWebhookUrl(cfg.emailWebhookUrl);
+      if (check.valid && check.normalized) {
+        await setEncryptedAppSetting("email_webhook_url", check.normalized);
+      } else {
+        console.warn("[config] Skipping invalid/placeholder EMAIL_WEBHOOK_URL during first-boot provisioning.");
+      }
     }
     if (cfg.emailWebhookToken) {
-      await setEncryptedAppSetting("email_webhook_token", cfg.emailWebhookToken);
+      if (isValidFirstBootToken(cfg.emailWebhookToken)) {
+        await setEncryptedAppSetting("email_webhook_token", cfg.emailWebhookToken);
+      } else {
+        console.warn("[config] Skipping invalid/placeholder EMAIL_WEBHOOK_TOKEN during first-boot provisioning.");
+      }
     }
-    if (cfg.emailFromAddress) {
+    if (cfg.emailFromAddress && !isObviousPlaceholder(cfg.emailFromAddress)) {
       await upsertPlainAppSetting("email_from_address", cfg.emailFromAddress);
     }
-    if (cfg.smtpHost) {
+    if (cfg.smtpHost && !isObviousPlaceholder(cfg.smtpHost)) {
       await upsertPlainAppSetting("smtp_host", cfg.smtpHost);
       await upsertPlainAppSetting("email_enabled", "true");
     }
@@ -242,14 +368,17 @@ export async function ensureFirstBootProvisioning(wasFreshBeforeAuthSeed: boolea
     if (cfg.smtpSecure !== null) {
       await upsertPlainAppSetting("smtp_secure", cfg.smtpSecure ? "true" : "false");
     }
-    if (cfg.smtpUser) await upsertPlainAppSetting("smtp_user", cfg.smtpUser);
-    if (cfg.smtpFromAddress) {
+    if (cfg.smtpUser && !isObviousPlaceholder(cfg.smtpUser)) {
+      await upsertPlainAppSetting("smtp_user", cfg.smtpUser);
+    }
+    if (cfg.smtpFromAddress && !isObviousPlaceholder(cfg.smtpFromAddress)) {
       await upsertPlainAppSetting("email_from_address", cfg.smtpFromAddress);
     }
-    if (cfg.smtpPass) {
+    if (cfg.smtpPass && !isObviousPlaceholder(cfg.smtpPass)) {
       await setEncryptedAppSetting("smtp_pass_encrypted", cfg.smtpPass);
     }
 
+    await auditEncryptedVaultRowsOnce();
     console.info("[config] First-boot provisioning applied to fresh database.");
     provisionedDbRef = currentDb;
     provisioningPromise = null;

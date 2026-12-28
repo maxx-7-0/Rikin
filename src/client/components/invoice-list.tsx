@@ -9,7 +9,7 @@ import { useApp } from "../context";
 import { useConnectivity } from "../hooks/use-connectivity";
 import { isOfflineReadUnavailable } from "../offline";
 import { Pagination } from "./pagination";
-import { formatLocalDateTime } from "../utils/billing-format";
+import { formatCurrency, formatLocalDateTime } from "../utils/billing-format";
 import type { Invoice, Job } from "../types";
 
 const STATUSES: { value: string; label: string }[] = [
@@ -231,9 +231,9 @@ export function InvoiceList() {
                       <td class="text-muted">
                         {inv.due_date ? formatLocalDateTime(inv.due_date, { dateOnly: true }) : "—"}
                       </td>
-                      <td class="text-bold text-right tabular-nums">{cur}{inv.total.toFixed(2)}</td>
+                      <td class="text-bold text-right tabular-nums">{formatCurrency(inv.total, cur)}</td>
                       <td class="text-muted text-right tabular-nums">
-                        {isDraft ? "—" : `${cur}${paid.toFixed(2)}`}
+                        {isDraft ? "—" : formatCurrency(paid, cur)}
                       </td>
                       <td
                         class="text-bold text-right tabular-nums"
@@ -245,7 +245,7 @@ export function InvoiceList() {
                               : "var(--success)",
                         }}
                       >
-                        {isDraft ? "Draft" : isCancelled ? "—" : `${cur}${balance.toFixed(2)}`}
+                        {isDraft ? "Draft" : isCancelled ? "—" : formatCurrency(balance, cur)}
                       </td>
                       {canDeleteDraft && (
                         <td class="text-right" onClick={(e) => e.stopPropagation()}>
@@ -272,9 +272,9 @@ export function InvoiceList() {
                   <td colSpan={5}>
                     Issued A/R · {issuedInvoices.length} invoice{issuedInvoices.length === 1 ? "" : "s"}
                   </td>
-                  <td class="text-right tabular-nums">{cur}{issuedTotal.toFixed(2)}</td>
-                  <td class="text-right text-muted tabular-nums">{cur}{issuedPaid.toFixed(2)}</td>
-                  <td class="text-right text-bold tabular-nums">{cur}{issuedBalance.toFixed(2)}</td>
+                  <td class="text-right tabular-nums">{formatCurrency(issuedTotal, cur)}</td>
+                  <td class="text-right text-muted tabular-nums">{formatCurrency(issuedPaid, cur)}</td>
+                  <td class="text-right text-bold tabular-nums">{formatCurrency(issuedBalance, cur)}</td>
                   {canDeleteDraft && <td />}
                 </tr>
                 {draftInvoices.length > 0 && (
@@ -282,7 +282,7 @@ export function InvoiceList() {
                     <td colSpan={5}>
                       Drafts (excluded from Balance Due) · {draftInvoices.length} draft{draftInvoices.length === 1 ? "" : "s"}
                     </td>
-                    <td class="text-right tabular-nums">{cur}{draftTotal.toFixed(2)}</td>
+                    <td class="text-right tabular-nums">{formatCurrency(draftTotal, cur)}</td>
                     <td class="text-right tabular-nums">—</td>
                     <td class="text-right tabular-nums">—</td>
                     {canDeleteDraft && <td />}
@@ -322,7 +322,7 @@ export function InvoiceList() {
                   </div>
                   <div class="mobile-record-foot">
                     <span class="tabular-nums text-muted">
-                      Total {cur}{inv.total.toFixed(2)}{!isDraft ? ` · Paid ${cur}${paid.toFixed(2)}` : ""}
+                      Total {formatCurrency(inv.total, cur)}{!isDraft ? ` · Paid ${formatCurrency(paid, cur)}` : ""}
                     </span>
                     <strong
                       class="tabular-nums"
@@ -334,7 +334,7 @@ export function InvoiceList() {
                             : "var(--success)",
                       }}
                     >
-                      {isDraft ? "Draft" : isCancelled ? "Cancelled" : `Bal ${cur}${balance.toFixed(2)}`}
+                      {isDraft ? "Draft" : isCancelled ? "Cancelled" : `Bal ${formatCurrency(balance, cur)}`}
                     </strong>
                   </div>
                   {canDeleteRow && (

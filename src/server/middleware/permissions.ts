@@ -16,7 +16,6 @@ const PUBLIC_EXACT_PATHS = new Set<string>([
   "/api/auth/logout",
   "/api/auth/forgot-password",
   "/api/auth/reset-password",
-  "/api/stripe/webhook",
   "/api/webhooks/stripe",
   "/api/health",
 ]);
@@ -88,7 +87,7 @@ export function isCookieCsrfSafe(c: Context, session: AuthenticatedSession): boo
 /**
  * Global API authentication guard mounted on `/api/*`.
  * Allows `/api/auth/login`, `/api/auth/me`, `/api/auth/logout`, `/api/portal/*`,
- * `/api/stripe/webhook`, and `?agent` endpoints while requiring a valid session on all other `/api/*` routes.
+ * `/api/webhooks/stripe`, and `?agent` endpoints while requiring a valid session on all other `/api/*` routes.
  */
 export const globalApiAuthMiddleware: MiddlewareHandler = async (c, next) => {
   await ensureAuthRbacSchema();

@@ -23,11 +23,14 @@ import {
 import { useApp } from "../context";
 import { useBackHandler } from "../hooks/use-back-layer";
 import {
+  classifyPaymentRecord,
+  formatCents,
+  formatClassifiedStatusLabel,
+  formatCurrency,
   formatLocalDateTime,
   formatPaymentMethodLabel,
   formatPaymentStatusLabel,
   isManualVoidableMethod,
-  isPaymentAttemptStatus,
   isStripeMethod,
 } from "../utils/billing-format";
 import type { Invoice, InvoicePayment, PaymentMethod } from "../types";
@@ -83,10 +86,12 @@ export function InvoiceDetail() {
   const [payNotes, setPayNotes] = useState("");
   const [submittingPay, setSubmittingPay] = useState(false);
 
-  // Pending Stripe actions, Attempts drawer & Manual Void modal
+  // Pending Stripe actions, Payments filter, Attempts drawer & Manual Void modal
   const [busyPaymentId, setBusyPaymentId] = useState<string | null>(null);
   const [ledgerNotice, setLedgerNotice] = useState<string | null>(null);
+  const [paymentsFilter, setPaymentsFilter] = useState<"paid" | "refunded_voided" | "all">("paid");
   const [attemptsOpen, setAttemptsOpen] = useState(false);
+  const [attemptsFilter, setAttemptsFilter] = useState<"all" | "cancelled" | "expired">("all");
   const [voidTarget, setVoidTarget] = useState<InvoicePayment | null>(null);
   const [voidReason, setVoidReason] = useState("");
   const [voiding, setVoiding] = useState(false);
@@ -103,7 +108,9 @@ export function InvoiceDetail() {
     setDueDateInput(invoice.due_date || "");
     setDueDateSaved(false);
     setLedgerNotice(null);
+    setPaymentsFilter("paid");
     setAttemptsOpen(false);
+    setAttemptsFilter("all");
     setVoidTarget(null);
     setVoidReason("");
     setPayAmount(computedBalance > 0 ? computedBalance.toFixed(2) : "");
@@ -166,20 +173,73 @@ export function InvoiceDetail() {
   }, [loadTicketPaymentContext]);
 
   const payments = invoice?.payments || [];
-  const { ledgerPayments, attemptPayments, hasFlaggedAttempts } = useMemo(() => {
-    const ledger: InvoicePayment[] = [];
-    const attempts: InvoicePayment[] = [];
+  const {
+    activePendingPayments,
+    paidPayments,
+    refundedVoidedPayments,
+    settledPayments,
+    cancelledAttempts,
+    expiredAttempts,
+    incompleteAttempts,
+    hasFlaggedAttempts,
+  } = useMemo(() => {
+    const pending: InvoicePayment[] = [];
+    const paid: InvoicePayment[] = [];
+    const refundedVoided: InvoicePayment[] = [];
+    const cancelled: InvoicePayment[] = [];
+    const expired: InvoicePayment[] = [];
     let flagged = false;
+
     for (const p of payments) {
-      if (isPaymentAttemptStatus(p.status)) {
-        attempts.push(p);
-        if (Number(p.needs_admin_review || 0) === 1) flagged = true;
+      const cls = classifyPaymentRecord(p);
+      if (cls.section === "pending") {
+        pending.push(p);
+      } else if (cls.section === "payments") {
+        if (cls.bucket === "refunded_voided") {
+          refundedVoided.push(p);
+        } else {
+          paid.push(p);
+        }
       } else {
-        ledger.push(p);
+        if (cls.bucket === "cancelled") {
+          cancelled.push(p);
+        } else {
+          expired.push(p);
+        }
+        if (Number(p.needs_admin_review || 0) === 1) flagged = true;
       }
     }
-    return { ledgerPayments: ledger, attemptPayments: attempts, hasFlaggedAttempts: flagged };
+
+    return {
+      activePendingPayments: pending,
+      paidPayments: paid,
+      refundedVoidedPayments: refundedVoided,
+      settledPayments: [...paid, ...refundedVoided],
+      cancelledAttempts: cancelled,
+      expiredAttempts: expired,
+      incompleteAttempts: [...cancelled, ...expired],
+      hasFlaggedAttempts: flagged,
+    };
   }, [payments]);
+
+  const visibleSettledPayments = useMemo(() => {
+    if (paymentsFilter === "paid") return paidPayments;
+    if (paymentsFilter === "refunded_voided") return refundedVoidedPayments;
+    return settledPayments;
+  }, [paymentsFilter, paidPayments, refundedVoidedPayments, settledPayments]);
+
+  const visibleIncompleteAttempts = useMemo(() => {
+    if (attemptsFilter === "cancelled") return cancelledAttempts;
+    if (attemptsFilter === "expired") return expiredAttempts;
+    return incompleteAttempts;
+  }, [attemptsFilter, cancelledAttempts, expiredAttempts, incompleteAttempts]);
+
+  const incompleteSubtitle = useMemo(() => {
+    const parts: string[] = [];
+    if (cancelledAttempts.length > 0) parts.push(`${cancelledAttempts.length} cancelled`);
+    if (expiredAttempts.length > 0) parts.push(`${expiredAttempts.length} expired`);
+    return parts.join(" · ");
+  }, [cancelledAttempts.length, expiredAttempts.length]);
 
   if (!invoice) return null;
 
@@ -316,7 +376,7 @@ export function InvoiceDetail() {
   };
 
   const supportLine = [workspace.support_phone, workspace.support_email].filter(Boolean).join(" · ");
-  const paymentsHeadingSummary = `Payments (${ledgerPayments.length})`;
+  const paymentsHeadingSummary = `Payments (${settledPayments.length})`;
 
   return (
     <div class={`page invoice-print-page ${isDraft ? "invoice-print-is-draft" : ""}`}>
@@ -433,19 +493,19 @@ export function InvoiceDetail() {
           <div class="invoice-balance-strip">
             <div class="invoice-balance-cell">
               <span>Subtotal</span>
-              <strong class="tabular-nums">{cur}{Number(invoice.subtotal || 0).toFixed(2)}</strong>
+              <strong class="tabular-nums">{formatCurrency(Number(invoice.subtotal || 0), cur)}</strong>
             </div>
             <div class="invoice-balance-cell">
               <span>Tax ({Number(invoice.tax_rate || 0)}%)</span>
-              <strong class="tabular-nums">{cur}{Number(invoice.tax_amount || 0).toFixed(2)}</strong>
+              <strong class="tabular-nums">{formatCurrency(Number(invoice.tax_amount || 0), cur)}</strong>
             </div>
             <div class="invoice-balance-cell">
               <span>Invoice Total</span>
-              <strong class="tabular-nums">{cur}{Number(invoice.total || 0).toFixed(2)}</strong>
+              <strong class="tabular-nums">{formatCurrency(Number(invoice.total || 0), cur)}</strong>
             </div>
             <div class="invoice-balance-cell">
               <span>Amount Paid</span>
-              <strong class="tabular-nums" style={{ color: "var(--success)" }}>{cur}{computedPaid.toFixed(2)}</strong>
+              <strong class="tabular-nums" style={{ color: "var(--success)" }}>{formatCurrency(computedPaid, cur)}</strong>
             </div>
             <div class="invoice-balance-cell">
               <span>Balance Due</span>
@@ -453,7 +513,7 @@ export function InvoiceDetail() {
                 class="tabular-nums"
                 style={{ color: isDraft ? "var(--text-muted)" : computedBalance > 0 ? "var(--warning)" : "var(--success)" }}
               >
-                {isDraft ? "Draft" : `${cur}${computedBalance.toFixed(2)}`}
+                {isDraft ? "Draft" : formatCurrency(computedBalance, cur)}
               </strong>
             </div>
           </div>
@@ -493,10 +553,170 @@ export function InvoiceDetail() {
                 </div>
               )}
 
-              {ledgerPayments.length === 0 ? (
+              {activePendingPayments.length > 0 && (
+                <div class="pay-pending-strip no-print" style={{ marginBottom: 12 }} aria-label="Active Pending Payments">
+                  <div class="pay-pending-strip-head">
+                    <span class="pay-pending-strip-title">
+                      Active Pending ({activePendingPayments.length})
+                    </span>
+                    <span class="pay-pending-strip-sub">
+                      Awaiting confirmation or cancellation
+                    </span>
+                  </div>
+                  <div class="table-scroll">
+                    <table class="table">
+                      <thead>
+                        <tr>
+                          <th>Date</th>
+                          <th>Method</th>
+                          <th>Status</th>
+                          <th>Invoice / Notes</th>
+                          <th class="text-right">Amount</th>
+                          {canManagePayments && <th class="no-print text-right">Actions</th>}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {activePendingPayments.map((p) => {
+                          const isStripe = isStripeMethod(p.method);
+                          const allocatedDollars =
+                            p.allocated_amount_cents != null
+                              ? p.allocated_amount_cents / 100
+                              : Number(p.amount || 0);
+                          const totalPaymentDollars =
+                            p.amount_cents != null ? p.amount_cents / 100 : allocatedDollars;
+                          const isSplitMulti = Array.isArray(p.allocations) && p.allocations.length > 1;
+                          const needsReview = Boolean(p.needs_admin_review);
+                          const displayDate = formatLocalDateTime(
+                            p.collected_at || p.created_at || p.paid_date,
+                          );
+
+                          return (
+                            <tr key={p.id} class="table-row">
+                              <td class="tabular-nums" style={{ whiteSpace: "nowrap" }}>
+                                {displayDate}
+                              </td>
+                              <td>
+                                <span>{formatPaymentMethodLabel(p.method)}</span>
+                                {isSplitMulti && (
+                                  <div class="text-muted" style={{ fontSize: 11, marginTop: 2 }}>
+                                    Multi-invoice ({formatCurrency(totalPaymentDollars, cur)} total)
+                                  </div>
+                                )}
+                              </td>
+                              <td>
+                                <span class="pay-status-pill pay-status-pending">
+                                  {formatClassifiedStatusLabel(p)}
+                                </span>
+                                {needsReview && (
+                                  <div class="pay-admin-review-tag">
+                                    <AlertTriangle size={11} /> Admin Review
+                                  </div>
+                                )}
+                              </td>
+                              <td class="text-muted">
+                                <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+                                  {isSplitMulti && p.allocations ? (
+                                    <span class="pay-invoice-badge tabular-nums">
+                                      {p.allocations
+                                        .map(
+                                          (a) =>
+                                            `${a.invoice_identifier || "Invoice"} (${formatCents(a.amount_cents, cur)})`,
+                                        )
+                                        .join(" + ")}
+                                    </span>
+                                  ) : p.invoice_id ? (
+                                    <span class="pay-invoice-badge tabular-nums">{invoice.identifier}</span>
+                                  ) : (
+                                    <span class="pay-unassigned-tag">Unassigned / Multi-invoice</span>
+                                  )}
+                                  {[p.reference, p.notes].filter(Boolean).length > 0 && (
+                                    <span>{[p.reference, p.notes].filter(Boolean).join(" · ")}</span>
+                                  )}
+                                </div>
+                              </td>
+                              <td class="text-right text-bold tabular-nums">
+                                {formatCurrency(allocatedDollars, cur)}
+                              </td>
+                              {canManagePayments && (
+                                <td class="no-print text-right" style={{ whiteSpace: "nowrap" }}>
+                                  {isStripe ? (
+                                    <span class="inline-confirm-group" style={{ justifyContent: "flex-end" }}>
+                                      <button
+                                        type="button"
+                                        class="btn btn-sm"
+                                        disabled={busyPaymentId === p.id}
+                                        onClick={() => void handleCheckPaymentStatus(p)}
+                                        title="Poll Stripe for latest payment status"
+                                      >
+                                        <RefreshCw size={12} /> Check Status
+                                      </button>
+                                      <button
+                                        type="button"
+                                        class="btn btn-sm btn-danger"
+                                        disabled={busyPaymentId === p.id}
+                                        onClick={() => void handleCancelPendingAttempt(p)}
+                                        title="Verify with Stripe and cancel if still pending"
+                                      >
+                                        <XCircle size={12} /> Cancel Attempt
+                                      </button>
+                                    </span>
+                                  ) : (
+                                    <span class="text-muted" style={{ fontSize: 11 }}>—</span>
+                                  )}
+                                </td>
+                              )}
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {settledPayments.length > 0 && (
+                <div class="pay-filter-pills no-print" role="tablist" aria-label="Filter settled payments" style={{ marginBottom: 10 }}>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={paymentsFilter === "paid"}
+                    class={`pay-filter-pill${paymentsFilter === "paid" ? " is-active" : ""}`}
+                    onClick={() => setPaymentsFilter("paid")}
+                  >
+                    Paid <span class="pay-filter-count">{paidPayments.length}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={paymentsFilter === "refunded_voided"}
+                    class={`pay-filter-pill${paymentsFilter === "refunded_voided" ? " is-active" : ""}`}
+                    onClick={() => setPaymentsFilter("refunded_voided")}
+                  >
+                    Refunded / Voided{" "}
+                    <span class="pay-filter-count">{refundedVoidedPayments.length}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={paymentsFilter === "all"}
+                    class={`pay-filter-pill${paymentsFilter === "all" ? " is-active" : ""}`}
+                    onClick={() => setPaymentsFilter("all")}
+                  >
+                    All <span class="pay-filter-count">{settledPayments.length}</span>
+                  </button>
+                </div>
+              )}
+
+              {settledPayments.length === 0 ? (
                 <p class="text-muted" style={{ fontSize: 13 }}>
                   No payments recorded on this invoice yet.
                 </p>
+              ) : visibleSettledPayments.length === 0 ? (
+                <div class="pay-filter-empty">
+                  {paymentsFilter === "paid"
+                    ? "No paid transactions recorded on this invoice yet."
+                    : "No refunded or voided payments on this invoice."}
+                </div>
               ) : (
                 <div class="table-scroll">
                   <table class="table">
@@ -511,7 +731,7 @@ export function InvoiceDetail() {
                       </tr>
                     </thead>
                     <tbody>
-                      {ledgerPayments.map((p) => {
+                      {visibleSettledPayments.map((p) => {
                         const rawStatus = String(p.status || "succeeded").toLowerCase();
                         const isSucceeded = rawStatus === "succeeded" || rawStatus === "paid";
                         const isMuted = !isSucceeded;
@@ -540,13 +760,13 @@ export function InvoiceDetail() {
                               <span>{formatPaymentMethodLabel(p.method)}</span>
                               {isSplitMulti && (
                                 <div class="text-muted" style={{ fontSize: 11, marginTop: 2 }}>
-                                  Multi-invoice ({cur}{totalPaymentDollars.toFixed(2)} total)
+                                  Multi-invoice ({formatCurrency(totalPaymentDollars, cur)} total)
                                 </div>
                               )}
                             </td>
                             <td>
                               <span class={`pay-status-pill pay-status-${rawStatus}`}>
-                                {formatPaymentStatusLabel(rawStatus)}
+                                {formatClassifiedStatusLabel(p)}
                               </span>
                               {needsReview && (
                                 <div class="pay-admin-review-tag">
@@ -562,20 +782,19 @@ export function InvoiceDetail() {
                                   {p.allocations
                                     .map(
                                       (a) =>
-                                        `${a.invoice_identifier || "Invoice"} (${cur}${(a.amount_cents / 100).toFixed(2)})`,
+                                        `${a.invoice_identifier || "Invoice"} (${formatCents(a.amount_cents, cur)})`,
                                     )
                                     .join(" + ")}
                                 </div>
                               )}
                               {needsReview && (p.unallocated_excess_cents || 0) > 0 && (
                                 <div style={{ fontSize: 11, color: "var(--warning)", marginTop: 2 }}>
-                                  Unallocated excess: {cur}
-                                  {((p.unallocated_excess_cents || 0) / 100).toFixed(2)}
+                                  Unallocated excess: {formatCents(p.unallocated_excess_cents || 0, cur)}
                                 </div>
                               )}
                             </td>
                             <td class="text-right text-bold tabular-nums">
-                              {cur}{allocatedDollars.toFixed(2)}
+                              {formatCurrency(allocatedDollars, cur)}
                             </td>
                             {canManagePayments && (
                               <td class="no-print text-right" style={{ whiteSpace: "nowrap" }}>
@@ -604,7 +823,7 @@ export function InvoiceDetail() {
                 </div>
               )}
 
-              {attemptPayments.length > 0 && (
+              {incompleteAttempts.length > 0 && (
                 <div class="payment-attempts-drawer no-print">
                   <button
                     type="button"
@@ -613,7 +832,10 @@ export function InvoiceDetail() {
                     aria-expanded={attemptsOpen}
                   >
                     <span class="payment-attempts-toggle-left">
-                      <span>Payment Attempts ({attemptPayments.length})</span>
+                      <span>Incomplete Attempts ({incompleteAttempts.length})</span>
+                      {incompleteSubtitle && (
+                        <span class="payment-attempts-subtitle">{incompleteSubtitle}</span>
+                      )}
                       {hasFlaggedAttempts && (
                         <span
                           class="pay-admin-review-tag pay-drawer-review-alert"
@@ -628,115 +850,136 @@ export function InvoiceDetail() {
 
                   {attemptsOpen && (
                     <div class="payment-attempts-body">
-                      <div class="table-scroll">
-                        <table class="table">
-                          <thead>
-                            <tr>
-                              <th>Date</th>
-                              <th>Method</th>
-                              <th>Status</th>
-                              <th>Reference / Notes</th>
-                              <th class="text-right">Amount</th>
-                              {canManagePayments && <th class="no-print text-right">Actions</th>}
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {attemptPayments.map((p) => {
-                              const rawStatus = String(p.status || "pending").toLowerCase();
-                              const isPending = rawStatus === "pending";
-                              const isStripe = isStripeMethod(p.method);
-                              const allocatedDollars =
-                                p.allocated_amount_cents != null
-                                  ? p.allocated_amount_cents / 100
-                                  : Number(p.amount || 0);
-                              const totalPaymentDollars =
-                                p.amount_cents != null ? p.amount_cents / 100 : allocatedDollars;
-                              const isSplitMulti = Array.isArray(p.allocations) && p.allocations.length > 1;
-                              const needsReview = Boolean(p.needs_admin_review);
-                              const displayDate = formatLocalDateTime(
-                                p.collected_at || p.created_at || p.paid_date,
-                              );
+                      <div
+                        class="pay-filter-pills pay-filter-pills-sub"
+                        role="tablist"
+                        aria-label="Filter incomplete attempts"
+                        style={{ marginBottom: 10 }}
+                      >
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={attemptsFilter === "all"}
+                          class={`pay-filter-pill${attemptsFilter === "all" ? " is-active" : ""}`}
+                          onClick={() => setAttemptsFilter("all")}
+                        >
+                          All <span class="pay-filter-count">{incompleteAttempts.length}</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={attemptsFilter === "cancelled"}
+                          class={`pay-filter-pill${attemptsFilter === "cancelled" ? " is-active" : ""}`}
+                          onClick={() => setAttemptsFilter("cancelled")}
+                        >
+                          Cancelled <span class="pay-filter-count">{cancelledAttempts.length}</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={attemptsFilter === "expired"}
+                          class={`pay-filter-pill${attemptsFilter === "expired" ? " is-active" : ""}`}
+                          onClick={() => setAttemptsFilter("expired")}
+                        >
+                          Expired <span class="pay-filter-count">{expiredAttempts.length}</span>
+                        </button>
+                      </div>
 
-                              return (
-                                <tr key={p.id} class="table-row payment-row-muted">
-                                  <td class="tabular-nums" style={{ whiteSpace: "nowrap" }}>
-                                    {displayDate}
-                                  </td>
-                                  <td>
-                                    <span>{formatPaymentMethodLabel(p.method)}</span>
-                                    {isSplitMulti && (
-                                      <div class="text-muted" style={{ fontSize: 11, marginTop: 2 }}>
-                                        Multi-invoice ({cur}{totalPaymentDollars.toFixed(2)} total)
-                                      </div>
-                                    )}
-                                  </td>
-                                  <td>
-                                    <span class={`pay-status-pill pay-status-${rawStatus}`}>
-                                      {formatPaymentStatusLabel(rawStatus)}
-                                    </span>
-                                    {needsReview && (
-                                      <div class="pay-admin-review-tag">
-                                        <AlertTriangle size={11} /> Admin Review
-                                      </div>
-                                    )}
-                                  </td>
-                                  <td class="text-muted">
-                                    <div>{[p.reference, p.notes].filter(Boolean).join(" · ") || "—"}</div>
-                                    {isSplitMulti && p.allocations && (
-                                      <div style={{ fontSize: 11, marginTop: 2 }}>
-                                        Split:{" "}
-                                        {p.allocations
-                                          .map(
-                                            (a) =>
-                                              `${a.invoice_identifier || "Invoice"} (${cur}${(a.amount_cents / 100).toFixed(2)})`,
-                                          )
-                                          .join(" + ")}
-                                      </div>
-                                    )}
-                                    {needsReview && (p.unallocated_excess_cents || 0) > 0 && (
-                                      <div style={{ fontSize: 11, color: "var(--warning)", marginTop: 2 }}>
-                                        Unallocated excess: {cur}
-                                        {((p.unallocated_excess_cents || 0) / 100).toFixed(2)}
-                                      </div>
-                                    )}
-                                  </td>
-                                  <td class="text-right text-bold tabular-nums">
-                                    {cur}{allocatedDollars.toFixed(2)}
-                                  </td>
-                                  {canManagePayments && (
-                                    <td class="no-print text-right" style={{ whiteSpace: "nowrap" }}>
-                                      {isPending && isStripe ? (
-                                        <span class="inline-confirm-group" style={{ justifyContent: "flex-end" }}>
-                                          <button
-                                            type="button"
-                                            class="btn btn-sm"
-                                            disabled={busyPaymentId === p.id}
-                                            onClick={() => void handleCheckPaymentStatus(p)}
-                                            title="Poll Stripe for latest payment status"
-                                          >
-                                            <RefreshCw size={12} /> Check Status
-                                          </button>
-                                          <button
-                                            type="button"
-                                            class="btn btn-sm btn-danger"
-                                            disabled={busyPaymentId === p.id}
-                                            onClick={() => void handleCancelPendingAttempt(p)}
-                                            title="Verify with Stripe and cancel if still pending"
-                                          >
-                                            <XCircle size={12} /> Cancel Attempt
-                                          </button>
-                                        </span>
-                                      ) : (
-                                        <span class="text-muted" style={{ fontSize: 11 }}>—</span>
+                      {visibleIncompleteAttempts.length === 0 ? (
+                        <div class="pay-filter-empty">
+                          {attemptsFilter === "cancelled"
+                            ? "No cancelled attempts."
+                            : "No expired or failed attempts."}
+                        </div>
+                      ) : (
+                        <div class="table-scroll">
+                          <table class="table">
+                            <thead>
+                              <tr>
+                                <th>Date</th>
+                                <th>Method</th>
+                                <th>Status</th>
+                                <th>Invoice / Reference</th>
+                                <th class="text-right">Amount</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {visibleIncompleteAttempts.map((p) => {
+                                const cls = classifyPaymentRecord(p);
+                                const rawStatus = String(p.status || "expired").toLowerCase();
+                                const statusClass =
+                                  cls.bucket === "cancelled" ? "cancelled" : rawStatus;
+                                const allocatedDollars =
+                                  p.allocated_amount_cents != null
+                                    ? p.allocated_amount_cents / 100
+                                    : Number(p.amount || 0);
+                                const totalPaymentDollars =
+                                  p.amount_cents != null ? p.amount_cents / 100 : allocatedDollars;
+                                const isSplitMulti = Array.isArray(p.allocations) && p.allocations.length > 1;
+                                const needsReview = Boolean(p.needs_admin_review);
+                                const displayDate = formatLocalDateTime(
+                                  p.collected_at || p.created_at || p.paid_date,
+                                );
+
+                                return (
+                                  <tr key={p.id} class="table-row payment-row-muted">
+                                    <td class="tabular-nums" style={{ whiteSpace: "nowrap" }}>
+                                      {displayDate}
+                                    </td>
+                                    <td>
+                                      <span>{formatPaymentMethodLabel(p.method)}</span>
+                                      {isSplitMulti && (
+                                        <div class="text-muted" style={{ fontSize: 11, marginTop: 2 }}>
+                                          Multi-invoice ({formatCurrency(totalPaymentDollars, cur)} total)
+                                        </div>
                                       )}
                                     </td>
-                                  )}
-                                </tr>
-                              );
-                            })}
-                          </tbody>
-                        </table>
-                      </div>
+                                    <td>
+                                      <span class={`pay-status-pill pay-status-${statusClass}`}>
+                                        {formatClassifiedStatusLabel(p)}
+                                      </span>
+                                      {needsReview && (
+                                        <div class="pay-admin-review-tag">
+                                          <AlertTriangle size={11} /> Admin Review
+                                        </div>
+                                      )}
+                                    </td>
+                                    <td class="text-muted">
+                                      <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+                                        {isSplitMulti && p.allocations ? (
+                                          <span class="pay-invoice-badge tabular-nums">
+                                            {p.allocations
+                                              .map(
+                                                (a) =>
+                                                  `${a.invoice_identifier || "Invoice"} (${formatCents(a.amount_cents, cur)})`,
+                                              )
+                                              .join(" + ")}
+                                          </span>
+                                        ) : p.invoice_id ? (
+                                          <span class="pay-invoice-badge tabular-nums">{invoice.identifier}</span>
+                                        ) : (
+                                          <span class="pay-unassigned-tag">Unassigned / Multi-invoice</span>
+                                        )}
+                                        {[p.reference, p.notes, p.void_reason].filter(Boolean).length > 0 && (
+                                          <span>{[p.reference, p.notes, p.void_reason].filter(Boolean).join(" · ")}</span>
+                                        )}
+                                      </div>
+                                      {needsReview && (p.unallocated_excess_cents || 0) > 0 && (
+                                        <div style={{ fontSize: 11, color: "var(--warning)", marginTop: 2 }}>
+                                          Unallocated excess: {formatCents(p.unallocated_excess_cents || 0, cur)}
+                                        </div>
+                                      )}
+                                    </td>
+                                    <td class="text-right text-bold tabular-nums">
+                                      {formatCurrency(allocatedDollars, cur)}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -894,12 +1137,12 @@ export function InvoiceDetail() {
             <p class="text-muted" style={{ margin: 0, fontSize: 13 }}>
               Void {formatPaymentMethodLabel(voidTarget.method)} payment of{" "}
               <strong>
-                {cur}
-                {(
-                  (voidTarget.amount_cents != null
+                {formatCurrency(
+                  voidTarget.amount_cents != null
                     ? voidTarget.amount_cents / 100
-                    : Number(voidTarget.amount || 0))
-                ).toFixed(2)}
+                    : Number(voidTarget.amount || 0),
+                  cur,
+                )}
               </strong>
               ? The payment will remain in the audit log as Voided and affected invoice balances
               will recalculate automatically.

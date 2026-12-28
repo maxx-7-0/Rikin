@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { OpenAPIHono, z } from "../app-factory.js";
-import { get, runInTransactionSync } from "../db.js";
+import { get, query, run, runInTransactionSync } from "../db.js";
 import { deleteAppSetting, getWorkspaceSettings } from "../fsm-auth-webhooks.js";
 import { checkPermission, getActorAttribution } from "../middleware/permissions.js";
 import {
@@ -21,6 +21,7 @@ import {
   computeTicketPaymentState,
   ensureTicketPaymentsSchema,
   expireStalePendingStripePayments,
+  getPaymentAllocationsMap,
   planTicketPaymentAllocations,
 } from "../lib/ticket-payments-ledger.js";
 
@@ -250,8 +251,8 @@ stripeConnectTerminalApp.post("/api/stripe/connect/onboard", async (c) => {
     const origin = resolveSafeAppOrigin(c);
     const accountLink = await platformStripe.accountLinks.create({
       account: accountId,
-      refresh_url: `${origin}/settings?stripe_connect=refresh`,
-      return_url: `${origin}/settings?stripe_connect=return`,
+      refresh_url: `${origin}/settings/billing/payments?stripe_connect=refresh`,
+      return_url: `${origin}/settings/billing/payments?stripe_connect=return`,
       type: "account_onboarding",
     });
 
@@ -615,11 +616,125 @@ stripeConnectTerminalApp.post("/api/terminal/payment-intent", async (c) => {
 
   const actor = await getActorAttribution(c);
   const notes = (body?.notes || "").trim().slice(0, 500) || null;
+  const requestedIdempKey = typeof body?.idempotency_key === "string" ? body.idempotency_key.trim().slice(0, 128) : "";
+  const targetSig = [...plan.allocations]
+    .sort((a, b) => a.invoice_id.localeCompare(b.invoice_id))
+    .map((a) => `${a.invoice_id}:${a.amount_cents}`)
+    .join("|");
+
+  // Idempotency guard 1: if client supplied an idempotency_key that already exists on this ticket, return it without duplicating
+  if (requestedIdempKey) {
+    const existingByKey = await get<{
+      id: string;
+      status: string;
+      amount_cents: number;
+      invoice_id: string | null;
+      allocation_mode: string | null;
+      stripe_payment_intent_id: string | null;
+      is_demo: number;
+    }>(
+      `SELECT id, status, amount_cents, invoice_id, allocation_mode, stripe_payment_intent_id, is_demo
+       FROM ticket_payments
+       WHERE ticket_id = ? AND idempotency_key = ?
+       LIMIT 1`,
+      [ticketId, requestedIdempKey],
+    );
+    if (existingByKey && existingByKey.stripe_payment_intent_id) {
+      if (existingByKey.status === "succeeded") {
+        return c.json(
+          {
+            already_succeeded: true,
+            reused: true,
+            payment_id: existingByKey.id,
+            payment_intent_id: existingByKey.stripe_payment_intent_id,
+            amount_cents: existingByKey.amount_cents,
+            invoice_id: existingByKey.invoice_id,
+            invoice_identifier: plan.primary_invoice_identifier,
+            allocation_mode: existingByKey.allocation_mode || plan.allocation_mode,
+            allocations: plan.allocations,
+            is_demo: Boolean(existingByKey.is_demo),
+          },
+          200,
+        );
+      }
+      if (existingByKey.status === "pending" && existingByKey.is_demo) {
+        return c.json(
+          {
+            payment_id: existingByKey.id,
+            payment_intent_id: existingByKey.stripe_payment_intent_id,
+            client_secret: `${existingByKey.stripe_payment_intent_id}_secret_demo`,
+            amount_cents: existingByKey.amount_cents,
+            location_id: null,
+            invoice_id: existingByKey.invoice_id,
+            invoice_identifier: plan.primary_invoice_identifier,
+            allocation_mode: existingByKey.allocation_mode || plan.allocation_mode,
+            allocations: plan.allocations,
+            mode: "demo",
+            is_demo: true,
+            reused: true,
+          },
+          200,
+        );
+      }
+    }
+  }
+
+  // Idempotency guard 2: check existing active pending stripe_terminal attempts matching amount + allocations
+  const existingTerminalPendings = await query<{
+    id: string;
+    amount_cents: number;
+    allocation_mode: string | null;
+    stripe_payment_intent_id: string | null;
+    is_demo: number;
+  }>(
+    `SELECT id, amount_cents, allocation_mode, stripe_payment_intent_id, is_demo
+     FROM ticket_payments
+     WHERE ticket_id = ?
+       AND method = 'stripe_terminal'
+       AND status = 'pending'
+       AND stripe_payment_intent_id IS NOT NULL
+     ORDER BY collected_at DESC, rowid DESC`,
+    [ticketId],
+  );
+  const existingAllocMap = await getPaymentAllocationsMap(existingTerminalPendings.map((p) => p.id));
+
   const paymentId = randomUUID();
-  const idempKey = (body?.idempotency_key || `terminal_${ticketId}_${paymentId}`).trim().slice(0, 128);
+  const idempKey = requestedIdempKey || `terminal_${ticketId}_${paymentId}`;
 
   // Demo mode isolation: NEVER call live Stripe when is_demo = 1
   if (stateBefore.is_demo) {
+    for (const p of existingTerminalPendings) {
+      if (!p.is_demo || !p.stripe_payment_intent_id) continue;
+      const pAllocs = existingAllocMap.get(p.id) || [];
+      const pSig = [...pAllocs]
+        .sort((a, b) => a.invoice_id.localeCompare(b.invoice_id))
+        .map((a) => `${a.invoice_id}:${a.amount_cents}`)
+        .join("|");
+      if (
+        p.amount_cents === amountCents &&
+        (p.allocation_mode || "single") === plan.allocation_mode &&
+        pSig === targetSig
+      ) {
+        return c.json(
+          {
+            payment_id: p.id,
+            payment_intent_id: p.stripe_payment_intent_id,
+            client_secret: `${p.stripe_payment_intent_id}_secret_demo`,
+            amount_cents: amountCents,
+            location_id: null,
+            invoice_id: plan.primary_invoice_id,
+            invoice_identifier: plan.primary_invoice_identifier,
+            allocation_mode: plan.allocation_mode,
+            allocations: plan.allocations,
+            mode: "demo",
+            is_demo: true,
+            reused: true,
+          },
+          200,
+        );
+      }
+    }
+
     const demoPiId = `pi_demo_terminal_${randomUUID().replace(/-/g, "").slice(0, 18)}`;
     runInTransactionSync((db) => {
       db.prepare(
@@ -661,6 +776,7 @@ stripeConnectTerminalApp.post("/api/terminal/payment-intent", async (c) => {
         allocations: plan.allocations,
         mode: "demo",
         is_demo: true,
+        reused: false,
       },
       201,
     );
@@ -680,6 +796,61 @@ stripeConnectTerminalApp.post("/api/terminal/payment-intent", async (c) => {
       },
       503,
     );
+  }
+
+  // Reuse an active live Terminal PaymentIntent matching exact amount + allocations (prevents stacking duplicate pending rows)
+  const REUSABLE_TERMINAL_STATUSES = new Set([
+    "requires_payment_method",
+    "requires_confirmation",
+    "requires_action",
+  ]);
+  for (const p of existingTerminalPendings) {
+    if (!p.stripe_payment_intent_id || p.is_demo) continue;
+    const pAllocs = existingAllocMap.get(p.id) || [];
+    const pSig = [...pAllocs]
+      .sort((a, b) => a.invoice_id.localeCompare(b.invoice_id))
+      .map((a) => `${a.invoice_id}:${a.amount_cents}`)
+      .join("|");
+    if (
+      p.amount_cents === amountCents &&
+      (p.allocation_mode || "single") === plan.allocation_mode &&
+      pSig === targetSig
+    ) {
+      try {
+        const liveIntent = stripeCtx.requestOptions
+          ? await stripeCtx.stripe.paymentIntents.retrieve(p.stripe_payment_intent_id, {}, stripeCtx.requestOptions)
+          : await stripeCtx.stripe.paymentIntents.retrieve(p.stripe_payment_intent_id);
+        const liveClientSecret =
+          typeof liveIntent.client_secret === "string" ? liveIntent.client_secret.trim() : "";
+        if (REUSABLE_TERMINAL_STATUSES.has(liveIntent.status) && liveClientSecret.length > 0) {
+          return c.json(
+            {
+              payment_id: p.id,
+              payment_intent_id: liveIntent.id,
+              client_secret: liveClientSecret,
+              amount_cents: amountCents,
+              location_id: stripeCtx.terminalLocationId || null,
+              invoice_id: plan.primary_invoice_id,
+              invoice_identifier: plan.primary_invoice_identifier,
+              allocation_mode: plan.allocation_mode,
+              allocations: plan.allocations,
+              mode: stripeCtx.mode,
+              is_demo: false,
+              reused: true,
+            },
+            200,
+          );
+        }
+        if (liveIntent.status === "canceled") {
+          await run("UPDATE ticket_payments SET status = 'expired' WHERE id = ? AND status = 'pending'", [p.id]);
+        }
+      } catch (retrieveErr) {
+        const stripeErr = retrieveErr as { code?: string; statusCode?: number } | null;
+        if (stripeErr?.code === "resource_missing" || stripeErr?.statusCode === 404) {
+          await run("UPDATE ticket_payments SET status = 'expired' WHERE id = ? AND status = 'pending'", [p.id]);
+        }
+      }
+    }
   }
 
   const jobMeta = await get<{ identifier: string; customer_name: string | null; customer_email: string | null }>(
@@ -759,6 +930,7 @@ stripeConnectTerminalApp.post("/api/terminal/payment-intent", async (c) => {
         allocations: plan.allocations,
         mode: stripeCtx.mode,
         is_demo: false,
+        reused: false,
       },
       201,
     );

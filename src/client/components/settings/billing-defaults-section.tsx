@@ -508,6 +508,7 @@ export function BillingDefaultsSection({
                     <div style={{ display: "flex", gap: 8, flex: 1, flexWrap: "wrap", alignItems: "center" }}>
                       <input
                         type="text"
+                        class="compact-input"
                         value={editZoneName}
                         maxLength={80}
                         onInput={(e) => setEditZoneName((e.target as HTMLInputElement).value)}
@@ -518,7 +519,7 @@ export function BillingDefaultsSection({
                         step="0.01"
                         min="0"
                         max="30"
-                        class="mono-num"
+                        class="compact-input mono-num"
                         value={editZoneRate}
                         onInput={(e) => setEditZoneRate((e.target as HTMLInputElement).value)}
                         style={{ width: 100 }}

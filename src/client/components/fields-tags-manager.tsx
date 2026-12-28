@@ -681,12 +681,12 @@ export function FieldsTagsManager({
 
   return (
     <div class="customization-manager">
-      <div class="customization-subtabs" role="tablist" aria-label="Fields and Tags management">
+      <div class="settings-sub-tabs customization-subtabs" role="tablist" aria-label="Fields and Tags management">
         <button
           type="button"
           role="tab"
           aria-selected={subTab === "fields"}
-          class={`customization-subtab-btn${subTab === "fields" ? " active" : ""}`}
+          class={`settings-sub-tab${subTab === "fields" ? " is-active" : ""}`}
           onClick={() => setSubTab("fields")}
         >
           <Sliders size={15} /> Core Labels &amp; Custom Fields
@@ -695,7 +695,7 @@ export function FieldsTagsManager({
           type="button"
           role="tab"
           aria-selected={subTab === "tags"}
-          class={`customization-subtab-btn${subTab === "tags" ? " active" : ""}`}
+          class={`settings-sub-tab${subTab === "tags" ? " is-active" : ""}`}
           onClick={() => setSubTab("tags")}
         >
           <Tag size={15} /> Custom Tags ({sortedTags.filter((t) => t.is_active).length})
@@ -718,7 +718,7 @@ export function FieldsTagsManager({
                 type="button"
                 role="tab"
                 aria-selected={entityType === et}
-                class={`entity-switch-btn${entityType === et ? " active" : ""}`}
+                class={`entity-switcher-btn${entityType === et ? " active" : ""}`}
                 onClick={() => setEntityType(et)}
               >
                 {ENTITY_LABELS[et]}
@@ -756,25 +756,28 @@ export function FieldsTagsManager({
               </div>
             </div>
 
+            <div class="core-fields-scroll-hint text-muted" aria-hidden="true">
+              Scroll horizontally to view Hidden, HUD Card, Editable By, and Save actions →
+            </div>
             <div class="table-wrap core-fields-table-wrap">
               <table class="data-table core-fields-table">
                 <thead>
                   <tr>
-                    <th style={{ minWidth: "155px" }}>Built-in Field</th>
-                    <th style={{ minWidth: "175px" }}>Display Label Override</th>
-                    <th style={{ minWidth: "195px" }}>Placeholder</th>
-                    <th style={{ width: "74px", textAlign: "center" }}>Required</th>
-                    <th style={{ width: "86px", textAlign: "center" }}>Hidden</th>
+                    <th style={{ minWidth: "165px" }}>Built-in Field</th>
+                    <th style={{ minWidth: "190px" }}>Display Label Override</th>
+                    <th style={{ minWidth: "210px" }}>Placeholder</th>
+                    <th style={{ minWidth: "78px", textAlign: "center" }}>Required</th>
+                    <th style={{ minWidth: "96px", textAlign: "center" }}>Hidden</th>
                     {entityType === "job" && (
                       <th
-                        style={{ width: "92px", textAlign: "center" }}
+                        style={{ minWidth: "96px", textAlign: "center" }}
                         title="Show this field on collapsed Field HUD job cards when populated"
                       >
                         HUD Card
                       </th>
                     )}
-                    <th style={{ minWidth: "155px" }}>Editable By</th>
-                    <th style={{ minWidth: "160px", textAlign: "right" }}>Actions</th>
+                    <th style={{ minWidth: "165px" }}>Editable By</th>
+                    <th style={{ minWidth: "165px", textAlign: "right" }}>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1127,10 +1130,10 @@ export function FieldsTagsManager({
                         {field.options.length > 0 && ` · Options: ${field.options.join(", ")}`}
                       </div>
                     </div>
-                    <div class="action-btns">
+                    <div class="custom-field-admin-controls">
                       {entityType === "job" && field.is_active && (
                         <label
-                          class="hud-card-inline-toggle"
+                          class={`field-toggle-chip${field.show_on_hud_card ? " is-checked" : ""}`}
                           title="Show on Field HUD Card"
                         >
                           <input
@@ -1147,7 +1150,7 @@ export function FieldsTagsManager({
                       )}
                       {field.is_active && (
                         <label
-                          class="hud-card-inline-toggle"
+                          class={`field-toggle-chip${field.show_on_portal_pdf ? " is-checked" : ""}`}
                           title="Show non-empty values on Customer Portal & Service Report PDFs (unchecked stays internal-only)"
                         >
                           <input
@@ -1162,39 +1165,43 @@ export function FieldsTagsManager({
                           <span>PDF / Portal</span>
                         </label>
                       )}
-                      <button
-                        type="button"
-                        class="btn btn-sm"
-                        title="Move up"
-                        disabled={idx === 0 || savingKey !== null}
-                        onClick={() => void handleMoveCustomField(idx, -1)}
-                      >
-                        <ArrowUp size={13} />
-                      </button>
-                      <button
-                        type="button"
-                        class="btn btn-sm"
-                        title="Move down"
-                        disabled={idx === entityCustomFields.length - 1 || savingKey !== null}
-                        onClick={() => void handleMoveCustomField(idx, 1)}
-                      >
-                        <ArrowDown size={13} />
-                      </button>
-                      <button
-                        type="button"
-                        class="btn btn-sm"
-                        onClick={() => openEditField(field)}
-                      >
-                        <Edit3 size={13} /> Edit
-                      </button>
-                      <button
-                        type="button"
-                        class="btn btn-sm"
-                        disabled={savingKey === `field:${field.id}`}
-                        onClick={() => void handleToggleFieldActive(field)}
-                      >
-                        <Archive size={13} /> {field.is_active ? "Archive" : "Restore"}
-                      </button>
+                      <div class="custom-field-row-actions">
+                        <button
+                          type="button"
+                          class="btn-icon"
+                          title="Move up"
+                          aria-label={`Move ${field.display_label} up`}
+                          disabled={idx === 0 || savingKey !== null}
+                          onClick={() => void handleMoveCustomField(idx, -1)}
+                        >
+                          <ArrowUp size={14} />
+                        </button>
+                        <button
+                          type="button"
+                          class="btn-icon"
+                          title="Move down"
+                          aria-label={`Move ${field.display_label} down`}
+                          disabled={idx === entityCustomFields.length - 1 || savingKey !== null}
+                          onClick={() => void handleMoveCustomField(idx, 1)}
+                        >
+                          <ArrowDown size={14} />
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          onClick={() => openEditField(field)}
+                        >
+                          <Edit3 size={13} /> Edit
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          disabled={savingKey === `field:${field.id}`}
+                          onClick={() => void handleToggleFieldActive(field)}
+                        >
+                          <Archive size={13} /> {field.is_active ? "Archive" : "Restore"}
+                        </button>
+                      </div>
                     </div>
                   </div>
                   );

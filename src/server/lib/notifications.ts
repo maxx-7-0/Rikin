@@ -6,8 +6,8 @@ import {
   getEncryptedAppSetting,
   getWorkspaceSettings,
   hasEncryptedAppSetting,
+  resolveAndValidateWebhookUrl,
   setEncryptedAppSetting,
-  validateWebhookUrl,
   type WorkspaceSettings,
 } from "../fsm-auth-webhooks.js";
 import { getOrCreatePortalToken } from "../fsm-suite.js";
@@ -522,7 +522,7 @@ export async function deliverManagedEmail(params: {
   const managedWebhookToken = (process.env.MANAGED_EMAIL_WEBHOOK_TOKEN || "").trim();
 
   if (managedWebhookUrl) {
-    const check = validateWebhookUrl(managedWebhookUrl);
+    const check = await resolveAndValidateWebhookUrl(managedWebhookUrl, { isManagedEnvRelay: true });
     if (!check.valid || !check.normalized) {
       return {
         status: "failed",
@@ -567,8 +567,17 @@ export async function deliverManagedEmail(params: {
           template_key: params.templateKey ?? null,
           portal_url: params.portalUrl || "",
         }),
+        redirect: "manual",
         signal: AbortSignal.timeout(8000),
       });
+      if (res.status >= 300 && res.status < 400) {
+        return {
+          status: "failed",
+          provider: "rikin_managed_email",
+          providerMessageId: "",
+          errorMessage: `HTTP ${res.status} redirect blocked for security`,
+        };
+      }
       if (res.ok) {
         let providerMsgId = "";
         try {
@@ -693,7 +702,7 @@ export async function deliverManagedSms(params: {
     };
   }
 
-  const check = validateWebhookUrl(managedSmsUrl);
+  const check = await resolveAndValidateWebhookUrl(managedSmsUrl, { isManagedEnvRelay: true });
   if (!check.valid || !check.normalized) {
     return {
       status: "failed",
@@ -727,8 +736,17 @@ export async function deliverManagedSms(params: {
         template_key: params.eventType,
         portal_url: params.portalUrl,
       }),
+      redirect: "manual",
       signal: AbortSignal.timeout(8000),
     });
+    if (res.status >= 300 && res.status < 400) {
+      return {
+        status: "failed",
+        provider: "rikin_managed_sms",
+        providerMessageId: "",
+        errorMessage: `HTTP ${res.status} redirect blocked for security`,
+      };
+    }
     if (res.ok) {
       let providerMsgId = "";
       try {
@@ -914,7 +932,7 @@ export async function deliverEmailWithFallback(params: {
   // 2. Fallback to existing Email Delivery Hook when configured
   const hook = await resolveEmailHookConfig();
   if (hook.url) {
-    const check = validateWebhookUrl(hook.url);
+    const check = await resolveAndValidateWebhookUrl(hook.url);
     if (!check.valid || !check.normalized) {
       return {
         status: "failed",
@@ -955,8 +973,17 @@ export async function deliverEmailWithFallback(params: {
           template_key: params.templateKey ?? null,
           portal_url: params.portalUrl || "",
         }),
+        redirect: "manual",
         signal: AbortSignal.timeout(8000),
       });
+      if (res.status >= 300 && res.status < 400) {
+        return {
+          status: "failed",
+          provider: "email_hook",
+          providerMessageId: "",
+          errorMessage: `HTTP ${res.status} redirect blocked for security`,
+        };
+      }
       if (res.ok) {
         let providerMsgId = "";
         try {
@@ -1047,7 +1074,7 @@ async function deliverSmsViaExistingHook(params: {
       errorMessage: "SMS delivery hook not configured in Settings",
     };
   }
-  const check = validateWebhookUrl(cfg.url);
+  const check = await resolveAndValidateWebhookUrl(cfg.url);
   if (!check.valid || !check.normalized) {
     return {
       status: "failed",
@@ -1079,8 +1106,18 @@ async function deliverSmsViaExistingHook(params: {
         template_key: params.eventType,
         portal_url: params.portalUrl,
       }),
+      redirect: "manual",
       signal: AbortSignal.timeout(8000),
     });
+
+    if (res.status >= 300 && res.status < 400) {
+      return {
+        status: "failed",
+        provider: "sms_hook",
+        providerMessageId: "",
+        errorMessage: `HTTP ${res.status} redirect blocked for security`,
+      };
+    }
 
     if (res.ok) {
       let providerMsgId = "";

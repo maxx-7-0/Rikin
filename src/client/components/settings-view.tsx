@@ -9,16 +9,17 @@ import {
 } from "lucide-preact";
 import { useApp } from "../context";
 import {
-  canAccessSettingsItem,
-  getSettingsItemBySlug,
-  getVisibleSettingsGroups,
-  resolveSettingsSlug,
-  type SettingsPageSlug,
+  getSettingsTabDef,
+  getVisibleSettingsTabs,
+  hasSettingsAccess,
+  resolveSettingsRoute,
+  type SettingsSubTabId,
+  type SettingsTopTabDef,
+  type SettingsTopTabId,
 } from "../settings-nav";
 import type { AuthStatusState } from "../types";
 import { ServiceTypeList } from "./service-type-list";
 import { JobTemplatesManager } from "./job-templates-manager";
-import { UsersRolesView } from "./users-roles-view";
 import { FieldsTagsManager } from "./fields-tags-manager";
 import { CommsSettingsTab } from "./comms-settings-tab";
 import { BrowserBridgeSettings } from "./browser-bridge-settings";
@@ -34,14 +35,15 @@ import { FieldAppDevicesSection } from "./settings/field-app-devices-section";
 import { AiIntakeSettingsSection } from "./settings/ai-intake-section";
 import { MapsRoutingSettingsSection } from "./settings/maps-routing-section";
 import { WebhooksApiSettingsSection } from "./settings/webhooks-api-section";
-import { UnifiedAuditLogSection } from "./settings/unified-audit-log-section";
 import { IndustryPresetLoaderCard } from "./settings/industry-preset-card";
+import { QuickNotePresetsCard } from "./settings/quick-note-presets-card";
 
-export type SettingsTab = SettingsPageSlug;
+export type SettingsTab = SettingsTopTabId;
 
 export function SettingsView({
   subPage = null,
   onNavigate,
+  onReplace,
   authStatus,
   onRequestAdminPin,
   onLockAdminPin,
@@ -50,6 +52,7 @@ export function SettingsView({
 }: {
   subPage?: string | null;
   onNavigate: (path: string) => void;
+  onReplace?: (path: string) => void;
   authStatus: AuthStatusState;
   onRequestAdminPin: () => void;
   onLockAdminPin: () => Promise<void>;
@@ -65,63 +68,105 @@ export function SettingsView({
   const isSystemAdmin = Boolean(authStatus.user?.isSystemAdmin);
   const isAdminUnlocked = Boolean(authStatus.adminUnlocked);
   const canManageSettings = hasPermission("tab.settings") || isSystemAdmin;
-  const canManageUsers = isSystemAdmin && hasPermission("action.users.manage");
   const requiresPinUnlock = isSystemAdmin && !isAdminUnlocked;
 
   const accessPerms = useMemo(
     () => ({
       canManageSettings,
       isSystemAdmin,
-      canManageUsers,
     }),
-    [canManageSettings, isSystemAdmin, canManageUsers],
+    [canManageSettings, isSystemAdmin],
   );
 
-  const visibleGroups = useMemo(() => getVisibleSettingsGroups(accessPerms), [accessPerms]);
+  const visibleTabs = useMemo(() => getVisibleSettingsTabs(accessPerms), [accessPerms]);
+  const personalTabs = useMemo(() => visibleTabs.filter((t) => t.section === "personal"), [visibleTabs]);
+  const workspaceTabs = useMemo(() => visibleTabs.filter((t) => t.section === "workspace"), [visibleTabs]);
 
-  const requestedSlug = useMemo<SettingsPageSlug>(() => {
-    if (typeof window !== "undefined") {
-      const params = new URLSearchParams(window.location.search);
-      if (params.get("stripe_connect")) {
-        return "payments";
-      }
-      if (!subPage) {
-        const legacyTab = params.get("tab");
-        if (legacyTab) {
-          return resolveSettingsSlug(legacyTab);
-        }
-      }
+  const rawSearch = typeof window !== "undefined" ? window.location.search : "";
+
+  const resolvedRoute = useMemo(() => resolveSettingsRoute(subPage, rawSearch), [subPage, rawSearch]);
+
+  // Resolve the active top tab and active sub-tab within the user's permitted set
+  const { activeTabDef, activeSubTabId, canonicalPath, shouldNormalizeUrl } = useMemo(() => {
+    if (resolvedRoute.kind === "external") {
+      const fallback = getSettingsTabDef("preferences");
+      return {
+        activeTabDef: fallback,
+        activeSubTabId: null as SettingsSubTabId | null,
+        canonicalPath: fallback.defaultPath,
+        shouldNormalizeUrl: false,
+      };
     }
-    return resolveSettingsSlug(subPage);
-  }, [subPage]);
 
-  const activeSlug = useMemo<SettingsPageSlug>(() => {
-    const candidate = getSettingsItemBySlug(requestedSlug);
-    if (canAccessSettingsItem(candidate, accessPerms)) {
-      return candidate.slug;
+    const permittedTab = visibleTabs.find((t) => t.id === resolvedRoute.tab);
+    if (!permittedTab) {
+      const fallback = visibleTabs[0] || getSettingsTabDef("preferences");
+      return {
+        activeTabDef: fallback,
+        activeSubTabId: fallback.subTabs?.[0]?.id ?? null,
+        canonicalPath: fallback.defaultPath,
+        shouldNormalizeUrl: true,
+      };
     }
-    return "preferences";
-  }, [requestedSlug, accessPerms]);
 
-  const activeItem = useMemo(() => getSettingsItemBySlug(activeSlug), [activeSlug]);
+    if (!permittedTab.subTabs || permittedTab.subTabs.length === 0) {
+      return {
+        activeTabDef: permittedTab,
+        activeSubTabId: null as SettingsSubTabId | null,
+        canonicalPath: permittedTab.defaultPath,
+        shouldNormalizeUrl: resolvedRoute.needsRedirect,
+      };
+    }
 
-  // Normalize legacy `?tab=` URLs to clean `/settings/<slug>` paths while preserving Stripe Connect return params
+    const matchedSub =
+      permittedTab.subTabs.find((s) => s.id === resolvedRoute.subTab && hasSettingsAccess(s.access, accessPerms)) ||
+      permittedTab.subTabs[0];
+
+    return {
+      activeTabDef: permittedTab,
+      activeSubTabId: matchedSub.id,
+      canonicalPath: matchedSub.path,
+      shouldNormalizeUrl: resolvedRoute.needsRedirect || matchedSub.id !== resolvedRoute.subTab,
+    };
+  }, [resolvedRoute, visibleTabs, accessPerms]);
+
+  const activeSubTabDef = useMemo(
+    () => activeTabDef.subTabs?.find((s) => s.id === activeSubTabId) ?? null,
+    [activeTabDef, activeSubTabId],
+  );
+
+  // Normalize legacy `/settings`, `?tab=...`, Pass 2 slugs, and bare parent paths to canonical `/settings/<tab>[/<subtab>]`
+  // while preserving `?stripe_connect=...` query params for StripePaymentsSection to consume.
   useEffect(() => {
     if (typeof window === "undefined") return;
+    if (resolvedRoute.kind === "external") return;
     const params = new URLSearchParams(window.location.search);
-    if (params.has("stripe_connect")) return;
-    if (params.has("tab")) {
-      window.history.replaceState({}, "", `/settings/${activeSlug}`);
+    const hasStripeConnect = params.has("stripe_connect");
+    const hasLegacyTab = params.has("tab");
+    const currentPath = window.location.pathname.replace(/\/+$/, "");
+
+    if (shouldNormalizeUrl || hasLegacyTab || currentPath !== canonicalPath) {
+      const nextParams = new URLSearchParams(window.location.search);
+      nextParams.delete("tab");
+      const qs = nextParams.toString();
+      const targetUrl = qs ? `${canonicalPath}?${qs}` : canonicalPath;
+      if (hasStripeConnect) {
+        window.history.replaceState({}, "", targetUrl);
+      } else if (onReplace) {
+        onReplace(targetUrl);
+      } else {
+        window.history.replaceState({}, "", targetUrl);
+      }
     }
-  }, [activeSlug]);
+  }, [resolvedRoute.kind, shouldNormalizeUrl, canonicalPath, onReplace]);
 
   useEffect(() => {
     setSavedBanner(null);
-  }, [activeSlug]);
+  }, [activeTabDef.id, activeSubTabId]);
 
-  const navigateToSlug = (slug: SettingsPageSlug) => {
+  const navigateToPath = (path: string) => {
     setSavedBanner(null);
-    onNavigate(`/settings/${slug}`);
+    onNavigate(path);
   };
 
   const renderSudoGate = (sectionLabel: string) => (
@@ -139,8 +184,27 @@ export function SettingsView({
     </div>
   );
 
+  const renderTopTabButton = (tab: SettingsTopTabDef) => {
+    const Icon = tab.icon;
+    const isActive = activeTabDef.id === tab.id;
+    return (
+      <button
+        key={tab.id}
+        type="button"
+        role="tab"
+        aria-selected={isActive}
+        data-tour={tab.legacyTourId ? `settings-tab-${tab.legacyTourId}` : `settings-tab-${tab.id}`}
+        class={`settings-top-tab${isActive ? " is-active" : ""}`}
+        onClick={() => navigateToPath(tab.defaultPath)}
+      >
+        <Icon size={15} />
+        <span>{tab.label}</span>
+      </button>
+    );
+  };
+
   const renderActiveContent = () => {
-    switch (activeSlug) {
+    switch (activeTabDef.id) {
       case "preferences":
         return (
           <MyPreferencesSection
@@ -162,9 +226,9 @@ export function SettingsView({
           />
         );
 
-      case "company-branding":
+      case "company":
         return requiresPinUnlock ? (
-          renderSudoGate("Company & Branding")
+          renderSudoGate("Company & Brand")
         ) : (
           <CompanyBrandingSection
             workspace={workspace}
@@ -174,7 +238,28 @@ export function SettingsView({
           />
         );
 
-      case "billing":
+      case "billing": {
+        if (activeSubTabId === "payments") {
+          return requiresPinUnlock ? (
+            renderSudoGate("Payments (Stripe & Tap to Pay)")
+          ) : (
+            <StripePaymentsSection
+              onSavedBanner={setSavedBanner}
+              onError={setError}
+            />
+          );
+        }
+        if (activeSubTabId === "accounting") {
+          return requiresPinUnlock ? (
+            renderSudoGate("Accounting Integration & Bigcapital Sync")
+          ) : (
+            <AccountingSettingsTab
+              onSaved={() => refreshWorkspace()}
+              onBanner={setSavedBanner}
+              onError={setError}
+            />
+          );
+        }
         return requiresPinUnlock ? (
           renderSudoGate("Billing, Tax & Numbering")
         ) : (
@@ -185,33 +270,29 @@ export function SettingsView({
             onError={setError}
           />
         );
+      }
 
-      case "payments":
-        return requiresPinUnlock ? (
-          renderSudoGate("Payments (Stripe & Tap to Pay)")
-        ) : (
-          <StripePaymentsSection
-            onSavedBanner={setSavedBanner}
-            onError={setError}
-          />
-        );
-
-      case "accounting":
-        return requiresPinUnlock ? (
-          renderSudoGate("Accounting Integration & Bigcapital Sync")
-        ) : (
-          <AccountingSettingsTab
-            onSaved={() => refreshWorkspace()}
-            onBanner={setSavedBanner}
-            onError={setError}
-          />
-        );
-
-      case "service-types":
+      case "workflow": {
+        if (activeSubTabId === "statuses") {
+          return requiresPinUnlock ? (
+            renderSudoGate("Ticket Statuses & Field Quick-Note Presets")
+          ) : (
+            <div class="settings-stack">
+              <TicketStatusesSettings
+                onBanner={setSavedBanner}
+                onError={setError}
+              />
+              <QuickNotePresetsCard
+                onSavedBanner={setSavedBanner}
+                onError={setError}
+              />
+            </div>
+          );
+        }
         return requiresPinUnlock ? (
           renderSudoGate("Service Types & Job Templates")
         ) : (
-          <div style={{ display: "flex", flexDirection: "column", gap: "18px" }}>
+          <div class="settings-stack">
             <IndustryPresetLoaderCard
               onApplied={() => setTemplatesReloadKey((k) => k + 1)}
               onSavedBanner={setSavedBanner}
@@ -221,18 +302,44 @@ export function SettingsView({
             <JobTemplatesManager key={templatesReloadKey} />
           </div>
         );
+      }
 
-      case "ticket-statuses":
+      case "fields-tags":
+        return requiresPinUnlock ? (
+          renderSudoGate("Fields, Labels & Custom Tags")
+        ) : (
+          <FieldsTagsManager onBanner={setSavedBanner} />
+        );
+
+      case "communications": {
+        if (activeSubTabId === "templates") {
+          return (
+            <CommsSettingsTab
+              adminUnlocked={isAdminUnlocked}
+              onRequestAdminPin={onRequestAdminPin}
+              section="templates"
+            />
+          );
+        }
+        if (activeSubTabId === "reviews") {
+          return requiresPinUnlock ? (
+            renderSudoGate("Google Reviews & Compliance")
+          ) : (
+            <GoogleReviewsSettingsCard adminUnlocked={isAdminUnlocked} showAuditLog={false} />
+          );
+        }
         return (
-          <TicketStatusesSettings
-            onBanner={setSavedBanner}
-            onError={setError}
+          <CommsSettingsTab
+            adminUnlocked={isAdminUnlocked}
+            onRequestAdminPin={onRequestAdminPin}
+            section="channels"
           />
         );
+      }
 
       case "field-app":
         return requiresPinUnlock ? (
-          renderSudoGate("Field App, Pairing QR & Quick Notes")
+          renderSudoGate("Field App, Pairing QR & Device Policies")
         ) : (
           <FieldAppDevicesSection
             isSystemAdmin={isSystemAdmin}
@@ -243,39 +350,34 @@ export function SettingsView({
           />
         );
 
-      case "fields-tags":
-        return requiresPinUnlock ? (
-          renderSudoGate("Fields, Labels & Custom Tags")
-        ) : (
-          <FieldsTagsManager onBanner={setSavedBanner} />
-        );
-
-      case "channels":
-        return (
-          <CommsSettingsTab
-            adminUnlocked={isAdminUnlocked}
-            onRequestAdminPin={onRequestAdminPin}
-            section="channels"
-          />
-        );
-
-      case "templates":
-        return (
-          <CommsSettingsTab
-            adminUnlocked={isAdminUnlocked}
-            onRequestAdminPin={onRequestAdminPin}
-            section="templates"
-          />
-        );
-
-      case "google-reviews":
-        return requiresPinUnlock ? (
-          renderSudoGate("Google Reviews & Compliance")
-        ) : (
-          <GoogleReviewsSettingsCard adminUnlocked={isAdminUnlocked} showAuditLog={false} />
-        );
-
-      case "ai-intake":
+      case "integrations": {
+        if (activeSubTabId === "maps") {
+          return requiresPinUnlock ? (
+            renderSudoGate("Maps, Geocoding & Route Optimization")
+          ) : (
+            <MapsRoutingSettingsSection
+              onSavedBanner={setSavedBanner}
+              onError={setError}
+            />
+          );
+        }
+        if (activeSubTabId === "browser-bridge") {
+          return requiresPinUnlock ? (
+            renderSudoGate("Browser Bridge, Token Vault & Portal Profiles")
+          ) : (
+            <BrowserBridgeSettings onBanner={setSavedBanner} onError={setError} />
+          );
+        }
+        if (activeSubTabId === "webhooks") {
+          return requiresPinUnlock ? (
+            renderSudoGate("Webhooks & API Integrations")
+          ) : (
+            <WebhooksApiSettingsSection
+              onSavedBanner={setSavedBanner}
+              onError={setError}
+            />
+          );
+        }
         return requiresPinUnlock ? (
           renderSudoGate("AI Document Intake & Provider Vault")
         ) : (
@@ -284,50 +386,7 @@ export function SettingsView({
             onError={setError}
           />
         );
-
-      case "maps-routing":
-        return requiresPinUnlock ? (
-          renderSudoGate("Maps, Geocoding & Route Optimization")
-        ) : (
-          <MapsRoutingSettingsSection
-            onSavedBanner={setSavedBanner}
-            onError={setError}
-          />
-        );
-
-      case "browser-bridge":
-        return requiresPinUnlock ? (
-          renderSudoGate("Browser Bridge, Token Vault & Portal Profiles")
-        ) : (
-          <BrowserBridgeSettings onBanner={setSavedBanner} onError={setError} />
-        );
-
-      case "webhooks":
-        return requiresPinUnlock ? (
-          renderSudoGate("Webhooks & API Integrations")
-        ) : (
-          <WebhooksApiSettingsSection
-            onSavedBanner={setSavedBanner}
-            onError={setError}
-          />
-        );
-
-      case "users-roles":
-        return (
-          <UsersRolesView
-            embedded
-            authStatus={authStatus}
-            onRequestAdminPin={onRequestAdminPin}
-            onRefreshAuth={onRefreshAuth}
-          />
-        );
-
-      case "audit-log":
-        return requiresPinUnlock ? (
-          renderSudoGate("Unified Audit Log & Data")
-        ) : (
-          <UnifiedAuditLogSection />
-        );
+      }
 
       default:
         return (
@@ -339,6 +398,9 @@ export function SettingsView({
     }
   };
 
+  const paneTitle = activeSubTabDef ? activeSubTabDef.label : activeTabDef.label;
+  const paneDescription = activeSubTabDef ? activeSubTabDef.description : activeTabDef.description;
+
   return (
     <div class="page settings-page">
       <div class="page-header">
@@ -346,7 +408,7 @@ export function SettingsView({
           <h1>{canManageSettings ? "Settings & Customization" : "Preferences & Account"}</h1>
           <p class="text-muted">
             {canManageSettings
-              ? "Configure personal preferences, company branding, billing, dispatch operations, customer communications, and system integrations."
+              ? "Configure personal preferences, company branding, billing, job workflow, customer communications, and system integrations."
               : "Personalize color mode, interface density, accent color, and manage your account security."}
           </p>
         </div>
@@ -383,7 +445,7 @@ export function SettingsView({
             <button
               type="button"
               class="btn-link-inline"
-              onClick={() => navigateToSlug("account")}
+              onClick={() => navigateToPath("/settings/account")}
             >
               Account &amp; Security
             </button>{" "}
@@ -403,7 +465,7 @@ export function SettingsView({
         authStatus.user &&
         !authStatus.user.totpEnabled &&
         !dismissed2faBanner &&
-        activeSlug !== "account" && (
+        activeTabDef.id !== "account" && (
           <div class="default-password-banner" role="status">
             <ShieldCheck size={16} />
             <span>
@@ -412,7 +474,7 @@ export function SettingsView({
               <button
                 type="button"
                 class="btn-link-inline"
-                onClick={() => navigateToSlug("account")}
+                onClick={() => navigateToPath("/settings/account")}
               >
                 Account &amp; Security
               </button>
@@ -428,62 +490,49 @@ export function SettingsView({
           </div>
         )}
 
-      {/* Mobile sticky grouped dropdown navigation bar */}
-      <div class="settings-mobile-nav-bar" aria-label="Settings navigation">
-        <label htmlFor="settings-mobile-nav-select" class="settings-mobile-nav-label">
-          Section
-        </label>
-        <select
-          id="settings-mobile-nav-select"
-          class="settings-mobile-nav-select"
-          value={activeSlug}
-          onChange={(e) => navigateToSlug((e.target as HTMLSelectElement).value as SettingsPageSlug)}
-        >
-          {visibleGroups.map((group) => (
-            <optgroup key={group.id} label={group.title}>
-              {group.items.map((item) => (
-                <option key={item.slug} value={item.slug}>
-                  {item.label}
-                </option>
-              ))}
-            </optgroup>
-          ))}
-        </select>
-      </div>
+      {/* Single-Row Horizontal 9-Tab Bar (Desktop & Mobile — Zero Dropdowns, Zero Inner Rail) */}
+      <nav
+        class="settings-top-tabs"
+        role="tablist"
+        aria-label="Settings sections"
+        data-tour="settings-customization-access"
+      >
+        {personalTabs.map(renderTopTabButton)}
+        {workspaceTabs.length > 0 && (
+          <span class="settings-top-tabs-divider" aria-hidden="true" />
+        )}
+        {workspaceTabs.map(renderTopTabButton)}
+      </nav>
 
-      <div class="settings-shell" data-tour="settings-customization-access">
-        {/* Desktop grouped sticky left rail */}
-        <aside class="settings-rail" aria-label="Settings sections">
-          {visibleGroups.map((group, idx) => (
-            <div key={group.id} class={`settings-rail-group${idx > 0 ? " has-sep" : ""}`}>
-              <div class="settings-rail-group-title">{group.title}</div>
-              <div class="settings-rail-list">
-                {group.items.map((item) => {
-                  const Icon = item.icon;
-                  const active = activeSlug === item.slug;
-                  return (
-                    <button
-                      key={item.slug}
-                      type="button"
-                      data-tour={item.legacyTourId ? `settings-tab-${item.legacyTourId}` : `settings-tab-${item.slug}`}
-                      aria-current={active ? "page" : undefined}
-                      class={`settings-rail-item${active ? " is-active" : ""}`}
-                      onClick={() => navigateToSlug(item.slug)}
-                    >
-                      <Icon size={15} />
-                      <span>{item.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          ))}
-        </aside>
+      {/* Native Inner Sub-Tab Bar (rendered ONLY on multi-workflow tabs) */}
+      {activeTabDef.subTabs && activeTabDef.subTabs.length > 1 && (
+        <div class="settings-sub-tabs" role="tablist" aria-label={`${activeTabDef.label} views`}>
+          {activeTabDef.subTabs.map((sub) => {
+            const SubIcon = sub.icon;
+            const isSubActive = activeSubTabId === sub.id;
+            return (
+              <button
+                key={sub.id}
+                type="button"
+                role="tab"
+                aria-selected={isSubActive}
+                data-tour={sub.legacyTourId ? `settings-tab-${sub.legacyTourId}` : `settings-subtab-${sub.id}`}
+                class={`settings-sub-tab${isSubActive ? " is-active" : ""}`}
+                onClick={() => navigateToPath(sub.path)}
+              >
+                <SubIcon size={14} />
+                <span>{sub.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
 
+      <div class="settings-shell">
         <div class="settings-content-pane">
           <div class="settings-pane-header">
-            <h2>{activeItem.label}</h2>
-            <p class="text-muted">{activeItem.description}</p>
+            <h2>{paneTitle}</h2>
+            <p class="text-muted">{paneDescription}</p>
           </div>
 
           {savedBanner && (

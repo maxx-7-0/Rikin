@@ -33,7 +33,7 @@ import {
   RIKIN_TERMINAL_EVENT_NAME,
   type RikinTerminalStage,
 } from "../lib/rikin-terminal-bridge";
-import { computeFifoAllocations, sortInvoicesFifo } from "../utils/billing-format";
+import { computeFifoAllocations, formatCents, sortInvoicesFifo } from "../utils/billing-format";
 import type { CustomerCreditRecord, PaymentAllocationItem } from "../types";
 
 export type CollectPaymentTab = "tap_to_pay" | "card" | "qr" | "cash" | "check" | "external" | "credit";
@@ -134,7 +134,7 @@ function resolveInitialTarget(
 }
 
 function formatMoney(cents: number, symbol = "$"): string {
-  return `${symbol}${(Math.max(0, cents) / 100).toFixed(2)}`;
+  return formatCents(Math.max(0, cents), symbol);
 }
 
 function parseDollarInputToCents(raw: string): number {

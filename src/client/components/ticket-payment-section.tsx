@@ -28,11 +28,13 @@ import {
   type TicketPaymentRecord,
 } from "./collect-payment-modal";
 import {
+  classifyPaymentRecord,
+  formatCents,
+  formatClassifiedStatusLabel,
   formatLocalDateTime,
   formatPaymentMethodLabel,
   formatPaymentStatusLabel,
   isManualVoidableMethod,
-  isPaymentAttemptStatus,
   isStripeMethod,
 } from "../utils/billing-format";
 
@@ -81,13 +83,11 @@ interface TicketPaymentsApiResponse {
 }
 
 function formatMoney(cents: number, symbol = "$"): string {
-  return `${symbol}${(Math.max(0, cents) / 100).toFixed(2)}`;
+  return formatCents(Math.max(0, cents), symbol);
 }
 
-function formatTicketStatusLabel(status: TicketPaymentRecord["status"]): string {
-  if (status === "pending_sync") return "Pending Sync";
-  return formatPaymentStatusLabel(status);
-}
+type SettledFilter = "paid" | "refunded_voided" | "all";
+type IncompleteFilter = "all" | "cancelled" | "expired";
 
 export function TicketPaymentSection({
   ticketId,
@@ -123,7 +123,9 @@ export function TicketPaymentSection({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState(true);
+  const [paymentsFilter, setPaymentsFilter] = useState<SettledFilter>("paid");
   const [attemptsOpen, setAttemptsOpen] = useState(false);
+  const [attemptsFilter, setAttemptsFilter] = useState<IncompleteFilter>("all");
   const [showCollectModal, setShowCollectModal] = useState(false);
   const [collectTargetInvoiceId, setCollectTargetInvoiceId] = useState<string | null>(null);
   const [previewPhotoUrl, setPreviewPhotoUrl] = useState<string | null>(null);
@@ -332,20 +334,113 @@ export function TicketPaymentSection({
     return [...localRows, ...serverRows];
   }, [data, unsyncedOffline, invoiceIdentifierMap]);
 
-  const { ledgerHistory, attemptHistory, hasFlaggedAttempts } = useMemo(() => {
-    const ledger: TicketPaymentRecord[] = [];
-    const attempts: TicketPaymentRecord[] = [];
+  const {
+    activePending,
+    paidPayments,
+    refundedVoidedPayments,
+    settledPayments,
+    cancelledAttempts,
+    expiredAttempts,
+    incompleteAttempts,
+    hasFlaggedAttempts,
+  } = useMemo(() => {
+    const pending: TicketPaymentRecord[] = [];
+    const paid: TicketPaymentRecord[] = [];
+    const refundedVoided: TicketPaymentRecord[] = [];
+    const cancelled: TicketPaymentRecord[] = [];
+    const expired: TicketPaymentRecord[] = [];
     let flagged = false;
+
     for (const p of combinedHistory) {
-      if (isPaymentAttemptStatus(p.status)) {
-        attempts.push(p);
-        if (Number(p.needs_admin_review || 0) === 1) flagged = true;
+      const cls = classifyPaymentRecord(p);
+      if (cls.section === "pending") {
+        pending.push(p);
+      } else if (cls.section === "payments") {
+        if (cls.bucket === "refunded_voided") {
+          refundedVoided.push(p);
+        } else {
+          paid.push(p);
+        }
       } else {
-        ledger.push(p);
+        if (cls.bucket === "cancelled") {
+          cancelled.push(p);
+        } else {
+          expired.push(p);
+        }
+        if (Number(p.needs_admin_review || 0) === 1) flagged = true;
       }
     }
-    return { ledgerHistory: ledger, attemptHistory: attempts, hasFlaggedAttempts: flagged };
+
+    return {
+      activePending: pending,
+      paidPayments: paid,
+      refundedVoidedPayments: refundedVoided,
+      settledPayments: [...paid, ...refundedVoided],
+      cancelledAttempts: cancelled,
+      expiredAttempts: expired,
+      incompleteAttempts: [...cancelled, ...expired],
+      hasFlaggedAttempts: flagged,
+    };
   }, [combinedHistory]);
+
+  const visibleSettledPayments = useMemo(() => {
+    if (paymentsFilter === "paid") return paidPayments;
+    if (paymentsFilter === "refunded_voided") return refundedVoidedPayments;
+    return settledPayments;
+  }, [paymentsFilter, paidPayments, refundedVoidedPayments, settledPayments]);
+
+  const visibleIncompleteAttempts = useMemo(() => {
+    if (attemptsFilter === "cancelled") return cancelledAttempts;
+    if (attemptsFilter === "expired") return expiredAttempts;
+    return incompleteAttempts;
+  }, [attemptsFilter, cancelledAttempts, expiredAttempts, incompleteAttempts]);
+
+  const incompleteSubtitle = useMemo(() => {
+    const parts: string[] = [];
+    if (cancelledAttempts.length > 0) parts.push(`${cancelledAttempts.length} cancelled`);
+    if (expiredAttempts.length > 0) parts.push(`${expiredAttempts.length} expired`);
+    return parts.join(" · ");
+  }, [cancelledAttempts.length, expiredAttempts.length]);
+
+  const renderInvoiceLinkMeta = (p: TicketPaymentRecord, showUnassignedFallback: boolean) => {
+    const isSplitMulti = Array.isArray(p.allocations) && p.allocations.length > 1;
+    if (isSplitMulti && p.allocations) {
+      return (
+        <>
+          <span class="pay-invoice-badge tabular-nums">
+            {p.allocations
+              .map(
+                (a) =>
+                  `${a.invoice_identifier || invoiceIdentifierMap.get(a.invoice_id) || "Invoice"} ${formatMoney(a.amount_cents, sym)}`,
+              )
+              .join(" + ")}
+          </span>
+          <span aria-hidden="true">·</span>
+        </>
+      );
+    }
+    const singleInvId =
+      p.invoice_identifier ||
+      (p.invoice_id ? invoiceIdentifierMap.get(p.invoice_id) : null) ||
+      null;
+    if (singleInvId) {
+      return (
+        <>
+          <span class="pay-invoice-badge tabular-nums">{singleInvId}</span>
+          <span aria-hidden="true">·</span>
+        </>
+      );
+    }
+    if (showUnassignedFallback) {
+      return (
+        <>
+          <span class="pay-unassigned-tag">Unassigned / Multi-invoice</span>
+          <span aria-hidden="true">·</span>
+        </>
+      );
+    }
+    return null;
+  };
 
   const canCollect = data ? data.can_collect : true;
   const canVoid = Boolean(data?.can_void && !isOffline);
@@ -687,7 +782,80 @@ export function TicketPaymentSection({
           {error && <div class="pay-inline-error" role="alert">{error}</div>}
           {receiptToast && <div class="pay-inline-success">{receiptToast}</div>}
 
-          {ledgerHistory.length > 0 && (
+          {activePending.length > 0 && (
+            <div class="pay-pending-strip" aria-label="Active Pending Payments">
+              <div class="pay-pending-strip-head">
+                <span class="pay-pending-strip-title">
+                  Active Pending ({activePending.length})
+                </span>
+                <span class="pay-pending-strip-sub">
+                  Awaiting confirmation or cancellation
+                </span>
+              </div>
+              <div class="ticket-pay-list">
+                {activePending.map((p) => {
+                  const isPending = p.status === "pending";
+                  const canManagePendingStripe = !isOffline && isPending && isStripeMethod(p.method);
+                  const needsReview = Boolean(p.needs_admin_review);
+
+                  return (
+                    <div key={p.id} class="ticket-pay-row is-pending-pinned">
+                      <div class="ticket-pay-row-main">
+                        <div class="ticket-pay-row-top">
+                          <strong class="ticket-pay-row-amt tabular-nums">
+                            {formatMoney(p.amount_cents, sym)}
+                          </strong>
+                          <span class="ticket-pay-row-method">
+                            {formatPaymentMethodLabel(p.method)}
+                          </span>
+                          <span class={`ticket-pay-row-state is-${p.status}`}>
+                            {formatClassifiedStatusLabel(p)}
+                          </span>
+                          {needsReview && (
+                            <span class="pay-admin-review-tag">
+                              <AlertTriangle size={11} /> Admin Review
+                            </span>
+                          )}
+                        </div>
+                        <div class="ticket-pay-row-meta">
+                          {renderInvoiceLinkMeta(p, true)}
+                          <span>{p.collected_by_name}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{formatLocalDateTime(p.collected_at)}</span>
+                        </div>
+                        {p.notes && <div class="ticket-pay-row-note">{p.notes}</div>}
+                      </div>
+
+                      {canManagePendingStripe && (
+                        <div class="ticket-pay-row-actions">
+                          <button
+                            type="button"
+                            class="btn btn-sm"
+                            disabled={stripeActionBusyId === p.id}
+                            onClick={() => void handleCheckPendingStripe(p.id)}
+                            title="Poll Stripe for latest status"
+                          >
+                            <RefreshCw size={12} /> Check Status
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn-sm btn-danger"
+                            disabled={stripeActionBusyId === p.id}
+                            onClick={() => void handleCancelPendingStripe(p.id)}
+                            title="Verify with Stripe and cancel if still pending"
+                          >
+                            <XCircle size={12} /> Cancel Attempt
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {settledPayments.length > 0 && (
             <div class="ticket-pay-history">
               <button
                 type="button"
@@ -695,172 +863,169 @@ export function TicketPaymentSection({
                 onClick={() => setHistoryOpen((v) => !v)}
                 aria-expanded={historyOpen}
               >
-                <span>Payments ({ledgerHistory.length})</span>
+                <span>Payments ({settledPayments.length})</span>
                 {historyOpen ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
               </button>
 
               {historyOpen && (
-                <div class="ticket-pay-list">
-                  {ledgerHistory.map((p) => {
-                    const isVoided = p.status === "voided";
-                    const isExpiredOrFailed = p.status === "expired" || p.status === "failed";
-                    const isPending = p.status === "pending";
-                    const isPendingSync = p.status === "pending_sync";
-                    const canManagePendingStripe = !isOffline && isPending && isStripeMethod(p.method);
-                    const canVoidRow =
-                      canVoid &&
-                      !isPendingSync &&
-                      p.status === "succeeded" &&
-                      isManualVoidableMethod(p.method);
-                    const canEmailReceipt =
-                      !isOffline &&
-                      !isPendingSync &&
-                      p.status === "succeeded" &&
-                      Boolean(data?.customer_email || customerEmail);
-                    const isSplitMulti = Array.isArray(p.allocations) && p.allocations.length > 1;
-                    const needsReview = Boolean(p.needs_admin_review);
+                <>
+                  <div class="pay-filter-pills" role="tablist" aria-label="Filter settled payments">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={paymentsFilter === "paid"}
+                      class={`pay-filter-pill${paymentsFilter === "paid" ? " is-active" : ""}`}
+                      onClick={() => setPaymentsFilter("paid")}
+                    >
+                      Paid <span class="pay-filter-count">{paidPayments.length}</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={paymentsFilter === "refunded_voided"}
+                      class={`pay-filter-pill${paymentsFilter === "refunded_voided" ? " is-active" : ""}`}
+                      onClick={() => setPaymentsFilter("refunded_voided")}
+                    >
+                      Refunded / Voided{" "}
+                      <span class="pay-filter-count">{refundedVoidedPayments.length}</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={paymentsFilter === "all"}
+                      class={`pay-filter-pill${paymentsFilter === "all" ? " is-active" : ""}`}
+                      onClick={() => setPaymentsFilter("all")}
+                    >
+                      All <span class="pay-filter-count">{settledPayments.length}</span>
+                    </button>
+                  </div>
 
-                    return (
-                      <div
-                        key={p.id}
-                        class={`ticket-pay-row${isVoided || isExpiredOrFailed ? " is-voided" : isPending ? " is-pending-muted" : ""}`}
-                      >
-                        <div class="ticket-pay-row-main">
-                          <div class="ticket-pay-row-top">
-                            <strong
-                              class={`ticket-pay-row-amt tabular-nums${isVoided || isExpiredOrFailed ? " is-strike" : ""}`}
-                            >
-                              {formatMoney(p.amount_cents, sym)}
-                            </strong>
-                            <span class="ticket-pay-row-method">
-                              {formatPaymentMethodLabel(p.method)}
-                              {p.check_number ? ` #${p.check_number}` : ""}
-                            </span>
-                            <span class={`ticket-pay-row-state is-${p.status}`}>
-                              {formatTicketStatusLabel(p.status)}
-                            </span>
-                            {needsReview && (
-                              <span class="pay-admin-review-tag">
-                                <AlertTriangle size={11} /> Admin Review
-                              </span>
-                            )}
-                          </div>
-                          <div class="ticket-pay-row-meta">
-                            {isSplitMulti && p.allocations ? (
-                              <>
-                                <span class="tabular-nums">
-                                  {p.allocations
-                                    .map(
-                                      (a) =>
-                                        `${a.invoice_identifier || invoiceIdentifierMap.get(a.invoice_id) || "Invoice"} ${formatMoney(a.amount_cents, sym)}`,
-                                    )
-                                    .join(" + ")}
-                                </span>
-                                <span aria-hidden="true">·</span>
-                              </>
-                            ) : p.invoice_identifier ? (
-                              <>
-                                <span class="tabular-nums">{p.invoice_identifier}</span>
-                                <span aria-hidden="true">·</span>
-                              </>
-                            ) : null}
-                            <span>{p.collected_by_name}</span>
-                            <span aria-hidden="true">·</span>
-                            <span>{formatLocalDateTime(p.collected_at)}</span>
-                            {p.change_due_cents != null && p.change_due_cents > 0 && (
-                              <>
-                                <span aria-hidden="true">·</span>
-                                <span class="tabular-nums">
-                                  Change {formatMoney(p.change_due_cents, sym)}
-                                </span>
-                              </>
-                            )}
-                          </div>
-                          {p.notes && <div class="ticket-pay-row-note">{p.notes}</div>}
-                          {needsReview && (p.unallocated_excess_cents || 0) > 0 && (
-                            <div class="ticket-pay-void-note" style={{ color: "var(--warning)" }}>
-                              Excess unallocated: {formatMoney(p.unallocated_excess_cents || 0, sym)} (Admin review required)
-                            </div>
-                          )}
-                          {isVoided && (
-                            <div class="ticket-pay-void-note">
-                              Voided{p.voided_by_name ? ` by ${p.voided_by_name}` : ""}
-                              {p.void_reason ? ` — ${p.void_reason}` : ""}
-                            </div>
-                          )}
-                        </div>
+                  {visibleSettledPayments.length === 0 ? (
+                    <div class="pay-filter-empty">
+                      {paymentsFilter === "paid"
+                        ? "No paid transactions recorded yet."
+                        : "No refunded or voided payments."}
+                    </div>
+                  ) : (
+                    <div class="ticket-pay-list">
+                      {visibleSettledPayments.map((p) => {
+                        const isVoided = p.status === "voided";
+                        const isRefunded = p.status === "refunded";
+                        const isMuted = isVoided || isRefunded;
+                        const canVoidRow =
+                          canVoid &&
+                          p.status === "succeeded" &&
+                          isManualVoidableMethod(p.method);
+                        const canEmailReceipt =
+                          !isOffline &&
+                          p.status === "succeeded" &&
+                          Boolean(data?.customer_email || customerEmail);
+                        const needsReview = Boolean(p.needs_admin_review);
 
-                        <div class="ticket-pay-row-actions">
-                          {p.check_photo_url && (
-                            <button
-                              type="button"
-                              class="ticket-pay-thumb-btn"
-                              onClick={() => setPreviewPhotoUrl(p.check_photo_url)}
-                              title="View check photo"
-                            >
-                              <img
-                                src={p.check_photo_url}
-                                alt={`Check ${p.check_number || ""} photo`}
-                                class="ticket-pay-row-thumb"
-                              />
-                            </button>
-                          )}
-                          {canManagePendingStripe && (
-                            <>
-                              <button
-                                type="button"
-                                class="btn btn-sm"
-                                disabled={stripeActionBusyId === p.id}
-                                onClick={() => void handleCheckPendingStripe(p.id)}
-                                title="Poll Stripe for latest status"
-                              >
-                                <RefreshCw size={12} /> Check Status
-                              </button>
-                              <button
-                                type="button"
-                                class="btn btn-sm btn-danger"
-                                disabled={stripeActionBusyId === p.id}
-                                onClick={() => void handleCancelPendingStripe(p.id)}
-                                title="Verify with Stripe and cancel if still pending"
-                              >
-                                <XCircle size={12} /> Cancel Attempt
-                              </button>
-                            </>
-                          )}
-                          {canEmailReceipt && (
-                            <button
-                              type="button"
-                              class="btn btn-sm"
-                              disabled={receiptBusyId === p.id}
-                              onClick={() => void handleSendRowReceipt(p.id)}
-                              title="Email payment receipt"
-                            >
-                              {receiptBusyId === p.id ? <Loader2 size={13} class="spin" /> : <Mail size={13} />}
-                            </button>
-                          )}
-                          {canVoidRow && (
-                            <button
-                              type="button"
-                              class="btn btn-sm btn-danger"
-                              onClick={() => {
-                                setVoidTarget(p);
-                                setVoidReason("");
-                                setVoidError(null);
-                              }}
-                            >
-                              <Ban size={13} /> Void
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
+                        return (
+                          <div
+                            key={p.id}
+                            class={`ticket-pay-row${isMuted ? " is-voided" : ""}`}
+                          >
+                            <div class="ticket-pay-row-main">
+                              <div class="ticket-pay-row-top">
+                                <strong
+                                  class={`ticket-pay-row-amt tabular-nums${isMuted ? " is-strike" : ""}`}
+                                >
+                                  {formatMoney(p.amount_cents, sym)}
+                                </strong>
+                                <span class="ticket-pay-row-method">
+                                  {formatPaymentMethodLabel(p.method)}
+                                  {p.check_number ? ` #${p.check_number}` : ""}
+                                </span>
+                                <span class={`ticket-pay-row-state is-${p.status}`}>
+                                  {formatClassifiedStatusLabel(p)}
+                                </span>
+                                {needsReview && (
+                                  <span class="pay-admin-review-tag">
+                                    <AlertTriangle size={11} /> Admin Review
+                                  </span>
+                                )}
+                              </div>
+                              <div class="ticket-pay-row-meta">
+                                {renderInvoiceLinkMeta(p, true)}
+                                <span>{p.collected_by_name}</span>
+                                <span aria-hidden="true">·</span>
+                                <span>{formatLocalDateTime(p.collected_at)}</span>
+                                {p.change_due_cents != null && p.change_due_cents > 0 && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span class="tabular-nums">
+                                      Change {formatMoney(p.change_due_cents, sym)}
+                                    </span>
+                                  </>
+                                )}
+                              </div>
+                              {p.notes && <div class="ticket-pay-row-note">{p.notes}</div>}
+                              {needsReview && (p.unallocated_excess_cents || 0) > 0 && (
+                                <div class="ticket-pay-void-note" style={{ color: "var(--warning)" }}>
+                                  Excess unallocated: {formatMoney(p.unallocated_excess_cents || 0, sym)} (Admin review required)
+                                </div>
+                              )}
+                              {isVoided && (
+                                <div class="ticket-pay-void-note">
+                                  Voided{p.voided_by_name ? ` by ${p.voided_by_name}` : ""}
+                                  {p.void_reason ? ` — ${p.void_reason}` : ""}
+                                </div>
+                              )}
+                            </div>
+
+                            <div class="ticket-pay-row-actions">
+                              {p.check_photo_url && (
+                                <button
+                                  type="button"
+                                  class="ticket-pay-thumb-btn"
+                                  onClick={() => setPreviewPhotoUrl(p.check_photo_url)}
+                                  title="View check photo"
+                                >
+                                  <img
+                                    src={p.check_photo_url}
+                                    alt={`Check ${p.check_number || ""} photo`}
+                                    class="ticket-pay-row-thumb"
+                                  />
+                                </button>
+                              )}
+                              {canEmailReceipt && (
+                                <button
+                                  type="button"
+                                  class="btn btn-sm"
+                                  disabled={receiptBusyId === p.id}
+                                  onClick={() => void handleSendRowReceipt(p.id)}
+                                  title="Email payment receipt"
+                                >
+                                  {receiptBusyId === p.id ? <Loader2 size={13} class="spin" /> : <Mail size={13} />}
+                                </button>
+                              )}
+                              {canVoidRow && (
+                                <button
+                                  type="button"
+                                  class="btn btn-sm btn-danger"
+                                  onClick={() => {
+                                    setVoidTarget(p);
+                                    setVoidReason("");
+                                    setVoidError(null);
+                                  }}
+                                >
+                                  <Ban size={13} /> Void
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </>
               )}
             </div>
           )}
 
-          {attemptHistory.length > 0 && (
+          {incompleteAttempts.length > 0 && (
             <div class="payment-attempts-drawer">
               <button
                 type="button"
@@ -869,7 +1034,10 @@ export function TicketPaymentSection({
                 aria-expanded={attemptsOpen}
               >
                 <span class="payment-attempts-toggle-left">
-                  <span>Payment Attempts ({attemptHistory.length})</span>
+                  <span>Incomplete Attempts ({incompleteAttempts.length})</span>
+                  {incompleteSubtitle && (
+                    <span class="payment-attempts-subtitle">{incompleteSubtitle}</span>
+                  )}
                   {hasFlaggedAttempts && (
                     <span
                       class="pay-admin-review-tag pay-drawer-review-alert"
@@ -884,95 +1052,94 @@ export function TicketPaymentSection({
 
               {attemptsOpen && (
                 <div class="payment-attempts-body">
-                  <div class="ticket-pay-list">
-                    {attemptHistory.map((p) => {
-                      const isExpiredOrFailed = p.status === "expired" || p.status === "failed";
-                      const isPending = p.status === "pending";
-                      const canManagePendingStripe = !isOffline && isPending && isStripeMethod(p.method);
-                      const isSplitMulti = Array.isArray(p.allocations) && p.allocations.length > 1;
-                      const needsReview = Boolean(p.needs_admin_review);
+                  <div
+                    class="pay-filter-pills pay-filter-pills-sub"
+                    role="tablist"
+                    aria-label="Filter incomplete attempts"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={attemptsFilter === "all"}
+                      class={`pay-filter-pill${attemptsFilter === "all" ? " is-active" : ""}`}
+                      onClick={() => setAttemptsFilter("all")}
+                    >
+                      All <span class="pay-filter-count">{incompleteAttempts.length}</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={attemptsFilter === "cancelled"}
+                      class={`pay-filter-pill${attemptsFilter === "cancelled" ? " is-active" : ""}`}
+                      onClick={() => setAttemptsFilter("cancelled")}
+                    >
+                      Cancelled <span class="pay-filter-count">{cancelledAttempts.length}</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={attemptsFilter === "expired"}
+                      class={`pay-filter-pill${attemptsFilter === "expired" ? " is-active" : ""}`}
+                      onClick={() => setAttemptsFilter("expired")}
+                    >
+                      Expired <span class="pay-filter-count">{expiredAttempts.length}</span>
+                    </button>
+                  </div>
 
-                      return (
-                        <div
-                          key={p.id}
-                          class={`ticket-pay-row${isExpiredOrFailed ? " is-voided" : " is-pending-muted"}`}
-                        >
-                          <div class="ticket-pay-row-main">
-                            <div class="ticket-pay-row-top">
-                              <strong
-                                class={`ticket-pay-row-amt tabular-nums${isExpiredOrFailed ? " is-strike" : ""}`}
-                              >
-                                {formatMoney(p.amount_cents, sym)}
-                              </strong>
-                              <span class="ticket-pay-row-method">
-                                {formatPaymentMethodLabel(p.method)}
-                              </span>
-                              <span class={`ticket-pay-row-state is-${p.status}`}>
-                                {formatTicketStatusLabel(p.status)}
-                              </span>
-                              {needsReview && (
-                                <span class="pay-admin-review-tag">
-                                  <AlertTriangle size={11} /> Admin Review
+                  {visibleIncompleteAttempts.length === 0 ? (
+                    <div class="pay-filter-empty">
+                      {attemptsFilter === "cancelled"
+                        ? "No cancelled attempts."
+                        : "No expired or failed attempts."}
+                    </div>
+                  ) : (
+                    <div class="ticket-pay-list">
+                      {visibleIncompleteAttempts.map((p) => {
+                        const cls = classifyPaymentRecord(p);
+                        const statusClass =
+                          cls.bucket === "cancelled" ? "cancelled" : p.status;
+                        const needsReview = Boolean(p.needs_admin_review);
+
+                        return (
+                          <div key={p.id} class="ticket-pay-row is-voided">
+                            <div class="ticket-pay-row-main">
+                              <div class="ticket-pay-row-top">
+                                <strong class="ticket-pay-row-amt tabular-nums is-strike">
+                                  {formatMoney(p.amount_cents, sym)}
+                                </strong>
+                                <span class="ticket-pay-row-method">
+                                  {formatPaymentMethodLabel(p.method)}
                                 </span>
+                                <span class={`ticket-pay-row-state is-${statusClass}`}>
+                                  {formatClassifiedStatusLabel(p)}
+                                </span>
+                                {needsReview && (
+                                  <span class="pay-admin-review-tag">
+                                    <AlertTriangle size={11} /> Admin Review
+                                  </span>
+                                )}
+                              </div>
+                              <div class="ticket-pay-row-meta">
+                                {renderInvoiceLinkMeta(p, true)}
+                                <span>{p.collected_by_name}</span>
+                                <span aria-hidden="true">·</span>
+                                <span>{formatLocalDateTime(p.collected_at)}</span>
+                              </div>
+                              {p.notes && <div class="ticket-pay-row-note">{p.notes}</div>}
+                              {p.void_reason && (
+                                <div class="ticket-pay-void-note">{p.void_reason}</div>
+                              )}
+                              {needsReview && (p.unallocated_excess_cents || 0) > 0 && (
+                                <div class="ticket-pay-void-note" style={{ color: "var(--warning)" }}>
+                                  Excess unallocated: {formatMoney(p.unallocated_excess_cents || 0, sym)} (Admin review required)
+                                </div>
                               )}
                             </div>
-                            <div class="ticket-pay-row-meta">
-                              {isSplitMulti && p.allocations ? (
-                                <>
-                                  <span class="tabular-nums">
-                                    {p.allocations
-                                      .map(
-                                        (a) =>
-                                          `${a.invoice_identifier || invoiceIdentifierMap.get(a.invoice_id) || "Invoice"} ${formatMoney(a.amount_cents, sym)}`,
-                                      )
-                                      .join(" + ")}
-                                  </span>
-                                  <span aria-hidden="true">·</span>
-                                </>
-                              ) : p.invoice_identifier ? (
-                                <>
-                                  <span class="tabular-nums">{p.invoice_identifier}</span>
-                                  <span aria-hidden="true">·</span>
-                                </>
-                              ) : null}
-                              <span>{p.collected_by_name}</span>
-                              <span aria-hidden="true">·</span>
-                              <span>{formatLocalDateTime(p.collected_at)}</span>
-                            </div>
-                            {p.notes && <div class="ticket-pay-row-note">{p.notes}</div>}
-                            {needsReview && (p.unallocated_excess_cents || 0) > 0 && (
-                              <div class="ticket-pay-void-note" style={{ color: "var(--warning)" }}>
-                                Excess unallocated: {formatMoney(p.unallocated_excess_cents || 0, sym)} (Admin review required)
-                              </div>
-                            )}
                           </div>
-
-                          {canManagePendingStripe && (
-                            <div class="ticket-pay-row-actions">
-                              <button
-                                type="button"
-                                class="btn btn-sm"
-                                disabled={stripeActionBusyId === p.id}
-                                onClick={() => void handleCheckPendingStripe(p.id)}
-                                title="Poll Stripe for latest status"
-                              >
-                                <RefreshCw size={12} /> Check Status
-                              </button>
-                              <button
-                                type="button"
-                                class="btn btn-sm btn-danger"
-                                disabled={stripeActionBusyId === p.id}
-                                onClick={() => void handleCancelPendingStripe(p.id)}
-                                title="Verify with Stripe and cancel if still pending"
-                              >
-                                <XCircle size={12} /> Cancel Attempt
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
             </div>

@@ -233,8 +233,8 @@ test("Stripe Checkout reuse, Payment Attempts drawer, and Wrench Time timer life
       ["Mobile Field HUD TicketPaymentSection", hudPaySrc],
     ]) {
       assert.ok(
-        src.includes("Payment Attempts ({") && src.includes("hasFlaggedAttempts"),
-        `${label} must render collapsible Payment Attempts drawer with hasFlaggedAttempts warning indicator`,
+        src.includes("Incomplete Attempts ({") && src.includes("hasFlaggedAttempts"),
+        `${label} must render collapsible Incomplete Attempts drawer with hasFlaggedAttempts warning indicator`,
       );
       assert.ok(
         src.includes("pay-drawer-review-alert"),

@@ -6,8 +6,8 @@ import {
   deleteAppSetting,
   emitWebhookEvent,
   getAllSequenceCounterStats,
-  getConfiguredWebhookUrl,
   getEncryptedAppSetting,
+  getEncryptedSettingStatus,
   getInvoicePaymentSummary,
   getWorkspaceSettings,
   hashPin,
@@ -1890,6 +1890,30 @@ function redactStoredTargetUrl(rawUrl: string): string {
   }
 }
 
+async function buildWebhookSettingsStatusPayload() {
+  const [urlStatus, signingStatus] = await Promise.all([
+    getEncryptedSettingStatus("webhook_url", {
+      validator: (v) => validateWebhookUrl(v).valid,
+      envValue: process.env.WEBHOOK_URL,
+    }),
+    getEncryptedSettingStatus("webhook_signing_secret", {
+      validator: (v) => v.length >= 16,
+      envValue: process.env.WEBHOOK_SIGNING_SECRET,
+    }),
+  ]);
+
+  return {
+    hasEnvWebhook: urlStatus.hasEnvFallback,
+    hasSavedWebhook: urlStatus.hasStoredRow,
+    activeConfigured: urlStatus.isValid || urlStatus.envValid,
+    vaultStatus: urlStatus.vaultStatus,
+    hasEnvSigningSecret: signingStatus.hasEnvFallback,
+    hasSavedSigningSecret: signingStatus.hasStoredRow,
+    signingActive: signingStatus.isValid || signingStatus.envValid,
+    signingSecretStatus: signingStatus.vaultStatus,
+  };
+}
+
 fsmSuiteApp.openapi(
   createRoute({
     method: "get",
@@ -1906,17 +1930,15 @@ fsmSuiteApp.openapi(
       requireAdminStepUp: true,
     });
     if (errorResponse) return errorResponse as never;
-    const envUrl = (process.env.WEBHOOK_URL || "").trim();
-    const hasSavedWebhook = await hasEncryptedAppSetting("webhook_url");
-    const activeUrl = await getConfiguredWebhookUrl();
-    const deliveries = await query<Record<string, unknown>>(
-      "SELECT id, event_type, target_url, status, response_code, error_message, created_at FROM webhook_deliveries ORDER BY created_at DESC LIMIT 20",
-    );
+    const [statusPayload, deliveries] = await Promise.all([
+      buildWebhookSettingsStatusPayload(),
+      query<Record<string, unknown>>(
+        "SELECT id, event_type, target_url, status, response_code, error_message, created_at FROM webhook_deliveries ORDER BY created_at DESC LIMIT 20",
+      ),
+    ]);
     return c.json(
       {
-        hasEnvWebhook: envUrl.length > 0,
-        hasSavedWebhook,
-        activeConfigured: activeUrl.length > 0,
+        ...statusPayload,
         deliveries: deliveries.map((d) => ({
           ...d,
           target_url: redactStoredTargetUrl(String(d.target_url || "")),
@@ -1937,13 +1959,16 @@ fsmSuiteApp.openapi(
           z.object({
             webhook_url: z.string().trim().max(500).optional(),
             clear_webhook: z.boolean().optional(),
+            signing_secret: z.string().trim().max(256).optional(),
+            generate_signing_secret: z.boolean().optional(),
+            clear_signing_secret: z.boolean().optional(),
           }),
         ),
       },
     },
     responses: {
-      200: { description: "Updated encrypted webhook URL", content: json(z.any()) },
-      400: { description: "Invalid webhook URL", content: json(ErrorSchema) },
+      200: { description: "Updated encrypted webhook URL or signing secret", content: json(z.any()) },
+      400: { description: "Invalid webhook URL or signing secret", content: json(ErrorSchema) },
     },
   }),
   async (c) => {
@@ -1952,7 +1977,14 @@ fsmSuiteApp.openapi(
       requireAdminStepUp: true,
     });
     if (errorResponse) return errorResponse as never;
-    const { webhook_url, clear_webhook } = c.req.valid("json");
+    const {
+      webhook_url,
+      clear_webhook,
+      signing_secret,
+      generate_signing_secret,
+      clear_signing_secret,
+    } = c.req.valid("json");
+
     if (clear_webhook) {
       await deleteAppSetting("webhook_url");
     } else if (webhook_url !== undefined) {
@@ -1964,15 +1996,30 @@ fsmSuiteApp.openapi(
         await deleteAppSetting("webhook_url");
       }
     }
-    const envUrl = (process.env.WEBHOOK_URL || "").trim();
-    const hasSavedWebhook = await hasEncryptedAppSetting("webhook_url");
-    const activeUrl = await getConfiguredWebhookUrl();
+
+    let generatedSigningSecret: string | undefined;
+    if (clear_signing_secret) {
+      await deleteAppSetting("webhook_signing_secret");
+    } else if (generate_signing_secret) {
+      generatedSigningSecret = `whsec_${randomBytes(24).toString("hex")}`;
+      await setEncryptedAppSetting("webhook_signing_secret", generatedSigningSecret);
+    } else if (signing_secret !== undefined) {
+      if (signing_secret) {
+        if (signing_secret.length < 16) {
+          return c.json({ error: "Webhook signing secret must be at least 16 characters long." }, 400);
+        }
+        await setEncryptedAppSetting("webhook_signing_secret", signing_secret);
+      } else {
+        await deleteAppSetting("webhook_signing_secret");
+      }
+    }
+
+    const statusPayload = await buildWebhookSettingsStatusPayload();
     return c.json(
       {
         ok: true,
-        hasEnvWebhook: envUrl.length > 0,
-        hasSavedWebhook,
-        activeConfigured: activeUrl.length > 0,
+        ...statusPayload,
+        ...(generatedSigningSecret ? { generated_signing_secret: generatedSigningSecret } : {}),
       },
       200,
     );
@@ -1983,7 +2030,11 @@ fsmSuiteApp.openapi(
   createRoute({
     method: "post",
     path: "/api/settings/webhooks/test",
-    responses: { 200: { description: "Test event fired", content: json(OkSchema) } },
+    responses: {
+      200: { description: "Test event delivered", content: json(z.any()) },
+      422: { description: "Webhook unconfigured or blocked", content: json(z.any()) },
+      502: { description: "Webhook endpoint delivery failed", content: json(z.any()) },
+    },
   }),
   async (c) => {
     const { errorResponse } = await checkPermission(c, "tab.settings", {
@@ -1991,12 +2042,35 @@ fsmSuiteApp.openapi(
       requireAdminStepUp: true,
     });
     if (errorResponse) return errorResponse as never;
-    await emitWebhookEvent("job.scheduled", {
-      test: true,
-      identifier: "JOB-TEST",
-      message: "Test lifecycle webhook from Rikin",
-    });
-    return c.json({ ok: true }, 200);
+    const result = await emitWebhookEvent(
+      "job.scheduled",
+      {
+        test: true,
+        identifier: "JOB-TEST",
+        message: "Test lifecycle webhook from Rikin",
+      },
+      { maxRetries: 0 },
+    );
+
+    if (result.status === "delivered") {
+      return c.json(result, 200);
+    }
+    if (result.status === "logged" || result.status === "blocked") {
+      return c.json(
+        {
+          ...result,
+          error: result.error_message || "Webhook endpoint is not configured or was blocked.",
+        },
+        422,
+      );
+    }
+    return c.json(
+      {
+        ...result,
+        error: result.error_message || "Webhook test delivery failed.",
+      },
+      502,
+    );
   },
 );
 

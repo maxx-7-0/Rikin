@@ -24,6 +24,9 @@ import { DispatchBoard } from "./components/dispatch-board";
 import { FieldHud } from "./components/field-hud";
 import { TimesheetsView } from "./components/timesheets-view";
 import { SettingsView } from "./components/settings-view";
+import { UsersRolesView } from "./components/users-roles-view";
+import { AuditLogPage } from "./components/audit-log-page";
+import { resolveSettingsRoute } from "./settings-nav";
 import { ScheduleView } from "./components/schedule-view";
 import { JobList } from "./components/job-list";
 import { JobDetail } from "./components/job-detail";
@@ -637,6 +640,25 @@ export function App() {
     }
   }, [appState.liveDataLoaded, appState.workspace.accounting_enabled, landingFallback, replace, view]);
 
+  useEffect(() => {
+    if (view === "users") {
+      replace("/users-roles");
+      return;
+    }
+    if (view === "services") {
+      const canManageSettings = isAgent || appState.hasPermission("tab.settings") || Boolean(authStatus.user?.isSystemAdmin);
+      replace(canManageSettings ? "/settings/workflow/services" : "/settings/preferences");
+      return;
+    }
+    if (view === "settings") {
+      const search = typeof window !== "undefined" ? window.location.search : "";
+      const resolved = resolveSettingsRoute(id, search);
+      if (resolved.kind === "external") {
+        replace(resolved.path);
+      }
+    }
+  }, [view, id, isAgent, appState, authStatus.user?.isSystemAdmin, replace]);
+
   const isAccountingActive = view === "accounting" && canAccessAccounting;
 
   const renderMain = () => {
@@ -652,16 +674,22 @@ export function App() {
       }
       return <AccountingView />;
     }
-    if (view === "users") {
+    if (view === "users-roles" || view === "users") {
       return (
-        <SettingsView
-          subPage="users-roles"
-          onNavigate={navigate}
+        <UsersRolesView
+          embedded={false}
+          authStatus={authStatus}
+          onRequestAdminPin={openAdminPinModal}
+          onRefreshAuth={() => refreshAuthStatus().then(() => undefined)}
+        />
+      );
+    }
+    if (view === "audit-log") {
+      return (
+        <AuditLogPage
           authStatus={authStatus}
           onRequestAdminPin={openAdminPinModal}
           onLockAdminPin={handleLockAdminPin}
-          onLogout={handleLogout}
-          onRefreshAuth={() => refreshAuthStatus().then(() => undefined)}
         />
       );
     }
@@ -707,12 +735,34 @@ export function App() {
       return <AnalyticsView />;
     }
     if (view === "settings" || view === "services") {
-      const canManageSettings = isAgent || appState.hasPermission("tab.settings");
-      const subPage = view === "services" ? (canManageSettings ? "service-types" : "preferences") : id;
+      const canManageSettings = isAgent || appState.hasPermission("tab.settings") || Boolean(authStatus.user?.isSystemAdmin);
+      const subPage = view === "services" ? (canManageSettings ? "workflow/services" : "preferences") : id;
+      const search = typeof window !== "undefined" ? window.location.search : "";
+      const resolved = resolveSettingsRoute(subPage, search);
+      if (resolved.kind === "external") {
+        if (resolved.path === "/users-roles") {
+          return (
+            <UsersRolesView
+              embedded={false}
+              authStatus={authStatus}
+              onRequestAdminPin={openAdminPinModal}
+              onRefreshAuth={() => refreshAuthStatus().then(() => undefined)}
+            />
+          );
+        }
+        return (
+          <AuditLogPage
+            authStatus={authStatus}
+            onRequestAdminPin={openAdminPinModal}
+            onLockAdminPin={handleLockAdminPin}
+          />
+        );
+      }
       return (
         <SettingsView
           subPage={subPage}
           onNavigate={navigate}
+          onReplace={replace}
           authStatus={authStatus}
           onRequestAdminPin={openAdminPinModal}
           onLockAdminPin={handleLockAdminPin}

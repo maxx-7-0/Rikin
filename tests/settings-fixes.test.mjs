@@ -306,27 +306,109 @@ test("Pass 2: PERMISSION_UI_GROUPS covers 100% of VISIBLE_PERMISSIONS_CATALOG wi
   );
 });
 
-test("Pass 2: Settings nav registry has 5 groups, 19 sub-pages, and resolves all legacy aliases", async () => {
-  const { SETTINGS_NAV_GROUPS, ALL_SETTINGS_ITEMS, resolveSettingsSlug } = await import(
-    "../src/client/settings-nav.ts"
+test("Settings nav registry has 9 flat horizontal tabs, enforces RBAC visibility, and resolves all legacy & Pass 2 redirects", async () => {
+  const {
+    SETTINGS_TOP_TABS,
+    getVisibleSettingsTabs,
+    resolveSettingsRoute,
+  } = await import("../src/client/settings-nav.ts");
+
+  assert.equal(SETTINGS_TOP_TABS.length, 9, "Expected exactly 9 top-level Settings tabs");
+  assert.deepEqual(
+    SETTINGS_TOP_TABS.map((t) => t.id),
+    [
+      "preferences",
+      "account",
+      "company",
+      "billing",
+      "workflow",
+      "fields-tags",
+      "communications",
+      "field-app",
+      "integrations",
+    ],
   );
 
-  assert.equal(SETTINGS_NAV_GROUPS.length, 5, "Expected 5 Settings navigation groups");
-  assert.equal(ALL_SETTINGS_ITEMS.length, 19, "Expected 19 Settings sub-pages");
+  // Non-admin staff see ONLY Preferences & Account
+  const nonAdminTabs = getVisibleSettingsTabs({
+    canManageSettings: false,
+    isSystemAdmin: false,
+  });
+  assert.deepEqual(
+    nonAdminTabs.map((t) => t.id),
+    ["preferences", "account"],
+    "Non-admin users must only see Preferences and Account",
+  );
 
-  // Legacy tab aliases map cleanly to new slugs
-  assert.equal(resolveSettingsSlug("appearance"), "preferences");
-  assert.equal(resolveSettingsSlug("branding"), "company-branding");
-  assert.equal(resolveSettingsSlug("services"), "service-types");
-  assert.equal(resolveSettingsSlug("field"), "ai-intake");
-  assert.equal(resolveSettingsSlug("mobile"), "field-app");
-  assert.equal(resolveSettingsSlug("customization"), "fields-tags");
-  assert.equal(resolveSettingsSlug("comms"), "channels");
-  assert.equal(resolveSettingsSlug("bridge"), "browser-bridge");
-  assert.equal(resolveSettingsSlug("access"), "users-roles");
-  assert.equal(resolveSettingsSlug("users"), "users-roles");
-  assert.equal(resolveSettingsSlug("audit"), "audit-log");
-  assert.equal(resolveSettingsSlug("payments"), "payments");
-  assert.equal(resolveSettingsSlug("unknown-slug"), "preferences");
+  // Admin sees all 9 tabs and exact inner sub-tab counts on multi-workflow tabs
+  const adminTabs = getVisibleSettingsTabs({
+    canManageSettings: true,
+    isSystemAdmin: true,
+  });
+  assert.equal(adminTabs.length, 9);
+  const subTabCounts = Object.fromEntries(
+    adminTabs.map((t) => [t.id, t.subTabs ? t.subTabs.length : 0]),
+  );
+  assert.deepEqual(subTabCounts, {
+    preferences: 0,
+    account: 0,
+    company: 0,
+    billing: 3,
+    workflow: 2,
+    "fields-tags": 0, // FieldsTagsManager owns its native 2 sub-tabs
+    communications: 3,
+    "field-app": 0,
+    integrations: 4,
+  });
+
+  // External standalone ADMIN redirects
+  assert.deepEqual(resolveSettingsRoute("users-roles"), { kind: "external", path: "/users-roles" });
+  assert.deepEqual(resolveSettingsRoute("users"), { kind: "external", path: "/users-roles" });
+  assert.deepEqual(resolveSettingsRoute("", "?tab=access"), { kind: "external", path: "/users-roles" });
+  assert.deepEqual(resolveSettingsRoute("audit-log"), { kind: "external", path: "/audit-log" });
+  assert.deepEqual(resolveSettingsRoute("", "?tab=audit"), { kind: "external", path: "/audit-log" });
+
+  // Pass 2 URLs & bare paths -> canonical 9-tab routes
+  const expectedSettingsMappings = [
+    ["", "", "/settings/preferences", true],
+    ["preferences", "", "/settings/preferences", false],
+    ["", "?tab=appearance", "/settings/preferences", true],
+    ["account", "", "/settings/account", false],
+    ["company-branding", "", "/settings/company", true],
+    ["", "?tab=branding", "/settings/company", true],
+    ["company", "", "/settings/company", false],
+    ["billing", "", "/settings/billing/tax", true],
+    ["billing/tax", "", "/settings/billing/tax", false],
+    ["payments", "", "/settings/billing/payments", true],
+    ["billing/payments", "", "/settings/billing/payments", false],
+    ["", "?stripe_connect=return", "/settings/billing/payments", true],
+    ["billing/payments", "?stripe_connect=return", "/settings/billing/payments", false],
+    ["accounting", "", "/settings/billing/accounting", true],
+    ["service-types", "", "/settings/workflow/services", true],
+    ["", "?tab=services", "/settings/workflow/services", true],
+    ["ticket-statuses", "", "/settings/workflow/statuses", true],
+    ["fields-tags", "", "/settings/fields-tags", false],
+    ["", "?tab=customization", "/settings/fields-tags", true],
+    ["channels", "", "/settings/communications/channels", true],
+    ["", "?tab=comms", "/settings/communications/channels", true],
+    ["templates", "", "/settings/communications/templates", true],
+    ["google-reviews", "", "/settings/communications/reviews", true],
+    ["field-app", "", "/settings/field-app", false],
+    ["", "?tab=mobile", "/settings/field-app", true],
+    ["ai-intake", "", "/settings/integrations/ai", true],
+    ["", "?tab=field", "/settings/integrations/ai", true],
+    ["maps-routing", "", "/settings/integrations/maps", true],
+    ["browser-bridge", "", "/settings/integrations/browser-bridge", true],
+    ["", "?tab=bridge", "/settings/integrations/browser-bridge", true],
+    ["webhooks", "", "/settings/integrations/webhooks", true],
+    ["unknown-slug", "", "/settings/preferences", true],
+  ];
+
+  for (const [subPath, search, expectedPath, expectedRedirect] of expectedSettingsMappings) {
+    const resolved = resolveSettingsRoute(subPath, search);
+    assert.equal(resolved.kind, "settings", `Expected settings route for '${subPath}' '${search}'`);
+    assert.equal(resolved.canonicalPath, expectedPath, `Mismatch for '${subPath}' '${search}'`);
+    assert.equal(resolved.needsRedirect, expectedRedirect, `Redirect flag mismatch for '${subPath}' '${search}'`);
+  }
 });
 

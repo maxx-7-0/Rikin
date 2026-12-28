@@ -20,6 +20,7 @@ import { useApp } from "../context";
 import { applyOutboxToQuotes } from "../offline";
 import { BrandLogo } from "./brand-logo";
 import { useBackLayer } from "../hooks/use-back-layer";
+import { formatCurrency } from "../utils/billing-format";
 import type { PricebookItem, QuoteOption, QuoteRecord, WorkspaceSettings } from "../types";
 
 export interface DraftQuoteItem {
@@ -342,232 +343,340 @@ export function QuoteBuilderModal({
     }
   };
 
+  const cur = workspace.currency_symbol || "$";
+
   return (
     <div class="modal-overlay" onClick={onClose}>
-      <div class="modal modal-wide" onClick={(e) => e.stopPropagation()}>
-        <div class="modal-header">
+      <div class="modal modal-wide quote-builder-modal" onClick={(e) => e.stopPropagation()}>
+        <div class="modal-header quote-builder-modal-header">
           <h2>{editingQuote ? `Edit Estimate ${editingQuote.identifier}` : "Build Good-Better-Best Estimate"}</h2>
-          <button type="button" class="btn-icon" onClick={onClose}><X size={16} /></button>
+          <button type="button" class="btn-icon" aria-label="Close modal" onClick={onClose}><X size={16} /></button>
         </div>
-        <form onSubmit={(e) => void handleSubmit(e)}>
-          <div class="form-grid">
-            <div class="form-group">
-              <label>Customer *</label>
-              <select
-                required
-                disabled={Boolean(initialCustomerId)}
-                value={customerId}
-                onChange={(e) => setCustomerId((e.target as HTMLSelectElement).value)}
-              >
-                <option value="">Select customer...</option>
-                {customerLookup.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-              </select>
-            </div>
-            <div class="form-group">
-              <label>Tax Rate (%)</label>
-              <div style={{ display: "flex", gap: 8 }}>
-                {workspace.tax_zones && workspace.tax_zones.length > 0 && (
-                  <select
-                    aria-label="Tax Zone"
-                    style={{ flex: 1 }}
-                    value=""
-                    onChange={(e) => {
-                      const val = (e.target as HTMLSelectElement).value;
-                      if (val !== "") setTaxRate(parseFloat(val) || 0);
-                    }}
-                  >
-                    <option value="">Zone preset...</option>
-                    {workspace.tax_zones.map((z) => (
-                      <option key={z.id} value={String(z.rate_percent)}>
-                        {z.name} ({z.rate_percent}%)
-                      </option>
-                    ))}
-                  </select>
-                )}
-                <input
-                  type="number"
-                  step="0.05"
-                  min={0}
-                  max={30}
-                  style={{ width: workspace.tax_zones && workspace.tax_zones.length > 0 ? 96 : "100%" }}
-                  value={taxRate}
-                  onInput={(e) => setTaxRate(parseFloat((e.target as HTMLInputElement).value) || 0)}
-                />
+        <form class="quote-builder-form" onSubmit={(e) => void handleSubmit(e)}>
+          <div class="quote-builder-scroll">
+            <div class="form-grid">
+              <div class="form-group">
+                <label>Customer *</label>
+                <select
+                  required
+                  disabled={Boolean(initialCustomerId)}
+                  value={customerId}
+                  onChange={(e) => setCustomerId((e.target as HTMLSelectElement).value)}
+                >
+                  <option value="">Select customer...</option>
+                  {customerLookup.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                </select>
+              </div>
+              <div class="form-group">
+                <label>Tax Rate (%)</label>
+                <div style={{ display: "flex", gap: 8, minWidth: 0 }}>
+                  {workspace.tax_zones && workspace.tax_zones.length > 0 && (
+                    <select
+                      aria-label="Tax Zone"
+                      style={{ flex: 1, minWidth: 0 }}
+                      value=""
+                      onChange={(e) => {
+                        const val = (e.target as HTMLSelectElement).value;
+                        if (val !== "") setTaxRate(parseFloat(val) || 0);
+                      }}
+                    >
+                      <option value="">Zone preset...</option>
+                      {workspace.tax_zones.map((z) => (
+                        <option key={z.id} value={String(z.rate_percent)}>
+                          {z.name} ({z.rate_percent}%)
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <input
+                    type="number"
+                    step="0.05"
+                    min={0}
+                    max={30}
+                    class="tabular-nums"
+                    style={{ width: workspace.tax_zones && workspace.tax_zones.length > 0 ? 96 : "100%" }}
+                    value={taxRate}
+                    onInput={(e) => setTaxRate(parseFloat((e.target as HTMLInputElement).value) || 0)}
+                  />
+                </div>
+              </div>
+              <div class="form-group full-width">
+                <label>Proposal Title</label>
+                <input type="text" value={title} onInput={(e) => setTitle((e.target as HTMLInputElement).value)} />
               </div>
             </div>
-            <div class="form-group full-width">
-              <label>Proposal Title</label>
-              <input type="text" value={title} onInput={(e) => setTitle((e.target as HTMLInputElement).value)} />
-            </div>
-          </div>
 
-          <div class="quote-builder-options">
-            <div class="quote-builder-bar">
-              <strong>Options ({draftOptions.length} of 3)</strong>
-              {draftOptions.length < 3 && (
-                <button type="button" class="btn btn-sm" onClick={addOptionTier}>
-                  <Plus size={13} /> Add Option Tier
-                </button>
-              )}
-            </div>
+            <div class="quote-builder-options">
+              <div class="quote-builder-bar">
+                <div>
+                  <strong>Options ({draftOptions.length} of 3)</strong>
+                  <span class="text-muted" style={{ fontSize: 12, marginLeft: 8 }}>
+                    Present tiered repair and upgrade choices side by side.
+                  </span>
+                </div>
+                {draftOptions.length < 3 && (
+                  <button type="button" class="btn btn-sm" onClick={addOptionTier}>
+                    <Plus size={13} /> Add Option Tier
+                  </button>
+                )}
+              </div>
 
-            {draftOptions.map((opt, optIdx) => (
-              <div key={optIdx} class="quote-builder-tier">
-                <div class="quote-builder-tier-head">
-                  <select
-                    value={opt.tier}
-                    onChange={(e) =>
-                      setDraftOptions((prev) =>
-                        prev.map((o, i) => (i === optIdx ? { ...o, tier: (e.target as HTMLSelectElement).value as DraftQuoteOption["tier"] } : o)),
-                      )
-                    }
-                  >
-                    <option value="good">Good</option>
-                    <option value="better">Better</option>
-                    <option value="best">Best</option>
-                  </select>
-                  <input
-                    type="text"
-                    value={opt.name}
-                    placeholder="Option Name"
-                    onInput={(e) =>
-                      setDraftOptions((prev) =>
-                        prev.map((o, i) => (i === optIdx ? { ...o, name: (e.target as HTMLInputElement).value } : o)),
-                      )
-                    }
-                  />
-                  <label class="pb-checkbox-row" style={{ whiteSpace: "nowrap" }}>
+              {draftOptions.map((opt, optIdx) => (
+                <div
+                  key={optIdx}
+                  class={`quote-builder-tier tier-${opt.tier}${opt.recommended ? " is-recommended" : ""}`}
+                >
+                  <div class="quote-builder-tier-head">
+                    <div class="quote-builder-tier-head-left">
+                      <select
+                        aria-label={`Option ${optIdx + 1} tier`}
+                        class={`quote-tier-select tier-${opt.tier}`}
+                        value={opt.tier}
+                        onChange={(e) =>
+                          setDraftOptions((prev) =>
+                            prev.map((o, i) => (i === optIdx ? { ...o, tier: (e.target as HTMLSelectElement).value as DraftQuoteOption["tier"] } : o)),
+                          )
+                        }
+                      >
+                        <option value="good">Good</option>
+                        <option value="better">Better</option>
+                        <option value="best">Best</option>
+                      </select>
+
+                      <label class={`quote-rec-toggle${opt.recommended ? " is-active" : ""}`}>
+                        <input
+                          type="checkbox"
+                          checked={opt.recommended}
+                          onChange={(e) =>
+                            setDraftOptions((prev) =>
+                              prev.map((o, i) => ({ ...o, recommended: i === optIdx ? (e.target as HTMLInputElement).checked : false })),
+                            )
+                          }
+                        />
+                        <Star size={12} />
+                        <span>Recommended</span>
+                      </label>
+                    </div>
+
+                    {draftOptions.length > 1 && (
+                      <button
+                        type="button"
+                        class="btn-icon danger"
+                        title="Remove option tier"
+                        aria-label={`Remove option ${optIdx + 1}`}
+                        onClick={() => removeOptionTier(optIdx)}
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    )}
+                  </div>
+
+                  <div class="form-group">
+                    <label htmlFor={`quote-opt-title-${optIdx}`}>Option Title</label>
                     <input
-                      type="checkbox"
-                      checked={opt.recommended}
-                      onChange={(e) =>
+                      id={`quote-opt-title-${optIdx}`}
+                      type="text"
+                      value={opt.name}
+                      placeholder="e.g., Better — Recommended System Rebuild"
+                      onInput={(e) =>
                         setDraftOptions((prev) =>
-                          prev.map((o, i) => ({ ...o, recommended: i === optIdx ? (e.target as HTMLInputElement).checked : false })),
+                          prev.map((o, i) => (i === optIdx ? { ...o, name: (e.target as HTMLInputElement).value } : o)),
                         )
                       }
                     />
-                    <span>Recommended</span>
-                  </label>
-                  {draftOptions.length > 1 && (
-                    <button type="button" class="btn-icon danger" onClick={() => removeOptionTier(optIdx)}>
-                      <Trash2 size={14} />
-                    </button>
-                  )}
-                </div>
+                  </div>
 
-                <input
-                  type="text"
-                  class="quote-summary-input"
-                  placeholder="Short customer-friendly summary..."
-                  value={opt.summary}
-                  onInput={(e) =>
-                    setDraftOptions((prev) =>
-                      prev.map((o, i) => (i === optIdx ? { ...o, summary: (e.target as HTMLInputElement).value } : o)),
-                    )
-                  }
-                />
+                  <div class="form-group">
+                    <label htmlFor={`quote-opt-scope-${optIdx}`}>Scope / Description</label>
+                    <textarea
+                      id={`quote-opt-scope-${optIdx}`}
+                      rows={2}
+                      class="quote-scope-textarea"
+                      placeholder="Short customer-friendly scope of work, parts covered, and warranty highlights..."
+                      value={opt.summary}
+                      onInput={(e) => {
+                        const el = e.target as HTMLTextAreaElement;
+                        el.style.height = "auto";
+                        el.style.height = `${Math.min(180, Math.max(58, el.scrollHeight))}px`;
+                        setDraftOptions((prev) =>
+                          prev.map((o, i) => (i === optIdx ? { ...o, summary: el.value } : o)),
+                        );
+                      }}
+                    />
+                  </div>
 
-                <div class="quote-builder-items">
-                  {opt.items.map((it, itIdx) => (
-                    <div key={itIdx} class="quote-builder-item-row">
-                      <input
-                        type="text"
-                        value={it.description}
-                        placeholder="Line description"
-                        onInput={(e) =>
+                  <div class="quote-builder-items-section">
+                    <div class="quote-builder-items-head">
+                      <span>Line Items</span>
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        onClick={() =>
                           setDraftOptions((prev) =>
                             prev.map((o, i) =>
                               i === optIdx
-                                ? { ...o, items: o.items.map((x, j) => (j === itIdx ? { ...x, description: (e.target as HTMLInputElement).value } : x)) }
+                                ? {
+                                    ...o,
+                                    items: [
+                                      ...o.items,
+                                      {
+                                        pricebook_item_id: null,
+                                        material_id: null,
+                                        part_unit_id: null,
+                                        description: "",
+                                        quantity: 1,
+                                        unit_cost: 0,
+                                        unit_price: 0,
+                                        taxable: workspace.tax_labor_default !== false,
+                                      },
+                                    ],
+                                  }
                                 : o,
                             ),
                           )
                         }
-                      />
-                      <input
-                        type="number"
-                        min={1}
-                        step={0.1}
-                        value={it.quantity}
-                        style={{ width: 64 }}
-                        onInput={(e) =>
-                          setDraftOptions((prev) =>
-                            prev.map((o, i) =>
-                              i === optIdx
-                                ? { ...o, items: o.items.map((x, j) => (j === itIdx ? { ...x, quantity: parseFloat((e.target as HTMLInputElement).value) || 1 } : x)) }
-                                : o,
-                            ),
-                          )
-                        }
-                      />
-                      <input
-                        type="number"
-                        min={0}
-                        step="0.01"
-                        value={it.unit_price}
-                        style={{ width: 100 }}
-                        onInput={(e) =>
-                          setDraftOptions((prev) =>
-                            prev.map((o, i) =>
-                              i === optIdx
-                                ? { ...o, items: o.items.map((x, j) => (j === itIdx ? { ...x, unit_price: parseFloat((e.target as HTMLInputElement).value) || 0 } : x)) }
-                                : o,
-                            ),
-                          )
-                        }
-                      />
-                      {opt.items.length > 1 && (
-                        <button
-                          type="button"
-                          class="btn-icon danger"
-                          onClick={() =>
-                            setDraftOptions((prev) =>
-                              prev.map((o, i) => (i === optIdx ? { ...o, items: o.items.filter((_, j) => j !== itIdx) } : o)),
-                            )
-                          }
-                        >
-                          <X size={13} />
-                        </button>
-                      )}
+                      >
+                        <Plus size={12} /> Add Line
+                      </button>
                     </div>
-                  ))}
-                  <div class="quote-builder-add-row">
-                    <select
-                      value=""
-                      onChange={(e) => {
-                        const val = (e.target as HTMLSelectElement).value;
-                        if (val) addPricebookToOption(optIdx, val);
-                      }}
-                    >
-                      <option value="">+ Add from Flat-Rate Pricebook...</option>
-                      {pricebook.map((pb) => (
-                        <option key={pb.id} value={pb.id}>
-                          {pb.code ? `[${pb.code}] ` : ""}{pb.name} (${pb.retail_price.toFixed(2)})
-                        </option>
+
+                    <div class="quote-builder-items">
+                      {opt.items.map((it, itIdx) => (
+                        <div key={itIdx} class="quote-builder-item-row">
+                          <div class="form-group quote-item-desc-col">
+                            <label htmlFor={`quote-item-desc-${optIdx}-${itIdx}`}>Description</label>
+                            <input
+                              id={`quote-item-desc-${optIdx}-${itIdx}`}
+                              type="text"
+                              value={it.description}
+                              placeholder="Line item description"
+                              onInput={(e) =>
+                                setDraftOptions((prev) =>
+                                  prev.map((o, i) =>
+                                    i === optIdx
+                                      ? { ...o, items: o.items.map((x, j) => (j === itIdx ? { ...x, description: (e.target as HTMLInputElement).value } : x)) }
+                                      : o,
+                                  ),
+                                )
+                              }
+                            />
+                          </div>
+
+                          <div class="quote-item-nums-row">
+                            <div class="form-group quote-item-qty-col">
+                              <label htmlFor={`quote-item-qty-${optIdx}-${itIdx}`}>Qty</label>
+                              <input
+                                id={`quote-item-qty-${optIdx}-${itIdx}`}
+                                type="number"
+                                min={0.1}
+                                step={0.1}
+                                class="tabular-nums"
+                                value={it.quantity}
+                                onInput={(e) =>
+                                  setDraftOptions((prev) =>
+                                    prev.map((o, i) =>
+                                      i === optIdx
+                                        ? { ...o, items: o.items.map((x, j) => (j === itIdx ? { ...x, quantity: parseFloat((e.target as HTMLInputElement).value) || 1 } : x)) }
+                                        : o,
+                                    ),
+                                  )
+                                }
+                              />
+                            </div>
+
+                            <div class="form-group quote-item-price-col">
+                              <label htmlFor={`quote-item-price-${optIdx}-${itIdx}`}>Unit Price</label>
+                              <div class="quote-price-input-wrap">
+                                <span class="quote-price-prefix" aria-hidden="true">{cur}</span>
+                                <input
+                                  id={`quote-item-price-${optIdx}-${itIdx}`}
+                                  type="number"
+                                  min={0}
+                                  step="0.01"
+                                  class="tabular-nums"
+                                  value={it.unit_price}
+                                  onInput={(e) =>
+                                    setDraftOptions((prev) =>
+                                      prev.map((o, i) =>
+                                        i === optIdx
+                                          ? { ...o, items: o.items.map((x, j) => (j === itIdx ? { ...x, unit_price: parseFloat((e.target as HTMLInputElement).value) || 0 } : x)) }
+                                          : o,
+                                      ),
+                                    )
+                                  }
+                                />
+                              </div>
+                            </div>
+
+                            {opt.items.length > 1 && (
+                              <button
+                                type="button"
+                                class="btn-icon danger quote-item-remove-btn"
+                                title="Remove line item"
+                                aria-label={`Remove line item ${itIdx + 1}`}
+                                onClick={() =>
+                                  setDraftOptions((prev) =>
+                                    prev.map((o, i) => (i === optIdx ? { ...o, items: o.items.filter((_, j) => j !== itIdx) } : o)),
+                                  )
+                                }
+                              >
+                                <X size={14} />
+                              </button>
+                            )}
+                          </div>
+                        </div>
                       ))}
-                    </select>
-                    <select
-                      value=""
-                      onChange={(e) => {
-                        const val = (e.target as HTMLSelectElement).value;
-                        if (val) addMaterialToOption(optIdx, val);
-                      }}
-                    >
-                      <option value="">+ Add MPN Part from Inventory...</option>
-                      {materials.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.part_number ? `[${m.part_number}] ` : ""}{m.name} ({m.in_stock} in stock)
-                        </option>
-                      ))}
-                    </select>
-                    <strong class="tabular-nums">Est. Total: ${optionTotalPreview(opt).toFixed(2)}</strong>
+                    </div>
+
+                    <div class="quote-builder-add-row">
+                      <div class="quote-builder-add-selects">
+                        <div class="form-group">
+                          <select
+                            aria-label="Add from Flat-Rate Pricebook"
+                            value=""
+                            onChange={(e) => {
+                              const val = (e.target as HTMLSelectElement).value;
+                              if (val) addPricebookToOption(optIdx, val);
+                            }}
+                          >
+                            <option value="">+ Add from Flat-Rate Pricebook...</option>
+                            {pricebook.map((pb) => (
+                              <option key={pb.id} value={pb.id}>
+                                {pb.code ? `[${pb.code}] ` : ""}{pb.name} ({formatCurrency(pb.retail_price, cur)})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div class="form-group">
+                          <select
+                            aria-label="Add MPN Part from Inventory"
+                            value=""
+                            onChange={(e) => {
+                              const val = (e.target as HTMLSelectElement).value;
+                              if (val) addMaterialToOption(optIdx, val);
+                            }}
+                          >
+                            <option value="">+ Add MPN Part from Inventory...</option>
+                            {materials.map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {m.part_number ? `[${m.part_number}] ` : ""}{m.name} ({m.in_stock} in stock)
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+                      <div class="quote-builder-option-total">
+                        <span class="text-muted">Est. Total</span>
+                        <strong class="tabular-nums">{formatCurrency(optionTotalPreview(opt), cur)}</strong>
+                      </div>
+                    </div>
                   </div>
                 </div>
-              </div>
-            ))}
+              ))}
+            </div>
           </div>
 
-          <div class="modal-footer">
+          <div class="modal-footer quote-builder-modal-footer">
             <button type="button" class="btn" onClick={onClose}>Cancel</button>
             <button type="submit" class="btn btn-primary" disabled={saving}>
               {saving ? "Saving..." : editingQuote ? "Update Estimate" : "Save Multi-Option Estimate"}
@@ -637,14 +746,14 @@ export function QuotePresentationModal({
                   {opt.items.map((it) => (
                     <li key={it.id}>
                       <span>{it.quantity}× {it.description}</span>
-                      <span class="tabular-nums">${it.total.toFixed(2)}</span>
+                      <span class="tabular-nums">{formatCurrency(it.total, branding?.currency_symbol || "$")}</span>
                     </li>
                   ))}
                 </ul>
                 <div class="gbb-option-footer" style={{ marginTop: "auto" }}>
                   <div>
-                    <div class="gbb-option-price tabular-nums" style={{ fontSize: 22 }}>${opt.total.toFixed(2)}</div>
-                    <small class="text-muted">Includes ${opt.tax_amount.toFixed(2)} tax</small>
+                    <div class="gbb-option-price tabular-nums" style={{ fontSize: 22 }}>{formatCurrency(opt.total, branding?.currency_symbol || "$")}</div>
+                    <small class="text-muted">Includes {formatCurrency(opt.tax_amount, branding?.currency_symbol || "$")} tax</small>
                   </div>
                   <button
                     type="button"
@@ -858,7 +967,7 @@ export function QuotesView({
                     {opt.tier.toUpperCase()} — {opt.name}
                     {opt.id === printingQuote.approved_option_id ? " (APPROVED)" : opt.recommended === 1 ? " (RECOMMENDED)" : ""}
                   </strong>
-                  <strong class="tabular-nums">{cur}{opt.total.toFixed(2)}</strong>
+                  <strong class="tabular-nums">{formatCurrency(opt.total, cur)}</strong>
                 </div>
                 {opt.summary && <p style={{ margin: "4px 0 8px", fontSize: 12, color: "#475569" }}>{opt.summary}</p>}
                 <table class="table">
@@ -870,25 +979,25 @@ export function QuotesView({
                       <tr key={it.id}>
                         <td>{it.description}</td>
                         <td class="tabular-nums">{it.quantity}</td>
-                        <td class="text-right tabular-nums">{cur}{it.unit_price.toFixed(2)}</td>
-                        <td class="text-right tabular-nums">{cur}{it.total.toFixed(2)}</td>
+                        <td class="text-right tabular-nums">{formatCurrency(it.unit_price, cur)}</td>
+                        <td class="text-right tabular-nums">{formatCurrency(it.total, cur)}</td>
                       </tr>
                     ))}
                   </tbody>
                   <tfoot>
                     <tr>
                       <td colSpan={3} class="text-right">Subtotal</td>
-                      <td class="text-right tabular-nums">{cur}{opt.subtotal.toFixed(2)}</td>
+                      <td class="text-right tabular-nums">{formatCurrency(opt.subtotal, cur)}</td>
                     </tr>
                     {opt.tax_amount > 0 && (
                       <tr>
                         <td colSpan={3} class="text-right">Tax</td>
-                        <td class="text-right tabular-nums">{cur}{opt.tax_amount.toFixed(2)}</td>
+                        <td class="text-right tabular-nums">{formatCurrency(opt.tax_amount, cur)}</td>
                       </tr>
                     )}
                     <tr>
                       <td colSpan={3} class="text-right text-bold">Option Total</td>
-                      <td class="text-right text-bold tabular-nums">{cur}{opt.total.toFixed(2)}</td>
+                      <td class="text-right text-bold tabular-nums">{formatCurrency(opt.total, cur)}</td>
                     </tr>
                   </tfoot>
                 </table>
@@ -959,7 +1068,7 @@ export function QuotesView({
                     <div class="text-muted" style={{ fontSize: 13 }}>
                       Customer: <strong>{q.customer_name || "—"}</strong>
                       {q.job_identifier && <> · Job <span class="mono-num">{q.job_identifier}</span></>}
-                      {approvedOpt && <> · Approved: <strong>{approvedOpt.name} ({cur}{approvedOpt.total.toFixed(2)})</strong></>}
+                      {approvedOpt && <> · Approved: <strong>{approvedOpt.name} ({formatCurrency(approvedOpt.total, cur)})</strong></>}
                     </div>
                   </div>
                   <div class="quote-card-actions">
@@ -1023,13 +1132,13 @@ export function QuotesView({
                           {opt.items.map((it) => (
                             <li key={it.id}>
                               <span>{it.quantity}× {it.description}</span>
-                              <span class="tabular-nums">{cur}{it.total.toFixed(2)}</span>
+                              <span class="tabular-nums">{formatCurrency(it.total, cur)}</span>
                             </li>
                           ))}
                         </ul>
                         <div class="gbb-option-footer">
                           <div>
-                            <div class="gbb-option-price tabular-nums">{cur}{opt.total.toFixed(2)}</div>
+                            <div class="gbb-option-price tabular-nums">{formatCurrency(opt.total, cur)}</div>
                             {!hideCosts && opt.margin_percent !== undefined && (
                               <small class="text-muted tabular-nums">Margin {opt.margin_percent}%</small>
                             )}

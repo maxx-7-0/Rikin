@@ -3,7 +3,11 @@ import { OpenAPIHono } from "@hono/zod-openapi";
 import { get, query, run } from "../db.js";
 import type { DBEnv } from "../db.js";
 import { checkPermission } from "../middleware/permissions.js";
-import { getWorkspaceSettings, hasEncryptedAppSetting } from "../fsm-auth-webhooks.js";
+import {
+  getEncryptedSettingStatus,
+  getWorkspaceSettings,
+  validateWebhookUrl,
+} from "../fsm-auth-webhooks.js";
 import {
   deliverEmailWithFallback,
   ensureNotificationSchema,
@@ -192,19 +196,23 @@ export async function getReviewSettings(): Promise<ReviewSettingsRow> {
   return (await get<ReviewSettingsRow>("SELECT * FROM review_settings WHERE id = 1"))!;
 }
 
-async function isSmsProviderConfigured(): Promise<boolean> {
-  const hasSavedSms = await hasEncryptedAppSetting("sms_hook_url");
-  const hasEnvSms = Boolean((process.env.SMS_WEBHOOK_URL || "").trim());
-  return hasSavedSms || hasEnvSms;
+export async function isSmsProviderConfigured(): Promise<boolean> {
+  const status = await getEncryptedSettingStatus("sms_webhook_url", {
+    validator: (v) => validateWebhookUrl(v).valid,
+    envValue: process.env.SMS_WEBHOOK_URL,
+  });
+  return status.isValid || status.envValid;
 }
 
-async function isEmailDeliveryConfigured(): Promise<boolean> {
+export async function isEmailDeliveryConfigured(): Promise<boolean> {
   const smtp = await getLiveSmtpSettings();
   const smtpReady = Boolean(smtp.email_enabled && smtp.smtp_host && smtp.smtp_user && smtp.smtp_pass);
   if (smtpReady) return true;
-  const hasSavedHook = await hasEncryptedAppSetting("email_hook_url");
-  const hasEnvHook = Boolean((process.env.EMAIL_WEBHOOK_URL || "").trim());
-  return hasSavedHook || hasEnvHook;
+  const status = await getEncryptedSettingStatus("email_webhook_url", {
+    validator: (v) => validateWebhookUrl(v).valid,
+    envValue: process.env.EMAIL_WEBHOOK_URL,
+  });
+  return status.isValid || status.envValid;
 }
 
 function normalizeOrigin(raw?: string | null): string {

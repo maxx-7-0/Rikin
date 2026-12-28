@@ -18,6 +18,7 @@ import {
   Clock,
   FileSpreadsheet,
   FileText,
+  History,
   Landmark,
   LayoutDashboard,
   Lock,
@@ -173,11 +174,12 @@ export function Sidebar({
 
   const canRapidIntake = hasPermission("action.jobs.create_edit");
   const canSeeSettings = hasPermission("tab.settings");
-  const canManageUsers = Boolean(authStatus.user?.isSystemAdmin && hasPermission("action.users.manage"));
-  const usersActive =
-    currentView === "users" || (currentView === "settings" && currentId === "users-roles");
-  const settingsActive =
-    (currentView === "settings" && currentId !== "users-roles") || currentView === "services";
+  const isSystemAdmin = Boolean(authStatus.user?.isSystemAdmin);
+  const canManageUsers = Boolean(isSystemAdmin && hasPermission("action.users.manage"));
+  const canViewAuditLog = isSystemAdmin;
+  const usersActive = currentView === "users-roles" || currentView === "users";
+  const auditActive = currentView === "audit-log";
+  const settingsActive = currentView === "settings" || currentView === "services";
   const adminUnlocked = Boolean(authStatus.adminUnlocked || authStatus.user?.adminUnlocked);
 
   const [unreadMessages, setUnreadMessages] = useState(0);
@@ -303,22 +305,41 @@ export function Sidebar({
               </div>
             ))}
 
-            {canManageUsers && (
+            {(canManageUsers || canViewAuditLog) && (
               <div class="sidebar-group has-sep">
                 <div class="sidebar-section-title">Admin</div>
-                <button
-                  type="button"
-                  title="Users, Roles & Permissions"
-                  aria-current={usersActive ? "page" : undefined}
-                  class={`sidebar-item ${usersActive ? "active" : ""}`}
-                  onClick={() => {
-                    navigate("/settings/users-roles");
-                    onCloseMobile();
-                  }}
-                >
-                  <Shield size={15} />
-                  <span>Users &amp; Roles</span>
-                </button>
+                {canManageUsers && (
+                  <button
+                    type="button"
+                    title="Users, Roles & Permissions"
+                    data-tour="nav-users-roles"
+                    aria-current={usersActive ? "page" : undefined}
+                    class={`sidebar-item ${usersActive ? "active" : ""}`}
+                    onClick={() => {
+                      navigate("/users-roles");
+                      onCloseMobile();
+                    }}
+                  >
+                    <Shield size={15} />
+                    <span>Users &amp; Roles</span>
+                  </button>
+                )}
+                {canViewAuditLog && (
+                  <button
+                    type="button"
+                    title="Unified Security, Compliance & Billing Audit Log"
+                    data-tour="nav-audit-log"
+                    aria-current={auditActive ? "page" : undefined}
+                    class={`sidebar-item ${auditActive ? "active" : ""}`}
+                    onClick={() => {
+                      navigate("/audit-log");
+                      onCloseMobile();
+                    }}
+                  >
+                    <History size={15} />
+                    <span>Audit Log</span>
+                  </button>
+                )}
               </div>
             )}
 
@@ -353,7 +374,7 @@ export function Sidebar({
                   aria-current={settingsActive ? "page" : undefined}
                   class={`sidebar-item sidebar-settings-link ${settingsActive ? "active" : ""}`}
                   onClick={() => {
-                    navigate("/settings");
+                    navigate("/settings/preferences");
                     onCloseMobile();
                   }}
                 >
@@ -368,7 +389,7 @@ export function Sidebar({
                   aria-current={settingsActive ? "page" : undefined}
                   class={`sidebar-item sidebar-settings-link ${settingsActive ? "active" : ""}`}
                   onClick={() => {
-                    navigate("/settings");
+                    navigate("/settings/preferences");
                     onCloseMobile();
                   }}
                 >

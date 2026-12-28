@@ -1405,27 +1405,54 @@ async function cancelPendingStripeAttempt(
   payment: TicketPaymentRow,
   userId: string | null,
   origin: string,
-): Promise<{ ok: boolean; settled: boolean; message: string; payment: TicketPaymentRow }> {
-  if (payment.status !== "pending") {
-    return {
-      ok: false,
-      settled: false,
-      message: `Cannot cancel a payment with status '${payment.status}'.`,
-      payment,
-    };
-  }
+): Promise<{
+  ok: boolean;
+  settled: boolean;
+  alreadyCancelled?: boolean;
+  message: string;
+  payment: TicketPaymentRow;
+}> {
   const isCancelablePortal =
     payment.method === "customer_portal" && Boolean(payment.stripe_checkout_session_id);
-  if (
-    payment.method !== "stripe_card" &&
-    payment.method !== "stripe_qr" &&
-    payment.method !== "stripe_terminal" &&
-    !isCancelablePortal
-  ) {
+  const isStripeAttemptMethod =
+    payment.method === "stripe_card" ||
+    payment.method === "stripe_qr" ||
+    payment.method === "stripe_terminal" ||
+    isCancelablePortal;
+
+  if (!isStripeAttemptMethod) {
     return {
       ok: false,
       settled: false,
       message: "Cancel Attempt is only valid for pending Stripe Card, Tap to Pay, Scan QR, or Portal Checkout attempts.",
+      payment,
+    };
+  }
+
+  // Idempotency / deduplication guard: repeated cancels or concurrent poll+cancel on an
+  // already-cancelled or already-expired Stripe attempt succeed cleanly without writing duplicate rows.
+  if (payment.status !== "pending") {
+    if (
+      payment.status === "expired" ||
+      payment.status === "failed" ||
+      payment.status === "voided"
+    ) {
+      const allocMap = await getPaymentAllocationsMap([payment.id]);
+      return {
+        ok: true,
+        settled: false,
+        alreadyCancelled: true,
+        message:
+          payment.status === "expired"
+            ? "Pending Stripe attempt was already expired."
+            : "Pending Stripe attempt was already cancelled.",
+        payment: { ...payment, allocations: allocMap.get(payment.id) || [] },
+      };
+    }
+    return {
+      ok: false,
+      settled: false,
+      message: `Cannot cancel a payment with status '${payment.status}'.`,
       payment,
     };
   }
@@ -1544,7 +1571,7 @@ async function cancelPendingStripeAttempt(
     }
   }
 
-  await run(
+  const updateRes = await run(
     `UPDATE ticket_payments
      SET status = ?,
          voided_by_user_id = ?,
@@ -1553,7 +1580,8 @@ async function cancelPendingStripeAttempt(
      WHERE id = ? AND status = 'pending'`,
     [nextLocalStatus, userId, cancelNote, payment.id],
   );
-  if (payment.ticket_id) {
+  const updatedRows = Number((updateRes as { changes?: number })?.changes || 0);
+  if (updatedRows > 0 && payment.ticket_id) {
     await emitRealtimeEvent({ type: "ticket.updated", id: payment.ticket_id });
   }
   const refreshed = (await get<TicketPaymentRow>(
@@ -1568,8 +1596,16 @@ async function cancelPendingStripeAttempt(
   const allocMap = await getPaymentAllocationsMap([payment.id]);
   return {
     ok: true,
-    settled: false,
-    message: nextLocalStatus === "expired" ? "Pending Stripe attempt marked expired." : "Pending Stripe attempt cancelled.",
+    settled: refreshed.status === "succeeded",
+    alreadyCancelled: updatedRows === 0 && refreshed.status !== "succeeded",
+    message:
+      updatedRows === 0
+        ? refreshed.status === "succeeded"
+          ? "Stripe already completed this payment — settled in ledger instead of cancelling."
+          : "Pending Stripe attempt was already cancelled or expired."
+        : nextLocalStatus === "expired"
+          ? "Pending Stripe attempt marked expired."
+          : "Pending Stripe attempt cancelled.",
     payment: { ...refreshed, allocations: allocMap.get(payment.id) || [] },
   };
 }
@@ -1671,6 +1707,7 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/:paymentId/cancel", async (c) 
       status: result.payment?.status,
       settled: result.settled,
       settled_instead_of_cancelled: result.settled,
+      already_cancelled: Boolean(result.alreadyCancelled),
       message: result.message,
       payment: result.payment,
       ...(state || {}),
@@ -1714,6 +1751,7 @@ ticketPaymentsApp.post("/api/invoices/:id/payments/:paymentId/cancel", async (c)
       status: result.payment?.status,
       settled: result.settled,
       settled_instead_of_cancelled: result.settled,
+      already_cancelled: Boolean(result.alreadyCancelled),
       message: result.message,
       payment: result.payment,
       invoice_summary: invSummary,

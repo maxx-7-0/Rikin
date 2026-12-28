@@ -132,16 +132,21 @@ export function IndustryPresetLoaderCard({
       </section>
 
       {open && (
-        <div class="modal-overlay" onClick={() => !applying && setOpen(false)}>
+        <div
+          class="modal-overlay preset-modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="industry-preset-modal-title"
+          onClick={() => !applying && setOpen(false)}
+        >
           <div
-            class="modal-content"
-            style={{ maxWidth: 680, width: "94vw", maxHeight: "88vh", overflowY: "auto" }}
+            class="modal preset-pack-modal"
             onClick={(e) => e.stopPropagation()}
           >
-            <div class="modal-header">
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <div class="modal-header preset-pack-modal-header">
+              <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
                 <Sparkles size={17} />
-                <h3>Load Industry Preset Pack</h3>
+                <h2 id="industry-preset-modal-title">Load Industry Preset Pack</h2>
               </div>
               <button
                 type="button"
@@ -154,7 +159,7 @@ export function IndustryPresetLoaderCard({
               </button>
             </div>
 
-            <div class="modal-body" style={{ display: "grid", gap: 14 }}>
+            <div class="preset-pack-modal-body">
               <div class="settings-inline-notice" role="note">
                 <CheckCircle2 size={15} />
                 <span>
@@ -166,19 +171,19 @@ export function IndustryPresetLoaderCard({
                 <div class="text-muted">Loading trade packs...</div>
               ) : (
                 <>
-                  <div class="settings-mode-selector" role="radiogroup" aria-label="Select Industry Pack">
+                  <div class="preset-pack-grid" role="radiogroup" aria-label="Select Industry Pack">
                     {presets.map((pack) => (
                       <button
                         key={pack.id}
                         type="button"
                         role="radio"
                         aria-checked={selectedPack?.id === pack.id}
-                        class={`settings-mode-option${selectedPack?.id === pack.id ? " is-active" : ""}`}
+                        class={`settings-mode-option preset-pack-card${selectedPack?.id === pack.id ? " is-active" : ""}`}
                         onClick={() => setSelectedId(pack.id)}
                       >
                         <strong>{pack.name}</strong>
                         <span class="text-muted">{pack.tagline}</span>
-                        <span class="mono-num text-muted" style={{ fontSize: 11.5 }}>
+                        <span class="mono-num text-muted preset-pack-counts">
                           {pack.counts.service_types} services · {pack.counts.checklist_items} checklist steps · {pack.counts.job_templates} templates · {pack.counts.quick_notes} quick notes
                         </span>
                       </button>
@@ -186,29 +191,20 @@ export function IndustryPresetLoaderCard({
                   </div>
 
                   {selectedPack && (
-                    <div
-                      style={{
-                        border: "1px solid var(--border)",
-                        borderRadius: 8,
-                        padding: 14,
-                        background: "var(--bg-subtle, rgba(148,163,184,0.06))",
-                        display: "grid",
-                        gap: 12,
-                      }}
-                    >
+                    <div class="preset-pack-preview">
                       <div>
                         <strong>{selectedPack.name} Preview</strong>
-                        <p class="text-muted" style={{ fontSize: 12.5, marginTop: 2 }}>
+                        <p class="text-muted" style={{ fontSize: 12.5, marginTop: 4 }}>
                           {selectedPack.description}
                         </p>
                       </div>
 
-                      <div style={{ display: "grid", gap: 10, gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))" }}>
-                        <div>
-                          <div class="text-muted" style={{ fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
-                            SERVICE TYPES ({selectedPack.service_types.length})
+                      <div class="preset-pack-preview-cols">
+                        <div class="preset-pack-preview-col">
+                          <div class="preset-pack-preview-label">
+                            Service Types ({selectedPack.service_types.length})
                           </div>
-                          <ul style={{ margin: 0, paddingLeft: 16, fontSize: 12.5, display: "grid", gap: 3 }}>
+                          <ul>
                             {selectedPack.service_types.map((st) => (
                               <li key={st.name}>
                                 {st.name}{" "}
@@ -220,22 +216,22 @@ export function IndustryPresetLoaderCard({
                           </ul>
                         </div>
 
-                        <div>
-                          <div class="text-muted" style={{ fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
-                            JOB TEMPLATES ({selectedPack.job_templates.length})
+                        <div class="preset-pack-preview-col">
+                          <div class="preset-pack-preview-label">
+                            Job Templates ({selectedPack.job_templates.length})
                           </div>
-                          <ul style={{ margin: 0, paddingLeft: 16, fontSize: 12.5, display: "grid", gap: 3 }}>
+                          <ul>
                             {selectedPack.job_templates.map((jt) => (
                               <li key={jt.name}>{jt.name}</li>
                             ))}
                           </ul>
                         </div>
 
-                        <div>
-                          <div class="text-muted" style={{ fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
-                            QUICK-NOTE CHIPS ({selectedPack.quick_notes.length})
+                        <div class="preset-pack-preview-col">
+                          <div class="preset-pack-preview-label">
+                            Quick-Note Chips ({selectedPack.quick_notes.length})
                           </div>
-                          <ul style={{ margin: 0, paddingLeft: 16, fontSize: 12.5, display: "grid", gap: 3 }}>
+                          <ul>
                             {selectedPack.quick_notes.map((qn) => (
                               <li key={qn.label}>{qn.label}</li>
                             ))}
@@ -248,7 +244,7 @@ export function IndustryPresetLoaderCard({
               )}
             </div>
 
-            <div class="modal-footer" style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+            <div class="modal-footer preset-pack-modal-footer">
               <button type="button" class="btn btn-sm" disabled={applying} onClick={() => setOpen(false)}>
                 Cancel
               </button>

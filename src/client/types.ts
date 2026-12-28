@@ -55,6 +55,8 @@ export type View =
   | "payment-complete"
   | "settings"
   | "users"
+  | "users-roles"
+  | "audit-log"
   | "accounting"
   | "login"
   | "reset-password";
@@ -1097,6 +1099,8 @@ export interface InvoicePayment {
   stripe_checkout_session_id?: string | null;
   reference: string;
   notes: string;
+  void_reason?: string | null;
+  voided_by_name?: string | null;
   paid_date: string;
   collected_at?: string;
   created_by: string;

@@ -1,7 +1,8 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { lookup as dnsLookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import type { Context } from "hono";
-import { query, get, run } from "./db.js";
+import { query, get, getRawDatabase, run } from "./db.js";
 import { getRuntimeConfig } from "./config.js";
 import { getSessionFromContext, isAgentBypassRequest } from "./middleware/permissions.js";
 import { isAccountingActive } from "./services/bigcapitalSync.js";
@@ -874,10 +875,192 @@ export async function enforceRole(
 
 // ── SSRF-Safe Outbound Webhook Dispatcher ──────────────────────────
 
-function isBlockedHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+export interface WebhookUrlValidationOptions {
+  /** True only for server-operator env relays (MANAGED_EMAIL_WEBHOOK_URL / MANAGED_SMS_WEBHOOK_URL). */
+  isManagedEnvRelay?: boolean;
+}
+
+const CLOUD_METADATA_HOSTNAMES = new Set([
+  "metadata.google.internal",
+  "metadata",
+  "metadata.goog",
+  "instance-data",
+  "metadata.azure.internal",
+]);
+
+function normalizeHostname(raw: string): string {
+  return raw.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+}
+
+function expandIpv6Groups(ip: string): number[] | null {
+  const clean = ip.toLowerCase().split("%")[0];
+  let working = clean;
+
+  // Handle embedded dotted IPv4 tail (e.g., ::ffff:127.0.0.1 or ::169.254.169.254)
+  const lastColon = working.lastIndexOf(":");
+  if (lastColon !== -1 && working.slice(lastColon + 1).includes(".")) {
+    const ipv4Tail = working.slice(lastColon + 1);
+    if (isIP(ipv4Tail) !== 4) return null;
+    const octets = ipv4Tail.split(".").map(Number);
+    if (octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) return null;
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    working = `${working.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+
+  const halves = working.split("::");
+  if (halves.length > 2) return null;
+
+  const left = halves[0] ? halves[0].split(":").filter(Boolean) : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":").filter(Boolean) : [];
+
+  const total = left.length + right.length;
+  if (halves.length === 1 && total !== 8) return null;
+  if (halves.length === 2 && total > 7) return null;
+
+  const missing = halves.length === 2 ? 8 - total : 0;
+  const groupsStr = [...left, ...Array<string>(missing).fill("0"), ...right];
+  if (groupsStr.length !== 8) return null;
+
+  const groups: number[] = [];
+  for (const g of groupsStr) {
+    if (!/^[0-9a-f]{1,4}$/i.test(g)) return null;
+    groups.push(parseInt(g, 16));
+  }
+  return groups;
+}
+
+function extractMappedIpv4Octets(groups: number[]): [number, number, number, number] | null {
+  // IPv4-mapped IPv6: ::ffff:0:0/96
+  if (
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0xffff
+  ) {
+    return [(groups[6] >> 8) & 0xff, groups[6] & 0xff, (groups[7] >> 8) & 0xff, groups[7] & 0xff];
+  }
+  // NAT64 well-known prefix: 64:ff9b::/96
+  if (
+    groups[0] === 0x0064 &&
+    groups[1] === 0xff9b &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0
+  ) {
+    return [(groups[6] >> 8) & 0xff, groups[6] & 0xff, (groups[7] >> 8) & 0xff, groups[7] & 0xff];
+  }
+  return null;
+}
+
+function isCloudMetadataIpv4Octets(parts: number[]): boolean {
+  if (parts.length !== 4) return false;
+  // AWS / GCP / Azure / DigitalOcean link-local IMDS (169.254.0.0/16 including 169.254.169.254)
+  if (parts[0] === 169 && parts[1] === 254) return true;
+  // Alibaba Cloud metadata IP (100.100.100.200)
+  if (parts[0] === 100 && parts[1] === 100 && parts[2] === 100 && parts[3] === 200) return true;
+  return false;
+}
+
+function isPrivateOrBlockedIpv4Octets(parts: number[]): boolean {
+  if (parts.length !== 4 || parts.some((p) => !Number.isInteger(p) || p < 0 || p > 255)) return true;
+  if (parts[0] === 0) return true; // 0.0.0.0/8
+  if (parts[0] === 10) return true; // 10.0.0.0/8 private
+  if (parts[0] === 127) return true; // 127.0.0.0/8 loopback
+  if (parts[0] === 169 && parts[1] === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
+  if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true; // 172.16.0.0/12 private
+  if (parts[0] === 192 && parts[1] === 168) return true; // 192.168.0.0/16 private
+  if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true; // 100.64.0.0/10 CGNAT / Alibaba IMDS
+  if (parts[0] === 192 && parts[1] === 0 && parts[2] === 0) return true; // 192.0.0.0/24 IETF protocol assignments
+  if (parts[0] === 198 && (parts[1] === 18 || parts[1] === 19)) return true; // 198.18.0.0/15 benchmarking
+  if (parts[0] >= 224) return true; // multicast & reserved
+  return false;
+}
+
+export function isCloudMetadataHostOrIp(rawHost: string): boolean {
+  const lower = normalizeHostname(rawHost);
+  if (!lower) return false;
+  if (CLOUD_METADATA_HOSTNAMES.has(lower)) return true;
+
+  const ipVer = isIP(lower);
+  if (ipVer === 4) {
+    return isCloudMetadataIpv4Octets(lower.split(".").map(Number));
+  }
+  if (ipVer === 6) {
+    const groups = expandIpv6Groups(lower);
+    if (!groups) return false;
+    const mappedV4 = extractMappedIpv4Octets(groups);
+    if (mappedV4 && isCloudMetadataIpv4Octets(mappedV4)) return true;
+    // AWS EC2 IPv6 IMDS: fd00:ec2::254
+    if (
+      groups[0] === 0xfd00 &&
+      groups[1] === 0x0ec2 &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      groups[4] === 0 &&
+      groups[5] === 0 &&
+      groups[6] === 0 &&
+      groups[7] === 0x0254
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isPrivateOrBlockedIp(rawIp: string): boolean {
+  const lower = normalizeHostname(rawIp);
+  const ipVer = isIP(lower);
+  if (ipVer === 4) {
+    return isPrivateOrBlockedIpv4Octets(lower.split(".").map(Number));
+  }
+  if (ipVer === 6) {
+    const groups = expandIpv6Groups(lower);
+    if (!groups) return true;
+    const mappedV4 = extractMappedIpv4Octets(groups);
+    if (mappedV4) {
+      return isPrivateOrBlockedIpv4Octets(mappedV4);
+    }
+    const isZeroPrefix =
+      groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0;
+    if (isZeroPrefix) {
+      // :: (unspecified), ::1 (loopback), and deprecated IPv4-compatible ::a.b.c.d
+      if (groups[6] === 0 && (groups[7] === 0 || groups[7] === 1)) return true;
+      const compatV4 = [(groups[6] >> 8) & 0xff, groups[6] & 0xff, (groups[7] >> 8) & 0xff, groups[7] & 0xff];
+      return isPrivateOrBlockedIpv4Octets(compatV4);
+    }
+    // fc00::/7 Unique local address (fc00..fdff)
+    if ((groups[0] & 0xfe00) === 0xfc00) return true;
+    // fe80::/10 Link-local
+    if ((groups[0] & 0xffc0) === 0xfe80) return true;
+    // ff00::/8 Multicast
+    if ((groups[0] & 0xff00) === 0xff00) return true;
+  }
+  return false;
+}
+
+export function isBlockedHost(hostname: string, options?: WebhookUrlValidationOptions): boolean {
+  const lower = normalizeHostname(hostname);
+  if (!lower) return true;
+
+  // Cloud metadata hostnames & IP ranges are ALWAYS blocked, even with ALLOW_INTERNAL_WEBHOOK_HOSTS=true
+  if (isCloudMetadataHostOrIp(lower)) {
+    return true;
+  }
+
+  const allowInternal = (process.env.ALLOW_INTERNAL_WEBHOOK_HOSTS || "").trim().toLowerCase() === "true";
+
+  // Server-operator MANAGED_* env relays are exempt from internal-host checks when ALLOW_INTERNAL_WEBHOOK_HOSTS=true
+  if (options?.isManagedEnvRelay && allowInternal) {
+    return false;
+  }
+
   if (
     lower === "localhost" ||
+    lower.endsWith(".localhost") ||
     lower === "0.0.0.0" ||
     lower === "::1" ||
     lower.endsWith(".local") ||
@@ -885,25 +1068,24 @@ function isBlockedHost(hostname: string): boolean {
   ) {
     return true;
   }
+
   const ipVer = isIP(lower);
-  if (ipVer === 4) {
-    const parts = lower.split(".").map(Number);
-    if (parts[0] === 127) return true; // 127.0.0.0/8 loopback
-    if (parts[0] === 10) return true; // 10.0.0.0/8 private
-    if (parts[0] === 0) return true; // 0.0.0.0/8
-    if (parts[0] === 169 && parts[1] === 254) return true; // link-local / cloud metadata
-    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true; // 172.16.0.0/12
-    if (parts[0] === 192 && parts[1] === 168) return true; // 192.168.0.0/16
-    if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true; // CGNAT
-  } else if (ipVer === 6) {
-    if (lower === "::1" || lower.startsWith("fc") || lower.startsWith("fd") || lower.startsWith("fe80")) {
-      return true;
-    }
+  if (ipVer === 4 || ipVer === 6) {
+    return isPrivateOrBlockedIp(lower);
   }
+
+  // Reject single-label hostnames with no dots (e.g. Docker Compose services: bigcapital-proxy, rikin, postgres)
+  if (!lower.includes(".") && !allowInternal) {
+    return true;
+  }
+
   return false;
 }
 
-export function validateWebhookUrl(rawUrl: string): { valid: boolean; normalized?: string; reason?: string } {
+export function validateWebhookUrl(
+  rawUrl: string,
+  options?: WebhookUrlValidationOptions,
+): { valid: boolean; normalized?: string; reason?: string } {
   const trimmed = rawUrl.trim();
   if (!trimmed) return { valid: false, reason: "URL is empty" };
   let parsed: URL;
@@ -915,23 +1097,92 @@ export function validateWebhookUrl(rawUrl: string): { valid: boolean; normalized
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
     return { valid: false, reason: "Webhook URL must use http:// or https://" };
   }
-  if (isBlockedHost(parsed.hostname)) {
-    return { valid: false, reason: "Webhook URL cannot target loopback or private network addresses" };
+
+  const allowInternal = (process.env.ALLOW_INTERNAL_WEBHOOK_HOSTS || "").trim().toLowerCase() === "true";
+  const isProd = (process.env.NODE_ENV || "").trim().toLowerCase() === "production";
+  const exemptProdHttps = Boolean(options?.isManagedEnvRelay && allowInternal);
+  if (isProd && parsed.protocol !== "https:" && !exemptProdHttps) {
+    return { valid: false, reason: "Webhook URL must use https:// in production" };
+  }
+
+  if (isBlockedHost(parsed.hostname, options)) {
+    return { valid: false, reason: "Webhook URL cannot target loopback, internal, metadata, or private network addresses" };
   }
   return { valid: true, normalized: parsed.toString() };
+}
+
+export async function resolveAndValidateWebhookUrl(
+  rawUrl: string,
+  options?: WebhookUrlValidationOptions & {
+    dnsLookupFn?: (hostname: string, opts: { all: true }) => Promise<Array<{ address: string; family: number }>>;
+  },
+): Promise<{ valid: boolean; normalized?: string; reason?: string; resolvedAddresses?: string[] }> {
+  const check = validateWebhookUrl(rawUrl, options);
+  if (!check.valid || !check.normalized) return check;
+
+  const parsed = new URL(check.normalized);
+  const host = normalizeHostname(parsed.hostname);
+  if (isIP(host) !== 0) {
+    return { valid: true, normalized: check.normalized, resolvedAddresses: [host] };
+  }
+
+  const allowInternal = (process.env.ALLOW_INTERNAL_WEBHOOK_HOSTS || "").trim().toLowerCase() === "true";
+  const lookupFn = options?.dnsLookupFn ?? ((h, o) => dnsLookup(h, o));
+
+  let records: Array<{ address: string; family: number }>;
+  try {
+    records = await lookupFn(host, { all: true });
+  } catch {
+    return { valid: false, reason: "Unable to resolve webhook hostname" };
+  }
+  if (!Array.isArray(records) || records.length === 0) {
+    return { valid: false, reason: "Webhook hostname resolved to no IP addresses" };
+  }
+
+  const addresses: string[] = [];
+  for (const rec of records) {
+    const addr = normalizeHostname(rec.address || "");
+    if (!addr) continue;
+    addresses.push(addr);
+    if (isCloudMetadataHostOrIp(addr)) {
+      return {
+        valid: false,
+        reason: "Webhook hostname resolved to a blocked cloud metadata address",
+      };
+    }
+    if (!(options?.isManagedEnvRelay && allowInternal) && isPrivateOrBlockedIp(addr)) {
+      return {
+        valid: false,
+        reason: "Webhook hostname resolved to a blocked loopback or private network address",
+      };
+    }
+  }
+
+  return { valid: true, normalized: check.normalized, resolvedAddresses: addresses };
 }
 
 // ── Encrypted Server Secret Vault (AES-256-GCM) ─────────────────────
 
 const ENCRYPTED_SECRET_PREFIX = "enc:v1:";
 let cachedVaultKey: Buffer | null = null;
+let cachedVaultKeyDbRef: unknown = null;
+const loggedDecryptFailureKeys = new Set<string>();
+let auditedVaultDbRef: unknown = null;
+
+export function resetVaultCacheForTests(): void {
+  cachedVaultKey = null;
+  cachedVaultKeyDbRef = null;
+  loggedDecryptFailureKeys.clear();
+  auditedVaultDbRef = null;
+}
 
 async function getVaultEncryptionKey(): Promise<Buffer> {
   const envKey = (process.env.SETTINGS_ENCRYPTION_KEY || "").trim();
   if (envKey) {
     return createHash("sha256").update(envKey).digest();
   }
-  if (cachedVaultKey) return cachedVaultKey;
+  const currentDb = getRawDatabase();
+  if (cachedVaultKey && cachedVaultKeyDbRef === currentDb) return cachedVaultKey;
   const row = await get<{ value: string }>("SELECT value FROM _meta WHERE key = 'settings_vault_key'");
   let rawSecret = (row?.value || "").trim();
   if (!rawSecret) {
@@ -941,6 +1192,7 @@ async function getVaultEncryptionKey(): Promise<Buffer> {
     rawSecret = (confirmed?.value || generated).trim();
   }
   cachedVaultKey = createHash("sha256").update(rawSecret).digest();
+  cachedVaultKeyDbRef = currentDb;
   return cachedVaultKey;
 }
 
@@ -955,7 +1207,7 @@ export async function encryptSecretValue(plaintext: string): Promise<string> {
   return `${ENCRYPTED_SECRET_PREFIX}${iv.toString("base64")}:${tag.toString("base64")}:${encrypted.toString("base64")}`;
 }
 
-export async function decryptSecretValue(stored: string): Promise<string> {
+export async function decryptSecretValue(stored: string, settingKey?: string): Promise<string> {
   const trimmed = (stored || "").trim();
   if (!trimmed) return "";
   if (!trimmed.startsWith(ENCRYPTED_SECRET_PREFIX)) {
@@ -963,7 +1215,14 @@ export async function decryptSecretValue(stored: string): Promise<string> {
   }
   const rest = trimmed.slice(ENCRYPTED_SECRET_PREFIX.length);
   const parts = rest.split(":");
-  if (parts.length !== 3) return "";
+  if (parts.length !== 3) {
+    const label = settingKey || "unknown";
+    if (!loggedDecryptFailureKeys.has(label)) {
+      loggedDecryptFailureKeys.add(label);
+      console.warn(`[vault] Failed to decrypt setting "${label}" (MalformedCiphertext): invalid vault payload format.`);
+    }
+    return "";
+  }
   try {
     const key = await getVaultEncryptionKey();
     const iv = Buffer.from(parts[0], "base64");
@@ -973,15 +1232,143 @@ export async function decryptSecretValue(stored: string): Promise<string> {
     decipher.setAuthTag(tag);
     const decrypted = Buffer.concat([decipher.update(data), decipher.final()]);
     return decrypted.toString("utf8").trim();
-  } catch {
+  } catch (err) {
+    const label = settingKey || "unknown";
+    if (!loggedDecryptFailureKeys.has(label)) {
+      loggedDecryptFailureKeys.add(label);
+      const errType = (err as { code?: string; name?: string } | null)?.code || (err as Error)?.name || "DecryptionError";
+      console.warn(
+        `[vault] Failed to decrypt setting "${label}" (${errType}): encryption key may be missing or changed.`,
+      );
+    }
     return "";
   }
+}
+
+export type EncryptedSettingVaultStatus = "valid" | "unreadable_or_invalid" | "env_fallback" | "unset";
+
+export interface EncryptedSettingStatus {
+  hasStoredRow: boolean;
+  decryptOk: boolean;
+  isValid: boolean;
+  source: "vault" | "env" | "none";
+  vaultStatus: EncryptedSettingVaultStatus;
+  hasEnvFallback: boolean;
+  envValid: boolean;
+}
+
+export async function getEncryptedSettingStatus(
+  key: string,
+  options?: {
+    validator?: (value: string) => boolean;
+    envValue?: string;
+  },
+): Promise<EncryptedSettingStatus> {
+  const row = await get<{ value: string }>("SELECT value FROM app_settings WHERE key = ?", [key]);
+  const rawStored = (row?.value || "").trim();
+  const hasStoredRow = rawStored.length > 0;
+  const envTrimmed = (options?.envValue || "").trim();
+  const hasEnvFallback = envTrimmed.length > 0;
+  const envValid = hasEnvFallback ? (options?.validator ? options.validator(envTrimmed) : true) : false;
+
+  if (hasStoredRow) {
+    const decrypted = await decryptSecretValue(rawStored, key);
+    const decryptOk = decrypted.length > 0;
+    const isValid = decryptOk && (options?.validator ? options.validator(decrypted) : true);
+    if (isValid) {
+      return {
+        hasStoredRow: true,
+        decryptOk: true,
+        isValid: true,
+        source: "vault",
+        vaultStatus: "valid",
+        hasEnvFallback,
+        envValid,
+      };
+    }
+    // Preserve unreadable_or_invalid status even if an env fallback is also configured
+    return {
+      hasStoredRow: true,
+      decryptOk,
+      isValid: false,
+      source: envValid ? "env" : "none",
+      vaultStatus: "unreadable_or_invalid",
+      hasEnvFallback,
+      envValid,
+    };
+  }
+
+  if (hasEnvFallback) {
+    return {
+      hasStoredRow: false,
+      decryptOk: false,
+      isValid: false,
+      source: envValid ? "env" : "none",
+      vaultStatus: envValid ? "env_fallback" : "unreadable_or_invalid",
+      hasEnvFallback: true,
+      envValid,
+    };
+  }
+
+  return {
+    hasStoredRow: false,
+    decryptOk: false,
+    isValid: false,
+    source: "none",
+    vaultStatus: "unset",
+    hasEnvFallback: false,
+    envValid: false,
+  };
+}
+
+export async function auditEncryptedVaultRowsOnce(): Promise<Array<{ key: string; issue: "decrypt_failed" | "invalid_url" }>> {
+  const currentDb = getRawDatabase();
+  if (auditedVaultDbRef === currentDb) return [];
+  const tableExists = await get<{ name: string }>(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'app_settings'",
+  );
+  if (!tableExists) return [];
+  auditedVaultDbRef = currentDb;
+
+  const urlKeys = new Set(["webhook_url", "sms_webhook_url", "email_webhook_url"]);
+  const inspectedKeys = [
+    "webhook_url",
+    "webhook_signing_secret",
+    "sms_webhook_url",
+    "sms_webhook_token",
+    "email_webhook_url",
+    "email_webhook_token",
+    "stripe_secret_key",
+    "stripe_publishable_key",
+    "stripe_webhook_secret",
+    "google_maps_api_key",
+    "ai_api_key",
+    "smtp_pass_encrypted",
+  ];
+
+  const issues: Array<{ key: string; issue: "decrypt_failed" | "invalid_url" }> = [];
+  for (const key of inspectedKeys) {
+    const status = await getEncryptedSettingStatus(
+      key,
+      urlKeys.has(key) ? { validator: (v) => validateWebhookUrl(v).valid } : undefined,
+    );
+    if (!status.hasStoredRow) continue;
+    if (!status.decryptOk) {
+      issues.push({ key, issue: "decrypt_failed" });
+    } else if (!status.isValid && urlKeys.has(key)) {
+      issues.push({ key, issue: "invalid_url" });
+      console.warn(
+        `[vault] Stored setting "${key}" decrypted but failed webhook URL validation. Replace or remove it in Settings.`,
+      );
+    }
+  }
+  return issues;
 }
 
 export async function getEncryptedAppSetting(key: string): Promise<string> {
   const row = await get<{ value: string }>("SELECT value FROM app_settings WHERE key = ?", [key]);
   if (!row?.value) return "";
-  const decrypted = await decryptSecretValue(row.value);
+  const decrypted = await decryptSecretValue(row.value, key);
   // Transparently upgrade any legacy plaintext secret row to AES-256-GCM
   if (decrypted && !row.value.startsWith(ENCRYPTED_SECRET_PREFIX)) {
     const encrypted = await encryptSecretValue(decrypted);
@@ -994,6 +1381,7 @@ export async function setEncryptedAppSetting(key: string, plaintext: string): Pr
   const trimmed = plaintext.trim();
   if (!trimmed) {
     await run("DELETE FROM app_settings WHERE key = ?", [key]);
+    loggedDecryptFailureKeys.delete(key);
     return;
   }
   const encrypted = await encryptSecretValue(trimmed);
@@ -1001,6 +1389,7 @@ export async function setEncryptedAppSetting(key: string, plaintext: string): Pr
     "INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')",
     [key, encrypted],
   );
+  loggedDecryptFailureKeys.delete(key);
 }
 
 export async function hasEncryptedAppSetting(key: string): Promise<boolean> {
@@ -1010,6 +1399,7 @@ export async function hasEncryptedAppSetting(key: string): Promise<boolean> {
 
 export async function deleteAppSetting(key: string): Promise<void> {
   await run("DELETE FROM app_settings WHERE key = ?", [key]);
+  loggedDecryptFailureKeys.delete(key);
 }
 
 function redactUrlForLog(rawUrl: string): string {
@@ -1027,6 +1417,17 @@ export async function getConfiguredWebhookUrl(): Promise<string> {
   return (process.env.WEBHOOK_URL || "").trim();
 }
 
+export async function getConfiguredWebhookSigningSecret(): Promise<string> {
+  const savedSecret = await getEncryptedAppSetting("webhook_signing_secret");
+  if (savedSecret) return savedSecret;
+  return (process.env.WEBHOOK_SIGNING_SECRET || "").trim();
+}
+
+export function computeWebhookSignature(secret: string, timestamp: string, rawBody: string): string {
+  const digest = createHmac("sha256", secret).update(`${timestamp}.${rawBody}`).digest("hex");
+  return `sha256=${digest}`;
+}
+
 export type WebhookEventType =
   | "job.scheduled"
   | "job.en_route"
@@ -1038,6 +1439,20 @@ export type WebhookEventType =
   | "part.received"
   | "notification.sent"
   | "message.customer_received";
+
+export interface EmitWebhookResult {
+  ok: boolean;
+  status: "delivered" | "logged" | "blocked" | "failed";
+  response_code: number;
+  error_message: string | null;
+}
+
+export interface EmitWebhookOptions {
+  maxRetries?: number;
+  retryDelayBaseMs?: number;
+  fetchFn?: typeof fetch;
+  dnsLookupFn?: (hostname: string, opts: { all: true }) => Promise<Array<{ address: string; family: number }>>;
+}
 
 let lastOverdueSweepAt = 0;
 
@@ -1080,10 +1495,31 @@ export async function sweepOverdueInvoices(force = false): Promise<number> {
   }
 }
 
+async function pruneWebhookDeliveries(): Promise<void> {
+  try {
+    await run("DELETE FROM webhook_deliveries WHERE created_at < datetime('now', '-30 days')");
+    await run(
+      `DELETE FROM webhook_deliveries
+       WHERE rowid NOT IN (
+         SELECT rowid FROM webhook_deliveries
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 500
+       )`,
+    );
+  } catch {
+    // Non-fatal cleanup
+  }
+}
+
+function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export async function emitWebhookEvent(
   eventType: WebhookEventType,
   data: Record<string, unknown>,
-): Promise<void> {
+  options?: EmitWebhookOptions,
+): Promise<EmitWebhookResult> {
   const payload = {
     id: randomBytes(8).toString("hex"),
     event: eventType,
@@ -1091,6 +1527,9 @@ export async function emitWebhookEvent(
     data,
   };
   const payloadJson = JSON.stringify(payload);
+  const maxRetries = Math.max(0, Math.min(5, options?.maxRetries ?? 2));
+  const retryDelayBaseMs = Math.max(1, options?.retryDelayBaseMs ?? 350);
+  const fetchImpl = options?.fetchFn ?? fetch;
 
   try {
     const rawTarget = await getConfiguredWebhookUrl();
@@ -1099,39 +1538,119 @@ export async function emitWebhookEvent(
         "INSERT INTO webhook_deliveries (event_type, target_url, payload_json, status, response_code, error_message) VALUES (?, '', ?, 'logged', 0, 'WEBHOOK_URL not configured')",
         [eventType, payloadJson],
       );
-      return;
+      await pruneWebhookDeliveries();
+      return {
+        ok: false,
+        status: "logged",
+        response_code: 0,
+        error_message: "WEBHOOK_URL not configured",
+      };
     }
 
-    const check = validateWebhookUrl(rawTarget);
+    const check = await resolveAndValidateWebhookUrl(rawTarget, {
+      dnsLookupFn: options?.dnsLookupFn,
+    });
     const safeTarget = redactUrlForLog(rawTarget);
     if (!check.valid || !check.normalized) {
+      const reason = check.reason || "Blocked URL";
       await run(
         "INSERT INTO webhook_deliveries (event_type, target_url, payload_json, status, response_code, error_message) VALUES (?, ?, ?, 'blocked', 0, ?)",
-        [eventType, safeTarget, payloadJson, check.reason || "Blocked URL"],
+        [eventType, safeTarget, payloadJson, reason],
       );
-      return;
+      await pruneWebhookDeliveries();
+      return {
+        ok: false,
+        status: "blocked",
+        response_code: 0,
+        error_message: reason,
+      };
     }
 
-    const res = await fetch(check.normalized, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "User-Agent": "Rikin-Webhooks/1.0",
-        "X-Rikin-Event": eventType,
-      },
-      body: payloadJson,
-      signal: AbortSignal.timeout(5000),
-    });
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      "User-Agent": "Rikin-Webhooks/1.0",
+      "X-Rikin-Event": eventType,
+    };
+
+    const signingSecret = await getConfiguredWebhookSigningSecret();
+    if (signingSecret) {
+      const timestamp = String(Math.floor(Date.now() / 1000));
+      headers["X-Rikin-Timestamp"] = timestamp;
+      headers["X-Rikin-Signature-256"] = computeWebhookSignature(signingSecret, timestamp, payloadJson);
+    }
+
+    let finalStatus: "delivered" | "blocked" | "failed" = "failed";
+    let finalCode = 0;
+    let finalError: string | null = "Webhook delivery failed";
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        const res = await fetchImpl(check.normalized, {
+          method: "POST",
+          headers,
+          body: payloadJson,
+          redirect: "manual",
+          signal: AbortSignal.timeout(5000),
+        });
+
+        finalCode = res.status;
+
+        // Treat any 3xx redirect as blocked immediately (prevent SSRF via redirect)
+        if (res.status >= 300 && res.status < 400) {
+          finalStatus = "blocked";
+          finalError = `HTTP ${res.status} redirect blocked for security`;
+          break;
+        }
+
+        if (res.ok) {
+          finalStatus = "delivered";
+          finalError = null;
+          break;
+        }
+
+        finalStatus = "failed";
+        finalError = `HTTP ${res.status}`;
+
+        // Never retry 4xx client errors; only retry 5xx transient failures
+        if (res.status < 500 || attempt >= maxRetries) {
+          break;
+        }
+      } catch (err) {
+        finalStatus = "failed";
+        finalCode = 0;
+        finalError = ((err as Error)?.message || "Network error").slice(0, 240);
+        if (attempt >= maxRetries) {
+          break;
+        }
+      }
+
+      await delayMs(retryDelayBaseMs * Math.pow(2, attempt));
+    }
 
     await run(
       "INSERT INTO webhook_deliveries (event_type, target_url, payload_json, status, response_code, error_message) VALUES (?, ?, ?, ?, ?, ?)",
-      [eventType, safeTarget, payloadJson, res.ok ? "delivered" : "failed", res.status, res.ok ? "" : `HTTP ${res.status}`],
+      [eventType, safeTarget, payloadJson, finalStatus, finalCode, finalError || ""],
     );
+    await pruneWebhookDeliveries();
+    return {
+      ok: finalStatus === "delivered",
+      status: finalStatus,
+      response_code: finalCode,
+      error_message: finalError,
+    };
   } catch (err) {
+    const errMsg = ((err as Error)?.message || "Webhook dispatch error").slice(0, 240);
     await run(
       "INSERT INTO webhook_deliveries (event_type, target_url, payload_json, status, response_code, error_message) VALUES (?, '', ?, 'failed', 0, ?)",
-      [eventType, payloadJson, (err as Error).message.slice(0, 240)],
+      [eventType, payloadJson, errMsg],
     ).catch(() => undefined);
+    await pruneWebhookDeliveries();
+    return {
+      ok: false,
+      status: "failed",
+      response_code: 0,
+      error_message: errMsg,
+    };
   }
 }
 

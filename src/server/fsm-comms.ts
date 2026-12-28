@@ -8,6 +8,7 @@ import {
   getInvoicePaymentSummary,
   getWorkspaceSettings,
   hasEncryptedAppSetting,
+  resolveAndValidateWebhookUrl,
   setEncryptedAppSetting,
   validateWebhookUrl,
 } from "./fsm-auth-webhooks.js";
@@ -601,7 +602,7 @@ async function deliverSingleChannel(params: {
         responseText: "Logged locally & shown in Customer Portal (configure SMS hook in Settings to send externally)",
       };
     }
-    const check = validateWebhookUrl(cfg.url);
+    const check = await resolveAndValidateWebhookUrl(cfg.url);
     if (!check.valid || !check.normalized) {
       return {
         status: "blocked",
@@ -631,8 +632,16 @@ async function deliverSingleChannel(params: {
           template_key: params.templateKey,
           portal_url: params.portalUrl,
         }),
+        redirect: "manual",
         signal: AbortSignal.timeout(6000),
       });
+      if (res.status >= 300 && res.status < 400) {
+        return {
+          status: "blocked",
+          provider: `sms_hook (${redactEndpoint(check.normalized)})`,
+          responseText: `HTTP ${res.status} redirect blocked for security`,
+        };
+      }
       return {
         status: res.ok ? "sent" : "failed",
         provider: `sms_hook (${redactEndpoint(check.normalized)})`,
@@ -699,7 +708,7 @@ async function deliverSingleChannel(params: {
       responseText: "Logged locally & shown in Customer Portal (enable SMTP or configure Email hook in Settings to send externally)",
     };
   }
-  const check = validateWebhookUrl(cfg.url);
+  const check = await resolveAndValidateWebhookUrl(cfg.url);
   if (!check.valid || !check.normalized) {
     return {
       status: "blocked",
@@ -730,8 +739,16 @@ async function deliverSingleChannel(params: {
         template_key: params.templateKey,
         portal_url: params.portalUrl,
       }),
+      redirect: "manual",
       signal: AbortSignal.timeout(6000),
     });
+    if (res.status >= 300 && res.status < 400) {
+      return {
+        status: "blocked",
+        provider: `email_hook (${redactEndpoint(check.normalized)})`,
+        responseText: `HTTP ${res.status} redirect blocked for security`,
+      };
+    }
     return {
       status: res.ok ? "sent" : "failed",
       provider: `email_hook (${redactEndpoint(check.normalized)})`,

@@ -400,8 +400,8 @@ test("Stripe Connect Standard onboarding, strict BYOK backward compatibility, an
     assert.equal(acctCreateCall.params.type, "standard");
     const linkCreateCall = stripeCalls.find((c) => c.method === "accountLinks.create");
     assert.equal(linkCreateCall.params.account, "acct_connect_standard_123");
-    assert.ok(linkCreateCall.params.return_url.includes("/settings?stripe_connect=return"));
-    assert.ok(linkCreateCall.params.refresh_url.includes("/settings?stripe_connect=refresh"));
+    assert.ok(linkCreateCall.params.return_url.includes("/settings/billing/payments?stripe_connect=return"));
+    assert.ok(linkCreateCall.params.refresh_url.includes("/settings/billing/payments?stripe_connect=refresh"));
 
     // Checking status updates details_submitted & charges_enabled, STILL keeps 'byok' until explicit switch!
     stripeCalls.length = 0;

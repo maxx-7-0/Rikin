@@ -16,6 +16,7 @@ import { api } from "../api";
 import { useApp } from "../context";
 import { PortalModal } from "./portal-modal";
 import { DraftDeleteDialog } from "./draft-delete-dialog";
+import { formatCents, formatCurrency } from "../utils/billing-format";
 import type {
   EligibleFeeCreditInvoice,
   Invoice,
@@ -384,7 +385,7 @@ export function InvoiceEditorPanel({
         reason: custCreditReason.trim(),
       });
       setCustCreditSuccess(
-        `Issued ${cur}${(amountCents / 100).toFixed(2)} Customer Account Credit linked to ${invoice.identifier}.`,
+        `Issued ${formatCents(amountCents, cur)} Customer Account Credit linked to ${invoice.identifier}.`,
       );
       setShowIssueCustomerCredit(false);
       setCustCreditReason("");
@@ -494,7 +495,7 @@ export function InvoiceEditorPanel({
                 class="btn btn-sm btn-primary"
                 onClick={() => onRequestCollectPayment(invoice)}
               >
-                <CreditCard size={14} /> Collect {cur}{computedBalance.toFixed(2)}
+                <CreditCard size={14} /> Collect {formatCurrency(computedBalance, cur)}
               </button>
             )}
             {isAdminOrDispatcher && !isCancelled && !hasAnyPayment && (
@@ -669,7 +670,7 @@ export function InvoiceEditorPanel({
                       }
                     >
                       <span>{pb.name}</span>
-                      <strong class="tabular-nums">{cur}{Number(pb.retail_price || 0).toFixed(2)}</strong>
+                      <strong class="tabular-nums">{formatCurrency(Number(pb.retail_price || 0), cur)}</strong>
                     </button>
                   ))}
                   {filteredPricebook.length === 0 && (
@@ -714,7 +715,7 @@ export function InvoiceEditorPanel({
                           {m.name}
                           {m.part_number ? <small class="text-muted"> · {m.part_number}</small> : null}
                         </span>
-                        <strong class="tabular-nums">{cur}{price.toFixed(2)}</strong>
+                        <strong class="tabular-nums">{formatCurrency(price, cur)}</strong>
                       </button>
                     );
                   })}
@@ -817,16 +818,14 @@ export function InvoiceEditorPanel({
                           onInput={(e) => setEditPrice((e.target as HTMLInputElement).value)}
                         />
                       ) : (
-                        `${line.unit_price < 0 ? "-" : ""}${cur}${Math.abs(line.unit_price).toFixed(2)}`
+                        formatCurrency(line.unit_price, cur)
                       )}
                     </td>
                     <td
                       class="text-right tabular-nums"
                       style={line.total < 0 ? { color: "var(--success)", fontWeight: 600 } : undefined}
                     >
-                      {line.total < 0 ? "-" : ""}
-                      {cur}
-                      {Math.abs(line.total).toFixed(2)}
+                      {formatCurrency(line.total, cur)}
                     </td>
                     {isDraft && (
                       <td class="no-print text-right">
@@ -901,7 +900,7 @@ export function InvoiceEditorPanel({
             <tfoot>
               <tr>
                 <td colSpan={3} class="text-right text-muted">Subtotal</td>
-                <td class="text-right tabular-nums">{cur}{Number(invoice.subtotal || 0).toFixed(2)}</td>
+                <td class="text-right tabular-nums">{formatCurrency(Number(invoice.subtotal || 0), cur)}</td>
                 {isDraft && <td class="no-print" />}
               </tr>
               <tr>
@@ -961,13 +960,13 @@ export function InvoiceEditorPanel({
                     </span>
                   )}
                 </td>
-                <td class="text-right tabular-nums">{cur}{Number(invoice.tax_amount || 0).toFixed(2)}</td>
+                <td class="text-right tabular-nums">{formatCurrency(Number(invoice.tax_amount || 0), cur)}</td>
                 {isDraft && <td class="no-print" />}
               </tr>
               <tr>
                 <td colSpan={3} class="text-right text-bold">Total</td>
                 <td class="text-right text-bold tabular-nums" style={{ fontSize: 16 }}>
-                  {cur}{Number(invoice.total || 0).toFixed(2)}
+                  {formatCurrency(Number(invoice.total || 0), cur)}
                 </td>
                 {isDraft && <td class="no-print" />}
               </tr>
@@ -976,7 +975,7 @@ export function InvoiceEditorPanel({
                   <tr>
                     <td colSpan={3} class="text-right text-muted">Amount Paid</td>
                     <td class="text-right tabular-nums" style={{ color: "var(--success)" }}>
-                      {cur}{computedPaid.toFixed(2)}
+                      {formatCurrency(computedPaid, cur)}
                     </td>
                   </tr>
                   <tr>
@@ -985,7 +984,7 @@ export function InvoiceEditorPanel({
                       class="text-right text-bold tabular-nums"
                       style={{ color: computedBalance > 0 ? "var(--warning)" : "var(--success)" }}
                     >
-                      {cur}{computedBalance.toFixed(2)}
+                      {formatCurrency(computedBalance, cur)}
                     </td>
                   </tr>
                 </>
@@ -1035,8 +1034,7 @@ export function InvoiceEditorPanel({
                 {eligibleCredits.map((c) => (
                   <option key={c.id} value={c.id}>
                     {c.identifier}
-                    {c.job_identifier ? ` (${c.job_identifier})` : ""} — {cur}
-                    {(c.remaining_uncredited_cents / 100).toFixed(2)} available
+                    {c.job_identifier ? ` (${c.job_identifier})` : ""} — {formatCents(c.remaining_uncredited_cents, cur)} available
                   </option>
                 ))}
               </select>

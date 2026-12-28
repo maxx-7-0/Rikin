@@ -403,6 +403,13 @@ fsmAiIngestionApp.openapi(
         content: json(
           z.object({
             enabled: z.boolean().optional(),
+            routing_mode: z.enum(["managed_gateway", "byok"]).optional(),
+            managed_gateway_url: z.string().max(400).optional(),
+            managed_virtual_api_key: z.string().max(500).optional(),
+            clear_managed_virtual_api_key: z.boolean().optional(),
+            managed_monthly_budget_usd: z.number().min(0).max(100000).optional(),
+            managed_fallback_model: z.string().max(160).optional(),
+            pii_redaction_enabled: z.boolean().optional(),
             provider_mode: z.enum(["openai_compat", "ollama", "cli"]).optional(),
             base_url: z.string().max(400).optional(),
             api_key: z.string().max(500).optional(),
@@ -444,6 +451,13 @@ fsmAiIngestionApp.openapi(
         content: json(
           z
             .object({
+              routing_mode: z.enum(["managed_gateway", "byok"]).optional(),
+              managed_gateway_url: z.string().max(400).optional(),
+              managed_virtual_api_key: z.string().max(500).optional(),
+              clear_managed_virtual_api_key: z.boolean().optional(),
+              managed_monthly_budget_usd: z.number().min(0).max(100000).optional(),
+              managed_fallback_model: z.string().max(160).optional(),
+              pii_redaction_enabled: z.boolean().optional(),
               provider_mode: z.enum(["openai_compat", "ollama", "cli"]).optional(),
               base_url: z.string().max(400).optional(),
               api_key: z.string().max(500).optional(),

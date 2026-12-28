@@ -48,6 +48,7 @@ interface PortalJob {
   completion_notes?: string;
   service_report_published?: boolean;
   service_report_pdf_url?: string | null;
+  portal_custom_fields?: Array<{ field_key: string; label: string; value: string }>;
   technician_name?: string | null;
   service_type_name?: string | null;
   asset_name?: string | null;
@@ -94,6 +95,14 @@ interface PortalBranding {
   company_tagline: string;
   support_phone: string;
   support_email: string;
+  company_address?: string;
+  company_timezone?: string;
+  company_business_hours?: string;
+  company_license_number?: string;
+  company_epa_number?: string;
+  terms_estimate_authorization?: string;
+  terms_diagnostic_fee?: string;
+  terms_invoice_warranty?: string;
   currency_symbol: string;
   brand_accent_color?: string;
   browser_title_suffix?: string;
@@ -455,6 +464,16 @@ export function CustomerPortalView({ token }: { token: string }) {
                         Technician has arrived on site and work is in progress.
                       </div>
                     )}
+                    {job.portal_custom_fields && job.portal_custom_fields.length > 0 && (
+                      <div style={{ marginTop: 8, paddingTop: 8, borderTop: "1px solid var(--border)", display: "flex", flexWrap: "wrap", gap: "6px 16px", fontSize: 12.5 }}>
+                        {job.portal_custom_fields.map((cf) => (
+                          <div key={cf.field_key}>
+                            <span class="text-muted">{cf.label}:</span>{" "}
+                            <strong>{cf.value}</strong>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                     {job.signature && (
                       <div class="portal-signature-box">
                         <div class="portal-signature-head">
@@ -632,6 +651,20 @@ export function CustomerPortalView({ token }: { token: string }) {
                       );
                     })}
                   </div>
+                  {(data.branding?.terms_estimate_authorization || data.branding?.terms_diagnostic_fee) && (
+                    <div class="text-muted" style={{ marginTop: 12, paddingTop: 10, borderTop: "1px solid var(--border)", fontSize: 12, lineHeight: 1.45 }}>
+                      {data.branding.terms_estimate_authorization && (
+                        <div style={{ marginBottom: data.branding.terms_diagnostic_fee ? 6 : 0 }}>
+                          <strong>Authorization Terms:</strong> {data.branding.terms_estimate_authorization}
+                        </div>
+                      )}
+                      {data.branding.terms_diagnostic_fee && (
+                        <div>
+                          <strong>Diagnostic Fee Disclosure:</strong> {data.branding.terms_diagnostic_fee}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
                 );
               })}
@@ -743,6 +776,17 @@ export function CustomerPortalView({ token }: { token: string }) {
                 <div>
                   <h1>INVOICE {printInvoice.identifier}</h1>
                   <p>{brandName}{supportLine ? ` · ${supportLine}` : ""}</p>
+                  {data.branding?.company_address && <p style={{ fontSize: 11, margin: "2px 0 0" }}>{data.branding.company_address}</p>}
+                  {(data.branding?.company_license_number || data.branding?.company_epa_number) && (
+                    <p style={{ fontSize: 11, margin: "2px 0 0" }}>
+                      {[
+                        data.branding.company_license_number ? `License #${data.branding.company_license_number}` : "",
+                        data.branding.company_epa_number ? `EPA #${data.branding.company_epa_number}` : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </p>
+                  )}
                 </div>
               </div>
               <div style={{ textAlign: "right" }}>
@@ -784,6 +828,16 @@ export function CustomerPortalView({ token }: { token: string }) {
                 </tr>
               </tfoot>
             </table>
+            {(data.branding?.terms_invoice_warranty || data.branding?.terms_diagnostic_fee) && (
+              <div style={{ marginTop: 18, paddingTop: 10, borderTop: "1px solid #cbd5e1", fontSize: 11, color: "#475569", lineHeight: 1.45 }}>
+                {data.branding.terms_invoice_warranty && (
+                  <p style={{ margin: "0 0 6px" }}><strong>Warranty &amp; Payment Terms:</strong> {data.branding.terms_invoice_warranty}</p>
+                )}
+                {data.branding.terms_diagnostic_fee && (
+                  <p style={{ margin: 0 }}><strong>Diagnostic Fee Disclosure:</strong> {data.branding.terms_diagnostic_fee}</p>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -796,6 +850,17 @@ export function CustomerPortalView({ token }: { token: string }) {
                 <div>
                   <h1>ESTIMATE {printQuote.identifier}</h1>
                   <p>{brandName}{supportLine ? ` · ${supportLine}` : ""}</p>
+                  {data.branding?.company_address && <p style={{ fontSize: 11, margin: "2px 0 0" }}>{data.branding.company_address}</p>}
+                  {(data.branding?.company_license_number || data.branding?.company_epa_number) && (
+                    <p style={{ fontSize: 11, margin: "2px 0 0" }}>
+                      {[
+                        data.branding.company_license_number ? `License #${data.branding.company_license_number}` : "",
+                        data.branding.company_epa_number ? `EPA #${data.branding.company_epa_number}` : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </p>
+                  )}
                 </div>
               </div>
               <div style={{ textAlign: "right" }}>
@@ -832,6 +897,16 @@ export function CustomerPortalView({ token }: { token: string }) {
                 </div>
               ))}
             </div>
+            {(data.branding?.terms_estimate_authorization || data.branding?.terms_diagnostic_fee) && (
+              <div style={{ marginTop: 18, paddingTop: 10, borderTop: "1px solid #cbd5e1", fontSize: 11, color: "#475569", lineHeight: 1.45 }}>
+                {data.branding.terms_estimate_authorization && (
+                  <p style={{ margin: "0 0 6px" }}><strong>Estimate Authorization Terms:</strong> {data.branding.terms_estimate_authorization}</p>
+                )}
+                {data.branding.terms_diagnostic_fee && (
+                  <p style={{ margin: 0 }}><strong>Diagnostic Fee Disclosure:</strong> {data.branding.terms_diagnostic_fee}</p>
+                )}
+              </div>
+            )}
           </div>
         )}
 

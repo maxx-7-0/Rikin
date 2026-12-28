@@ -87,3 +87,24 @@ export async function compressImageFile(file: File): Promise<CompressedImageResu
 
   return { dataUrl, blob, mimeType, width, height, sizeBytes };
 }
+
+/**
+ * Reads an image file without downscaling or re-encoding when workspace
+ * Field Photo Compression is turned OFF.
+ */
+export async function readOriginalImageFile(file: File): Promise<CompressedImageResult> {
+  const dataUrl = await readFileAsDataUrl(file);
+  const img = await loadImage(dataUrl);
+  const width = Math.max(1, img.naturalWidth || img.width || 1);
+  const height = Math.max(1, img.naturalHeight || img.height || 1);
+  const mimeType = file.type || "image/jpeg";
+  const blob: Blob = file;
+  return {
+    dataUrl,
+    blob,
+    mimeType,
+    width,
+    height,
+    sizeBytes: file.size || blob.size,
+  };
+}

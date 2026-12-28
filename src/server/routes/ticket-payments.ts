@@ -57,8 +57,7 @@ function canSessionVoidPayments(
 ): boolean {
   if (!session) return agentBypass;
   if (session.isSystemAdmin) return true;
-  const roleLower = (session.roleName || "").trim().toLowerCase();
-  return roleLower === "admin" || roleLower === "owner" || roleLower === "dispatcher";
+  return session.effectivePermissions["action.payments.void_refund"] === true;
 }
 
 function canSessionCollectPayments(
@@ -1799,7 +1798,7 @@ ticketPaymentsApp.post("/api/tickets/:id/payments/:paymentId/void", async (c) =>
   }
   if (!canSessionVoidPayments(session, agentBypass)) {
     return c.json(
-      { error: "Only Admins and Dispatchers are permitted to void payments." },
+      { error: "Permission denied: Void / Refund Payments (action.payments.void_refund) is required." },
       403,
     );
   }
@@ -1861,7 +1860,10 @@ ticketPaymentsApp.post("/api/invoices/:id/payments/:paymentId/void", async (c) =
     return c.json({ error: "Authentication required." }, 401);
   }
   if (!canSessionVoidPayments(session, agentBypass)) {
-    return c.json({ error: "Only Admins and Dispatchers are permitted to void payments." }, 403);
+    return c.json(
+      { error: "Permission denied: Void / Refund Payments (action.payments.void_refund) is required." },
+      403,
+    );
   }
 
   const invoiceId = c.req.param("id");

@@ -130,6 +130,7 @@ export interface AdminUserRecord {
   has_admin_pin: boolean;
   override_count: number;
   active_session_count: number;
+  historical_record_count?: number;
   created_at: string;
   last_login_at: string;
 }
@@ -153,21 +154,54 @@ export interface AuthAuditLogEntry {
   target_display_name: string | null;
   action: string;
   metadata: Record<string, unknown>;
+  ip_address?: string;
+  user_agent?: string;
   created_at: string;
 }
+
+export interface TaxZoneRecord {
+  id: string;
+  name: string;
+  rate_percent: number;
+  is_default: boolean;
+  active: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export type FieldGpsTrackingMode = "always_on" | "clocked_in_only" | "en_route_only" | "off";
 
 export interface WorkspaceSettings {
   company_name: string;
   company_tagline: string;
   support_phone: string;
   support_email: string;
+  company_address?: string;
+  company_timezone?: string;
+  company_business_hours?: string;
+  company_license_number?: string;
+  company_epa_number?: string;
   default_tax_rate: number;
   credit_before_tax_default?: boolean;
+  tax_parts_default?: boolean;
+  tax_labor_default?: boolean;
+  tax_zones?: TaxZoneRecord[];
   default_payment_terms_days: number;
   currency_symbol: string;
   job_prefix: string;
   invoice_prefix: string;
   quote_prefix: string;
+  job_next_number?: number;
+  invoice_next_number?: number;
+  quote_next_number?: number;
+  job_min_next_number?: number;
+  invoice_min_next_number?: number;
+  quote_min_next_number?: number;
+  terms_estimate_authorization?: string;
+  terms_diagnostic_fee?: string;
+  terms_invoice_warranty?: string;
+  field_photo_compression_enabled?: boolean;
+  field_gps_tracking_mode?: FieldGpsTrackingMode;
   brand_accent_color?: string;
   browser_title_suffix?: string;
   logo_light_url?: string | null;
@@ -180,6 +214,28 @@ export interface WorkspaceSettings {
 }
 
 export type AccountingEntityType = "customer" | "invoice" | "payment" | "bill";
+
+export interface AccountingAccountMappingSlot {
+  id: string;
+  name: string;
+}
+
+export interface AccountingAccountMappings {
+  parts_revenue?: AccountingAccountMappingSlot;
+  labor_revenue?: AccountingAccountMappingSlot;
+  diagnostic_fees?: AccountingAccountMappingSlot;
+  sales_tax_liability?: AccountingAccountMappingSlot;
+  clearing_stripe?: AccountingAccountMappingSlot;
+  clearing_cash?: AccountingAccountMappingSlot;
+  clearing_check?: AccountingAccountMappingSlot;
+}
+
+export interface BigcapitalAccountOption {
+  id: string;
+  name: string;
+  code?: string;
+  account_type?: string;
+}
 
 export interface AccountingSyncRecord {
   id: string;
@@ -209,6 +265,7 @@ export interface AccountingSettingsPublic {
   auto_sync_invoices: boolean;
   auto_sync_customers: boolean;
   auto_sync_bills: boolean;
+  account_mappings?: AccountingAccountMappings;
   last_sync_at: string | null;
   last_error: string | null;
   sync_log?: AccountingSyncLogSummary;
@@ -233,6 +290,8 @@ export interface MobileAppVersionInfo {
   updatedAt: string | null;
   downloadPath: string;
   publicOrigin?: string;
+  fieldPhotoCompressionEnabled?: boolean;
+  fieldGpsTrackingMode?: FieldGpsTrackingMode;
 }
 
 export interface PricebookLinkedPart {
@@ -1360,6 +1419,12 @@ export interface AiPresetDefinition {
 export interface AiSettingsPublic {
   enabled: boolean;
   configured: boolean;
+  routing_mode?: "managed_gateway" | "byok";
+  managed_gateway_url?: string;
+  has_managed_virtual_api_key?: boolean;
+  managed_monthly_budget_usd?: number;
+  managed_fallback_model?: string;
+  pii_redaction_enabled?: boolean;
   provider_mode: AiProviderMode;
   base_url: string;
   model: string;

@@ -1,8 +1,9 @@
-import { useRef, useState } from "preact/hooks";
+import { useContext, useRef, useState } from "preact/hooks";
 import { Camera, CloudOff, FolderOpen, Loader2, Smartphone, Trash2, Video, X } from "lucide-preact";
 import type { JobPhoto, PhotoCategory } from "../types";
+import { AppContext } from "../context";
 import { useBackLayer } from "../hooks/use-back-layer";
-import { compressImageFile } from "../utils/image-compress";
+import { compressImageFile, readOriginalImageFile } from "../utils/image-compress";
 import { CameraCaptureModal } from "./camera-capture-modal";
 
 const CATEGORY_OPTIONS: Array<{ value: PhotoCategory; label: string }> = [
@@ -49,6 +50,9 @@ export function PhotoCapturePanel({
   const nativeCameraInputRef = useRef<HTMLInputElement>(null);
   const filePickerInputRef = useRef<HTMLInputElement>(null);
 
+  const appCtx = useContext(AppContext);
+  const compressPhotos = appCtx?.workspace?.field_photo_compression_enabled !== false;
+
   useBackLayer({
     open: Boolean(previewPhoto),
     id: "photo-lightbox",
@@ -59,15 +63,15 @@ export function PhotoCapturePanel({
     setBusy(true);
     setError(null);
     try {
-      const compressed = await compressImageFile(file);
+      const processed = compressPhotos ? await compressImageFile(file) : await readOriginalImageFile(file);
       await onUpload({
-        data_url: compressed.dataUrl,
-        blob: compressed.blob,
-        mime_type: compressed.mimeType,
+        data_url: processed.dataUrl,
+        blob: processed.blob,
+        mime_type: processed.mimeType,
         category,
         caption: caption.trim(),
-        width: compressed.width,
-        height: compressed.height,
+        width: processed.width,
+        height: processed.height,
       });
       setCaption("");
     } catch (err) {
@@ -168,7 +172,8 @@ export function PhotoCapturePanel({
 
       {photos.length === 0 ? (
         <div class="text-muted photo-empty">
-          No photos attached yet. Capture live via webcam/phone camera or upload an image file (auto-compressed to 1600px).
+          No photos attached yet. Capture live via webcam/phone camera or upload an image file{" "}
+          {compressPhotos ? "(auto-compressed to 1600px)" : "(full resolution)"}.
         </div>
       ) : (
         <div class="photo-grid">

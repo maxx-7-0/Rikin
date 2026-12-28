@@ -49,6 +49,18 @@ export interface LiveSmtpSettings {
   event_toggles: NotificationEventToggles;
 }
 
+export type EmailDeliveryMode = "managed" | "custom";
+export type SmsDeliveryMode = "managed" | "custom";
+
+export interface CommsDeliveryModes {
+  email_delivery_mode: EmailDeliveryMode;
+  managed_sender_address: string;
+  managed_email_reply_to: string;
+  managed_email_relay_configured: boolean;
+  sms_delivery_mode: SmsDeliveryMode;
+  managed_sms_relay_configured: boolean;
+}
+
 export interface SafeSmtpSettings {
   email_enabled: boolean;
   smtp_host: string;
@@ -378,6 +390,379 @@ async function resolveEmailHookConfig(): Promise<{
   };
 }
 
+// ── Managed vs. Custom Delivery Modes (Additive Safe Defaults) ─────
+
+export function slugifyCompanyDomainSegment(companyName: string): string {
+  const cleaned = String(companyName || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  return cleaned || "workspace";
+}
+
+export function isManagedEmailRelayConfigured(): boolean {
+  const hookUrl = (process.env.MANAGED_EMAIL_WEBHOOK_URL || "").trim();
+  if (hookUrl) return true;
+  const host = (process.env.MANAGED_SMTP_HOST || "").trim();
+  const user = (process.env.MANAGED_SMTP_USER || "").trim();
+  const pass = (process.env.MANAGED_SMTP_PASS || "").trim();
+  return Boolean(host && user && pass);
+}
+
+export function isManagedSmsRelayConfigured(): boolean {
+  return Boolean((process.env.MANAGED_SMS_WEBHOOK_URL || "").trim());
+}
+
+export async function getCommsDeliveryModes(): Promise<CommsDeliveryModes> {
+  await ensureNotificationSchema();
+  const [rows, ws, smtp, hasEmailHook, hasSmsHook] = await Promise.all([
+    query<{ key: string; value: string }>(
+      "SELECT key, value FROM app_settings WHERE key IN ('email_delivery_mode', 'managed_email_reply_to', 'sms_delivery_mode')",
+    ),
+    getWorkspaceSettings(),
+    getLiveSmtpSettings(),
+    hasEncryptedAppSetting("email_webhook_url"),
+    hasEncryptedAppSetting("sms_webhook_url"),
+  ]);
+
+  const map = new Map(rows.map((r) => [r.key, r.value]));
+  const hasCustomEmail =
+    Boolean(smtp.email_enabled && smtp.smtp_host && smtp.smtp_user && smtp.has_smtp_pass) ||
+    hasEmailHook ||
+    Boolean((process.env.EMAIL_WEBHOOK_URL || "").trim());
+  const hasCustomSms = hasSmsHook || Boolean((process.env.SMS_WEBHOOK_URL || "").trim());
+
+  const storedEmailMode = (map.get("email_delivery_mode") || "").trim().toLowerCase();
+  const emailMode: EmailDeliveryMode =
+    storedEmailMode === "managed" || storedEmailMode === "custom"
+      ? storedEmailMode
+      : hasCustomEmail
+        ? "custom"
+        : "managed";
+
+  const storedSmsMode = (map.get("sms_delivery_mode") || "").trim().toLowerCase();
+  const smsMode: SmsDeliveryMode =
+    storedSmsMode === "managed" || storedSmsMode === "custom"
+      ? storedSmsMode
+      : hasCustomSms
+        ? "custom"
+        : "managed";
+
+  const slug = slugifyCompanyDomainSegment(ws.company_name);
+  const managedSender = `noreply@${slug}.rikinops.com`;
+  const savedReplyTo = (map.get("managed_email_reply_to") ?? "").trim();
+  const replyTo = map.has("managed_email_reply_to") ? savedReplyTo : (ws.support_email || "").trim();
+
+  return {
+    email_delivery_mode: emailMode,
+    managed_sender_address: managedSender,
+    managed_email_reply_to: replyTo,
+    managed_email_relay_configured: isManagedEmailRelayConfigured(),
+    sms_delivery_mode: smsMode,
+    managed_sms_relay_configured: isManagedSmsRelayConfigured(),
+  };
+}
+
+export async function saveCommsDeliveryModes(input: {
+  email_delivery_mode?: EmailDeliveryMode;
+  managed_email_reply_to?: string;
+  sms_delivery_mode?: SmsDeliveryMode;
+}): Promise<CommsDeliveryModes> {
+  await ensureNotificationSchema();
+  if (input.email_delivery_mode === "managed" || input.email_delivery_mode === "custom") {
+    await upsertSetting("email_delivery_mode", input.email_delivery_mode);
+  }
+  if (input.managed_email_reply_to !== undefined) {
+    await upsertSetting("managed_email_reply_to", sanitizeHeaderValue(input.managed_email_reply_to));
+  }
+  if (input.sms_delivery_mode === "managed" || input.sms_delivery_mode === "custom") {
+    await upsertSetting("sms_delivery_mode", input.sms_delivery_mode);
+  }
+  return getCommsDeliveryModes();
+}
+
+export async function deliverManagedEmail(params: {
+  to: string;
+  subject: string;
+  text: string;
+  html?: string;
+  attachments?: EmailAttachment[];
+  jobId?: string;
+  jobIdentifier?: string;
+  customerId?: string;
+  customerName?: string;
+  templateKey?: string | null;
+  portalUrl?: string;
+  modes?: CommsDeliveryModes;
+}): Promise<{
+  status: "sent" | "failed" | "skipped";
+  provider: string;
+  providerMessageId: string;
+  errorMessage: string;
+}> {
+  const [modes, ws] = await Promise.all([
+    params.modes ? Promise.resolve(params.modes) : getCommsDeliveryModes(),
+    getWorkspaceSettings(),
+  ]);
+
+  const safeTo = sanitizeHeaderValue(params.to);
+  if (!isLikelyEmail(safeTo)) {
+    return {
+      status: "failed",
+      provider: "rikin_managed_email",
+      providerMessageId: "",
+      errorMessage: `Invalid recipient email address: ${safeTo || "(empty)"}`,
+    };
+  }
+
+  const fromAddress = modes.managed_sender_address;
+  const replyTo = isLikelyEmail(modes.managed_email_reply_to) ? modes.managed_email_reply_to : undefined;
+  const managedWebhookUrl = (process.env.MANAGED_EMAIL_WEBHOOK_URL || "").trim();
+  const managedWebhookToken = (process.env.MANAGED_EMAIL_WEBHOOK_TOKEN || "").trim();
+
+  if (managedWebhookUrl) {
+    const check = validateWebhookUrl(managedWebhookUrl);
+    if (!check.valid || !check.normalized) {
+      return {
+        status: "failed",
+        provider: "rikin_managed_email",
+        providerMessageId: "",
+        errorMessage: check.reason || "Blocked managed email relay URL",
+      };
+    }
+    try {
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        "User-Agent": "Rikin-ManagedComms/1.0",
+        "X-Rikin-Channel": "email",
+        "X-Rikin-Mode": "managed",
+      };
+      if (managedWebhookToken) headers["Authorization"] = `Bearer ${managedWebhookToken}`;
+      const res = await fetch(check.normalized, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          channel: "email",
+          mode: "managed",
+          to: safeTo,
+          from: fromAddress,
+          from_name: ws.company_name || "Rikin",
+          reply_to: replyTo,
+          subject: sanitizeHeaderValue(params.subject),
+          text: params.text,
+          html: params.html || undefined,
+          attachments:
+            params.attachments && params.attachments.length > 0
+              ? params.attachments.map((att) => ({
+                  filename: att.filename,
+                  content_type: att.contentType,
+                  content_base64: att.content.toString("base64"),
+                }))
+              : undefined,
+          job_id: params.jobId || "",
+          job_identifier: params.jobIdentifier || "",
+          customer_id: params.customerId || "",
+          customer_name: params.customerName || "",
+          template_key: params.templateKey ?? null,
+          portal_url: params.portalUrl || "",
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (res.ok) {
+        let providerMsgId = "";
+        try {
+          const ct = res.headers.get("content-type") || "";
+          if (ct.includes("application/json")) {
+            const json = (await res.json()) as Record<string, unknown>;
+            providerMsgId = String(json.id || json.messageId || json.message_id || "");
+          }
+        } catch {
+          // ignore non-json response body
+        }
+        return {
+          status: "sent",
+          provider: "rikin_managed_email",
+          providerMessageId: providerMsgId || `http:${res.status}`,
+          errorMessage: "",
+        };
+      }
+      return {
+        status: "failed",
+        provider: "rikin_managed_email",
+        providerMessageId: "",
+        errorMessage: `HTTP ${res.status} from managed email relay`,
+      };
+    } catch (err) {
+      return {
+        status: "failed",
+        provider: "rikin_managed_email",
+        providerMessageId: "",
+        errorMessage: ((err as Error)?.message || "Managed email relay request failed").slice(0, 260),
+      };
+    }
+  }
+
+  const smtpHost = (process.env.MANAGED_SMTP_HOST || "").trim();
+  const smtpUser = (process.env.MANAGED_SMTP_USER || "").trim();
+  const smtpPass = (process.env.MANAGED_SMTP_PASS || "").trim();
+  const smtpPortRaw = parseInt(process.env.MANAGED_SMTP_PORT || "465", 10);
+  const smtpPort = Number.isFinite(smtpPortRaw) && smtpPortRaw >= 1 && smtpPortRaw <= 65535 ? smtpPortRaw : 465;
+  const smtpSecure = parseBoolSetting(process.env.MANAGED_SMTP_SECURE, smtpPort === 465);
+
+  if (smtpHost && smtpUser && smtpPass) {
+    try {
+      const transporter = nodemailer.createTransport({
+        host: smtpHost,
+        port: smtpPort,
+        secure: smtpSecure,
+        requireTLS: !smtpSecure && smtpPort === 587,
+        auth: { user: smtpUser, pass: smtpPass },
+        connectionTimeout: 10_000,
+        greetingTimeout: 10_000,
+        socketTimeout: 15_000,
+      });
+      const safeFromName = sanitizeHeaderValue(ws.company_name || "Rikin").replace(/"/g, "");
+      const info = await transporter.sendMail({
+        from: safeFromName ? `"${safeFromName}" <${fromAddress}>` : fromAddress,
+        replyTo,
+        to: safeTo,
+        subject: sanitizeHeaderValue(params.subject),
+        text: params.text,
+        html: params.html || undefined,
+        attachments:
+          params.attachments && params.attachments.length > 0
+            ? params.attachments.map((att) => ({
+                filename: att.filename,
+                content: att.content,
+                contentType: att.contentType,
+              }))
+            : undefined,
+      });
+      return {
+        status: "sent",
+        provider: "rikin_managed_email",
+        providerMessageId: String(info?.messageId || ""),
+        errorMessage: "",
+      };
+    } catch (err) {
+      return {
+        status: "failed",
+        provider: "rikin_managed_email",
+        providerMessageId: "",
+        errorMessage: ((err as Error)?.message || "Managed SMTP relay failed").slice(0, 300),
+      };
+    }
+  }
+
+  return {
+    status: "skipped",
+    provider: "rikin_managed_email",
+    providerMessageId: "",
+    errorMessage:
+      "Managed Email relay is not configured on this server (set MANAGED_EMAIL_WEBHOOK_URL or MANAGED_SMTP_* env vars, or switch Email Delivery Mode to Custom SMTP / Webhook Relay).",
+  };
+}
+
+export async function deliverManagedSms(params: {
+  to: string;
+  body: string;
+  jobId: string;
+  jobIdentifier: string;
+  customerId: string;
+  customerName: string;
+  eventType: string;
+  portalUrl: string;
+}): Promise<{
+  status: "sent" | "failed" | "skipped";
+  provider: string;
+  providerMessageId: string;
+  errorMessage: string;
+}> {
+  const managedSmsUrl = (process.env.MANAGED_SMS_WEBHOOK_URL || "").trim();
+  const managedSmsToken = (process.env.MANAGED_SMS_WEBHOOK_TOKEN || "").trim();
+  const managedFrom = (process.env.MANAGED_SMS_FROM_NUMBER || "").trim();
+
+  if (!managedSmsUrl) {
+    return {
+      status: "skipped",
+      provider: "rikin_managed_sms",
+      providerMessageId: "",
+      errorMessage:
+        "Managed SMS relay is not configured on this server (set MANAGED_SMS_WEBHOOK_URL env var, or switch SMS Delivery Mode to Bring Your Own Webhook Relay).",
+    };
+  }
+
+  const check = validateWebhookUrl(managedSmsUrl);
+  if (!check.valid || !check.normalized) {
+    return {
+      status: "failed",
+      provider: "rikin_managed_sms",
+      providerMessageId: "",
+      errorMessage: check.reason || "Blocked managed SMS relay URL",
+    };
+  }
+
+  try {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      "User-Agent": "Rikin-ManagedComms/1.0",
+      "X-Rikin-Channel": "sms",
+      "X-Rikin-Mode": "managed",
+    };
+    if (managedSmsToken) headers["Authorization"] = `Bearer ${managedSmsToken}`;
+    const res = await fetch(check.normalized, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        channel: "sms",
+        mode: "managed",
+        to: params.to,
+        from: managedFrom || undefined,
+        body: params.body,
+        job_id: params.jobId,
+        job_identifier: params.jobIdentifier,
+        customer_id: params.customerId,
+        customer_name: params.customerName,
+        template_key: params.eventType,
+        portal_url: params.portalUrl,
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (res.ok) {
+      let providerMsgId = "";
+      try {
+        const ct = res.headers.get("content-type") || "";
+        if (ct.includes("application/json")) {
+          const json = (await res.json()) as Record<string, unknown>;
+          providerMsgId = String(json.sid || json.id || json.messageId || json.message_id || "");
+        }
+      } catch {
+        // ignore non-json body
+      }
+      return {
+        status: "sent",
+        provider: "rikin_managed_sms",
+        providerMessageId: providerMsgId || `http:${res.status}`,
+        errorMessage: "",
+      };
+    }
+    return {
+      status: "failed",
+      provider: "rikin_managed_sms",
+      providerMessageId: "",
+      errorMessage: `HTTP ${res.status} from managed SMS relay`,
+    };
+  } catch (err) {
+    return {
+      status: "failed",
+      provider: "rikin_managed_sms",
+      providerMessageId: "",
+      errorMessage: ((err as Error)?.message || "Managed SMS relay request failed").slice(0, 260),
+    };
+  }
+}
+
 // ── Direct SMTP Delivery via Nodemailer ────────────────────────────
 
 export interface EmailAttachment {
@@ -493,6 +878,24 @@ export async function deliverEmailWithFallback(params: {
   providerMessageId: string;
   errorMessage: string;
 }> {
+  const modes = await getCommsDeliveryModes();
+  if (modes.email_delivery_mode === "managed") {
+    return deliverManagedEmail({
+      to: params.to,
+      subject: params.subject,
+      text: params.text,
+      html: params.html,
+      attachments: params.attachments,
+      jobId: params.jobId,
+      jobIdentifier: params.jobIdentifier,
+      customerId: params.customerId,
+      customerName: params.customerName,
+      templateKey: params.templateKey,
+      portalUrl: params.portalUrl,
+      modes,
+    });
+  }
+
   const smtp = params.smtp ?? (await getLiveSmtpSettings());
   const smtpConfigured = Boolean(smtp.smtp_host && smtp.smtp_user && smtp.smtp_pass);
 
@@ -596,6 +999,28 @@ export async function deliverEmailWithFallback(params: {
       ? "SMTP enabled but host, username, or password is missing"
       : "SMTP Email is disabled and no Email delivery hook is configured",
   };
+}
+
+export async function deliverSmsWithMode(params: {
+  to: string;
+  body: string;
+  jobId: string;
+  jobIdentifier: string;
+  customerId: string;
+  customerName: string;
+  eventType: string;
+  portalUrl: string;
+}): Promise<{
+  status: "sent" | "failed" | "skipped";
+  provider: string;
+  providerMessageId: string;
+  errorMessage: string;
+}> {
+  const modes = await getCommsDeliveryModes();
+  if (modes.sms_delivery_mode === "managed") {
+    return deliverManagedSms(params);
+  }
+  return deliverSmsViaExistingHook(params);
 }
 
 async function deliverSmsViaExistingHook(params: {
@@ -1369,7 +1794,7 @@ export async function dispatchLifecycleNotification(params: {
       });
     }
 
-    const delivery = await deliverSmsViaExistingHook({
+    const delivery = await deliverSmsWithMode({
       to: recipient,
       body: content.text,
       jobId: ctx.jobId,
@@ -1477,15 +1902,51 @@ export async function sendTestSmtpEmail(params: {
   origin?: string;
 }): Promise<{
   ok: boolean;
-  status: "sent" | "failed";
+  status: "sent" | "failed" | "skipped";
   provider: string;
   providerMessageId: string;
   errorMessage: string;
 }> {
-  const [smtp, ws] = await Promise.all([getLiveSmtpSettings(), getWorkspaceSettings()]);
+  const [smtp, ws, modes] = await Promise.all([
+    getLiveSmtpSettings(),
+    getWorkspaceSettings(),
+    getCommsDeliveryModes(),
+  ]);
   const cleanOrigin = (params.origin || "").replace(/\/+$/, "");
   const effectiveLogoPath = ws.logo_light_url || "/assets/aistudio/1797393625025_5df67f48.jpg";
   const logoAbsoluteUrl = cleanOrigin ? `${cleanOrigin}${effectiveLogoPath}` : effectiveLogoPath;
+
+  if (modes.email_delivery_mode === "managed") {
+    const subject = `${ws.company_name || "Service Elite"} — Managed Email Test`;
+    const text = `This is a test email from ${ws.company_name || "Service Elite"} via Rikin Managed Email (${modes.managed_sender_address}).`;
+    const html = buildBrandEmailShell({
+      ws,
+      logoAbsoluteUrl,
+      preheader: "Managed Email test succeeded",
+      eyebrow: "Managed Email Verification",
+      headline: "Rikin Managed Email Verified",
+      bodyHtml: `
+        <p style="margin:0 0 12px 0;font-size:14px;line-height:1.55;color:#334155;">
+          Your Managed Email delivery configuration in Admin Settings successfully delivered this test email.
+        </p>
+        ${buildKeyValueRowsHtml([
+          ["Sender Address", modes.managed_sender_address],
+          ["Reply-To", modes.managed_email_reply_to || "(workspace default)"],
+        ])}
+      `,
+    });
+    const res = await deliverManagedEmail({
+      to: params.to,
+      subject,
+      text,
+      html,
+      modes,
+    });
+    return {
+      ok: res.status === "sent",
+      ...res,
+    };
+  }
 
   const subject = `${ws.company_name || "Service Elite"} — SMTP Test Email`;
   const text = `This is a test email from ${ws.company_name || "Service Elite"} confirming your SMTP settings (${smtp.smtp_host}:${smtp.smtp_port}, ${smtp.smtp_secure ? "SSL/TLS" : "STARTTLS"}) are working.`;

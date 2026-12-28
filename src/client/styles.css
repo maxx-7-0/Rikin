@@ -16123,6 +16123,119 @@ body.rikin-scroll-locked {
   }
 }
 
+/* ── Pass 3 Trade-Shop Settings Controls ─────────────────────────────── */
+
+.settings-mode-selector {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.settings-mode-option {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  width: 100%;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--card-bg);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.settings-mode-option:hover:not(:disabled) {
+  border-color: var(--primary);
+}
+
+.settings-mode-option.is-active {
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 8%, var(--card-bg));
+  box-shadow: inset 0 0 0 1px var(--primary);
+}
+
+.settings-mode-option:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+.settings-mode-option strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.settings-mode-option span {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+.settings-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.settings-status-pill.is-ok {
+  color: var(--success, #16a34a);
+  background: var(--success-tint, rgba(22, 163, 74, 0.12));
+  border-color: color-mix(in srgb, var(--success, #16a34a) 30%, transparent);
+}
+
+.settings-status-pill.is-warn {
+  color: var(--warning, #d97706);
+  background: var(--warning-tint, rgba(217, 119, 6, 0.12));
+  border-color: color-mix(in srgb, var(--warning, #d97706) 35%, transparent);
+}
+
+.settings-inline-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--info-tint, rgba(59, 130, 246, 0.08));
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.45;
+  margin-bottom: 12px;
+}
+
+.settings-inline-notice.is-warn {
+  background: var(--warning-tint, rgba(217, 119, 6, 0.1));
+  border-color: color-mix(in srgb, var(--warning, #d97706) 35%, transparent);
+  color: var(--text);
+}
+
+.chip-portal-pdf {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--primary) 28%, transparent);
+}
+
+
 
 
 

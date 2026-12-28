@@ -31,7 +31,10 @@ export type PermissionKey =
   | "action.view_part_cost"
   | "action.quotes.create_send"
   | "action.payments.collect"
+  | "action.payments.void_refund"
   | "action.invoice.apply_credit"
+  | "action.timesheets.approve_pay"
+  | "action.accounting.executive_kpis"
   | "action.report.publish"
   | "action.report.send"
   | "action.pricebook.edit"
@@ -174,8 +177,8 @@ export const PERMISSIONS_CATALOG: readonly PermissionDefinition[] = [
   {
     key: "action.jobs.delete",
     group: "action",
-    label: "Delete Jobs & Customers",
-    description: "Permanently delete jobs, customers, equipment, or core operational records.",
+    label: "Delete Customers & Jobs",
+    description: "Permanently delete customers, jobs, equipment, or core operational records.",
   },
   {
     key: "action.inventory.receive_mint",
@@ -224,13 +227,31 @@ export const PERMISSIONS_CATALOG: readonly PermissionDefinition[] = [
     key: "action.payments.collect",
     group: "action",
     label: "Collect Payments on Tickets",
-    description: "Collect Cash, Check, Stripe Card, and Scan-to-Pay QR payments inside open tickets. Voiding payments remains restricted to Admins and Dispatchers.",
+    description: "Collect Cash, Check, Stripe Card, and Scan-to-Pay QR payments inside open tickets. Voiding or refunding payments is controlled separately by Void / Refund Payments.",
+  },
+  {
+    key: "action.payments.void_refund",
+    group: "action",
+    label: "Void / Refund Payments",
+    description: "Void, reverse, or refund recorded ticket and invoice payments (decoupled from Collect Payments).",
   },
   {
     key: "action.invoice.apply_credit",
     group: "action",
     label: "Apply Fee / Diagnostic Credits on Draft Invoices",
     description: "Apply auditable diagnostic or prior-invoice fee credits to draft invoices (linked to a paid source invoice).",
+  },
+  {
+    key: "action.timesheets.approve_pay",
+    group: "action",
+    label: "Approve Timesheets & Manage Tech Pay",
+    description: "Approve or reject technician timesheets, lock payroll periods, and manage technician pay rates.",
+  },
+  {
+    key: "action.accounting.executive_kpis",
+    group: "action",
+    label: "Access Bigcapital Accounting & Executive KPIs",
+    description: "Access the integrated Bigcapital accounting workspace, executive revenue/margin KPIs, and financial analytics.",
   },
   {
     key: "action.report.publish",
@@ -360,7 +381,10 @@ export const PERMISSION_UI_GROUPS: readonly PermissionUiGroup[] = [
       "action.view_part_cost",
       "action.quotes.create_send",
       "action.payments.collect",
+      "action.payments.void_refund",
       "action.invoice.apply_credit",
+      "action.timesheets.approve_pay",
+      "action.accounting.executive_kpis",
       "action.pricebook.edit",
       "action.data.export",
     ],

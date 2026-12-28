@@ -115,6 +115,7 @@ export interface CustomFieldDefinition {
   placeholder: string | null;
   is_required: boolean;
   show_on_hud_card?: boolean;
+  show_on_portal_pdf?: boolean;
   sort_order: number;
   visibility_rules: VisibilityRulesConfig | null;
   editable_role_ids?: string[];

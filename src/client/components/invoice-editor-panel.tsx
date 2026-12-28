@@ -79,7 +79,7 @@ export function InvoiceEditorPanel({
   const [newDesc, setNewDesc] = useState("");
   const [newQty, setNewQty] = useState("1");
   const [newPrice, setNewPrice] = useState("");
-  const [newTaxable, setNewTaxable] = useState(true);
+  const [newTaxable, setNewTaxable] = useState(() => Boolean(workspace.tax_labor_default));
   const [pricebookItems, setPricebookItems] = useState<PricebookItem[]>([]);
   const [pickerSearch, setPickerSearch] = useState("");
   const [addingLine, setAddingLine] = useState(false);
@@ -706,7 +706,7 @@ export function InvoiceEditorPanel({
                             unit_price: price,
                             source_type: "manual",
                             source_part_id: m.id,
-                            is_taxable: true,
+                            is_taxable: workspace.tax_parts_default !== false,
                           })
                         }
                       >
@@ -907,7 +907,26 @@ export function InvoiceEditorPanel({
               <tr>
                 <td colSpan={3} class="text-right text-muted">
                   {isDraft && editingTaxRate ? (
-                    <span class="inline-confirm-group" style={{ justifyContent: "flex-end" }}>
+                    <span class="inline-confirm-group" style={{ justifyContent: "flex-end", flexWrap: "wrap" }}>
+                      {workspace.tax_zones && workspace.tax_zones.length > 0 && (
+                        <select
+                          class="input input-sm"
+                          style={{ width: "auto", maxWidth: 165 }}
+                          aria-label="Select Tax Zone"
+                          value=""
+                          onChange={(e) => {
+                            const val = (e.target as HTMLSelectElement).value;
+                            if (val !== "") setTaxRateInput(val);
+                          }}
+                        >
+                          <option value="">Tax zone...</option>
+                          {workspace.tax_zones.map((z) => (
+                            <option key={z.id} value={String(z.rate_percent)}>
+                              {z.name} ({z.rate_percent}%)
+                            </option>
+                          ))}
+                        </select>
+                      )}
                       <span>Tax %</span>
                       <input
                         type="number"

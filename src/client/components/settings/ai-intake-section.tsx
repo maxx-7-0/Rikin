@@ -9,6 +9,7 @@ import {
   Lock,
   RefreshCw,
   Save,
+  ShieldCheck,
   Sparkles,
   Terminal,
   Trash2,
@@ -29,6 +30,11 @@ export function AiIntakeSettingsSection({
   const [aiSettings, setAiSettings] = useState<AiSettingsPublic | null>(null);
   const [aiForm, setAiForm] = useState<{
     enabled: boolean;
+    routing_mode: "managed_gateway" | "byok";
+    managed_gateway_url: string;
+    managed_monthly_budget_usd: number;
+    managed_fallback_model: string;
+    pii_redaction_enabled: boolean;
     provider_mode: AiProviderMode | "";
     base_url: string;
     model: string;
@@ -36,6 +42,11 @@ export function AiIntakeSettingsSection({
     timeout_sec: number;
   }>({
     enabled: true,
+    routing_mode: "byok",
+    managed_gateway_url: "",
+    managed_monthly_budget_usd: 25,
+    managed_fallback_model: "local-fallback",
+    pii_redaction_enabled: true,
     provider_mode: "",
     base_url: "",
     model: "",
@@ -45,6 +56,9 @@ export function AiIntakeSettingsSection({
   const [aiKeyInput, setAiKeyInput] = useState("");
   const [showAiKey, setShowAiKey] = useState(false);
   const [editingAiKey, setEditingAiKey] = useState(false);
+  const [managedKeyInput, setManagedKeyInput] = useState("");
+  const [showManagedKey, setShowManagedKey] = useState(false);
+  const [editingManagedKey, setEditingManagedKey] = useState(false);
   const [savingAi, setSavingAi] = useState(false);
   const [testingAi, setTestingAi] = useState(false);
   const [aiTestResult, setAiTestResult] = useState<{
@@ -64,12 +78,19 @@ export function AiIntakeSettingsSection({
     filename?: string | null;
     mime_type?: string | null;
   } | null>(null);
-  const [confirmClearKey, setConfirmClearKey] = useState(false);
+  const [confirmClearKey, setConfirmClearKey] = useState<false | "byok" | "managed">(false);
 
   const applyAiSettingsState = (res: AiSettingsPublic) => {
     setAiSettings(res);
     setAiForm({
       enabled: Boolean(res.enabled),
+      routing_mode: res.routing_mode === "managed_gateway" ? "managed_gateway" : "byok",
+      managed_gateway_url: res.managed_gateway_url || "",
+      managed_monthly_budget_usd: Number.isFinite(Number(res.managed_monthly_budget_usd))
+        ? Number(res.managed_monthly_budget_usd)
+        : 25,
+      managed_fallback_model: res.managed_fallback_model || "local-fallback",
+      pii_redaction_enabled: res.pii_redaction_enabled !== false,
       provider_mode: res.provider_mode || "",
       base_url: res.base_url || "",
       model: res.model || "",
@@ -79,6 +100,9 @@ export function AiIntakeSettingsSection({
     setEditingAiKey(false);
     setAiKeyInput("");
     setShowAiKey(false);
+    setEditingManagedKey(false);
+    setManagedKeyInput("");
+    setShowManagedKey(false);
   };
 
   const refreshAiLogs = async () => {
@@ -120,10 +144,17 @@ export function AiIntakeSettingsSection({
     onSavedBanner(null);
     setAiTestResult(null);
     const trimmedKey = (aiKeyInput || "").trim();
+    const trimmedManagedKey = (managedKeyInput || "").trim();
     const trimmedMode = (aiForm.provider_mode || "").trim();
     try {
       const updated = await api<AiSettingsPublic>("PUT", "/api/settings/ai", {
         enabled: aiForm.enabled,
+        routing_mode: aiForm.routing_mode,
+        managed_gateway_url: (aiForm.managed_gateway_url || "").trim(),
+        managed_monthly_budget_usd: Math.max(0, Number(aiForm.managed_monthly_budget_usd) || 0),
+        managed_fallback_model: (aiForm.managed_fallback_model || "").trim() || "local-fallback",
+        pii_redaction_enabled: aiForm.pii_redaction_enabled,
+        ...(trimmedManagedKey ? { managed_virtual_api_key: trimmedManagedKey } : {}),
         ...(trimmedMode ? { provider_mode: trimmedMode as AiProviderMode } : {}),
         base_url: (aiForm.base_url || "").trim(),
         model: (aiForm.model || "").trim(),
@@ -134,7 +165,7 @@ export function AiIntakeSettingsSection({
       applyAiSettingsState(updated);
       onSavedBanner(
         updated.enabled
-          ? trimmedKey
+          ? trimmedKey || trimmedManagedKey
             ? "AI Document Parser settings saved & API key encrypted on server."
             : "AI Document Parser settings saved."
           : "AI Document Parser disabled — all manual workflows and file attachments remain active.",
@@ -147,15 +178,22 @@ export function AiIntakeSettingsSection({
   };
 
   const handleClearAiKey = async () => {
+    if (!confirmClearKey) return;
     setSavingAi(true);
     onSavedBanner(null);
     try {
-      const updated = await api<AiSettingsPublic>("PUT", "/api/settings/ai", {
-        clear_api_key: true,
-      });
+      const updated = await api<AiSettingsPublic>(
+        "PUT",
+        "/api/settings/ai",
+        confirmClearKey === "managed" ? { clear_managed_virtual_api_key: true } : { clear_api_key: true },
+      );
       applyAiSettingsState(updated);
       setConfirmClearKey(false);
-      onSavedBanner("Removed saved AI Provider API key from server.");
+      onSavedBanner(
+        confirmClearKey === "managed"
+          ? "Removed saved Managed AI Gateway virtual API key from server."
+          : "Removed saved AI Provider API key from server.",
+      );
     } catch (err) {
       onError((err as Error).message);
     } finally {
@@ -168,6 +206,7 @@ export function AiIntakeSettingsSection({
     setTestingAi(true);
     setAiTestResult(null);
     const trimmedKey = (aiKeyInput || "").trim();
+    const trimmedManagedKey = (managedKeyInput || "").trim();
     const trimmedMode = (aiForm.provider_mode || "").trim();
     try {
       const res = await api<{
@@ -178,6 +217,12 @@ export function AiIntakeSettingsSection({
         sample?: { status: string; echo: string };
         error?: string;
       }>("POST", "/api/ai/test", {
+        routing_mode: aiForm.routing_mode,
+        managed_gateway_url: (aiForm.managed_gateway_url || "").trim(),
+        managed_monthly_budget_usd: Math.max(0, Number(aiForm.managed_monthly_budget_usd) || 0),
+        managed_fallback_model: (aiForm.managed_fallback_model || "").trim() || "local-fallback",
+        pii_redaction_enabled: aiForm.pii_redaction_enabled,
+        ...(trimmedManagedKey ? { managed_virtual_api_key: trimmedManagedKey } : {}),
         ...(trimmedMode ? { provider_mode: trimmedMode as AiProviderMode } : {}),
         base_url: (aiForm.base_url || "").trim(),
         model: (aiForm.model || "").trim(),
@@ -243,7 +288,34 @@ export function AiIntakeSettingsSection({
           </div>
         )}
 
-        {aiSettings && aiSettings.presets.length > 0 && (
+        <div class="settings-mode-selector" role="radiogroup" aria-label="AI Routing Mode" style={{ marginBottom: 14 }}>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={aiForm.routing_mode === "managed_gateway"}
+            class={`settings-mode-option${aiForm.routing_mode === "managed_gateway" ? " is-active" : ""}`}
+            onClick={() => setAiForm({ ...aiForm, routing_mode: "managed_gateway" })}
+          >
+            <strong>Managed Gateway (ManageLLM / Included Allowance)</strong>
+            <span class="text-muted">
+              Route document extraction through a managed AI gateway with virtual key vault, monthly spend cap, and fallback alias.
+            </span>
+          </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={aiForm.routing_mode === "byok"}
+            class={`settings-mode-option${aiForm.routing_mode === "byok" ? " is-active" : ""}`}
+            onClick={() => setAiForm({ ...aiForm, routing_mode: "byok" })}
+          >
+            <strong>Bring Your Own Key (BYOK)</strong>
+            <span class="text-muted">
+              Connect directly to Google Gemini, OpenAI, OpenRouter, local Ollama / LM Studio, or an allowlisted CLI tool.
+            </span>
+          </button>
+        </div>
+
+        {aiForm.routing_mode === "byok" && aiSettings && aiSettings.presets.length > 0 && (
           <div class="ai-presets-bar">
             <span class="ai-presets-label">Quick Presets:</span>
             <div class="ai-presets-list">
@@ -274,174 +346,349 @@ export function AiIntakeSettingsSection({
         )}
 
         <form class="settings-form" onSubmit={(e) => void handleSaveAiSettings(e)}>
-          <div class="settings-form-grid">
-            <div class="form-group">
-              <label htmlFor="ai-provider-mode">Provider Transport Mode</label>
-              <select
-                id="ai-provider-mode"
-                value={aiForm.provider_mode}
-                onChange={(e) =>
-                  setAiForm({
-                    ...aiForm,
-                    provider_mode: (e.target as HTMLSelectElement).value as AiProviderMode | "",
-                  })
-                }
-              >
-                {!aiForm.provider_mode && (
-                  <option value="" disabled>
-                    Select provider transport mode...
-                  </option>
-                )}
-                <option value="openai_compat">OpenAI-Compatible HTTP API (Gemini, OpenAI, OpenRouter, LM Studio)</option>
-                <option value="ollama">Native Ollama HTTP API (Grammar-Constrained JSON)</option>
-                {aiSettings?.cli_available && (
-                  <option value="cli">Local CLI Command Runner (Allowlisted Executable)</option>
-                )}
-              </select>
-            </div>
-
-            <div class="form-group">
-              <label htmlFor="ai-timeout">Request Timeout (Seconds)</label>
-              <input
-                id="ai-timeout"
-                type="number"
-                min={5}
-                max={180}
-                class="mono-num"
-                value={aiForm.timeout_sec}
-                onInput={(e) =>
-                  setAiForm({ ...aiForm, timeout_sec: parseInt((e.target as HTMLInputElement).value, 10) || 45 })
-                }
-              />
-            </div>
-
-            {aiForm.provider_mode === "cli" ? (
-              <div class="form-group full-width">
-                <label htmlFor="ai-cli-command">
-                  <span class="settings-label-row">
-                    <Terminal size={14} /> Local CLI Command Template
-                  </span>
-                </label>
-                <input
-                  id="ai-cli-command"
-                  type="text"
-                  class="mono-num"
-                  placeholder="ollama run qwen3:8b --format json"
-                  value={aiForm.cli_command}
-                  onInput={(e) => setAiForm({ ...aiForm, cli_command: (e.target as HTMLInputElement).value })}
-                />
-                <span class="settings-key-meta">
-                  Admin-only, executed without a shell. Allowed executables:{" "}
-                  <code>{(aiSettings?.allowed_cli_executables || ["ollama", "llm", "claude"]).join(", ")}</code>.
-                </span>
-              </div>
-            ) : (
-              <>
-                <div class="form-group">
-                  <label htmlFor="ai-base-url">Base URL</label>
+          {aiForm.routing_mode === "managed_gateway" ? (
+            <>
+              <div class="settings-form-grid">
+                <div class="form-group full-width">
+                  <label htmlFor="ai-managed-gateway-url">Managed Gateway URL (OpenAI-Compatible)</label>
                   <input
-                    id="ai-base-url"
+                    id="ai-managed-gateway-url"
                     type="url"
-                    placeholder={
-                      aiForm.provider_mode === "ollama"
-                        ? "http://127.0.0.1:11434"
-                        : "https://generativelanguage.googleapis.com/v1beta/openai"
+                    placeholder="https://gateway.managellm.example/v1"
+                    value={aiForm.managed_gateway_url}
+                    onInput={(e) =>
+                      setAiForm({ ...aiForm, managed_gateway_url: (e.target as HTMLInputElement).value })
                     }
-                    value={aiForm.base_url}
-                    onInput={(e) => setAiForm({ ...aiForm, base_url: (e.target as HTMLInputElement).value })}
                   />
                 </div>
                 <div class="form-group">
-                  <label htmlFor="ai-model">Model Name</label>
+                  <label htmlFor="ai-managed-primary-model">Primary Model Alias</label>
                   <input
-                    id="ai-model"
+                    id="ai-managed-primary-model"
                     type="text"
                     class="mono-num"
-                    placeholder={aiForm.provider_mode === "ollama" ? "qwen3:8b" : "gemini-2.5-flash"}
+                    placeholder="rikin-intake-default"
                     value={aiForm.model}
                     onInput={(e) => setAiForm({ ...aiForm, model: (e.target as HTMLInputElement).value })}
                   />
                 </div>
-              </>
-            )}
-          </div>
-
-          {aiForm.provider_mode !== "cli" && (
-            aiSettings?.has_saved_key && !editingAiKey ? (
-              <div class="vault-status-box">
-                <div class="vault-status-info">
-                  <Lock size={15} class="vault-lock-icon" />
-                  <div>
-                    <strong>AI Provider API Key</strong>
-                    <span class="vault-status-text">Saved &amp; encrypted on server — hidden from view</span>
-                  </div>
+                <div class="form-group">
+                  <label htmlFor="ai-managed-fallback-model">Local Fallback Model Alias</label>
+                  <input
+                    id="ai-managed-fallback-model"
+                    type="text"
+                    class="mono-num"
+                    placeholder="local-fallback"
+                    value={aiForm.managed_fallback_model}
+                    onInput={(e) =>
+                      setAiForm({ ...aiForm, managed_fallback_model: (e.target as HTMLInputElement).value })
+                    }
+                  />
                 </div>
-                <div class="vault-status-actions">
-                  <button
-                    type="button"
-                    class="btn btn-sm"
-                    onClick={() => {
-                      setEditingAiKey(true);
-                      setAiKeyInput("");
-                      setShowAiKey(false);
-                    }}
-                  >
-                    Replace Key
-                  </button>
-                  <button
-                    type="button"
-                    class="btn btn-sm"
-                    disabled={savingAi}
-                    onClick={() => setConfirmClearKey(true)}
-                  >
-                    <Trash2 size={14} /> Remove
-                  </button>
+                <div class="form-group">
+                  <label htmlFor="ai-managed-budget">Monthly Spend Budget Cap (USD)</label>
+                  <input
+                    id="ai-managed-budget"
+                    type="number"
+                    min={0}
+                    max={100000}
+                    step="1"
+                    class="mono-num"
+                    value={aiForm.managed_monthly_budget_usd}
+                    onInput={(e) =>
+                      setAiForm({
+                        ...aiForm,
+                        managed_monthly_budget_usd: Math.max(0, Number((e.target as HTMLInputElement).value) || 0),
+                      })
+                    }
+                  />
+                </div>
+                <div class="form-group">
+                  <label htmlFor="ai-timeout">Request Timeout (Seconds)</label>
+                  <input
+                    id="ai-timeout"
+                    type="number"
+                    min={5}
+                    max={180}
+                    class="mono-num"
+                    value={aiForm.timeout_sec}
+                    onInput={(e) =>
+                      setAiForm({ ...aiForm, timeout_sec: parseInt((e.target as HTMLInputElement).value, 10) || 45 })
+                    }
+                  />
                 </div>
               </div>
-            ) : (
-              <div class="settings-key-box">
-                <label class="form-group" htmlFor="settings-ai-key">
-                  <span class="settings-label-row">
-                    <KeyRound size={14} />{" "}
-                    {editingAiKey
-                      ? "Replace AI Provider API Key"
-                      : "API Key (Write-Only Vault · Leave blank for local Ollama / LM Studio)"}
-                  </span>
-                  <div class="settings-key-input-row">
-                    <input
-                      id="settings-ai-key"
-                      type={showAiKey ? "text" : "password"}
-                      autoComplete="new-password"
-                      placeholder="sk-... or AIza... (encrypted on server once saved)"
-                      value={aiKeyInput}
-                      onInput={(e) => setAiKeyInput((e.target as HTMLInputElement).value)}
-                    />
+
+              {aiSettings?.has_managed_virtual_api_key && !editingManagedKey ? (
+                <div class="vault-status-box">
+                  <div class="vault-status-info">
+                    <Lock size={15} class="vault-lock-icon" />
+                    <div>
+                      <strong>Managed Gateway Virtual API Key</strong>
+                      <span class="vault-status-text">Saved &amp; encrypted on server — hidden from view</span>
+                    </div>
+                  </div>
+                  <div class="vault-status-actions">
                     <button
                       type="button"
                       class="btn btn-sm"
-                      onClick={() => setShowAiKey((s) => !s)}
-                      aria-label={showAiKey ? "Hide AI API key" : "Show AI API key"}
+                      onClick={() => {
+                        setEditingManagedKey(true);
+                        setManagedKeyInput("");
+                        setShowManagedKey(false);
+                      }}
                     >
-                      {showAiKey ? <EyeOff size={14} /> : <Eye size={14} />}
+                      Replace Key
                     </button>
-                    {editingAiKey && (
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      disabled={savingAi}
+                      onClick={() => setConfirmClearKey("managed")}
+                    >
+                      <Trash2 size={14} /> Remove
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div class="settings-key-box">
+                  <label class="form-group" htmlFor="settings-managed-ai-key">
+                    <span class="settings-label-row">
+                      <KeyRound size={14} />{" "}
+                      {editingManagedKey
+                        ? "Replace Managed Virtual API Key"
+                        : "Virtual API Key (Write-Only Encrypted Vault)"}
+                    </span>
+                    <div class="settings-key-input-row">
+                      <input
+                        id="settings-managed-ai-key"
+                        type={showManagedKey ? "text" : "password"}
+                        autoComplete="new-password"
+                        placeholder="mllm_live_... (encrypted on server once saved)"
+                        value={managedKeyInput}
+                        onInput={(e) => setManagedKeyInput((e.target as HTMLInputElement).value)}
+                      />
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        onClick={() => setShowManagedKey((s) => !s)}
+                        aria-label={showManagedKey ? "Hide virtual API key" : "Show virtual API key"}
+                      >
+                        {showManagedKey ? <EyeOff size={14} /> : <Eye size={14} />}
+                      </button>
+                      {editingManagedKey && (
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          onClick={() => {
+                            setEditingManagedKey(false);
+                            setManagedKeyInput("");
+                            setShowManagedKey(false);
+                          }}
+                        >
+                          Cancel
+                        </button>
+                      )}
+                    </div>
+                  </label>
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              <div class="settings-form-grid">
+                <div class="form-group">
+                  <label htmlFor="ai-provider-mode">Provider Transport Mode</label>
+                  <select
+                    id="ai-provider-mode"
+                    value={aiForm.provider_mode}
+                    onChange={(e) =>
+                      setAiForm({
+                        ...aiForm,
+                        provider_mode: (e.target as HTMLSelectElement).value as AiProviderMode | "",
+                      })
+                    }
+                  >
+                    {!aiForm.provider_mode && (
+                      <option value="" disabled>
+                        Select provider transport mode...
+                      </option>
+                    )}
+                    <option value="openai_compat">OpenAI-Compatible HTTP API (Gemini, OpenAI, OpenRouter, LM Studio)</option>
+                    <option value="ollama">Native Ollama HTTP API (Grammar-Constrained JSON)</option>
+                    {aiSettings?.cli_available && (
+                      <option value="cli">Local CLI Command Runner (Allowlisted Executable)</option>
+                    )}
+                  </select>
+                </div>
+
+                <div class="form-group">
+                  <label htmlFor="ai-timeout">Request Timeout (Seconds)</label>
+                  <input
+                    id="ai-timeout"
+                    type="number"
+                    min={5}
+                    max={180}
+                    class="mono-num"
+                    value={aiForm.timeout_sec}
+                    onInput={(e) =>
+                      setAiForm({ ...aiForm, timeout_sec: parseInt((e.target as HTMLInputElement).value, 10) || 45 })
+                    }
+                  />
+                </div>
+
+                {aiForm.provider_mode === "cli" ? (
+                  <div class="form-group full-width">
+                    <label htmlFor="ai-cli-command">
+                      <span class="settings-label-row">
+                        <Terminal size={14} /> Local CLI Command Template
+                      </span>
+                    </label>
+                    <input
+                      id="ai-cli-command"
+                      type="text"
+                      class="mono-num"
+                      placeholder="ollama run qwen3:8b --format json"
+                      value={aiForm.cli_command}
+                      onInput={(e) => setAiForm({ ...aiForm, cli_command: (e.target as HTMLInputElement).value })}
+                    />
+                    <span class="settings-key-meta">
+                      Admin-only, executed without a shell. Allowed executables:{" "}
+                      <code>{(aiSettings?.allowed_cli_executables || ["ollama", "llm", "claude"]).join(", ")}</code>.
+                    </span>
+                  </div>
+                ) : (
+                  <>
+                    <div class="form-group">
+                      <label htmlFor="ai-base-url">Base URL</label>
+                      <input
+                        id="ai-base-url"
+                        type="url"
+                        placeholder={
+                          aiForm.provider_mode === "ollama"
+                            ? "http://127.0.0.1:11434"
+                            : "https://generativelanguage.googleapis.com/v1beta/openai"
+                        }
+                        value={aiForm.base_url}
+                        onInput={(e) => setAiForm({ ...aiForm, base_url: (e.target as HTMLInputElement).value })}
+                      />
+                    </div>
+                    <div class="form-group">
+                      <label htmlFor="ai-model">Model Name</label>
+                      <input
+                        id="ai-model"
+                        type="text"
+                        class="mono-num"
+                        placeholder={aiForm.provider_mode === "ollama" ? "qwen3:8b" : "gemini-2.5-flash"}
+                        value={aiForm.model}
+                        onInput={(e) => setAiForm({ ...aiForm, model: (e.target as HTMLInputElement).value })}
+                      />
+                    </div>
+                  </>
+                )}
+              </div>
+
+              {aiForm.provider_mode !== "cli" && (
+                aiSettings?.has_saved_key && !editingAiKey ? (
+                  <div class="vault-status-box">
+                    <div class="vault-status-info">
+                      <Lock size={15} class="vault-lock-icon" />
+                      <div>
+                        <strong>AI Provider API Key</strong>
+                        <span class="vault-status-text">Saved &amp; encrypted on server — hidden from view</span>
+                      </div>
+                    </div>
+                    <div class="vault-status-actions">
                       <button
                         type="button"
                         class="btn btn-sm"
                         onClick={() => {
-                          setEditingAiKey(false);
+                          setEditingAiKey(true);
                           setAiKeyInput("");
                           setShowAiKey(false);
                         }}
                       >
-                        Cancel
+                        Replace Key
                       </button>
-                    )}
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        disabled={savingAi}
+                        onClick={() => setConfirmClearKey("byok")}
+                      >
+                        <Trash2 size={14} /> Remove
+                      </button>
+                    </div>
                   </div>
-                </label>
-              </div>
-            )
+                ) : (
+                  <div class="settings-key-box">
+                    <label class="form-group" htmlFor="settings-ai-key">
+                      <span class="settings-label-row">
+                        <KeyRound size={14} />{" "}
+                        {editingAiKey
+                          ? "Replace AI Provider API Key"
+                          : "API Key (Write-Only Vault · Leave blank for local Ollama / LM Studio)"}
+                      </span>
+                      <div class="settings-key-input-row">
+                        <input
+                          id="settings-ai-key"
+                          type={showAiKey ? "text" : "password"}
+                          autoComplete="new-password"
+                          placeholder="sk-... or AIza... (encrypted on server once saved)"
+                          value={aiKeyInput}
+                          onInput={(e) => setAiKeyInput((e.target as HTMLInputElement).value)}
+                        />
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          onClick={() => setShowAiKey((s) => !s)}
+                          aria-label={showAiKey ? "Hide AI API key" : "Show AI API key"}
+                        >
+                          {showAiKey ? <EyeOff size={14} /> : <Eye size={14} />}
+                        </button>
+                        {editingAiKey && (
+                          <button
+                            type="button"
+                            class="btn btn-sm"
+                            onClick={() => {
+                              setEditingAiKey(false);
+                              setAiKeyInput("");
+                              setShowAiKey(false);
+                            }}
+                          >
+                            Cancel
+                          </button>
+                        )}
+                      </div>
+                    </label>
+                  </div>
+                )
+              )}
+            </>
           )}
+
+          {/* Pre-Call PII Redaction Toggle (Active for both Managed Gateway and BYOK) */}
+          <div class="vault-status-box" style={{ marginTop: 12 }}>
+            <div class="vault-status-info">
+              <ShieldCheck size={16} class="vault-lock-icon" />
+              <div>
+                <strong>Pre-Call PII Redaction</strong>
+                <span class="vault-status-text">
+                  Automatically strips Social Security Numbers and credit/debit card numbers from extracted text before sending to external cloud AI models.
+                </span>
+              </div>
+            </div>
+            <label class="ai-master-toggle" style={{ flexShrink: 0 }}>
+              <input
+                type="checkbox"
+                checked={aiForm.pii_redaction_enabled}
+                onChange={(e) =>
+                  setAiForm({ ...aiForm, pii_redaction_enabled: (e.target as HTMLInputElement).checked })
+                }
+              />
+              <span>{aiForm.pii_redaction_enabled ? "Protected (ON)" : "Off"}</span>
+            </label>
+          </div>
 
           <div class="settings-actions">
             <button type="submit" class="btn btn-primary btn-sm" disabled={savingAi}>
@@ -561,9 +808,17 @@ export function AiIntakeSettingsSection({
 
       {confirmClearKey && (
         <ConfirmDeleteModal
-          title="Remove Saved AI Provider API Key"
-          itemName="Saved AI Provider API Key"
-          description="Saved AI provider credentials will be erased; local Ollama/LM Studio or server environment fallbacks will still work if configured."
+          title={
+            confirmClearKey === "managed"
+              ? "Remove Managed Gateway Virtual API Key"
+              : "Remove Saved AI Provider API Key"
+          }
+          itemName={
+            confirmClearKey === "managed"
+              ? "Managed Gateway Virtual API Key"
+              : "Saved AI Provider API Key"
+          }
+          description="Saved AI credentials will be erased from the encrypted server vault."
           confirmLabel="Remove"
           countdownSeconds={3}
           busy={savingAi}

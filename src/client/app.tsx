@@ -140,13 +140,37 @@ export function App() {
     onTriggerOutboxFlush: appState.flushOutbox,
   });
 
-  // Always-on app-wide GPS tracking for authenticated technicians across all tabs
+  // Policy-driven app-wide GPS tracking for authenticated technicians
+  const gpsTrackingMode = appState.workspace?.field_gps_tracking_mode || "clocked_in_only";
+  const [alwaysOnGpsConsented, setAlwaysOnGpsConsented] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("rikin_gps_always_on_consent_v1") === "1";
+    } catch {
+      return false;
+    }
+  });
   const appTrackedTechId =
     authStatus.authenticated && !mustChangePassword && view !== "portal" && view !== "rate" && !isPublicAuthRoute
       ? authStatus.user?.technicianId || null
       : null;
+  const techHasEnRouteJob = Boolean(
+    appTrackedTechId &&
+      (appState.jobs.some((j) => j.technician_id === appTrackedTechId && j.status === "en_route") ||
+        appState.scheduleJobs.some((j) => j.technician_id === appTrackedTechId && j.status === "en_route")),
+  );
+  const gpsPolicyAllowsTracking =
+    gpsTrackingMode === "off"
+      ? false
+      : gpsTrackingMode === "en_route_only"
+        ? techHasEnRouteJob
+        : gpsTrackingMode === "always_on"
+          ? alwaysOnGpsConsented
+          : true;
+  const showAlwaysOnGpsDisclosure = Boolean(
+    appTrackedTechId && gpsTrackingMode === "always_on" && !alwaysOnGpsConsented,
+  );
   const globalGpsTracker = useTechLocationTracker({
-    enabled: Boolean(appTrackedTechId),
+    enabled: Boolean(appTrackedTechId && gpsPolicyAllowsTracking),
     technicianId: appTrackedTechId,
     isOnline: !isOffline,
   });
@@ -818,6 +842,47 @@ export function App() {
             aria-hidden="true"
             onClick={() => setMobileNavOpen(false)}
           />
+        )}
+
+        {showAlwaysOnGpsDisclosure && (
+          <div
+            class="settings-inline-notice is-warn"
+            role="dialog"
+            aria-label="Background Location Disclosure"
+            style={{
+              position: "fixed",
+              bottom: "16px",
+              right: "16px",
+              maxWidth: "440px",
+              zIndex: 1200,
+              boxShadow: "0 10px 28px rgba(0,0,0,0.22)",
+              display: "flex",
+              flexDirection: "column",
+              gap: "8px",
+            }}
+          >
+            <strong>Background Location Disclosure</strong>
+            <span style={{ fontSize: "12.5px" }}>
+              Your workspace uses <strong>Always On</strong> GPS tracking for dispatch routing and live ETAs.
+              Rikin Field collects location data while signed in (and in the background if you grant Android "Allow all the time" permission).
+            </span>
+            <div style={{ display: "flex", gap: "8px", justifyContent: "flex-end" }}>
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                onClick={() => {
+                  try {
+                    localStorage.setItem("rikin_gps_always_on_consent_v1", "1");
+                  } catch {
+                    // ignore storage errors
+                  }
+                  setAlwaysOnGpsConsented(true);
+                }}
+              >
+                Allow &amp; Continue
+              </button>
+            </div>
+          </div>
         )}
 
         <Sidebar

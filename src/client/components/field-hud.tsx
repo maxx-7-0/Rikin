@@ -181,8 +181,19 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
       : null
     : effectiveTechId || null;
   const useAppWideGps = Boolean(sharedGps?.trackedTechnicianId && sharedGps.trackedTechnicianId === trackTechId);
+  const hudGpsMode = workspace?.field_gps_tracking_mode || "clocked_in_only";
+  const hudHasEnRoute = Boolean(
+    trackTechId &&
+      jobs.some((j) => j.technician_id === trackTechId && j.status === "en_route"),
+  );
+  const hudGpsAllowed =
+    hudGpsMode === "off"
+      ? false
+      : hudGpsMode === "en_route_only"
+        ? hudHasEnRoute
+        : true;
   const localGpsTracker = useTechLocationTracker({
-    enabled: Boolean(!useAppWideGps && trackTechId),
+    enabled: Boolean(!useAppWideGps && trackTechId && hudGpsAllowed),
     technicianId: !useAppWideGps ? trackTechId : null,
     isOnline: !isOffline,
   });

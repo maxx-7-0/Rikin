@@ -176,6 +176,7 @@ export async function ensureCustomizationSchema(): Promise<void> {
         placeholder TEXT,
         is_required INTEGER NOT NULL DEFAULT 0,
         show_on_hud_card INTEGER NOT NULL DEFAULT 0,
+        show_on_portal_pdf INTEGER NOT NULL DEFAULT 0,
         sort_order INTEGER NOT NULL DEFAULT 0,
         visibility_rules_json TEXT NOT NULL DEFAULT 'null',
         editable_role_ids_json TEXT NOT NULL DEFAULT '[]',
@@ -186,6 +187,7 @@ export async function ensureCustomizationSchema(): Promise<void> {
     `);
     await ensureColumn("custom_field_definitions", "editable_role_ids_json", "TEXT NOT NULL DEFAULT '[]'");
     await ensureColumn("custom_field_definitions", "show_on_hud_card", "INTEGER NOT NULL DEFAULT 0");
+    await ensureColumn("custom_field_definitions", "show_on_portal_pdf", "INTEGER NOT NULL DEFAULT 0");
     await run(
       "CREATE INDEX IF NOT EXISTS idx_custom_fields_entity_sort ON custom_field_definitions(entity_type, is_active, sort_order)",
     );
@@ -389,6 +391,7 @@ function mapCustomFieldRow(row: {
   placeholder: string | null;
   is_required: number;
   show_on_hud_card?: number;
+  show_on_portal_pdf?: number;
   sort_order: number;
   visibility_rules_json: string;
   editable_role_ids_json?: string;
@@ -415,6 +418,7 @@ function mapCustomFieldRow(row: {
     placeholder: row.placeholder,
     is_required: Number(row.is_required) === 1,
     show_on_hud_card: Number(row.show_on_hud_card || 0) === 1,
+    show_on_portal_pdf: Number(row.show_on_portal_pdf || 0) === 1,
     sort_order: Number(row.sort_order || 0),
     visibility_rules: normalizeVisibilityRules(row.visibility_rules_json),
     editable_role_ids: normalizeEditableRoleIds(row.editable_role_ids_json),
@@ -1165,6 +1169,7 @@ fsmCustomizationApp.openapi(
             placeholder: z.string().max(160).nullable().optional(),
             is_required: z.boolean().optional().default(false),
             show_on_hud_card: z.boolean().optional().default(false),
+            show_on_portal_pdf: z.boolean().optional().default(false),
             sort_order: z.number().int().min(0).max(9999).optional(),
             visibility_rules: VisibilityRulesSchema,
             editable_role_ids: z.array(z.string().uuid()).max(50).optional().default([]),
@@ -1223,6 +1228,7 @@ fsmCustomizationApp.openapi(
       placeholder: string | null;
       is_required: number;
       show_on_hud_card?: number;
+      show_on_portal_pdf?: number;
       sort_order: number;
       visibility_rules_json: string;
       editable_role_ids_json?: string;
@@ -1231,8 +1237,8 @@ fsmCustomizationApp.openapi(
     }>(
       `INSERT INTO custom_field_definitions (
         entity_type, field_key, display_label, field_type, options_json,
-        default_value, placeholder, is_required, show_on_hud_card, sort_order, visibility_rules_json, editable_role_ids_json, is_active
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1) RETURNING *`,
+        default_value, placeholder, is_required, show_on_hud_card, show_on_portal_pdf, sort_order, visibility_rules_json, editable_role_ids_json, is_active
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1) RETURNING *`,
       [
         b.entity_type,
         fieldKey,
@@ -1243,6 +1249,7 @@ fsmCustomizationApp.openapi(
         b.placeholder ?? null,
         b.is_required ? 1 : 0,
         b.show_on_hud_card ? 1 : 0,
+        b.show_on_portal_pdf ? 1 : 0,
         sortOrder,
         JSON.stringify(normalizedRules),
         JSON.stringify(editableRoleIds),
@@ -1270,6 +1277,7 @@ fsmCustomizationApp.openapi(
             placeholder: z.string().max(160).nullable().optional(),
             is_required: z.boolean().optional(),
             show_on_hud_card: z.boolean().optional(),
+            show_on_portal_pdf: z.boolean().optional(),
             sort_order: z.number().int().min(0).max(9999).optional(),
             visibility_rules: VisibilityRulesSchema,
             editable_role_ids: z.array(z.string().uuid()).max(50).optional(),
@@ -1305,6 +1313,7 @@ fsmCustomizationApp.openapi(
       placeholder: string | null;
       is_required: number;
       show_on_hud_card?: number;
+      show_on_portal_pdf?: number;
       sort_order: number;
       visibility_rules_json: string;
       editable_role_ids_json?: string;
@@ -1350,6 +1359,7 @@ fsmCustomizationApp.openapi(
       placeholder: string | null;
       is_required: number;
       show_on_hud_card?: number;
+      show_on_portal_pdf?: number;
       sort_order: number;
       visibility_rules_json: string;
       editable_role_ids_json?: string;
@@ -1358,7 +1368,7 @@ fsmCustomizationApp.openapi(
     }>(
       `UPDATE custom_field_definitions
        SET display_label = ?, field_type = ?, options_json = ?, default_value = ?,
-           placeholder = ?, is_required = ?, show_on_hud_card = ?, sort_order = ?, visibility_rules_json = ?, editable_role_ids_json = ?, is_active = ?
+           placeholder = ?, is_required = ?, show_on_hud_card = ?, show_on_portal_pdf = ?, sort_order = ?, visibility_rules_json = ?, editable_role_ids_json = ?, is_active = ?
        WHERE id = ? RETURNING *`,
       [
         b.display_label !== undefined ? b.display_label.trim() : existing.display_label,
@@ -1368,6 +1378,7 @@ fsmCustomizationApp.openapi(
         b.placeholder !== undefined ? b.placeholder : existing.placeholder,
         b.is_required !== undefined ? (b.is_required ? 1 : 0) : existing.is_required,
         b.show_on_hud_card !== undefined ? (b.show_on_hud_card ? 1 : 0) : Number(existing.show_on_hud_card || 0),
+        b.show_on_portal_pdf !== undefined ? (b.show_on_portal_pdf ? 1 : 0) : Number(existing.show_on_portal_pdf || 0),
         b.sort_order !== undefined ? b.sort_order : existing.sort_order,
         JSON.stringify(nextRules),
         nextEditableRoleIdsJson,

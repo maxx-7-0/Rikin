@@ -1,3 +1,4 @@
+import type { Context } from "hono";
 import { OpenAPIHono, createRoute, z } from "./app-factory.js";
 import { get, query, run, runInTransactionSync } from "./db.js";
 import { getRuntimeConfig } from "./config.js";
@@ -34,6 +35,7 @@ import {
   disableUserTotp,
   ensureAuthRbacSchema,
   extractRequestIp,
+  extractRequestUserAgent,
   extractSessionTokenFromContext,
   getRolePermissionsMap,
   getUserEffectivePermissions,
@@ -106,6 +108,56 @@ function csvSafeCell(value: unknown): string {
     str = `'${str}`;
   }
   return `"${str.replace(/"/g, '""')}"`;
+}
+
+async function recordRequestAuditLog(
+  c: Context,
+  params: Parameters<typeof recordAuthAuditLog>[0],
+): Promise<void> {
+  await recordAuthAuditLog({
+    ...params,
+    ipAddress: params.ipAddress ?? extractRequestIp(c),
+    userAgent: params.userAgent ?? extractRequestUserAgent(c),
+  });
+}
+
+async function safeTableCount(sql: string, params: unknown[]): Promise<number> {
+  try {
+    const row = await get<{ n: number }>(sql, params);
+    return Number(row?.n ?? 0);
+  } catch {
+    return 0;
+  }
+}
+
+async function countUserHistoricalRecords(
+  userId: string,
+  technicianId: string | null,
+  username: string,
+): Promise<number> {
+  const counts = await Promise.all([
+    technicianId
+      ? safeTableCount("SELECT COUNT(*) AS n FROM jobs WHERE technician_id = ?", [technicianId])
+      : Promise.resolve(0),
+    safeTableCount(
+      "SELECT COUNT(*) AS n FROM ticket_payments WHERE collected_by_user_id = ? OR voided_by_user_id = ?",
+      [userId, userId],
+    ),
+    safeTableCount(
+      "SELECT COUNT(*) AS n FROM jobs WHERE service_report_published_by_user_id = ? OR service_report_sent_by_user_id = ?",
+      [userId, userId],
+    ),
+    username
+      ? safeTableCount("SELECT COUNT(*) AS n FROM job_audit_log WHERE lower(actor_name) = lower(?)", [username])
+      : Promise.resolve(0),
+    username
+      ? safeTableCount("SELECT COUNT(*) AS n FROM ai_ingestion_logs WHERE lower(username) = lower(?)", [username])
+      : Promise.resolve(0),
+    technicianId
+      ? safeTableCount("SELECT COUNT(*) AS n FROM parts_boxes WHERE technician_id = ?", [technicianId])
+      : Promise.resolve(0),
+  ]);
+  return counts.reduce((sum, n) => sum + n, 0);
 }
 
 function resolvePublicBaseUrl(c: { req: { url: string; header: (name: string) => string | undefined } }): string {
@@ -470,7 +522,7 @@ fsmAdminUsersApp.openapi(
     });
 
     if (usedBackupCode) {
-      await recordAuthAuditLog({
+      await recordRequestAuditLog(c, {
         actorUserId: userRow.id,
         actorUsername: userRow.username,
         targetUserId: userRow.id,
@@ -669,7 +721,7 @@ async function handleChangeOwnPassword(
   // Revoke other active sessions for this user, keep current session alive
   await run("DELETE FROM user_sessions WHERE user_id = ? AND id != ?", [session.userId, session.sessionId]);
   await invalidateUserPasswordResetTokens(session.userId);
-  await recordAuthAuditLog({
+  await recordRequestAuditLog(c, {
     actorUserId: session.userId,
     actorUsername: session.username,
     targetUserId: session.userId,
@@ -839,7 +891,7 @@ fsmAdminUsersApp.openapi(
         deliveryStatus = "failed";
       }
 
-      await recordAuthAuditLog({
+      await recordRequestAuditLog(c, {
         actorUserId: null,
         actorUsername: "self_service",
         targetUserId: matchedUser.id,
@@ -921,7 +973,7 @@ fsmAdminUsersApp.openapi(
     await revokeAllUserSessions(consumed.userId);
     await invalidateUserPasswordResetTokens(consumed.userId);
 
-    await recordAuthAuditLog({
+    await recordRequestAuditLog(c, {
       actorUserId: consumed.userId,
       actorUsername: consumed.username,
       targetUserId: consumed.userId,
@@ -1117,7 +1169,7 @@ fsmAdminUsersApp.openapi(
     );
 
     const backupCodes = await replaceUserBackupCodes(session.userId, 8);
-    await recordAuthAuditLog({
+    await recordRequestAuditLog(c, {
       actorUserId: session.userId,
       actorUsername: session.username,
       targetUserId: session.userId,
@@ -1183,7 +1235,7 @@ fsmAdminUsersApp.openapi(
 
     await run("UPDATE users SET totp_last_step = ? WHERE id = ?", [totpCheck.matchedStep, session.userId]);
     const backupCodes = await replaceUserBackupCodes(session.userId, 8);
-    await recordAuthAuditLog({
+    await recordRequestAuditLog(c, {
       actorUserId: session.userId,
       actorUsername: session.username,
       targetUserId: session.userId,
@@ -1259,7 +1311,7 @@ fsmAdminUsersApp.openapi(
     }
 
     await disableUserTotp(session.userId);
-    await recordAuthAuditLog({
+    await recordRequestAuditLog(c, {
       actorUserId: session.userId,
       actorUsername: session.username,
       targetUserId: session.userId,
@@ -1315,7 +1367,7 @@ fsmAdminUsersApp.openapi(
 
     await run("UPDATE users SET email = ? WHERE id = ?", [normalized, session.userId]);
     await syncUserTechnicianProfile(session.userId, { email: normalized ?? "" });
-    await recordAuthAuditLog({
+    await recordRequestAuditLog(c, {
       actorUserId: session.userId,
       actorUsername: session.username,
       targetUserId: session.userId,
@@ -1390,7 +1442,7 @@ fsmAdminUsersApp.openapi(
       return c.json({ error: "Active session not found." }, 404);
     }
 
-    await recordAuthAuditLog({
+    await recordRequestAuditLog(c, {
       actorUserId: session.userId,
       actorUsername: session.username,
       targetUserId: session.userId,
@@ -1424,7 +1476,7 @@ fsmAdminUsersApp.openapi(
     ]);
     const revokedCount = Number(res.changes ?? 0);
     if (revokedCount > 0) {
-      await recordAuthAuditLog({
+      await recordRequestAuditLog(c, {
         actorUserId: session.userId,
         actorUsername: session.username,
         targetUserId: session.userId,
@@ -1545,7 +1597,7 @@ fsmAdminUsersApp.openapi(
     }
 
     const permissions = await getRolePermissionsMap(roleId);
-    await recordAuthAuditLog({
+    await recordRequestAuditLog(c, {
       actorUserId: session?.userId ?? null,
       actorUsername: session?.username || "admin",
       targetUserId: null,
@@ -1657,7 +1709,7 @@ fsmAdminUsersApp.openapi(
     void emitRealtimeEvent({ type: "user.updated", id: `role:${id}` });
 
     const permissions = await getRolePermissionsMap(id);
-    await recordAuthAuditLog({
+    await recordRequestAuditLog(c, {
       actorUserId: session?.userId ?? null,
       actorUsername: session?.username || "admin",
       targetUserId: null,
@@ -1703,7 +1755,7 @@ fsmAdminUsersApp.openapi(
       return c.json({ error: "Reassign all users out of this role before deleting it." }, 400);
     }
     await run("DELETE FROM roles WHERE id = ?", [id]);
-    await recordAuthAuditLog({
+    await recordRequestAuditLog(c, {
       actorUserId: session?.userId ?? null,
       actorUsername: session?.username || "admin",
       targetUserId: null,
@@ -1775,20 +1827,23 @@ async function loadAllUsersSummary() {
      ORDER BY CASE WHEN lower(r.name) = 'admin' THEN 0 ELSE 1 END, u.username ASC`,
   );
 
-  return rows.map((u) => ({
-    ...u,
-    email: normalizeEmail(u.email),
-    is_system_admin: u.role_name.trim().toLowerCase() === "admin",
-    is_active: Number(u.is_active) === 1,
-    has_admin_pin: Number(u.has_admin_pin) === 1,
-    must_change_password: Number(u.must_change_password) === 1,
-    totp_enabled: Number(u.totp_enabled) === 1,
-    totp_enabled_at: u.totp_enabled_at || null,
-    active_session_count: Number(u.active_session_count || 0),
-    override_count: Number(u.override_count || 0),
-    is_field_assignable: Number(u.is_field_assignable) === 1,
-    technician_active: u.technician_active != null ? Number(u.technician_active) === 1 : null,
-  }));
+  return Promise.all(
+    rows.map(async (u) => ({
+      ...u,
+      email: normalizeEmail(u.email),
+      is_system_admin: u.role_name.trim().toLowerCase() === "admin",
+      is_active: Number(u.is_active) === 1,
+      has_admin_pin: Number(u.has_admin_pin) === 1,
+      must_change_password: Number(u.must_change_password) === 1,
+      totp_enabled: Number(u.totp_enabled) === 1,
+      totp_enabled_at: u.totp_enabled_at || null,
+      active_session_count: Number(u.active_session_count || 0),
+      override_count: Number(u.override_count || 0),
+      is_field_assignable: Number(u.is_field_assignable) === 1,
+      technician_active: u.technician_active != null ? Number(u.technician_active) === 1 : null,
+      historical_record_count: await countUserHistoricalRecords(u.id, u.technician_id, u.username),
+    })),
+  );
 }
 
 fsmAdminUsersApp.openapi(
@@ -2056,6 +2111,10 @@ fsmAdminUsersApp.openapi(
     const nextIsActive = b.is_active !== undefined ? b.is_active : Number(existing.is_active) === 1;
     const willBeActiveAdmin = nextIsActive && nextRoleName.trim().toLowerCase() === "admin";
 
+    if (session?.userId === id && b.is_active === false) {
+      return c.json({ error: "You cannot deactivate your own active account." }, 400);
+    }
+
     if (currentlyActiveAdmin && !willBeActiveAdmin) {
       const otherAdmins = await countActiveAdminUsers(id);
       if (otherAdmins === 0) {
@@ -2187,9 +2246,22 @@ fsmAdminUsersApp.openapi(
       await revokeAllUserSessions(id);
     }
 
+    if (b.is_active !== undefined && b.is_active !== wasActive) {
+      await recordRequestAuditLog(c, {
+        actorUserId: session?.userId ?? null,
+        actorUsername: session?.username || "admin",
+        targetUserId: id,
+        action: b.is_active ? "user_reactivated" : "user_deactivated",
+        metadata: {
+          target_username: existing.username,
+          sessions_revoked: !b.is_active,
+        },
+      });
+    }
+
     if (b.password) {
       await invalidateUserPasswordResetTokens(id);
-      await recordAuthAuditLog({
+      await recordRequestAuditLog(c, {
         actorUserId: session?.userId ?? null,
         actorUsername: session?.username || "admin",
         targetUserId: id,
@@ -2268,7 +2340,7 @@ fsmAdminUsersApp.openapi(
     await revokeAllUserSessions(id);
     await invalidateUserPasswordResetTokens(id);
 
-    await recordAuthAuditLog({
+    await recordRequestAuditLog(c, {
       actorUserId: session?.userId ?? null,
       actorUsername: session?.username || "admin",
       targetUserId: id,
@@ -2325,7 +2397,7 @@ fsmAdminUsersApp.openapi(
 
     await disableUserTotp(id);
     await revokeAllUserSessions(id);
-    await recordAuthAuditLog({
+    await recordRequestAuditLog(c, {
       actorUserId: session?.userId ?? null,
       actorUsername: session?.username || "admin",
       targetUserId: id,
@@ -2351,6 +2423,7 @@ fsmAdminUsersApp.openapi(
       200: { description: "User deleted", content: json(OkSchema) },
       400: { description: "Cannot delete self or last active Admin", content: json(ErrorSchema) },
       404: { description: "User not found", content: json(ErrorSchema) },
+      409: { description: "User has linked historical records", content: json(ErrorSchema) },
     },
   }),
   async (c) => {
@@ -2364,8 +2437,14 @@ fsmAdminUsersApp.openapi(
     if (session.userId === id) {
       return c.json({ error: "You cannot delete your own active Admin account." }, 400);
     }
-    const existing = await get<{ id: string; role_name: string; is_active: number }>(
-      `SELECT u.id, r.name AS role_name, u.is_active
+    const existing = await get<{
+      id: string;
+      username: string;
+      technician_id: string | null;
+      role_name: string;
+      is_active: number;
+    }>(
+      `SELECT u.id, u.username, u.technician_id, r.name AS role_name, u.is_active
        FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = ?`,
       [id],
     );
@@ -2376,9 +2455,31 @@ fsmAdminUsersApp.openapi(
         return c.json({ error: "Cannot delete the last remaining active Admin account." }, 400);
       }
     }
+
+    const historicalCount = await countUserHistoricalRecords(id, existing.technician_id, existing.username);
+    if (historicalCount > 0) {
+      return c.json(
+        {
+          error: `Cannot permanently delete @${existing.username}: ${historicalCount} linked historical record${historicalCount === 1 ? "" : "s"} exist. Deactivate the account instead to revoke access while preserving history.`,
+          code: "USER_HAS_HISTORY",
+          historical_record_count: historicalCount,
+        },
+        409,
+      );
+    }
+
     await deactivateTechnicianForDeletedUser(id);
     await revokeAllUserSessions(id);
     await run("DELETE FROM users WHERE id = ?", [id]);
+    await recordRequestAuditLog(c, {
+      actorUserId: session.userId,
+      actorUsername: session.username,
+      targetUserId: id,
+      action: "user_deleted",
+      metadata: {
+        target_username: existing.username,
+      },
+    });
     void emitRealtimeEvent({ type: "technician.updated", id });
     void emitRealtimeEvent({ type: "user.updated", id });
     return c.json({ ok: true }, 200);
@@ -2719,6 +2820,8 @@ fsmAdminUsersApp.openapi(
       target_display_name: string | null;
       action: string;
       metadata_json: string;
+      ip_address: string;
+      user_agent: string;
       created_at: string;
     }>(
       `SELECT
@@ -2730,6 +2833,8 @@ fsmAdminUsersApp.openapi(
          tu.display_name AS target_display_name,
          l.action,
          l.metadata_json,
+         COALESCE(l.ip_address, '') AS ip_address,
+         COALESCE(l.user_agent, '') AS user_agent,
          l.created_at
        FROM auth_audit_log l
        LEFT JOIN users tu ON tu.id = l.target_user_id
@@ -2748,7 +2853,16 @@ fsmAdminUsersApp.openapi(
     );
 
     if (qParams.format === "csv") {
-      const header = ["Timestamp", "Action", "Actor", "Target Username", "Target Name", "Details"].join(",");
+      const header = [
+        "Timestamp",
+        "Action",
+        "Actor",
+        "Target Username",
+        "Target Name",
+        "Details",
+        "IP Address",
+        "Device / User-Agent",
+      ].join(",");
       const lines = rows.map((r) =>
         [
           csvSafeCell(r.created_at),
@@ -2757,6 +2871,8 @@ fsmAdminUsersApp.openapi(
           csvSafeCell(r.target_username || ""),
           csvSafeCell(r.target_display_name || ""),
           csvSafeCell(r.metadata_json || "{}"),
+          csvSafeCell(r.ip_address || ""),
+          csvSafeCell(r.user_agent || ""),
         ].join(","),
       );
       const csv = [header, ...lines].join("\r\n");
@@ -2792,6 +2908,8 @@ fsmAdminUsersApp.openapi(
             target_display_name: r.target_display_name,
             action: r.action,
             metadata,
+            ip_address: r.ip_address || "",
+            user_agent: r.user_agent || "",
             created_at: r.created_at,
           };
         }),

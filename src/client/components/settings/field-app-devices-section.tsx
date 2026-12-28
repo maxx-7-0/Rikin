@@ -1,23 +1,54 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import {
+  AlertTriangle,
+  Camera,
   Check,
   ChevronDown,
   ChevronRight,
   Copy,
   Download,
   FileArchive,
+  MapPin,
   MessageSquarePlus,
   QrCode,
   RefreshCw,
+  Save,
   Smartphone,
   Trash2,
   UploadCloud,
 } from "lucide-preact";
 import { api, getAuthToken } from "../../api";
-import type { MobileAppVersionInfo, QuickNotePreset } from "../../types";
+import type { FieldGpsTrackingMode, MobileAppVersionInfo, QuickNotePreset, WorkspaceSettings } from "../../types";
 import { ConfirmDeleteModal } from "../confirm-delete-modal";
 import { InlineQrSvg } from "../inline-qr-svg";
 import { MOBILE_APK_UPDATED_EVENT } from "../mobile-app-settings-tab";
+
+const GPS_MODE_OPTIONS: Array<{
+  value: FieldGpsTrackingMode;
+  title: string;
+  desc: string;
+}> = [
+  {
+    value: "always_on",
+    title: "Always On",
+    desc: "Continuous location reporting while signed into Rikin Field.",
+  },
+  {
+    value: "clocked_in_only",
+    title: "Clocked-In Only (Default)",
+    desc: "Tracks while technician is clocked in or actively working a shift.",
+  },
+  {
+    value: "en_route_only",
+    title: "En Route Only",
+    desc: "Reports GPS only while a ticket is marked En Route (On My Way).",
+  },
+  {
+    value: "off",
+    title: "Off",
+    desc: "Disables live technician GPS location reporting workspace-wide.",
+  },
+];
 
 function formatFileMb(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0.00 MB";
@@ -33,10 +64,14 @@ function formatTimestamp(iso: string | null | undefined): string {
 
 export function FieldAppDevicesSection({
   isSystemAdmin,
+  workspace,
+  onWorkspaceUpdated,
   onSavedBanner,
   onError,
 }: {
   isSystemAdmin: boolean;
+  workspace?: WorkspaceSettings;
+  onWorkspaceUpdated?: () => Promise<void> | void;
   onSavedBanner: (msg: string | null) => void;
   onError: (msg: string) => void;
 }) {
@@ -49,6 +84,15 @@ export function FieldAppDevicesSection({
   const [pendingDeletePreset, setPendingDeletePreset] = useState<QuickNotePreset | null>(null);
   const [deletingPreset, setDeletingPreset] = useState(false);
 
+  // Field App Policy state (Photo Compression + GPS Tracking Mode)
+  const [photoCompression, setPhotoCompression] = useState<boolean>(
+    workspace?.field_photo_compression_enabled !== false,
+  );
+  const [gpsTrackingMode, setGpsTrackingMode] = useState<FieldGpsTrackingMode>(
+    workspace?.field_gps_tracking_mode || "clocked_in_only",
+  );
+  const [savingPolicy, setSavingPolicy] = useState(false);
+
   // Mobile App / Pairing QR + Self-Hosted APK Distribution state
   const [loadingMobile, setLoadingMobile] = useState(isSystemAdmin);
   const [info, setInfo] = useState<MobileAppVersionInfo | null>(null);
@@ -59,9 +103,15 @@ export function FieldAppDevicesSection({
   const [minSupportedVersion, setMinSupportedVersion] = useState("1.0.0");
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<number>(0);
+  const [copiedPairingLink, setCopiedPairingLink] = useState(false);
   const [copiedDownloadUrl, setCopiedDownloadUrl] = useState(false);
   const [confirmRemoveApk, setConfirmRemoveApk] = useState(false);
   const [removingApk, setRemovingApk] = useState(false);
+
+  useEffect(() => {
+    setPhotoCompression(workspace?.field_photo_compression_enabled !== false);
+    setGpsTrackingMode(workspace?.field_gps_tracking_mode || "clocked_in_only");
+  }, [workspace?.field_photo_compression_enabled, workspace?.field_gps_tracking_mode]);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -252,11 +302,43 @@ export function FieldAppDevicesSection({
     }
   };
 
+  const handleCopyPairingLink = async () => {
+    try {
+      await navigator.clipboard.writeText(pairingOrigin);
+      setCopiedPairingLink(true);
+      setTimeout(() => setCopiedPairingLink(false), 2000);
+      onSavedBanner("Workspace pairing link copied to clipboard.");
+    } catch {
+      onError("Clipboard copy failed. You can copy the pairing origin directly.");
+    }
+  };
+
+  const handleSaveFieldPolicies = async (e: Event) => {
+    e.preventDefault();
+    if (savingPolicy) return;
+    setSavingPolicy(true);
+    try {
+      await api("PUT", "/api/settings/workspace", {
+        field_photo_compression_enabled: photoCompression,
+        field_gps_tracking_mode: gpsTrackingMode,
+      });
+      await onWorkspaceUpdated?.();
+      onSavedBanner("Field App photo compression and GPS tracking policies saved.");
+    } catch (err) {
+      onError((err as Error).message);
+    } finally {
+      setSavingPolicy(false);
+    }
+  };
+
   const pairingOrigin = (info?.publicOrigin || (typeof window !== "undefined" ? window.location.origin : "")).replace(
     /\/+$/,
     "",
   );
   const downloadFullUrl = `${pairingOrigin}${info?.downloadPath || "/api/mobile/app.apk"}`;
+  const policyDirty =
+    photoCompression !== (workspace?.field_photo_compression_enabled !== false) ||
+    gpsTrackingMode !== (workspace?.field_gps_tracking_mode || "clocked_in_only");
 
   return (
     <div class="settings-grid">
@@ -278,7 +360,13 @@ export function FieldAppDevicesSection({
           </div>
           <div class="mobile-pairing-meta">
             <span class="mobile-pairing-label">Resolved Workspace Origin</span>
-            <code class="mobile-pairing-origin">{pairingOrigin}</code>
+            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px" }}>
+              <code class="mobile-pairing-origin">{pairingOrigin}</code>
+              <button type="button" class="btn btn-sm" onClick={() => void handleCopyPairingLink()}>
+                {copiedPairingLink ? <Check size={14} /> : <Copy size={14} />}
+                <span>{copiedPairingLink ? "Copied Link" : "Copy Pairing Link"}</span>
+              </button>
+            </div>
             {info?.apkAvailable && (
               <>
                 <span class="mobile-pairing-label" style={{ marginTop: "6px" }}>
@@ -289,6 +377,81 @@ export function FieldAppDevicesSection({
             )}
           </div>
         </div>
+      </section>
+
+      {/* Field App Policies: Photo Compression & GPS Tracking Mode */}
+      <section class="settings-card settings-card-full">
+        <div class="settings-card-head">
+          <MapPin size={18} />
+          <div>
+            <h2>Field App Policies</h2>
+            <p class="text-muted">
+              Control mobile photo upload sizing and live technician GPS reporting behavior across Rikin Field devices.
+            </p>
+          </div>
+        </div>
+
+        <form class="form" onSubmit={(e) => void handleSaveFieldPolicies(e)}>
+          <label class="settings-toggle-row">
+            <input
+              type="checkbox"
+              checked={photoCompression}
+              onChange={(e) => setPhotoCompression((e.target as HTMLInputElement).checked)}
+            />
+            <div>
+              <strong style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                <Camera size={14} />
+                Field Photo Compression (1600px max)
+              </strong>
+              <span class="text-muted">
+                Default ON. Resizes camera and gallery uploads to 1600px on the longest edge to save technician cellular data and server disk storage.
+              </span>
+            </div>
+          </label>
+
+          <div class="form-group" style={{ marginTop: "8px" }}>
+            <label>GPS Tracking Mode</label>
+            <div class="settings-mode-selector" role="radiogroup" aria-label="GPS Tracking Mode">
+              {GPS_MODE_OPTIONS.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={gpsTrackingMode === opt.value}
+                  class={`settings-mode-option${gpsTrackingMode === opt.value ? " is-active" : ""}`}
+                  onClick={() => setGpsTrackingMode(opt.value)}
+                >
+                  <strong>{opt.title}</strong>
+                  <span>{opt.desc}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {gpsTrackingMode === "always_on" && (
+            <div class="settings-inline-notice is-warn" role="status">
+              <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: "2px" }} />
+              <div>
+                <strong>Background Location Compliance Notice:</strong> Continuous tracking requires Android{" "}
+                <em>"Allow all the time"</em> location permission. Rikin Field automatically displays a one-time
+                prominent disclosure banner requesting technician consent before continuous tracking begins (required
+                for Google Play review compliance).
+              </div>
+            </div>
+          )}
+
+          <div style={{ display: "flex", alignItems: "center", gap: "10px", marginTop: "4px" }}>
+            <button type="submit" class="btn btn-primary" disabled={savingPolicy || !policyDirty}>
+              <Save size={15} />
+              <span>{savingPolicy ? "Saving…" : "Save Field Policies"}</span>
+            </button>
+            {!policyDirty && (
+              <span class="text-muted" style={{ fontSize: "12px" }}>
+                All field policies saved.
+              </span>
+            )}
+          </div>
+        </form>
       </section>
 
       {/* Field Quick-Note Presets */}

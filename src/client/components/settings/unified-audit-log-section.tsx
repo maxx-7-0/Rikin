@@ -39,9 +39,46 @@ interface UnifiedAuditRow {
   targetSub?: string;
   chips: AuditDetailChip[];
   summaryText: string;
+  ipAddress?: string;
+  deviceLabel?: string;
+  rawUserAgent?: string;
+}
+
+function summarizeAuditDevice(ua: string | null | undefined): string {
+  const raw = (ua || "").trim();
+  if (!raw) return "—";
+  const isMobile = /Mobile|Android|iPhone|iPad/i.test(raw);
+  const browser = /Edg\//i.test(raw)
+    ? "Edge"
+    : /Chrome\//i.test(raw)
+      ? "Chrome"
+      : /Firefox\//i.test(raw)
+        ? "Firefox"
+        : /Safari\//i.test(raw)
+          ? "Safari"
+          : /Rikin/i.test(raw)
+            ? "Rikin Field"
+            : "HTTP Client";
+  const os = /iPhone|iPad/i.test(raw)
+    ? "iOS"
+    : /Android/i.test(raw)
+      ? "Android"
+      : /Mac OS X/i.test(raw)
+        ? "macOS"
+        : /Windows/i.test(raw)
+          ? "Windows"
+          : /Linux/i.test(raw)
+            ? "Linux"
+            : "";
+  if (!os) return browser;
+  return `${browser} · ${os}${isMobile ? " (Mobile)" : ""}`;
 }
 
 const AUDIT_ACTION_LABELS: Record<string, { label: string; badgeClass: string }> = {
+  user_login: { label: "Sign In", badgeClass: "badge-info" },
+  user_deactivated: { label: "User Deactivated", badgeClass: "badge-warning" },
+  user_reactivated: { label: "User Reactivated", badgeClass: "badge-success" },
+  user_deleted: { label: "User Deleted", badgeClass: "badge-warning" },
   admin_password_reset: { label: "Admin Password Reset", badgeClass: "badge-warning" },
   admin_password_set: { label: "Admin Set Password", badgeClass: "badge-warning" },
   self_password_change: { label: "Password Changed", badgeClass: "badge-info" },
@@ -269,6 +306,9 @@ export function UnifiedAuditLogSection() {
           targetSub: !isRole && entry.target_username ? `@${entry.target_username}` : undefined,
           chips,
           summaryText: chips.map((c) => c.label).join("; "),
+          ipAddress: entry.ip_address || "",
+          deviceLabel: summarizeAuditDevice(entry.user_agent),
+          rawUserAgent: entry.user_agent || "",
         });
       }
 
@@ -358,6 +398,8 @@ export function UnifiedAuditLogSection() {
         r.actor.toLowerCase().includes(q) ||
         r.target.toLowerCase().includes(q) ||
         (r.targetSub && r.targetSub.toLowerCase().includes(q)) ||
+        (r.ipAddress && r.ipAddress.toLowerCase().includes(q)) ||
+        (r.deviceLabel && r.deviceLabel.toLowerCase().includes(q)) ||
         r.summaryText.toLowerCase().includes(q) ||
         CATEGORY_LABELS[r.category].toLowerCase().includes(q)
       );
@@ -368,7 +410,7 @@ export function UnifiedAuditLogSection() {
     if (exporting || filteredRows.length === 0) return;
     setExporting(true);
     try {
-      const header = ["Timestamp", "Category", "Event", "Actor", "Target", "Details"].join(",");
+      const header = ["Timestamp", "Category", "Event", "Actor", "Target", "IP Address", "Device", "Details"].join(",");
       const lines = filteredRows.map((r) =>
         [
           csvSafeCell(r.timestamp),
@@ -376,6 +418,8 @@ export function UnifiedAuditLogSection() {
           csvSafeCell(r.eventLabel),
           csvSafeCell(r.actor),
           csvSafeCell(r.targetSub ? `${r.target} (${r.targetSub})` : r.target),
+          csvSafeCell(r.ipAddress || ""),
+          csvSafeCell(r.rawUserAgent || r.deviceLabel || ""),
           csvSafeCell(r.summaryText),
         ].join(","),
       );
@@ -485,6 +529,8 @@ export function UnifiedAuditLogSection() {
                 <th>Event</th>
                 <th>Actor</th>
                 <th>Target</th>
+                <th>IP Address</th>
+                <th>Device</th>
                 <th>Details</th>
               </tr>
             </thead>
@@ -511,6 +557,16 @@ export function UnifiedAuditLogSection() {
                         <span class="mono-num text-muted">{entry.targetSub}</span>
                       </>
                     )}
+                  </td>
+                  <td class="mono-num text-muted" style={{ fontSize: "12px", whiteSpace: "nowrap" }}>
+                    {entry.ipAddress || "—"}
+                  </td>
+                  <td
+                    class="text-muted"
+                    style={{ fontSize: "12px", whiteSpace: "nowrap" }}
+                    title={entry.rawUserAgent || undefined}
+                  >
+                    {entry.deviceLabel || "—"}
                   </td>
                   <td class="audit-details-cell">
                     {entry.chips.length === 0 ? (

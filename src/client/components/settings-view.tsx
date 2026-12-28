@@ -35,6 +35,7 @@ import { AiIntakeSettingsSection } from "./settings/ai-intake-section";
 import { MapsRoutingSettingsSection } from "./settings/maps-routing-section";
 import { WebhooksApiSettingsSection } from "./settings/webhooks-api-section";
 import { UnifiedAuditLogSection } from "./settings/unified-audit-log-section";
+import { IndustryPresetLoaderCard } from "./settings/industry-preset-card";
 
 export type SettingsTab = SettingsPageSlug;
 
@@ -59,6 +60,7 @@ export function SettingsView({
   const [savedBanner, setSavedBanner] = useState<string | null>(null);
   const [dismissedDefaultPwBanner, setDismissedDefaultPwBanner] = useState(false);
   const [dismissed2faBanner, setDismissed2faBanner] = useState(false);
+  const [templatesReloadKey, setTemplatesReloadKey] = useState(0);
 
   const isSystemAdmin = Boolean(authStatus.user?.isSystemAdmin);
   const isAdminUnlocked = Boolean(authStatus.adminUnlocked);
@@ -210,8 +212,13 @@ export function SettingsView({
           renderSudoGate("Service Types & Job Templates")
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: "18px" }}>
+            <IndustryPresetLoaderCard
+              onApplied={() => setTemplatesReloadKey((k) => k + 1)}
+              onSavedBanner={setSavedBanner}
+              onError={setError}
+            />
             <ServiceTypeList embedded />
-            <JobTemplatesManager />
+            <JobTemplatesManager key={templatesReloadKey} />
           </div>
         );
 
@@ -229,6 +236,8 @@ export function SettingsView({
         ) : (
           <FieldAppDevicesSection
             isSystemAdmin={isSystemAdmin}
+            workspace={workspace}
+            onWorkspaceUpdated={() => refreshWorkspace()}
             onSavedBanner={setSavedBanner}
             onError={setError}
           />

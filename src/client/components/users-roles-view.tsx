@@ -964,6 +964,7 @@ export function UsersRolesView({
                 <th>User</th>
                 <th>Role</th>
                 <th>Technician / Parts Box</th>
+                <th>2FA</th>
                 <th>Status</th>
                 <th>Overrides</th>
                 <th>Devices</th>
@@ -974,17 +975,14 @@ export function UsersRolesView({
             <tbody>
               {users.map((u) => {
                 const isSelf = authStatus.user?.userId === u.id;
+                const historicalCount = Number(u.historical_record_count ?? 0);
+                const hasHistory = historicalCount > 0;
                 return (
                   <tr key={u.id} class={!u.is_active ? "row-muted" : ""}>
                     <td>
                       <div class="user-cell-name">
                         <strong>{u.display_name}</strong>
                         {isSelf && <span class="badge badge-info">You</span>}
-                        {u.totp_enabled && (
-                          <span class="badge badge-success" title="Two-Factor Authentication (TOTP) enabled">
-                            2FA
-                          </span>
-                        )}
                         {u.must_change_password && (
                           <span class="badge badge-warning" title="User must change password on next sign-in">
                             Password Reset Pending
@@ -1032,13 +1030,31 @@ export function UsersRolesView({
                       </div>
                     </td>
                     <td>
+                      {u.totp_enabled ? (
+                        <span class="badge badge-success" title="Two-Factor Authentication (TOTP) enabled">
+                          Enabled
+                        </span>
+                      ) : (
+                        <span class="badge" style={{ opacity: 0.7 }} title="Two-Factor Authentication not enabled">
+                          Off
+                        </span>
+                      )}
+                    </td>
+                    <td>
                       <button
                         type="button"
                         class={`status-toggle-pill ${u.is_active ? "is-on" : "is-off"}`}
+                        disabled={isSelf && u.is_active}
                         onClick={() => void handleQuickToggleActive(u)}
-                        title={u.is_active ? "Click to deactivate account" : "Click to activate account"}
+                        title={
+                          isSelf && u.is_active
+                            ? "You cannot deactivate your own active account"
+                            : u.is_active
+                              ? "Click to deactivate account and revoke sessions"
+                              : "Click to reactivate account"
+                        }
                       >
-                        {u.is_active ? "Active" : "Disabled"}
+                        {u.is_active ? "Active" : "Inactive"}
                       </button>
                     </td>
                     <td>
@@ -1084,8 +1100,28 @@ export function UsersRolesView({
                         {!isSelf && (
                           <button
                             type="button"
+                            class="btn btn-sm"
+                            onClick={() => void handleQuickToggleActive(u)}
+                            title={
+                              u.is_active
+                                ? "Deactivate account and revoke all sessions while preserving history"
+                                : "Reactivate account"
+                            }
+                          >
+                            {u.is_active ? "Deactivate" : "Reactivate"}
+                          </button>
+                        )}
+                        {!isSelf && (
+                          <button
+                            type="button"
                             class="btn-icon danger"
+                            disabled={hasHistory}
                             aria-label={`Delete ${u.display_name}`}
+                            title={
+                              hasHistory
+                                ? `Cannot permanently delete: ${historicalCount} linked historical record${historicalCount === 1 ? "" : "s"} found. Deactivate instead.`
+                                : `Permanently delete ${u.display_name} (no linked historical records)`
+                            }
                             onClick={() =>
                               setPendingDelete({
                                 kind: "user",

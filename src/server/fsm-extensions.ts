@@ -1629,6 +1629,129 @@ fsmExtensionsApp.openapi(
   },
 );
 
+async function ensureTimesheetApprovalSchema(): Promise<void> {
+  await run(`
+    CREATE TABLE IF NOT EXISTS timesheet_approvals (
+      id TEXT PRIMARY KEY NOT NULL,
+      technician_id TEXT NOT NULL,
+      period_start TEXT NOT NULL,
+      period_end TEXT NOT NULL,
+      status TEXT NOT NULL CHECK(status IN ('approved','rejected')) DEFAULT 'approved',
+      hourly_rate_cents INTEGER,
+      notes TEXT NOT NULL DEFAULT '',
+      approved_by_user_id TEXT,
+      approved_by_username TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(technician_id, period_start, period_end)
+    )
+  `);
+}
+
+fsmExtensionsApp.openapi(
+  createRoute({
+    method: "get",
+    path: "/api/timesheets/approvals",
+    request: {
+      query: z.object({
+        start: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+        end: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+        technician_id: z.string().uuid().optional(),
+      }),
+    },
+    responses: {
+      200: { description: "Timesheet approval & pay records", content: json(z.any()) },
+      403: { description: "Forbidden", content: json(z.object({ error: z.string(), code: z.string().optional() })) },
+    },
+  }),
+  async (c) => {
+    const { errorResponse } = await checkPermission(c, "action.timesheets.approve_pay");
+    if (errorResponse) return errorResponse as never;
+    await ensureTimesheetApprovalSchema();
+    const q = c.req.valid("query");
+    const where: string[] = [];
+    const params: unknown[] = [];
+    if (q.start) {
+      where.push("period_start >= ?");
+      params.push(q.start);
+    }
+    if (q.end) {
+      where.push("period_end <= ?");
+      params.push(q.end);
+    }
+    if (q.technician_id) {
+      where.push("technician_id = ?");
+      params.push(q.technician_id);
+    }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+    const approvals = await query<Record<string, unknown>>(
+      `SELECT * FROM timesheet_approvals ${whereSql} ORDER BY period_start DESC, updated_at DESC LIMIT 200`,
+      params,
+    );
+    return c.json({ approvals }, 200);
+  },
+);
+
+fsmExtensionsApp.openapi(
+  createRoute({
+    method: "post",
+    path: "/api/timesheets/approve",
+    request: {
+      body: {
+        content: json(
+          z.object({
+            technician_id: z.string().uuid(),
+            period_start: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+            period_end: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+            status: z.enum(["approved", "rejected"]).default("approved"),
+            hourly_rate_cents: z.number().int().min(0).max(500000).nullable().optional(),
+            notes: z.string().max(500).optional().default(""),
+          }),
+        ),
+      },
+    },
+    responses: {
+      200: { description: "Timesheet approval saved", content: json(z.any()) },
+      403: { description: "Forbidden", content: json(z.object({ error: z.string(), code: z.string().optional() })) },
+    },
+  }),
+  async (c) => {
+    const { session, errorResponse } = await checkPermission(c, "action.timesheets.approve_pay");
+    if (errorResponse) return errorResponse as never;
+    await ensureTimesheetApprovalSchema();
+    const b = c.req.valid("json");
+    const id = randomUUID();
+    await run(
+      `INSERT INTO timesheet_approvals (
+         id, technician_id, period_start, period_end, status, hourly_rate_cents, notes, approved_by_user_id, approved_by_username
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(technician_id, period_start, period_end) DO UPDATE SET
+         status = excluded.status,
+         hourly_rate_cents = COALESCE(excluded.hourly_rate_cents, timesheet_approvals.hourly_rate_cents),
+         notes = excluded.notes,
+         approved_by_user_id = excluded.approved_by_user_id,
+         approved_by_username = excluded.approved_by_username,
+         updated_at = datetime('now')`,
+      [
+        id,
+        b.technician_id,
+        b.period_start,
+        b.period_end,
+        b.status,
+        b.hourly_rate_cents ?? null,
+        (b.notes || "").trim(),
+        session?.userId ?? null,
+        session?.username ?? "admin",
+      ],
+    );
+    const saved = await get<Record<string, unknown>>(
+      "SELECT * FROM timesheet_approvals WHERE technician_id = ? AND period_start = ? AND period_end = ?",
+      [b.technician_id, b.period_start, b.period_end],
+    );
+    return c.json({ ok: true, approval: saved }, 200);
+  },
+);
+
 // ── Barcode / QR Scan Lookup ───────────────────────────────────────
 
 fsmExtensionsApp.openapi(

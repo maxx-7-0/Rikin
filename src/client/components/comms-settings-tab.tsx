@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
 import {
+  AlertTriangle,
   Bell,
   CheckCircle2,
   Lock,
@@ -13,6 +14,15 @@ import { api } from "../api";
 import { useApp } from "../context";
 import type { NotificationEventToggles, NotificationTemplate, SafeSmtpSettings } from "../types";
 import { GoogleReviewsSettingsCard } from "./google-reviews-settings-card";
+
+interface CommsDeliveryModes {
+  email_delivery_mode: "managed" | "custom";
+  managed_sender_address: string;
+  managed_email_reply_to: string;
+  managed_email_relay_configured: boolean;
+  sms_delivery_mode: "managed" | "custom";
+  managed_sms_relay_configured: boolean;
+}
 
 interface CommsHookSettings {
   sms: {
@@ -30,6 +40,7 @@ interface CommsHookSettings {
     fromAddress: string;
   };
   smtp?: SafeSmtpSettings;
+  delivery_modes?: CommsDeliveryModes;
 }
 
 const DEFAULT_EVENT_TOGGLES: NotificationEventToggles = {
@@ -90,6 +101,15 @@ export function CommsSettingsTab({
   const [loading, setLoading] = useState(false);
   const [banner, setBanner] = useState<string | null>(null);
 
+  // Delivery mode state (Managed vs. Custom)
+  const [emailDeliveryMode, setEmailDeliveryMode] = useState<"managed" | "custom">("managed");
+  const [managedSenderAddress, setManagedSenderAddress] = useState("noreply@workspace.rikinops.com");
+  const [managedEmailReplyTo, setManagedEmailReplyTo] = useState("");
+  const [managedEmailRelayReady, setManagedEmailRelayReady] = useState(false);
+  const [smsDeliveryMode, setSmsDeliveryMode] = useState<"managed" | "custom">("managed");
+  const [managedSmsRelayReady, setManagedSmsRelayReady] = useState(false);
+  const [savingModes, setSavingModes] = useState(false);
+
   // Hook form inputs (write-only URL/token fields)
   const [smsUrl, setSmsUrl] = useState("");
   const [smsToken, setSmsToken] = useState("");
@@ -143,6 +163,14 @@ export function CommsSettingsTab({
       setHooks(hRes);
       setSmsFrom(hRes.sms.fromNumber || "");
       setEmailFrom(hRes.email.fromAddress || "");
+      if (hRes.delivery_modes) {
+        setEmailDeliveryMode(hRes.delivery_modes.email_delivery_mode);
+        setManagedSenderAddress(hRes.delivery_modes.managed_sender_address || "noreply@workspace.rikinops.com");
+        setManagedEmailReplyTo(hRes.delivery_modes.managed_email_reply_to || "");
+        setManagedEmailRelayReady(Boolean(hRes.delivery_modes.managed_email_relay_configured));
+        setSmsDeliveryMode(hRes.delivery_modes.sms_delivery_mode);
+        setManagedSmsRelayReady(Boolean(hRes.delivery_modes.managed_sms_relay_configured));
+      }
       if (hRes.smtp) {
         setEmailEnabled(Boolean(hRes.smtp.email_enabled));
         setSmtpHost(hRes.smtp.smtp_host || "smtp.titan.email");
@@ -183,12 +211,44 @@ export function CommsSettingsTab({
     );
   }
 
+  const handleSaveDeliveryModes = async (overrides?: {
+    email_delivery_mode?: "managed" | "custom";
+    sms_delivery_mode?: "managed" | "custom";
+    managed_email_reply_to?: string;
+  }) => {
+    setSavingModes(true);
+    setBanner(null);
+    try {
+      const res = await api<{ ok: boolean; delivery_modes?: CommsDeliveryModes }>("PUT", "/api/settings/comms", {
+        email_delivery_mode: overrides?.email_delivery_mode ?? emailDeliveryMode,
+        managed_email_reply_to: overrides?.managed_email_reply_to ?? managedEmailReplyTo.trim(),
+        sms_delivery_mode: overrides?.sms_delivery_mode ?? smsDeliveryMode,
+      });
+      if (res.delivery_modes) {
+        setEmailDeliveryMode(res.delivery_modes.email_delivery_mode);
+        setManagedSenderAddress(res.delivery_modes.managed_sender_address);
+        setManagedEmailReplyTo(res.delivery_modes.managed_email_reply_to);
+        setManagedEmailRelayReady(Boolean(res.delivery_modes.managed_email_relay_configured));
+        setSmsDeliveryMode(res.delivery_modes.sms_delivery_mode);
+        setManagedSmsRelayReady(Boolean(res.delivery_modes.managed_sms_relay_configured));
+      }
+      setBanner("Channel delivery mode saved.");
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSavingModes(false);
+    }
+  };
+
   const handleSaveHooks = async (e: Event) => {
     e.preventDefault();
     setSavingHooks(true);
     setBanner(null);
     try {
       await api("PUT", "/api/settings/comms", {
+        email_delivery_mode: emailDeliveryMode,
+        managed_email_reply_to: managedEmailReplyTo.trim(),
+        sms_delivery_mode: smsDeliveryMode,
         sms_webhook_url: smsUrl.trim() || undefined,
         sms_webhook_token: smsToken.trim() || undefined,
         sms_from_number: smsFrom.trim(),
@@ -459,134 +519,436 @@ export function CommsSettingsTab({
 
       {showChannels && (
         <>
-          {/* Delivery Hooks Card */}
-          <form class="settings-section-card" onSubmit={handleSaveHooks}>
+          {/* Email Delivery Mode Card */}
+          <div class="settings-section-card">
             <div class="settings-section-head">
               <div>
-                <h2>SMS &amp; Email Delivery Hooks</h2>
+                <h2>Email Delivery Mode</h2>
                 <p class="text-muted">
-                  Optional server-side webhook relays for external SMS (Twilio, Zapier, Make) and Email/SMTP (Resend,
-                  Postmark, Mailgun). Even without external hooks, all alerts are saved in the Outbound Log and shown in the
-                  Customer Portal.
+                  Choose zero-setup managed email delivery or bring your own Titan/Custom SMTP server or HTTPS webhook relay.
                 </p>
               </div>
+              <span class={`settings-status-pill ${emailDeliveryMode === "managed" ? (managedEmailRelayReady ? "is-ok" : "is-warn") : "is-ok"}`}>
+                {emailDeliveryMode === "managed"
+                  ? managedEmailRelayReady
+                    ? "Managed Relay Active"
+                    : "Managed Relay Unconfigured"
+                  : "Custom SMTP / Webhook"}
+              </span>
             </div>
 
-            {loading && !hooks ? (
-              <div class="text-muted">Loading delivery configuration...</div>
-            ) : (
-              <div class="comms-hooks-grid">
-                {/* SMS Hook */}
-                <div class="comms-hook-block">
-                  <div class="comms-hook-title">
-                    <Smartphone size={15} />
-                    <strong>SMS Delivery Hook</strong>
-                    <span class="text-muted">
-                      · {hooks?.sms.configured ? (hooks.sms.hasSavedUrl ? "Saved in Vault" : "Configured via ENV") : "Portal Log Only"}
-                    </span>
-                  </div>
-                  <div class="form-group">
-                    <label>SMS Webhook Endpoint (HTTPS)</label>
-                    <input
-                      type="url"
-                      placeholder={hooks?.sms.hasSavedUrl ? "Saved (leave blank to keep current URL)" : "https://hooks.example.com/sms"}
-                      value={smsUrl}
-                      onInput={(e) => setSmsUrl((e.target as HTMLInputElement).value)}
-                    />
-                  </div>
-                  <div class="form-group">
-                    <label>Bearer Auth Token (Optional, write-only)</label>
-                    <input
-                      type="password"
-                      autoComplete="new-password"
-                      placeholder={hooks?.sms.hasSavedToken ? "Saved (enter new token to rotate)" : "Optional secret token"}
-                      value={smsToken}
-                      onInput={(e) => setSmsToken((e.target as HTMLInputElement).value)}
-                    />
-                  </div>
-                  <div class="form-group">
-                    <label>Sender Phone / Number</label>
-                    <input
-                      type="text"
-                      placeholder="+1 (512) 555-0199"
-                      value={smsFrom}
-                      onInput={(e) => setSmsFrom((e.target as HTMLInputElement).value)}
-                    />
-                  </div>
-                  <div class="action-btns">
-                    <button
-                      type="button"
-                      class="btn btn-sm"
-                      disabled={testingChannel === "sms"}
-                      onClick={() => void handleTestHook("sms")}
-                    >
-                      <Send size={12} /> {testingChannel === "sms" ? "Testing..." : "Test SMS"}
-                    </button>
-                    {hooks?.sms.hasSavedUrl && (
-                      <button
-                        type="button"
-                        class="btn btn-sm btn-danger"
-                        disabled={savingHooks}
-                        onClick={() => void handleClearHook("sms")}
-                      >
-                        <Trash2 size={12} /> Clear
-                      </button>
-                    )}
-                  </div>
-                </div>
+            <div class="settings-mode-selector" role="radiogroup" aria-label="Email Delivery Mode">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={emailDeliveryMode === "managed"}
+                class={`settings-mode-option${emailDeliveryMode === "managed" ? " is-active" : ""}`}
+                disabled={savingModes}
+                onClick={() => {
+                  setEmailDeliveryMode("managed");
+                  void handleSaveDeliveryModes({ email_delivery_mode: "managed" });
+                }}
+              >
+                <strong>Rikin Managed Default (Zero Setup)</strong>
+                <span class="text-muted">
+                  Send from <code class="mono-num">{managedSenderAddress}</code> with replies routed to your shop inbox.
+                </span>
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={emailDeliveryMode === "custom"}
+                class={`settings-mode-option${emailDeliveryMode === "custom" ? " is-active" : ""}`}
+                disabled={savingModes}
+                onClick={() => {
+                  setEmailDeliveryMode("custom");
+                  void handleSaveDeliveryModes({ email_delivery_mode: "custom" });
+                }}
+              >
+                <strong>Custom SMTP / Webhook Relay</strong>
+                <span class="text-muted">
+                  Connect Titan Email, Google Workspace, Microsoft 365 SMTP, or a Resend/Postmark/Mailgun HTTPS hook.
+                </span>
+              </button>
+            </div>
 
-                {/* Email / SMTP Hook */}
-                <div class="comms-hook-block">
-                  <div class="comms-hook-title">
-                    <Mail size={15} />
-                    <strong>Email / SMTP Delivery Hook</strong>
-                    <span class="text-muted">
-                      · {hooks?.email.configured ? (hooks.email.hasSavedUrl ? "Saved in Vault" : "Configured via ENV") : "Portal Log Only"}
+            {emailDeliveryMode === "managed" && (
+              <div style={{ marginTop: 14, display: "grid", gap: 12 }}>
+                {!managedEmailRelayReady && (
+                  <div class="settings-inline-notice is-warn" role="status">
+                    <AlertTriangle size={15} />
+                    <span>
+                      Platform managed email relay environment variables (<code>MANAGED_EMAIL_WEBHOOK_URL</code> or{" "}
+                      <code>MANAGED_SMTP_*</code>) are not configured on this server yet. Outbound sends in Managed mode
+                      will log a status notice until configured, or you can switch to <strong>Custom SMTP / Webhook Relay</strong>.
                     </span>
                   </div>
+                )}
+                <div class="settings-form-grid">
                   <div class="form-group">
-                    <label>Email Relay / Webhook Endpoint (HTTPS)</label>
-                    <input
-                      type="url"
-                      placeholder={hooks?.email.hasSavedUrl ? "Saved (leave blank to keep current URL)" : "https://api.resend.com/emails or relay URL"}
-                      value={emailUrl}
-                      onInput={(e) => setEmailUrl((e.target as HTMLInputElement).value)}
-                    />
+                    <label>Managed Sender Address</label>
+                    <input type="text" class="mono-num" value={managedSenderAddress} readOnly />
                   </div>
                   <div class="form-group">
-                    <label>API Key / Bearer Token (Optional, write-only)</label>
-                    <input
-                      type="password"
-                      autoComplete="new-password"
-                      placeholder={hooks?.email.hasSavedToken ? "Saved (enter new key to rotate)" : "Optional API key"}
-                      value={emailToken}
-                      onInput={(e) => setEmailToken((e.target as HTMLInputElement).value)}
-                    />
-                  </div>
-                  <div class="form-group">
-                    <label>From Email Address</label>
+                    <label>Reply-To Address</label>
                     <input
                       type="email"
-                      placeholder="dispatch@yourcompany.com"
-                      value={emailFrom}
-                      onInput={(e) => setEmailFrom((e.target as HTMLInputElement).value)}
+                      placeholder="support@yourshop.com"
+                      value={managedEmailReplyTo}
+                      onInput={(e) => setManagedEmailReplyTo((e.target as HTMLInputElement).value)}
                     />
                   </div>
-                  <div class="action-btns">
-                    <button
-                      type="button"
-                      class="btn btn-sm"
-                      disabled={testingChannel === "email"}
-                      onClick={() => void handleTestHook("email")}
-                    >
-                      <Send size={12} /> {testingChannel === "email" ? "Testing..." : "Test Email"}
-                    </button>
-                    {hooks?.email.hasSavedUrl && (
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    disabled={testingChannel === "email"}
+                    onClick={() => void handleTestHook("email")}
+                  >
+                    <Send size={12} /> {testingChannel === "email" ? "Testing..." : "Test Managed Email"}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-primary btn-sm"
+                    disabled={savingModes}
+                    onClick={() => void handleSaveDeliveryModes()}
+                  >
+                    <Save size={13} /> {savingModes ? "Saving..." : "Save Managed Email Settings"}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* SMS Delivery Mode Card */}
+          <div class="settings-section-card">
+            <div class="settings-section-head">
+              <div>
+                <h2>SMS Delivery Mode</h2>
+                <p class="text-muted">
+                  Use the platform Managed SMS relay add-on or connect your own Twilio, Zapier, or Make webhook relay.
+                </p>
+              </div>
+              <span class={`settings-status-pill ${smsDeliveryMode === "managed" ? (managedSmsRelayReady ? "is-ok" : "is-warn") : "is-ok"}`}>
+                {smsDeliveryMode === "managed"
+                  ? managedSmsRelayReady
+                    ? "Managed SMS Active"
+                    : "Managed SMS Unconfigured"
+                  : "Custom Webhook Relay"}
+              </span>
+            </div>
+
+            <div class="settings-mode-selector" role="radiogroup" aria-label="SMS Delivery Mode">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={smsDeliveryMode === "managed"}
+                class={`settings-mode-option${smsDeliveryMode === "managed" ? " is-active" : ""}`}
+                disabled={savingModes}
+                onClick={() => {
+                  setSmsDeliveryMode("managed");
+                  void handleSaveDeliveryModes({ sms_delivery_mode: "managed" });
+                }}
+              >
+                <strong>Managed SMS Add-On</strong>
+                <span class="text-muted">
+                  Send appointment confirmations and On-My-Way ETA texts through the managed server SMS relay.
+                </span>
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={smsDeliveryMode === "custom"}
+                class={`settings-mode-option${smsDeliveryMode === "custom" ? " is-active" : ""}`}
+                disabled={savingModes}
+                onClick={() => {
+                  setSmsDeliveryMode("custom");
+                  void handleSaveDeliveryModes({ sms_delivery_mode: "custom" });
+                }}
+              >
+                <strong>Bring Your Own Webhook Relay</strong>
+                <span class="text-muted">
+                  Route outbound SMS to your own HTTPS webhook endpoint (Twilio, Zapier, Make, or custom carrier gateway).
+                </span>
+              </button>
+            </div>
+
+            {smsDeliveryMode === "managed" && (
+              <div style={{ marginTop: 14, display: "grid", gap: 12 }}>
+                {!managedSmsRelayReady && (
+                  <div class="settings-inline-notice is-warn" role="status">
+                    <AlertTriangle size={15} />
+                    <span>
+                      Platform managed SMS relay environment variable (<code>MANAGED_SMS_WEBHOOK_URL</code>) is not configured
+                      on this server yet. Outbound SMS in Managed mode will log a status notice until configured, or switch to{" "}
+                      <strong>Bring Your Own Webhook Relay</strong>.
+                    </span>
+                  </div>
+                )}
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    disabled={testingChannel === "sms"}
+                    onClick={() => void handleTestHook("sms")}
+                  >
+                    <Send size={12} /> {testingChannel === "sms" ? "Testing..." : "Test Managed SMS"}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Custom Delivery Hooks Card (shown when either Email or SMS is in Custom mode) */}
+          {(emailDeliveryMode === "custom" || smsDeliveryMode === "custom") && (
+            <form class="settings-section-card" onSubmit={handleSaveHooks}>
+              <div class="settings-section-head">
+                <div>
+                  <h2>Custom SMS &amp; Email Webhook Relays</h2>
+                  <p class="text-muted">
+                    Server-side webhook relays for external SMS (Twilio, Zapier, Make) and Email/SMTP (Resend,
+                    Postmark, Mailgun). Even without external hooks, all alerts are saved in the Outbound Log and shown in the
+                    Customer Portal.
+                  </p>
+                </div>
+              </div>
+
+              {loading && !hooks ? (
+                <div class="text-muted">Loading delivery configuration...</div>
+              ) : (
+                <div class="comms-hooks-grid">
+                  {/* SMS Hook */}
+                  {smsDeliveryMode === "custom" && (
+                    <div class="comms-hook-block">
+                      <div class="comms-hook-title">
+                        <Smartphone size={15} />
+                        <strong>SMS Delivery Hook</strong>
+                        <span class="text-muted">
+                          · {hooks?.sms.configured ? (hooks.sms.hasSavedUrl ? "Saved in Vault" : "Configured via ENV") : "Portal Log Only"}
+                        </span>
+                      </div>
+                      <div class="form-group">
+                        <label>SMS Webhook Endpoint (HTTPS)</label>
+                        <input
+                          type="url"
+                          placeholder={hooks?.sms.hasSavedUrl ? "Saved (leave blank to keep current URL)" : "https://hooks.example.com/sms"}
+                          value={smsUrl}
+                          onInput={(e) => setSmsUrl((e.target as HTMLInputElement).value)}
+                        />
+                      </div>
+                      <div class="form-group">
+                        <label>Bearer Auth Token (Optional, write-only)</label>
+                        <input
+                          type="password"
+                          autoComplete="new-password"
+                          placeholder={hooks?.sms.hasSavedToken ? "Saved (enter new token to rotate)" : "Optional secret token"}
+                          value={smsToken}
+                          onInput={(e) => setSmsToken((e.target as HTMLInputElement).value)}
+                        />
+                      </div>
+                      <div class="form-group">
+                        <label>Sender Phone / Number</label>
+                        <input
+                          type="text"
+                          placeholder="+1 (512) 555-0199"
+                          value={smsFrom}
+                          onInput={(e) => setSmsFrom((e.target as HTMLInputElement).value)}
+                        />
+                      </div>
+                      <div class="action-btns">
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          disabled={testingChannel === "sms"}
+                          onClick={() => void handleTestHook("sms")}
+                        >
+                          <Send size={12} /> {testingChannel === "sms" ? "Testing..." : "Test SMS"}
+                        </button>
+                        {hooks?.sms.hasSavedUrl && (
+                          <button
+                            type="button"
+                            class="btn btn-sm btn-danger"
+                            disabled={savingHooks}
+                            onClick={() => void handleClearHook("sms")}
+                          >
+                            <Trash2 size={12} /> Clear
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Email / SMTP Hook */}
+                  {emailDeliveryMode === "custom" && (
+                    <div class="comms-hook-block">
+                      <div class="comms-hook-title">
+                        <Mail size={15} />
+                        <strong>Email / SMTP Delivery Hook</strong>
+                        <span class="text-muted">
+                          · {hooks?.email.configured ? (hooks.email.hasSavedUrl ? "Saved in Vault" : "Configured via ENV") : "Portal Log Only"}
+                        </span>
+                      </div>
+                      <div class="form-group">
+                        <label>Email Relay / Webhook Endpoint (HTTPS)</label>
+                        <input
+                          type="url"
+                          placeholder={hooks?.email.hasSavedUrl ? "Saved (leave blank to keep current URL)" : "https://api.resend.com/emails or relay URL"}
+                          value={emailUrl}
+                          onInput={(e) => setEmailUrl((e.target as HTMLInputElement).value)}
+                        />
+                      </div>
+                      <div class="form-group">
+                        <label>API Key / Bearer Token (Optional, write-only)</label>
+                        <input
+                          type="password"
+                          autoComplete="new-password"
+                          placeholder={hooks?.email.hasSavedToken ? "Saved (enter new key to rotate)" : "Optional API key"}
+                          value={emailToken}
+                          onInput={(e) => setEmailToken((e.target as HTMLInputElement).value)}
+                        />
+                      </div>
+                      <div class="form-group">
+                        <label>From Email Address</label>
+                        <input
+                          type="email"
+                          placeholder="dispatch@yourcompany.com"
+                          value={emailFrom}
+                          onInput={(e) => setEmailFrom((e.target as HTMLInputElement).value)}
+                        />
+                      </div>
+                      <div class="action-btns">
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          disabled={testingChannel === "email"}
+                          onClick={() => void handleTestHook("email")}
+                        >
+                          <Send size={12} /> {testingChannel === "email" ? "Testing..." : "Test Email"}
+                        </button>
+                        {hooks?.email.hasSavedUrl && (
+                          <button
+                            type="button"
+                            class="btn btn-sm btn-danger"
+                            disabled={savingHooks}
+                            onClick={() => void handleClearHook("email")}
+                          >
+                            <Trash2 size={12} /> Clear
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div style={{ marginTop: 14, display: "flex", justifyContent: "flex-end" }}>
+                <button type="submit" class="btn btn-primary btn-sm" disabled={savingHooks}>
+                  <Save size={13} /> {savingHooks ? "Saving..." : "Save Delivery Hooks"}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {/* Direct SMTP Email Notifications Card (shown in Custom Email mode) */}
+          {emailDeliveryMode === "custom" && (
+            <form class="settings-section-card" onSubmit={handleSaveSmtp}>
+              <div class="settings-section-head">
+                <div>
+                  <h2>Direct SMTP Email Notifications</h2>
+                  <p class="text-muted">
+                    Direct SMTP email delivery (pre-configured for Titan Email SSL/TLS on 465 or STARTTLS on 587). When
+                    enabled, SMTP is preferred for outbound emails and falls back to the Email Delivery Hook above when
+                    disabled. Manage per-template Email &amp; SMS auto-send triggers under{" "}
+                    <strong>Templates &amp; Automations</strong>.
+                  </p>
+                </div>
+                <label class="comms-master-toggle">
+                  <input
+                    type="checkbox"
+                    checked={emailEnabled}
+                    onChange={(e) => setEmailEnabled((e.target as HTMLInputElement).checked)}
+                  />
+                  <span>{emailEnabled ? "SMTP Enabled" : "SMTP Disabled"}</span>
+                </label>
+              </div>
+
+              <div class="smtp-config-grid">
+                <div class="form-group">
+                  <label>SMTP Host</label>
+                  <input
+                    type="text"
+                    placeholder="smtp.titan.email"
+                    value={smtpHost}
+                    onInput={(e) => setSmtpHost((e.target as HTMLInputElement).value)}
+                    required
+                  />
+                </div>
+                <div class="form-group">
+                  <label>SMTP Port</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={65535}
+                    class="mono-num"
+                    value={smtpPort}
+                    onInput={(e) => setSmtpPort((e.target as HTMLInputElement).value)}
+                    required
+                  />
+                </div>
+                <div class="form-group">
+                  <label>Connection Security</label>
+                  <select
+                    value={smtpSecure ? "ssl" : "starttls"}
+                    onChange={(e) => {
+                      const isSsl = (e.target as HTMLSelectElement).value === "ssl";
+                      setSmtpSecure(isSsl);
+                      if (isSsl && smtpPort === "587") setSmtpPort("465");
+                      if (!isSsl && smtpPort === "465") setSmtpPort("587");
+                    }}
+                  >
+                    <option value="ssl">SSL / TLS (Port 465)</option>
+                    <option value="starttls">STARTTLS (Port 587)</option>
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label>From Display Name</label>
+                  <input
+                    type="text"
+                    placeholder="Service Elite"
+                    value={smtpFromName}
+                    onInput={(e) => setSmtpFromName((e.target as HTMLInputElement).value)}
+                  />
+                </div>
+                <div class="form-group">
+                  <label>SMTP Username / Sender Email</label>
+                  <input
+                    type="email"
+                    placeholder="service@yourdomain.com"
+                    value={smtpUser}
+                    onInput={(e) => setSmtpUser((e.target as HTMLInputElement).value)}
+                  />
+                </div>
+                <div class="form-group">
+                  <label>
+                    SMTP Password (Encrypted)
+                    {hasSmtpPass && <span class="text-muted"> · Saved ({smtpPassMasked || "••••••••"})</span>}
+                  </label>
+                  <div class="smtp-pass-row">
+                    <input
+                      type="password"
+                      autoComplete="new-password"
+                      placeholder={hasSmtpPass ? "•••••••• (leave blank to keep saved password)" : "Enter SMTP mailbox password"}
+                      value={smtpPass}
+                      onInput={(e) => setSmtpPass((e.target as HTMLInputElement).value)}
+                    />
+                    {hasSmtpPass && (
                       <button
                         type="button"
                         class="btn btn-sm btn-danger"
-                        disabled={savingHooks}
-                        onClick={() => void handleClearHook("email")}
+                        disabled={savingSmtp}
+                        onClick={() => void handleClearSmtpPassword()}
+                        title="Remove stored SMTP password"
                       >
                         <Trash2 size={12} /> Clear
                       </button>
@@ -594,154 +956,41 @@ export function CommsSettingsTab({
                   </div>
                 </div>
               </div>
-            )}
 
-            <div style={{ marginTop: 14, display: "flex", justifyContent: "flex-end" }}>
-              <button type="submit" class="btn btn-primary btn-sm" disabled={savingHooks}>
-                <Save size={13} /> {savingHooks ? "Saving..." : "Save Delivery Hooks"}
-              </button>
-            </div>
-          </form>
-
-          {/* Direct SMTP Email Notifications Card (lifecycle toggles moved onto Templates & Automations cards) */}
-          <form class="settings-section-card" onSubmit={handleSaveSmtp}>
-            <div class="settings-section-head">
-              <div>
-                <h2>Direct SMTP Email Notifications</h2>
-                <p class="text-muted">
-                  Direct SMTP email delivery (pre-configured for Titan Email SSL/TLS on 465 or STARTTLS on 587). When
-                  enabled, SMTP is preferred for outbound emails and falls back to the Email Delivery Hook above when
-                  disabled. Manage per-template Email &amp; SMS auto-send triggers under{" "}
-                  <strong>Templates &amp; Automations</strong>.
-                </p>
-              </div>
-              <label class="comms-master-toggle">
-                <input
-                  type="checkbox"
-                  checked={emailEnabled}
-                  onChange={(e) => setEmailEnabled((e.target as HTMLInputElement).checked)}
-                />
-                <span>{emailEnabled ? "SMTP Enabled" : "SMTP Disabled"}</span>
-              </label>
-            </div>
-
-            <div class="smtp-config-grid">
-              <div class="form-group">
-                <label>SMTP Host</label>
-                <input
-                  type="text"
-                  placeholder="smtp.titan.email"
-                  value={smtpHost}
-                  onInput={(e) => setSmtpHost((e.target as HTMLInputElement).value)}
-                  required
-                />
-              </div>
-              <div class="form-group">
-                <label>SMTP Port</label>
-                <input
-                  type="number"
-                  min={1}
-                  max={65535}
-                  class="mono-num"
-                  value={smtpPort}
-                  onInput={(e) => setSmtpPort((e.target as HTMLInputElement).value)}
-                  required
-                />
-              </div>
-              <div class="form-group">
-                <label>Connection Security</label>
-                <select
-                  value={smtpSecure ? "ssl" : "starttls"}
-                  onChange={(e) => {
-                    const isSsl = (e.target as HTMLSelectElement).value === "ssl";
-                    setSmtpSecure(isSsl);
-                    if (isSsl && smtpPort === "587") setSmtpPort("465");
-                    if (!isSsl && smtpPort === "465") setSmtpPort("587");
-                  }}
-                >
-                  <option value="ssl">SSL / TLS (Port 465)</option>
-                  <option value="starttls">STARTTLS (Port 587)</option>
-                </select>
-              </div>
-              <div class="form-group">
-                <label>From Display Name</label>
-                <input
-                  type="text"
-                  placeholder="Service Elite"
-                  value={smtpFromName}
-                  onInput={(e) => setSmtpFromName((e.target as HTMLInputElement).value)}
-                />
-              </div>
-              <div class="form-group">
-                <label>SMTP Username / Sender Email</label>
-                <input
-                  type="email"
-                  placeholder="service@yourdomain.com"
-                  value={smtpUser}
-                  onInput={(e) => setSmtpUser((e.target as HTMLInputElement).value)}
-                />
-              </div>
-              <div class="form-group">
-                <label>
-                  SMTP Password (Encrypted)
-                  {hasSmtpPass && <span class="text-muted"> · Saved ({smtpPassMasked || "••••••••"})</span>}
-                </label>
-                <div class="smtp-pass-row">
+              {/* Test Email & Save Footer */}
+              <div class="smtp-footer-bar">
+                <div class="smtp-test-group">
                   <input
-                    type="password"
-                    autoComplete="new-password"
-                    placeholder={hasSmtpPass ? "•••••••• (leave blank to keep saved password)" : "Enter SMTP mailbox password"}
-                    value={smtpPass}
-                    onInput={(e) => setSmtpPass((e.target as HTMLInputElement).value)}
+                    type="email"
+                    placeholder={smtpUser || "recipient@example.com"}
+                    value={testEmailTo}
+                    onInput={(e) => setTestEmailTo((e.target as HTMLInputElement).value)}
+                    aria-label="Test email recipient"
                   />
-                  {hasSmtpPass && (
-                    <button
-                      type="button"
-                      class="btn btn-sm btn-danger"
-                      disabled={savingSmtp}
-                      onClick={() => void handleClearSmtpPassword()}
-                      title="Remove stored SMTP password"
-                    >
-                      <Trash2 size={12} /> Clear
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    disabled={testingSmtp || savingSmtp}
+                    onClick={() => void handleSendTestEmail()}
+                  >
+                    <Send size={12} /> {testingSmtp ? "Sending..." : "Send Test Email"}
+                  </button>
                 </div>
-              </div>
-            </div>
-
-            {/* Test Email & Save Footer */}
-            <div class="smtp-footer-bar">
-              <div class="smtp-test-group">
-                <input
-                  type="email"
-                  placeholder={smtpUser || "recipient@example.com"}
-                  value={testEmailTo}
-                  onInput={(e) => setTestEmailTo((e.target as HTMLInputElement).value)}
-                  aria-label="Test email recipient"
-                />
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  disabled={testingSmtp || savingSmtp}
-                  onClick={() => void handleSendTestEmail()}
-                >
-                  <Send size={12} /> {testingSmtp ? "Sending..." : "Send Test Email"}
+                <button type="submit" class="btn btn-primary btn-sm" disabled={savingSmtp}>
+                  <Save size={13} /> {savingSmtp ? "Saving..." : "Save SMTP Settings"}
                 </button>
               </div>
-              <button type="submit" class="btn btn-primary btn-sm" disabled={savingSmtp}>
-                <Save size={13} /> {savingSmtp ? "Saving..." : "Save SMTP Settings"}
-              </button>
-            </div>
 
-            {testSmtpResult && (
-              <div
-                class={`smtp-test-feedback ${testSmtpResult.ok ? "is-ok" : "is-error"}`}
-                role={testSmtpResult.ok ? "status" : "alert"}
-              >
-                {testSmtpResult.text}
-              </div>
-            )}
-          </form>
+              {testSmtpResult && (
+                <div
+                  class={`smtp-test-feedback ${testSmtpResult.ok ? "is-ok" : "is-error"}`}
+                  role={testSmtpResult.ok ? "status" : "alert"}
+                >
+                  {testSmtpResult.text}
+                </div>
+              )}
+            </form>
+          )}
         </>
       )}
 

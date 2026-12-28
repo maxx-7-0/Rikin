@@ -266,7 +266,7 @@ export function QuoteBuilderModal({
                   quantity: 1,
                   unit_cost: unitCost,
                   unit_price: retailSuggest,
-                  taxable: true,
+                  taxable: workspace.tax_parts_default !== false,
                 },
               ],
             }
@@ -365,14 +365,35 @@ export function QuoteBuilderModal({
             </div>
             <div class="form-group">
               <label>Tax Rate (%)</label>
-              <input
-                type="number"
-                step="0.05"
-                min={0}
-                max={30}
-                value={taxRate}
-                onInput={(e) => setTaxRate(parseFloat((e.target as HTMLInputElement).value) || 0)}
-              />
+              <div style={{ display: "flex", gap: 8 }}>
+                {workspace.tax_zones && workspace.tax_zones.length > 0 && (
+                  <select
+                    aria-label="Tax Zone"
+                    style={{ flex: 1 }}
+                    value=""
+                    onChange={(e) => {
+                      const val = (e.target as HTMLSelectElement).value;
+                      if (val !== "") setTaxRate(parseFloat(val) || 0);
+                    }}
+                  >
+                    <option value="">Zone preset...</option>
+                    {workspace.tax_zones.map((z) => (
+                      <option key={z.id} value={String(z.rate_percent)}>
+                        {z.name} ({z.rate_percent}%)
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <input
+                  type="number"
+                  step="0.05"
+                  min={0}
+                  max={30}
+                  style={{ width: workspace.tax_zones && workspace.tax_zones.length > 0 ? 96 : "100%" }}
+                  value={taxRate}
+                  onInput={(e) => setTaxRate(parseFloat((e.target as HTMLInputElement).value) || 0)}
+                />
+              </div>
             </div>
             <div class="form-group full-width">
               <label>Proposal Title</label>
@@ -808,7 +829,18 @@ export function QuotesView({
               <div>
                 <div class="doc-print-company">{workspace.company_name || "Rikin"}</div>
                 {workspace.company_tagline && <div class="doc-print-sub">{workspace.company_tagline}</div>}
+                {workspace.company_address && <div class="doc-print-sub">{workspace.company_address}</div>}
                 {supportLine && <div class="doc-print-sub">{supportLine}</div>}
+                {(workspace.company_license_number || workspace.company_epa_number) && (
+                  <div class="doc-print-sub">
+                    {[
+                      workspace.company_license_number ? `License #${workspace.company_license_number}` : "",
+                      workspace.company_epa_number ? `EPA #${workspace.company_epa_number}` : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </div>
+                )}
               </div>
             </div>
             <div class="doc-print-meta">
@@ -863,6 +895,16 @@ export function QuotesView({
               </div>
             ))}
           </div>
+          {(workspace.terms_estimate_authorization || workspace.terms_diagnostic_fee) && (
+            <div style={{ marginTop: 18, paddingTop: 10, borderTop: "1px solid #cbd5e1", fontSize: 11, color: "#475569", lineHeight: 1.45 }}>
+              {workspace.terms_estimate_authorization && (
+                <p style={{ margin: "0 0 6px" }}><strong>Estimate Authorization Terms:</strong> {workspace.terms_estimate_authorization}</p>
+              )}
+              {workspace.terms_diagnostic_fee && (
+                <p style={{ margin: 0 }}><strong>Diagnostic Fee Disclosure:</strong> {workspace.terms_diagnostic_fee}</p>
+              )}
+            </div>
+          )}
         </div>
       )}
 

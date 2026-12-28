@@ -17,10 +17,28 @@ import {
 } from "lucide-preact";
 import { api } from "../api";
 import type {
+  AccountingAccountMappings,
   AccountingConnectionTestResult,
   AccountingSettingsPublic,
   AccountingSyncRecord,
+  BigcapitalAccountOption,
 } from "../types";
+
+const COA_SLOTS: Array<{
+  key: keyof AccountingAccountMappings;
+  label: string;
+  group: "revenue_tax" | "clearing";
+  placeholderId: string;
+  placeholderName: string;
+}> = [
+  { key: "parts_revenue", label: "Parts Revenue", group: "revenue_tax", placeholderId: "e.g. 4010", placeholderName: "Parts Sales Income" },
+  { key: "labor_revenue", label: "Labor Revenue", group: "revenue_tax", placeholderId: "e.g. 4020", placeholderName: "Service Labor Income" },
+  { key: "diagnostic_fees", label: "Diagnostic / Trip Fees", group: "revenue_tax", placeholderId: "e.g. 4030", placeholderName: "Diagnostic & Dispatch Fees" },
+  { key: "sales_tax_liability", label: "Sales Tax Liability", group: "revenue_tax", placeholderId: "e.g. 2100", placeholderName: "Sales Tax Payable" },
+  { key: "clearing_stripe", label: "Stripe Clearing Account", group: "clearing", placeholderId: "e.g. 1050", placeholderName: "Stripe Clearing" },
+  { key: "clearing_cash", label: "Cash Clearing Account", group: "clearing", placeholderId: "e.g. 1010", placeholderName: "Undeposited Cash" },
+  { key: "clearing_check", label: "Check Clearing Account", group: "clearing", placeholderId: "e.g. 1020", placeholderName: "Undeposited Checks" },
+];
 
 export function AccountingSettingsTab({
   onSaved,
@@ -47,6 +65,11 @@ export function AccountingSettingsTab({
   const [autoSyncInvoices, setAutoSyncInvoices] = useState(true);
   const [autoSyncCustomers, setAutoSyncCustomers] = useState(true);
   const [autoSyncBills, setAutoSyncBills] = useState(true);
+
+  const [accountMappings, setAccountMappings] = useState<AccountingAccountMappings>({});
+  const [fetchedAccounts, setFetchedAccounts] = useState<BigcapitalAccountOption[]>([]);
+  const [fetchingAccounts, setFetchingAccounts] = useState(false);
+  const [accountsFetchNotice, setAccountsFetchNotice] = useState<string | null>(null);
 
   const [lastSyncAt, setLastSyncAt] = useState<string | null>(null);
   const [lastError, setLastError] = useState<string | null>(null);
@@ -149,6 +172,7 @@ export function AccountingSettingsTab({
     setAutoSyncInvoices(Boolean(res.auto_sync_invoices));
     setAutoSyncCustomers(Boolean(res.auto_sync_customers));
     setAutoSyncBills(Boolean(res.auto_sync_bills));
+    setAccountMappings(res.account_mappings || {});
     setLastSyncAt(res.last_sync_at || null);
     setLastError(res.last_error || null);
     const log = res.sync_log;
@@ -191,19 +215,66 @@ export function AccountingSettingsTab({
         auto_sync_invoices: autoSyncInvoices,
         auto_sync_customers: autoSyncCustomers,
         auto_sync_bills: autoSyncBills,
+        account_mappings: accountMappings,
       });
       applyResponse(res);
       await onSaved?.();
       onBanner(
         res.accounting_enabled
-          ? "Bigcapital accounting integration enabled and saved."
-          : "Accounting integration settings saved.",
+          ? "Bigcapital accounting integration & Chart of Accounts mappings saved."
+          : "Accounting integration & Chart of Accounts settings saved.",
       );
     } catch (err) {
       onError((err as Error).message);
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleFetchAccounts = async () => {
+    setFetchingAccounts(true);
+    setAccountsFetchNotice(null);
+    try {
+      const res = await api<{ ok: boolean; accounts: BigcapitalAccountOption[]; error?: string }>(
+        "POST",
+        "/api/settings/accounting/accounts",
+        {
+          bigcapital_url: bigcapitalUrl.trim(),
+          api_key: apiKeyInput.trim() ? apiKeyInput.trim() : undefined,
+        },
+      );
+      if (res.ok) {
+        setFetchedAccounts(res.accounts || []);
+        setAccountsFetchNotice(
+          res.accounts.length > 0
+            ? `Loaded ${res.accounts.length} accounts from Bigcapital. Select from dropdowns below or enter manual IDs.`
+            : "Connected to Bigcapital, but no accounts were returned. You can enter manual account IDs below.",
+        );
+      } else {
+        setAccountsFetchNotice(
+          `${res.error || "Unable to fetch accounts from Bigcapital."} Offline manual Account ID / Name entry remains available below.`,
+        );
+      }
+    } catch (err) {
+      setAccountsFetchNotice(
+        `${(err as Error).message} Offline manual Account ID / Name entry remains available below.`,
+      );
+    } finally {
+      setFetchingAccounts(false);
+    }
+  };
+
+  const updateMappingSlot = (
+    key: keyof AccountingAccountMappings,
+    patch: { id?: string; name?: string },
+  ) => {
+    setAccountMappings((prev) => ({
+      ...prev,
+      [key]: {
+        id: patch.id !== undefined ? patch.id : prev[key]?.id || "",
+        name: patch.name !== undefined ? patch.name : prev[key]?.name || "",
+      },
+    }));
   };
 
   const handleTestConnection = async () => {
@@ -394,6 +465,85 @@ export function AccountingSettingsTab({
                 />
                 <span>Auto-sync vendor bills (purchase orders)</span>
               </label>
+            </div>
+
+            {/* Chart of Accounts Mapping Card */}
+            <div class="accounting-sync-options" style={{ marginTop: 14 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap", marginBottom: 8 }}>
+                <div>
+                  <div class="accounting-sync-options-title" style={{ marginBottom: 2 }}>Chart of Accounts Mapping</div>
+                  <div class="text-muted" style={{ fontSize: 12 }}>
+                    Map revenue, tax liability, and payment clearing accounts posted with synced invoices and payments.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  disabled={fetchingAccounts || !bigcapitalUrl.trim()}
+                  onClick={() => void handleFetchAccounts()}
+                >
+                  <RefreshCw size={13} />
+                  <span>{fetchingAccounts ? "Fetching..." : "Fetch Accounts from Bigcapital"}</span>
+                </button>
+              </div>
+
+              {accountsFetchNotice && (
+                <div class="form-hint" style={{ marginBottom: 10, padding: "8px 10px", borderRadius: 6, border: "1px solid var(--border)", background: "var(--surface-subtle, transparent)" }}>
+                  {accountsFetchNotice}
+                </div>
+              )}
+
+              <div class="settings-form-grid">
+                {COA_SLOTS.map((slot) => {
+                  const current = accountMappings[slot.key] || { id: "", name: "" };
+                  return (
+                    <div key={slot.key} class="form-group">
+                      <label htmlFor={`coa-${slot.key}`}>{slot.label}</label>
+                      {fetchedAccounts.length > 0 && (
+                        <select
+                          aria-label={`Select ${slot.label}`}
+                          value={fetchedAccounts.some((a) => a.id === current.id) ? current.id : ""}
+                          style={{ marginBottom: 6 }}
+                          onChange={(e) => {
+                            const val = (e.target as HTMLSelectElement).value;
+                            const found = fetchedAccounts.find((a) => a.id === val);
+                            if (found) {
+                              updateMappingSlot(slot.key, { id: found.id, name: found.name });
+                            }
+                          }}
+                        >
+                          <option value="">Choose fetched Bigcapital account...</option>
+                          {fetchedAccounts.map((acc) => (
+                            <option key={acc.id} value={acc.id}>
+                              {acc.code ? `[${acc.code}] ` : ""}{acc.name} (ID: {acc.id})
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <input
+                          id={`coa-${slot.key}`}
+                          type="text"
+                          class="mono-num"
+                          style={{ width: "38%" }}
+                          placeholder={slot.placeholderId}
+                          aria-label={`${slot.label} Account ID`}
+                          value={current.id}
+                          onInput={(e) => updateMappingSlot(slot.key, { id: (e.target as HTMLInputElement).value })}
+                        />
+                        <input
+                          type="text"
+                          style={{ flex: 1 }}
+                          placeholder={slot.placeholderName}
+                          aria-label={`${slot.label} Account Name`}
+                          value={current.name}
+                          onInput={(e) => updateMappingSlot(slot.key, { name: (e.target as HTMLInputElement).value })}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
 
             <div class="accounting-status-panel">

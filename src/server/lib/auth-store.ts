@@ -251,9 +251,13 @@ export async function ensureAuthRbacSchema(): Promise<void> {
         target_user_id TEXT,
         action TEXT NOT NULL,
         metadata_json TEXT NOT NULL DEFAULT '{}',
+        ip_address TEXT NOT NULL DEFAULT '',
+        user_agent TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL DEFAULT (datetime('now'))
       )
     `);
+    await ensureColumn("auth_audit_log", "ip_address", "TEXT NOT NULL DEFAULT ''");
+    await ensureColumn("auth_audit_log", "user_agent", "TEXT NOT NULL DEFAULT ''");
     await run(
       "CREATE INDEX IF NOT EXISTS idx_auth_audit_log_target ON auth_audit_log(target_user_id, created_at DESC)",
     );
@@ -554,8 +558,13 @@ export async function getUserEffectivePermissions(
 
 export function extractRequestIp(c: Context): string {
   const xff = (c.req.header("x-forwarded-for") || "").split(",")[0]?.trim();
+  const cfIp = (c.req.header("cf-connecting-ip") || "").trim();
   const realIp = (c.req.header("x-real-ip") || "").trim();
-  return (xff || realIp || "127.0.0.1").slice(0, 64);
+  return (xff || cfIp || realIp || "127.0.0.1").slice(0, 64);
+}
+
+export function extractRequestUserAgent(c: Context): string {
+  return (c.req.header("user-agent") || "").trim().slice(0, 240);
 }
 
 export function isRequestSecure(c: Context): boolean {
@@ -882,12 +891,16 @@ export async function recordAuthAuditLog(params: {
   targetUserId?: string | null;
   action: string;
   metadata?: Record<string, unknown>;
+  ipAddress?: string | null;
+  userAgent?: string | null;
 }): Promise<void> {
   await ensureAuthRbacSchema();
   const actorUserId = params.actorUserId ?? null;
   const actorUsername = (params.actorUsername || "").trim();
   const targetUserId = params.targetUserId ?? null;
   const metadataJson = sanitizeAuditMetadata(params.metadata);
+  const ipAddress = (params.ipAddress || "").trim().slice(0, 64);
+  const userAgent = (params.userAgent || "").trim().slice(0, 240);
 
   // Deduplicate rapid identical audit events (e.g., double-clicks or duplicate client requests)
   // occurring within a 3-second window for the same actor, target, action, and payload.
@@ -908,9 +921,9 @@ export async function recordAuthAuditLog(params: {
   }
 
   await run(
-    `INSERT INTO auth_audit_log (actor_user_id, actor_username, target_user_id, action, metadata_json)
-     VALUES (?, ?, ?, ?, ?)`,
-    [actorUserId, actorUsername, targetUserId, params.action, metadataJson],
+    `INSERT INTO auth_audit_log (actor_user_id, actor_username, target_user_id, action, metadata_json, ip_address, user_agent)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    [actorUserId, actorUsername, targetUserId, params.action, metadataJson, ipAddress, userAgent],
   );
 }
 

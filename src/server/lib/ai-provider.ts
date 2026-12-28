@@ -11,6 +11,7 @@ import {
 } from "../fsm-auth-webhooks.js";
 
 export type AiProviderMode = "openai_compat" | "ollama" | "cli";
+export type AiRoutingMode = "managed_gateway" | "byok";
 
 export interface AiPresetDefinition {
   id: string;
@@ -116,6 +117,12 @@ export const AI_PRESETS: AiPresetDefinition[] = [
 export interface AiSettingsPublic {
   enabled: boolean;
   configured: boolean;
+  routing_mode: AiRoutingMode;
+  managed_gateway_url: string;
+  has_managed_virtual_api_key: boolean;
+  managed_monthly_budget_usd: number;
+  managed_fallback_model: string;
+  pii_redaction_enabled: boolean;
   provider_mode: AiProviderMode;
   base_url: string;
   model: string;
@@ -141,6 +148,12 @@ export interface AiSettingsPublic {
 export interface AiResolvedConfig {
   enabled: boolean;
   configured: boolean;
+  routingMode: AiRoutingMode;
+  managedGatewayUrl: string;
+  managedVirtualApiKey: string;
+  managedMonthlyBudgetUsd: number;
+  managedFallbackModel: string;
+  piiRedactionEnabled: boolean;
   providerMode: AiProviderMode;
   baseUrl: string;
   apiKey: string;
@@ -152,6 +165,13 @@ export interface AiResolvedConfig {
 
 export interface AiSettingsPatch {
   enabled?: boolean;
+  routing_mode?: AiRoutingMode;
+  managed_gateway_url?: string;
+  managed_virtual_api_key?: string;
+  clear_managed_virtual_api_key?: boolean;
+  managed_monthly_budget_usd?: number;
+  managed_fallback_model?: string;
+  pii_redaction_enabled?: boolean;
   provider_mode?: AiProviderMode;
   base_url?: string;
   api_key?: string;
@@ -264,6 +284,52 @@ export function validateAiBaseUrl(rawUrl: string): { valid: boolean; normalized?
   return { valid: true, normalized: trimmed.replace(/\/+$/, "") };
 }
 
+function passesLuhnCheck(digits: string): boolean {
+  if (digits.length < 13 || digits.length > 19 || !/^\d+$/.test(digits)) return false;
+  let sum = 0;
+  let shouldDouble = false;
+  for (let i = digits.length - 1; i >= 0; i--) {
+    let d = Number(digits[i]);
+    if (shouldDouble) {
+      d *= 2;
+      if (d > 9) d -= 9;
+    }
+    sum += d;
+    shouldDouble = !shouldDouble;
+  }
+  return sum % 10 === 0;
+}
+
+/**
+ * Strips Social Security Numbers and credit/debit card numbers from outbound text prompts
+ * prior to sending documents to external AI models.
+ */
+export function redactPiiText(input: string): string {
+  if (!input) return input;
+  let out = input;
+
+  // 1. Standard hyphenated or spaced SSNs (e.g. 123-45-6789 or 123 45 6789)
+  out = out.replace(/\b(?!000|666|9\d{2})\d{3}[-\s](?!00)\d{2}[-\s](?!0000)\d{4}\b/g, "[REDACTED-SSN]");
+
+  // 2. Explicitly labeled 9-digit SSNs (e.g. "SSN: 123456789")
+  out = out.replace(/\b(SSN|Social\s+Security(?:\s+Number)?)(\s*[:#=-]?\s*)\d{9}\b/gi, "$1$2[REDACTED-SSN]");
+
+  // 3. Payment card numbers (13–19 digits with optional spaces/dashes, Luhn-verified or 4x4 grouped)
+  out = out.replace(/(?<!\d)(?:\d[ -]?){13,19}(?!\d)/g, (match) => {
+    const digits = match.replace(/\D/g, "");
+    if (digits.length < 13 || digits.length > 19) return match;
+    if (passesLuhnCheck(digits)) {
+      return "[REDACTED-CARD]";
+    }
+    if (/^\d{4}[-\s]\d{4}[-\s]\d{4}[-\s]\d{4}$/.test(match.trim())) {
+      return "[REDACTED-CARD]";
+    }
+    return match;
+  });
+
+  return out;
+}
+
 export function parseCliCommandTemplate(command: string): {
   valid: boolean;
   executable?: string;
@@ -343,6 +409,12 @@ export async function getAiResolvedConfig(): Promise<AiResolvedConfig> {
   await ensureAiSchema();
   const [
     dbEnabled,
+    dbRoutingMode,
+    dbManagedGatewayUrl,
+    dbManagedVirtualKey,
+    dbManagedBudget,
+    dbManagedFallbackModel,
+    dbPiiRedaction,
     dbMode,
     dbBaseUrl,
     dbKey,
@@ -351,6 +423,12 @@ export async function getAiResolvedConfig(): Promise<AiResolvedConfig> {
     dbTimeout,
   ] = await Promise.all([
     getPlainSetting("ai_enabled"),
+    getPlainSetting("ai_routing_mode"),
+    getPlainSetting("ai_managed_gateway_url"),
+    getEncryptedAppSetting("ai_managed_virtual_api_key"),
+    getPlainSetting("ai_managed_monthly_budget_usd"),
+    getPlainSetting("ai_managed_fallback_model"),
+    getPlainSetting("ai_pii_redaction_enabled"),
     getPlainSetting("ai_provider_mode"),
     getPlainSetting("ai_base_url"),
     getEncryptedAppSetting("ai_api_key"),
@@ -365,6 +443,18 @@ export async function getAiResolvedConfig(): Promise<AiResolvedConfig> {
   const envModel = (process.env.AI_MODEL || "").trim();
   const envCli = (process.env.AI_CLI_COMMAND || "").trim();
   const envGemini = (process.env.GEMINI_API_KEY || "").trim();
+  const envManagedGatewayUrl = (process.env.MANAGED_AI_GATEWAY_URL || "").trim();
+  const envManagedVirtualKey = (process.env.MANAGED_AI_VIRTUAL_API_KEY || "").trim();
+
+  const routingMode: AiRoutingMode =
+    dbRoutingMode === "managed_gateway" || dbRoutingMode === "byok" ? dbRoutingMode : "byok";
+  const managedGatewayUrl = (dbManagedGatewayUrl || envManagedGatewayUrl).replace(/\/+$/, "");
+  const managedVirtualApiKey = dbManagedVirtualKey || envManagedVirtualKey;
+  const parsedBudget = Number(dbManagedBudget);
+  const managedMonthlyBudgetUsd =
+    Number.isFinite(parsedBudget) && parsedBudget >= 0 ? Math.min(100000, Math.round(parsedBudget * 100) / 100) : 25;
+  const managedFallbackModel = (dbManagedFallbackModel || "local-fallback").trim() || "local-fallback";
+  const piiRedactionEnabled = dbPiiRedaction === "0" || dbPiiRedaction === "false" ? false : true;
 
   const validModes = new Set<AiProviderMode>(["openai_compat", "ollama", "cli"]);
   const pickedMode = (validModes.has(envMode as AiProviderMode)
@@ -379,6 +469,30 @@ export async function getAiResolvedConfig(): Promise<AiResolvedConfig> {
   const cliCommand = envCli || dbCli;
   const timeoutParsed = parseInt(dbTimeout || "45", 10);
   const timeoutSec = Number.isFinite(timeoutParsed) ? Math.max(5, Math.min(180, timeoutParsed)) : 45;
+
+  const enabled = dbEnabled === "0" || dbEnabled === "false" ? false : true;
+
+  if (routingMode === "managed_gateway") {
+    const effectiveModel = model || managedFallbackModel || "local-fallback";
+    const configured = Boolean(managedGatewayUrl && effectiveModel);
+    return {
+      enabled,
+      configured,
+      routingMode,
+      managedGatewayUrl,
+      managedVirtualApiKey,
+      managedMonthlyBudgetUsd,
+      managedFallbackModel,
+      piiRedactionEnabled,
+      providerMode: "openai_compat",
+      baseUrl: managedGatewayUrl,
+      apiKey: managedVirtualApiKey,
+      model: effectiveModel,
+      cliCommand,
+      timeoutSec,
+      usingEnvGeminiFallback: false,
+    };
+  }
 
   const explicitConfigured =
     pickedMode === "cli"
@@ -404,11 +518,16 @@ export async function getAiResolvedConfig(): Promise<AiResolvedConfig> {
   }
 
   const configured = explicitConfigured || usingEnvGeminiFallback;
-  const enabled = dbEnabled === "0" || dbEnabled === "false" ? false : true;
 
   return {
     enabled,
     configured,
+    routingMode,
+    managedGatewayUrl,
+    managedVirtualApiKey,
+    managedMonthlyBudgetUsd,
+    managedFallbackModel,
+    piiRedactionEnabled,
     providerMode: effectiveMode,
     baseUrl: effectiveBaseUrl,
     apiKey: effectiveApiKey,
@@ -420,9 +539,10 @@ export async function getAiResolvedConfig(): Promise<AiResolvedConfig> {
 }
 
 export async function getAiPublicSettings(): Promise<AiSettingsPublic> {
-  const [resolved, hasSavedKey, dbMode, dbBaseUrl, dbModel, dbCli] = await Promise.all([
+  const [resolved, hasSavedKey, hasManagedVirtualKey, dbMode, dbBaseUrl, dbModel, dbCli] = await Promise.all([
     getAiResolvedConfig(),
     hasEncryptedAppSetting("ai_api_key"),
+    hasEncryptedAppSetting("ai_managed_virtual_api_key"),
     getPlainSetting("ai_provider_mode"),
     getPlainSetting("ai_base_url"),
     getPlainSetting("ai_model"),
@@ -433,9 +553,15 @@ export async function getAiPublicSettings(): Promise<AiSettingsPublic> {
   return {
     enabled: resolved.enabled,
     configured: resolved.configured,
+    routing_mode: resolved.routingMode,
+    managed_gateway_url: resolved.managedGatewayUrl,
+    has_managed_virtual_api_key: hasManagedVirtualKey || Boolean((process.env.MANAGED_AI_VIRTUAL_API_KEY || "").trim()),
+    managed_monthly_budget_usd: resolved.managedMonthlyBudgetUsd,
+    managed_fallback_model: resolved.managedFallbackModel,
+    pii_redaction_enabled: resolved.piiRedactionEnabled,
     provider_mode: resolved.providerMode,
-    base_url: resolved.usingEnvGeminiFallback ? dbBaseUrl : resolved.baseUrl,
-    model: resolved.usingEnvGeminiFallback ? dbModel : resolved.model,
+    base_url: resolved.routingMode === "managed_gateway" ? dbBaseUrl : resolved.usingEnvGeminiFallback ? dbBaseUrl : resolved.baseUrl,
+    model: resolved.routingMode === "managed_gateway" ? dbModel : resolved.usingEnvGeminiFallback ? dbModel : resolved.model,
     cli_command: resolved.cliCommand || dbCli,
     timeout_sec: resolved.timeoutSec,
     has_saved_key: hasSavedKey,
@@ -460,6 +586,34 @@ export async function saveAiSettings(patch: AiSettingsPatch): Promise<AiSettings
   await ensureAiSchema();
   if (patch.enabled !== undefined) {
     await setPlainSetting("ai_enabled", patch.enabled ? "1" : "0");
+  }
+  if (patch.routing_mode !== undefined) {
+    await setPlainSetting("ai_routing_mode", patch.routing_mode);
+  }
+  if (patch.managed_gateway_url !== undefined) {
+    const trimmedGw = (patch.managed_gateway_url || "").trim();
+    if (trimmedGw) {
+      const check = validateAiBaseUrl(trimmedGw);
+      if (!check.valid) throw new Error(check.reason || "Invalid Managed AI Gateway URL");
+      await setPlainSetting("ai_managed_gateway_url", check.normalized || "");
+    } else {
+      await deleteAppSetting("ai_managed_gateway_url");
+    }
+  }
+  if (patch.clear_managed_virtual_api_key) {
+    await deleteAppSetting("ai_managed_virtual_api_key");
+  } else if (patch.managed_virtual_api_key !== undefined && (patch.managed_virtual_api_key || "").trim()) {
+    await setEncryptedAppSetting("ai_managed_virtual_api_key", (patch.managed_virtual_api_key || "").trim());
+  }
+  if (patch.managed_monthly_budget_usd !== undefined) {
+    const budget = Math.max(0, Math.min(100000, Math.round(Number(patch.managed_monthly_budget_usd) * 100) / 100));
+    await setPlainSetting("ai_managed_monthly_budget_usd", String(budget));
+  }
+  if (patch.managed_fallback_model !== undefined) {
+    await setPlainSetting("ai_managed_fallback_model", (patch.managed_fallback_model || "").trim());
+  }
+  if (patch.pii_redaction_enabled !== undefined) {
+    await setPlainSetting("ai_pii_redaction_enabled", patch.pii_redaction_enabled ? "1" : "0");
   }
   if (patch.provider_mode !== undefined) {
     await setPlainSetting("ai_provider_mode", patch.provider_mode);
@@ -597,6 +751,15 @@ async function callOpenAiCompat(params: {
   };
   if (params.config.apiKey) {
     headers.Authorization = `Bearer ${params.config.apiKey}`;
+  }
+  if (params.config.routingMode === "managed_gateway") {
+    headers["X-Rikin-Routing"] = "managed_gateway";
+    if (params.config.managedMonthlyBudgetUsd > 0) {
+      headers["X-Rikin-Budget-Cap-USD"] = String(params.config.managedMonthlyBudgetUsd);
+    }
+    if (params.config.managedFallbackModel) {
+      headers["X-Rikin-Fallback-Model"] = params.config.managedFallbackModel;
+    }
   }
 
   const sendRequest = async (responseFormat: Record<string, unknown> | undefined) => {
@@ -900,33 +1063,56 @@ export async function runStructuredExtraction<T>(params: {
     };
   }
 
+  const effectiveSystemPrompt = config.piiRedactionEnabled
+    ? redactPiiText(params.systemPrompt)
+    : params.systemPrompt;
+  const effectiveUserPrompt = config.piiRedactionEnabled
+    ? redactPiiText(params.userPrompt)
+    : params.userPrompt;
+
   let rawText = "";
   try {
     if (config.providerMode === "ollama") {
       rawText = await callOllamaNative({
         config,
-        systemPrompt: params.systemPrompt,
-        userPrompt: params.userPrompt,
+        systemPrompt: effectiveSystemPrompt,
+        userPrompt: effectiveUserPrompt,
         jsonSchema: params.jsonSchema,
         imagePayload: params.imagePayload,
       });
     } else if (config.providerMode === "cli") {
       rawText = await callLocalCli({
         config,
-        systemPrompt: params.systemPrompt,
-        userPrompt: params.userPrompt,
+        systemPrompt: effectiveSystemPrompt,
+        userPrompt: effectiveUserPrompt,
         jsonSchema: params.jsonSchema,
         hasVisionOnlyDocument: Boolean(params.hasVisionOnlyDocument),
       });
     } else {
-      rawText = await callOpenAiCompat({
-        config,
-        systemPrompt: params.systemPrompt,
-        userPrompt: params.userPrompt,
-        schemaName: params.schemaName,
-        jsonSchema: params.jsonSchema,
-        imagePayload: params.imagePayload,
-      });
+      try {
+        rawText = await callOpenAiCompat({
+          config,
+          systemPrompt: effectiveSystemPrompt,
+          userPrompt: effectiveUserPrompt,
+          schemaName: params.schemaName,
+          jsonSchema: params.jsonSchema,
+          imagePayload: params.imagePayload,
+        });
+      } catch (primaryErr) {
+        const shouldTryFallback =
+          config.routingMode === "managed_gateway" &&
+          Boolean(config.managedFallbackModel) &&
+          config.managedFallbackModel !== config.model;
+        if (!shouldTryFallback) throw primaryErr;
+        rawText = await callOpenAiCompat({
+          config: { ...config, model: config.managedFallbackModel },
+          systemPrompt: effectiveSystemPrompt,
+          userPrompt: effectiveUserPrompt,
+          schemaName: params.schemaName,
+          jsonSchema: params.jsonSchema,
+          imagePayload: params.imagePayload,
+        });
+      }
     }
 
     const parsedJson = extractAndParseJson(rawText);
@@ -997,15 +1183,47 @@ export async function testAiProviderConnection(
   error?: string;
 }> {
   const existing = await getAiResolvedConfig();
-  const override: Partial<AiResolvedConfig> = {
-    enabled: true,
-    providerMode: draft?.provider_mode ?? existing.providerMode,
-    baseUrl: draft?.base_url !== undefined ? (draft.base_url || "").trim().replace(/\/+$/, "") : existing.baseUrl,
-    apiKey: draft?.clear_api_key ? "" : (draft?.api_key || "").trim() ? (draft?.api_key || "").trim() : existing.apiKey,
-    model: draft?.model !== undefined ? (draft.model || "").trim() : existing.model,
-    cliCommand: draft?.cli_command !== undefined ? (draft.cli_command || "").trim() : existing.cliCommand,
-    timeoutSec: draft?.timeout_sec ?? existing.timeoutSec,
-  };
+  const routingMode = draft?.routing_mode ?? existing.routingMode;
+  const managedGatewayUrl =
+    draft?.managed_gateway_url !== undefined
+      ? (draft.managed_gateway_url || "").trim().replace(/\/+$/, "")
+      : existing.managedGatewayUrl;
+  const managedVirtualApiKey = draft?.clear_managed_virtual_api_key
+    ? ""
+    : (draft?.managed_virtual_api_key || "").trim()
+      ? (draft?.managed_virtual_api_key || "").trim()
+      : existing.managedVirtualApiKey;
+  const managedFallbackModel =
+    draft?.managed_fallback_model !== undefined
+      ? (draft.managed_fallback_model || "").trim()
+      : existing.managedFallbackModel;
+  const override: Partial<AiResolvedConfig> =
+    routingMode === "managed_gateway"
+      ? {
+          enabled: true,
+          routingMode: "managed_gateway",
+          managedGatewayUrl,
+          managedVirtualApiKey,
+          managedMonthlyBudgetUsd: draft?.managed_monthly_budget_usd ?? existing.managedMonthlyBudgetUsd,
+          managedFallbackModel,
+          piiRedactionEnabled: draft?.pii_redaction_enabled ?? existing.piiRedactionEnabled,
+          providerMode: "openai_compat",
+          baseUrl: managedGatewayUrl,
+          apiKey: managedVirtualApiKey,
+          model: (draft?.model !== undefined ? (draft.model || "").trim() : existing.model) || managedFallbackModel || "local-fallback",
+          timeoutSec: draft?.timeout_sec ?? existing.timeoutSec,
+        }
+      : {
+          enabled: true,
+          routingMode: "byok",
+          piiRedactionEnabled: draft?.pii_redaction_enabled ?? existing.piiRedactionEnabled,
+          providerMode: draft?.provider_mode ?? existing.providerMode,
+          baseUrl: draft?.base_url !== undefined ? (draft.base_url || "").trim().replace(/\/+$/, "") : existing.baseUrl,
+          apiKey: draft?.clear_api_key ? "" : (draft?.api_key || "").trim() ? (draft?.api_key || "").trim() : existing.apiKey,
+          model: draft?.model !== undefined ? (draft.model || "").trim() : existing.model,
+          cliCommand: draft?.cli_command !== undefined ? (draft.cli_command || "").trim() : existing.cliCommand,
+          timeoutSec: draft?.timeout_sec ?? existing.timeoutSec,
+        };
 
   const TestSchema = z.object({
     status: z.string(),

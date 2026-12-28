@@ -33,6 +33,7 @@ export interface ServiceReportJobData {
     material_sku?: string;
   }>;
   photos?: JobPhoto[];
+  portal_custom_fields?: Array<{ field_key: string; label: string; value: string }>;
   signature?: JobSignature | null;
 }
 
@@ -108,7 +109,18 @@ export function ServiceReportModal({
                 <div>
                   <div class="sr-brand">{companyName}</div>
                   <div class="sr-tagline">{tagline}</div>
+                  {branding?.company_address && <div class="sr-support">{branding.company_address}</div>}
                   {supportLine && <div class="sr-support">{supportLine}</div>}
+                  {(branding?.company_license_number || branding?.company_epa_number) && (
+                    <div class="sr-support">
+                      {[
+                        branding.company_license_number ? `License #${branding.company_license_number}` : "",
+                        branding.company_epa_number ? `EPA #${branding.company_epa_number}` : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </div>
+                  )}
                 </div>
               </div>
               <div class="sr-header-right">
@@ -272,6 +284,20 @@ export function ServiceReportModal({
               )}
             </div>
 
+            {job.portal_custom_fields && job.portal_custom_fields.length > 0 && (
+              <section class="sr-section">
+                <h3>Additional Service Details</h3>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: "8px 16px", fontSize: 13 }}>
+                  {job.portal_custom_fields.map((cf) => (
+                    <div key={cf.field_key}>
+                      <div class="sr-label">{cf.label}</div>
+                      <div><strong>{cf.value}</strong></div>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
+
             {job.signature && (
               <section class="sr-section sr-signature-section">
                 <h3>Customer Acceptance &amp; Sign-Off</h3>
@@ -288,6 +314,17 @@ export function ServiceReportModal({
                     <div class="mono-num">Date: {fmtShortTime(job.signature.signed_at)}</div>
                   </div>
                 </div>
+              </section>
+            )}
+
+            {(branding?.terms_diagnostic_fee || branding?.terms_invoice_warranty) && (
+              <section class="sr-section" style={{ borderTop: "1px solid #cbd5e1", paddingTop: 10, fontSize: 11.5, color: "#475569" }}>
+                {branding.terms_diagnostic_fee && (
+                  <p style={{ margin: "0 0 6px" }}><strong>Diagnostic Fee Disclosure:</strong> {branding.terms_diagnostic_fee}</p>
+                )}
+                {branding.terms_invoice_warranty && (
+                  <p style={{ margin: 0 }}><strong>Warranty &amp; Service Terms:</strong> {branding.terms_invoice_warranty}</p>
+                )}
               </section>
             )}
           </article>

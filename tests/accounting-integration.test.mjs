@@ -129,7 +129,7 @@ function startMockBigcapitalServer() {
           return;
         }
 
-        if (url === "/api/sales/invoices" && req.method === "POST") {
+        if (url === "/api/sale-invoices" && req.method === "POST") {
           if (state.failApi) {
             res.writeHead(500, { "Content-Type": "application/json" });
             res.end(JSON.stringify({ error: "Invoice write failed" }));
@@ -764,19 +764,13 @@ test("Bigcapital Accounting Integration: gating, settings & masking, reverse pro
     assert.equal(recoveredBill.external_id, "bc-bill-1");
     assert.equal(recoveredBill.error_message, null);
 
-    // Verify structured Bigcapital HTTP 400 validation errors serialize with JSON.stringify (never [object Object])
-    assert.equal(
-      formatBigcapitalErrorMessage({ message: { code: "BAD_INPUT", field: "name" } }, "", 400, "Bad Request"),
-      `{"code":"BAD_INPUT","field":"name"}`,
-    );
-    assert.equal(
-      formatBigcapitalErrorMessage({ error: ["field_a required", "field_b invalid"] }, "", 400, "Bad Request"),
-      `["field_a required","field_b invalid"]`,
-    );
-    assert.equal(
-      formatBigcapitalErrorMessage({ errors: [{ field: "total", msg: "must be > 0" }] }, "", 400, "Bad Request"),
-      `[{"field":"total","msg":"must be > 0"}]`,
-    );
+    // Verify structured Bigcapital HTTP 400 validation errors serialize into clean human-readable text (never [object Object])
+    const err1 = formatBigcapitalErrorMessage({ message: { code: "BAD_INPUT", field: "name" } }, "", 400, "Bad Request");
+    assert.ok(!err1.includes("[object Object]") && err1.includes("BAD_INPUT") && err1.includes("name"));
+    const err2 = formatBigcapitalErrorMessage({ error: ["field_a required", "field_b invalid"] }, "", 400, "Bad Request");
+    assert.ok(!err2.includes("[object Object]") && err2.includes("field_a required") && err2.includes("field_b invalid"));
+    const err3 = formatBigcapitalErrorMessage({ errors: [{ field: "total", msg: "must be > 0" }] }, "", 400, "Bad Request");
+    assert.ok(!err3.includes("[object Object]") && err3.includes("total") && err3.includes("must be > 0"));
 
     mockBigcapital.state.failValidation = true;
     const badCustRes = await fetch(`${baseUrl}/api/customers`, {
@@ -797,7 +791,7 @@ test("Bigcapital Accounting Integration: gating, settings & masking, reverse pro
     });
     assert.ok(badCustMap.error_message.includes("HTTP 400:"));
     assert.ok(!badCustMap.error_message.includes("[object Object]"));
-    assert.ok(badCustMap.error_message.includes(`"code":"VALIDATION_ERROR"`));
+    assert.ok(badCustMap.error_message.includes("VALIDATION_ERROR"));
     mockBigcapital.state.failValidation = false;
 
     // Suppress unused helper warning while confirming helper export works cleanly

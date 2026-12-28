@@ -332,7 +332,18 @@ export function InvoiceDetail() {
           <div>
             <div class="doc-print-company">{workspace.company_name || "Rikin"}</div>
             {workspace.company_tagline && <div class="doc-print-sub">{workspace.company_tagline}</div>}
+            {workspace.company_address && <div class="doc-print-sub">{workspace.company_address}</div>}
             {supportLine && <div class="doc-print-sub">{supportLine}</div>}
+            {(workspace.company_license_number || workspace.company_epa_number) && (
+              <div class="doc-print-sub">
+                {[
+                  workspace.company_license_number ? `License #${workspace.company_license_number}` : "",
+                  workspace.company_epa_number ? `EPA #${workspace.company_epa_number}` : "",
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </div>
+            )}
           </div>
         </div>
         <div class="doc-print-meta">
@@ -737,6 +748,17 @@ export function InvoiceDetail() {
             <div class="detail-section">
               <h3>Notes</h3>
               <p class="notes-text">{invoice.notes}</p>
+            </div>
+          )}
+
+          {(workspace.terms_invoice_warranty || workspace.terms_diagnostic_fee) && (
+            <div class="doc-print-only" style={{ marginTop: 18, paddingTop: 10, borderTop: "1px solid #cbd5e1", fontSize: 11, color: "#475569", lineHeight: 1.45 }}>
+              {workspace.terms_invoice_warranty && (
+                <p style={{ margin: "0 0 6px" }}><strong>Warranty &amp; Late-Fee Terms:</strong> {workspace.terms_invoice_warranty}</p>
+              )}
+              {workspace.terms_diagnostic_fee && (
+                <p style={{ margin: 0 }}><strong>Diagnostic Fee Disclosure:</strong> {workspace.terms_diagnostic_fee}</p>
+              )}
             </div>
           )}
         </div>

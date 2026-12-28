@@ -6,6 +6,7 @@ import { OpenAPIHono, createRoute, z } from "../app-factory.js";
 import { get, getRawDatabase, run } from "../db.js";
 import { isValidMobileVersionString } from "../../shared/mobile-version.js";
 import { checkPermission, getSessionFromContext } from "../middleware/permissions.js";
+import { getWorkspaceSettings } from "../fsm-auth-webhooks.js";
 import { resolveRequestPublicOrigin } from "./reviews.js";
 
 const ErrorSchema = z.object({ error: z.string(), code: z.string().optional() });
@@ -86,6 +87,8 @@ async function buildAppVersionPayload(publicOrigin: string) {
     apkAvailable = false;
   }
 
+  const ws = await getWorkspaceSettings();
+
   return {
     nativeVersion: apkAvailable ? (row.native_version || "1.0.0") : null,
     minSupportedVersion: apkAvailable ? (row.min_supported_version || "1.0.0") : null,
@@ -95,6 +98,8 @@ async function buildAppVersionPayload(publicOrigin: string) {
     updatedAt: apkAvailable ? (row.uploaded_at || diskMtimeIso) : null,
     downloadPath: "/api/mobile/app.apk",
     publicOrigin,
+    fieldPhotoCompressionEnabled: ws.field_photo_compression_enabled !== false,
+    fieldGpsTrackingMode: ws.field_gps_tracking_mode || "clocked_in_only",
   };
 }
 

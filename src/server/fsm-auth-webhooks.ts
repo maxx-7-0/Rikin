@@ -450,6 +450,19 @@ export async function ensureSuiteMigrations(): Promise<void> {
       )
     `);
 
+    await run(`
+      CREATE TABLE IF NOT EXISTS tax_zones (
+        id TEXT PRIMARY KEY NOT NULL DEFAULT ${UUID_DEFAULT_EXPR},
+        name TEXT NOT NULL,
+        rate_percent REAL NOT NULL DEFAULT 0,
+        is_default INTEGER NOT NULL DEFAULT 0,
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )
+    `);
+    await run("CREATE INDEX IF NOT EXISTS idx_tax_zones_active ON tax_zones(active, is_default DESC, name ASC)");
+
     // Seed default flat-rate pricebook if empty
     const pbCount = await get<{ n: number }>("SELECT COUNT(*) AS n FROM pricebook_items");
     if ((pbCount?.n ?? 0) === 0) {
@@ -554,18 +567,119 @@ export async function reconcileInvoiceBalance(
   return reconcileUnifiedInvoiceBalance(invoiceId, latestPaidDate);
 }
 
+export interface TaxZoneRecord {
+  id: string;
+  name: string;
+  rate_percent: number;
+  is_default: boolean;
+  active: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export type FieldGpsTrackingMode = "always_on" | "clocked_in_only" | "en_route_only" | "off";
+
+export interface SequenceCounterStats {
+  highest_existing: number;
+  meta_counter: number;
+  min_next: number;
+  next_number: number;
+}
+
+async function computeSequenceStats(table: "jobs" | "invoices" | "quotes", metaKey: string): Promise<SequenceCounterStats> {
+  const [rows, metaRow] = await Promise.all([
+    query<{ identifier: string }>(`SELECT identifier FROM ${table}`).catch(() => [] as Array<{ identifier: string }>),
+    get<{ value: string }>("SELECT value FROM _meta WHERE key = ?", [metaKey]).catch(() => undefined),
+  ]);
+  let highestExisting = 0;
+  for (const r of rows) {
+    const m = String(r.identifier || "").match(/(\d+)$/);
+    if (m) {
+      const n = parseInt(m[1], 10);
+      if (Number.isFinite(n) && n > highestExisting) highestExisting = n;
+    }
+  }
+  const parsedMeta = parseInt(metaRow?.value || "0", 10);
+  const metaCounter = Number.isFinite(parsedMeta) && parsedMeta >= 0 ? parsedMeta : 0;
+  const effectiveCounter = Math.max(highestExisting, metaCounter);
+  return {
+    highest_existing: highestExisting,
+    meta_counter: metaCounter,
+    min_next: highestExisting + 1,
+    next_number: effectiveCounter + 1,
+  };
+}
+
+export async function getAllSequenceCounterStats(): Promise<{
+  job: SequenceCounterStats;
+  invoice: SequenceCounterStats;
+  quote: SequenceCounterStats;
+}> {
+  const [job, invoice, quote] = await Promise.all([
+    computeSequenceStats("jobs", "job_counter"),
+    computeSequenceStats("invoices", "invoice_counter"),
+    computeSequenceStats("quotes", "quote_counter"),
+  ]);
+  return { job, invoice, quote };
+}
+
+export async function listTaxZones(includeInactive = false): Promise<TaxZoneRecord[]> {
+  await ensureSuiteMigrations();
+  const rows = await query<{
+    id: string;
+    name: string;
+    rate_percent: number;
+    is_default: number;
+    active: number;
+    created_at: string;
+    updated_at: string;
+  }>(
+    includeInactive
+      ? "SELECT id, name, rate_percent, is_default, active, created_at, updated_at FROM tax_zones ORDER BY is_default DESC, name ASC"
+      : "SELECT id, name, rate_percent, is_default, active, created_at, updated_at FROM tax_zones WHERE active = 1 ORDER BY is_default DESC, name ASC",
+  ).catch(() => []);
+  return rows.map((r) => ({
+    id: r.id,
+    name: r.name,
+    rate_percent: Number(r.rate_percent || 0),
+    is_default: Number(r.is_default || 0) === 1,
+    active: Number(r.active ?? 1) === 1,
+    created_at: r.created_at,
+    updated_at: r.updated_at,
+  }));
+}
+
 export interface WorkspaceSettings {
   company_name: string;
   company_tagline: string;
   support_phone: string;
   support_email: string;
+  company_address: string;
+  company_timezone: string;
+  company_business_hours: string;
+  company_license_number: string;
+  company_epa_number: string;
   default_tax_rate: number;
   credit_before_tax_default: boolean;
+  tax_parts_default: boolean;
+  tax_labor_default: boolean;
+  tax_zones: TaxZoneRecord[];
   default_payment_terms_days: number;
   currency_symbol: string;
   job_prefix: string;
   invoice_prefix: string;
   quote_prefix: string;
+  job_next_number: number;
+  invoice_next_number: number;
+  quote_next_number: number;
+  job_min_next_number: number;
+  invoice_min_next_number: number;
+  quote_min_next_number: number;
+  terms_estimate_authorization: string;
+  terms_diagnostic_fee: string;
+  terms_invoice_warranty: string;
+  field_photo_compression_enabled: boolean;
+  field_gps_tracking_mode: FieldGpsTrackingMode;
   brand_accent_color: string;
   browser_title_suffix: string;
   logo_light_url: string | null;
@@ -578,10 +692,18 @@ export interface WorkspaceSettings {
 }
 
 export async function getWorkspaceSettings(): Promise<WorkspaceSettings> {
-  const [settingsRows, metaRows, assetRows, accountingEnabled] = await Promise.all([
+  await ensureSuiteMigrations();
+  const [settingsRows, metaRows, assetRows, accountingEnabled, seqStats, taxZones] = await Promise.all([
     query<{ key: string; value: string }>(
       `SELECT key, value FROM app_settings
-       WHERE key IN ('company_name','company_tagline','support_phone','support_email','default_tax_rate','credit_before_tax_default','default_payment_terms_days','currency_symbol','brand_accent_color','browser_title_suffix')`,
+       WHERE key IN (
+         'company_name','company_tagline','support_phone','support_email',
+         'company_address','company_timezone','company_business_hours','company_license_number','company_epa_number',
+         'default_tax_rate','credit_before_tax_default','tax_parts_default','tax_labor_default',
+         'default_payment_terms_days','currency_symbol','brand_accent_color','browser_title_suffix',
+         'terms_estimate_authorization','terms_diagnostic_fee','terms_invoice_warranty',
+         'field_photo_compression_enabled','field_gps_tracking_mode'
+       )`,
     ),
     query<{ key: string; value: string }>(
       "SELECT key, value FROM _meta WHERE key IN ('identifier_prefix','invoice_prefix','quote_prefix')",
@@ -590,6 +712,8 @@ export async function getWorkspaceSettings(): Promise<WorkspaceSettings> {
       "SELECT slot, version_hash FROM workspace_brand_assets",
     ).catch(() => [] as Array<{ slot: string; version_hash: string }>),
     isAccountingActive(),
+    getAllSequenceCounterStats(),
+    listTaxZones(false),
   ]);
 
   const sMap = new Map(settingsRows.map((r) => [r.key, r.value]));
@@ -599,6 +723,21 @@ export async function getWorkspaceSettings(): Promise<WorkspaceSettings> {
   const taxParsed = parseFloat(sMap.get("default_tax_rate") ?? "8.25");
   const creditBeforeTaxRaw = sMap.get("credit_before_tax_default");
   const creditBeforeTaxDefault = creditBeforeTaxRaw === undefined ? true : creditBeforeTaxRaw !== "0" && creditBeforeTaxRaw !== "false";
+  const taxPartsRaw = sMap.get("tax_parts_default");
+  const taxPartsDefault = taxPartsRaw === undefined ? true : taxPartsRaw !== "0" && taxPartsRaw !== "false";
+  const taxLaborRaw = sMap.get("tax_labor_default");
+  const taxLaborDefault = taxLaborRaw === undefined ? false : taxLaborRaw === "1" || taxLaborRaw === "true";
+  const photoCompRaw = sMap.get("field_photo_compression_enabled");
+  const fieldPhotoCompressionEnabled = photoCompRaw === undefined ? true : photoCompRaw !== "0" && photoCompRaw !== "false";
+  const rawGpsMode = (sMap.get("field_gps_tracking_mode") || "clocked_in_only").trim().toLowerCase();
+  const fieldGpsTrackingMode: FieldGpsTrackingMode =
+    rawGpsMode === "always_on" ||
+    rawGpsMode === "clocked_in_only" ||
+    rawGpsMode === "en_route_only" ||
+    rawGpsMode === "off"
+      ? rawGpsMode
+      : "clocked_in_only";
+
   const termsParsed = parseInt(sMap.get("default_payment_terms_days") ?? "14", 10);
   const rawAccent = (sMap.get("brand_accent_color") || "").trim();
   const brandAccent = /^#[0-9a-fA-F]{6}$/.test(rawAccent) ? rawAccent.toLowerCase() : "";
@@ -612,13 +751,32 @@ export async function getWorkspaceSettings(): Promise<WorkspaceSettings> {
     company_tagline: sMap.get("company_tagline") || "Field Service Operations",
     support_phone: sMap.get("support_phone") || "",
     support_email: sMap.get("support_email") || "",
+    company_address: sMap.get("company_address") || "",
+    company_timezone: sMap.get("company_timezone") || "",
+    company_business_hours: sMap.get("company_business_hours") || "",
+    company_license_number: sMap.get("company_license_number") || "",
+    company_epa_number: sMap.get("company_epa_number") || "",
     default_tax_rate: Number.isFinite(taxParsed) ? Math.max(0, Math.min(30, taxParsed)) : 8.25,
     credit_before_tax_default: creditBeforeTaxDefault,
+    tax_parts_default: taxPartsDefault,
+    tax_labor_default: taxLaborDefault,
+    tax_zones: taxZones,
     default_payment_terms_days: Number.isFinite(termsParsed) ? Math.max(0, Math.min(365, termsParsed)) : 14,
     currency_symbol: sMap.get("currency_symbol") || "$",
     job_prefix: mMap.get("identifier_prefix") || "JOB",
     invoice_prefix: mMap.get("invoice_prefix") || "INV",
     quote_prefix: mMap.get("quote_prefix") || "QUO",
+    job_next_number: seqStats.job.next_number,
+    invoice_next_number: seqStats.invoice.next_number,
+    quote_next_number: seqStats.quote.next_number,
+    job_min_next_number: seqStats.job.min_next,
+    invoice_min_next_number: seqStats.invoice.min_next,
+    quote_min_next_number: seqStats.quote.min_next,
+    terms_estimate_authorization: sMap.get("terms_estimate_authorization") || "",
+    terms_diagnostic_fee: sMap.get("terms_diagnostic_fee") || "",
+    terms_invoice_warranty: sMap.get("terms_invoice_warranty") || "",
+    field_photo_compression_enabled: fieldPhotoCompressionEnabled,
+    field_gps_tracking_mode: fieldGpsTrackingMode,
     brand_accent_color: brandAccent,
     browser_title_suffix: sMap.get("browser_title_suffix") || "",
     logo_light_url: assetUrl("logo_light"),

@@ -5,6 +5,7 @@ import { SESSION_COOKIE_NAME } from "../lib/auth-store.js";
 import { checkPermission, getSessionFromContext } from "../middleware/permissions.js";
 import {
   ensureAccountingSchema,
+  fetchBigcapitalAccounts,
   formatAccountingSettingsPublic,
   getAccountingSettingsRow,
   isMaskedApiKeySubmission,
@@ -25,6 +26,13 @@ export const accountingApp = new OpenAPIHono({
   },
 });
 
+const AccountMappingSlotSchema = z
+  .object({
+    id: z.string().trim().max(80).default(""),
+    name: z.string().trim().max(160).default(""),
+  })
+  .optional();
+
 const AccountingUpdateSchema = z.object({
   enabled: z.boolean(),
   bigcapital_url: z.string().max(500).default(""),
@@ -33,6 +41,17 @@ const AccountingUpdateSchema = z.object({
   auto_sync_invoices: z.boolean().default(true),
   auto_sync_customers: z.boolean().default(true),
   auto_sync_bills: z.boolean().default(true),
+  account_mappings: z
+    .object({
+      parts_revenue: AccountMappingSlotSchema,
+      labor_revenue: AccountMappingSlotSchema,
+      diagnostic_fees: AccountMappingSlotSchema,
+      sales_tax_liability: AccountMappingSlotSchema,
+      clearing_stripe: AccountMappingSlotSchema,
+      clearing_cash: AccountMappingSlotSchema,
+      clearing_check: AccountMappingSlotSchema,
+    })
+    .optional(),
 });
 
 const AccountingTestSchema = z.object({
@@ -105,6 +124,11 @@ accountingApp.openapi(
       nextApiKey = (body.api_key || "").trim();
     }
 
+    const nextMappingsJson =
+      body.account_mappings !== undefined
+        ? JSON.stringify(body.account_mappings)
+        : existing.account_mappings_json || "{}";
+
     await run(
       `UPDATE accounting_settings
        SET enabled = ?,
@@ -113,6 +137,7 @@ accountingApp.openapi(
            auto_sync_invoices = ?,
            auto_sync_customers = ?,
            auto_sync_bills = ?,
+           account_mappings_json = ?,
            last_error = CASE WHEN ? = 0 THEN NULL ELSE last_error END
        WHERE id = 1`,
       [
@@ -122,6 +147,7 @@ accountingApp.openapi(
         body.auto_sync_invoices ? 1 : 0,
         body.auto_sync_customers ? 1 : 0,
         body.auto_sync_bills ? 1 : 0,
+        nextMappingsJson,
         body.enabled ? 1 : 0,
       ],
     );
@@ -163,6 +189,36 @@ accountingApp.openapi(
     }
 
     const result = await testBigcapitalConnection(body);
+    return c.json(result, 200);
+  },
+);
+
+accountingApp.openapi(
+  createRoute({
+    method: "post",
+    path: "/api/settings/accounting/accounts",
+    request: { body: { content: json(AccountingTestSchema), required: false } },
+    responses: {
+      200: { description: "Fetched Bigcapital Chart of Accounts", content: json(z.any()) },
+      401: { description: "Unauthorized", content: json(ErrorSchema) },
+      403: { description: "Forbidden", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
+    if (errorResponse) return errorResponse as never;
+
+    let body: z.infer<typeof AccountingTestSchema> = {};
+    try {
+      body = (await c.req.json()) as z.infer<typeof AccountingTestSchema>;
+    } catch {
+      body = {};
+    }
+
+    const result = await fetchBigcapitalAccounts(body);
     return c.json(result, 200);
   },
 );
@@ -359,12 +415,13 @@ async function handleAccountingProxy(c: Context) {
 
   const hasAccountingAccess =
     session.isSystemAdmin ||
+    session.effectivePermissions["action.accounting.executive_kpis"] === true ||
     (session.effectivePermissions["can_access_accounting"] === true &&
       session.effectivePermissions["action.view_part_cost"] === true);
   if (!hasAccountingAccess) {
     return c.json(
       {
-        error: "Forbidden: your role requires Admin or both Accounting and Part Cost permissions.",
+        error: "Forbidden: your role requires Admin, Bigcapital Accounting & Executive KPIs, or Accounting + Part Cost permissions.",
         code: "FORBIDDEN",
       },
       403,

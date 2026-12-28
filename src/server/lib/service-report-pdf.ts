@@ -1,5 +1,7 @@
 import { get, query, run } from "../db.js";
 import { getWorkspaceSettings, type WorkspaceSettings } from "../fsm-auth-webhooks.js";
+import { ensureCustomizationSchema } from "../fsm-customization.js";
+import { parseCustomFieldsJson } from "../../shared/field-rules.js";
 
 let serviceReportSchemaReady = false;
 
@@ -113,17 +115,20 @@ export interface ServiceReportBundle {
   }>;
   jobNotes: Array<{ id: string; content: string; created_at: string }>;
   photos: Array<{ id: string; category: string; caption: string; created_at: string }>;
+  customFields: Array<{ field_key: string; label: string; value: string }>;
   signature: { signer_name: string; signed_at: string } | null;
   workspace: WorkspaceSettings;
 }
 
 export async function loadServiceReportBundle(jobId: string): Promise<ServiceReportBundle | null> {
   await ensureServiceReportSchema();
-  const job = await get<ServiceReportBundle["job"]>(
+  await ensureCustomizationSchema();
+  const job = await get<ServiceReportBundle["job"] & { custom_fields_json?: string }>(
     `SELECT j.id, j.identifier, j.status, j.scheduled_date, j.scheduled_time, j.duration,
             COALESCE(j.address, '') AS address,
             COALESCE(j.notes, '') AS notes,
             COALESCE(j.completion_notes, '') AS completion_notes,
+            COALESCE(j.custom_fields, '{}') AS custom_fields_json,
             j.en_route_at, j.started_at, j.completed_at,
             j.customer_id,
             COALESCE(c.name, 'Customer') AS customer_name,
@@ -156,7 +161,7 @@ export async function loadServiceReportBundle(jobId: string): Promise<ServiceRep
   );
   if (!job) return null;
 
-  const [checklist, materials, jobNotes, photos, signature, workspace] = await Promise.all([
+  const [checklist, materials, jobNotes, photos, signature, workspace, visibleFieldDefs] = await Promise.all([
     query<{ id: string; label: string; checked: number }>(
       "SELECT id, label, checked FROM job_checklist WHERE job_id = ? ORDER BY sort_order ASC, rowid ASC",
       [jobId],
@@ -183,7 +188,24 @@ export async function loadServiceReportBundle(jobId: string): Promise<ServiceRep
       [jobId],
     ),
     getWorkspaceSettings(),
+    query<{ field_key: string; label: string }>(
+      `SELECT field_key, display_label AS label
+       FROM custom_field_definitions
+       WHERE entity_type = 'job' AND is_active = 1 AND COALESCE(show_on_portal_pdf, 0) = 1
+       ORDER BY sort_order ASC, display_label ASC`,
+    ).catch(() => [] as Array<{ field_key: string; label: string }>),
   ]);
+
+  const parsedCf = parseCustomFieldsJson(job.custom_fields_json || "{}");
+  const customFields: Array<{ field_key: string; label: string; value: string }> = [];
+  for (const def of visibleFieldDefs) {
+    const raw = parsedCf[def.field_key];
+    if (raw === undefined || raw === null || raw === "") continue;
+    const formatted = typeof raw === "boolean" ? (raw ? "Yes" : "No") : String(raw).trim();
+    if (formatted) {
+      customFields.push({ field_key: def.field_key, label: def.label, value: formatted });
+    }
+  }
 
   return {
     job,
@@ -191,6 +213,7 @@ export async function loadServiceReportBundle(jobId: string): Promise<ServiceRep
     materials,
     jobNotes,
     photos,
+    customFields,
     signature: signature ?? null,
     workspace,
   };
@@ -255,18 +278,31 @@ interface PdfLineOp {
  * Suitable for both direct `application/pdf` portal/staff downloads and SMTP email attachments.
  */
 export function generateServiceReportPdf(bundle: ServiceReportBundle): Buffer {
-  const { job, checklist, materials, jobNotes, photos, signature, workspace } = bundle;
+  const { job, checklist, materials, jobNotes, photos, customFields = [], signature, workspace } = bundle;
   const company = workspace.company_name || "Rikin";
   const tagline = workspace.company_tagline || "Field Service Report";
   const supportLine = [workspace.support_phone, workspace.support_email].filter(Boolean).join(" | ");
+  const addressLine = (workspace.company_address || "").trim();
+  const credentialsLine = [
+    workspace.company_license_number ? `License #${workspace.company_license_number}` : "",
+    workspace.company_epa_number ? `EPA #${workspace.company_epa_number}` : "",
+  ]
+    .filter(Boolean)
+    .join(" | ");
 
   const ops: PdfLineOp[] = [];
 
   // Header
   ops.push({ font: "F2", size: 18, text: company, color: [0.06, 0.09, 0.16], spaceAfter: 4 });
   ops.push({ font: "F1", size: 10, text: tagline, color: [0.35, 0.4, 0.48], spaceAfter: 2 });
+  if (addressLine) {
+    ops.push({ font: "F1", size: 9, text: addressLine, color: [0.42, 0.47, 0.55], spaceAfter: 2 });
+  }
   if (supportLine) {
-    ops.push({ font: "F1", size: 9, text: supportLine, color: [0.42, 0.47, 0.55], spaceAfter: 8 });
+    ops.push({ font: "F1", size: 9, text: supportLine, color: [0.42, 0.47, 0.55], spaceAfter: credentialsLine ? 2 : 8 });
+  }
+  if (credentialsLine) {
+    ops.push({ font: "F1", size: 8.5, text: credentialsLine, color: [0.35, 0.4, 0.48], spaceAfter: 8 });
   }
   ops.push({
     font: "F2",
@@ -366,6 +402,17 @@ export function generateServiceReportPdf(bundle: ServiceReportBundle): Buffer {
     ops.push({ font: "F1", size: 6, text: "", spaceAfter: 6 });
   }
 
+  // Customer-Visible Custom Fields (show_on_portal_pdf = 1)
+  if (customFields.length > 0) {
+    ops.push({ font: "F2", size: 11, text: "Additional Service Details", color: [0.06, 0.09, 0.16], spaceAfter: 5 });
+    for (const cf of customFields) {
+      for (const line of wrapText(`${cf.label}: ${cf.value}`, 84)) {
+        ops.push({ font: "F1", size: 10, text: line, color: [0.12, 0.16, 0.24], indent: 6, spaceAfter: 3 });
+      }
+    }
+    ops.push({ font: "F1", size: 6, text: "", spaceAfter: 6 });
+  }
+
   // Customer Sign-Off
   ops.push({ font: "F1", size: 4, text: "", spaceAfter: 4, ruleBelow: true });
   ops.push({ font: "F2", size: 11, text: "Customer Authorization & Sign-Off", color: [0.06, 0.09, 0.16], spaceAfter: 4 });
@@ -388,6 +435,22 @@ export function generateServiceReportPdf(bundle: ServiceReportBundle): Buffer {
       indent: 6,
       spaceAfter: 6,
     });
+  }
+
+  // Legal Disclaimers & Warranty Terms (when configured)
+  const termsBlocks = [
+    workspace.terms_diagnostic_fee ? `Diagnostic Fee Disclosure: ${workspace.terms_diagnostic_fee}` : "",
+    workspace.terms_invoice_warranty ? `Warranty & Service Terms: ${workspace.terms_invoice_warranty}` : "",
+  ].filter(Boolean);
+  if (termsBlocks.length > 0) {
+    ops.push({ font: "F1", size: 4, text: "", spaceAfter: 4, ruleBelow: true });
+    ops.push({ font: "F2", size: 9.5, text: "Terms & Disclosures", color: [0.22, 0.27, 0.35], spaceAfter: 3 });
+    for (const block of termsBlocks) {
+      for (const line of wrapText(block, 92)) {
+        ops.push({ font: "F1", size: 8.5, text: line, color: [0.35, 0.4, 0.48], indent: 4, spaceAfter: 2.5 });
+      }
+      ops.push({ font: "F1", size: 3, text: "", spaceAfter: 2 });
+    }
   }
 
   // Paginate onto US Letter (612 x 792 pt)

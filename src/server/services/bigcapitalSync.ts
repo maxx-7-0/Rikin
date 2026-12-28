@@ -12,7 +12,30 @@ export const BIGCAPITAL_API_PATHS = {
   paymentsReceived: "/api/payments-received",
   saleEstimates: "/api/sale-estimates",
   bills: "/api/bills",
+  accounts: "/api/accounts",
 } as const;
+
+export interface AccountingAccountMappingSlot {
+  id: string;
+  name: string;
+}
+
+export interface AccountingAccountMappings {
+  parts_revenue?: AccountingAccountMappingSlot;
+  labor_revenue?: AccountingAccountMappingSlot;
+  diagnostic_fees?: AccountingAccountMappingSlot;
+  sales_tax_liability?: AccountingAccountMappingSlot;
+  clearing_stripe?: AccountingAccountMappingSlot;
+  clearing_cash?: AccountingAccountMappingSlot;
+  clearing_check?: AccountingAccountMappingSlot;
+}
+
+export interface BigcapitalAccountOption {
+  id: string;
+  name: string;
+  code?: string;
+  account_type?: string;
+}
 
 export interface AccountingSettingsRow {
   id: number;
@@ -22,6 +45,7 @@ export interface AccountingSettingsRow {
   auto_sync_invoices: number;
   auto_sync_customers: number;
   auto_sync_bills: number;
+  account_mappings_json?: string;
   last_sync_at: string | null;
   last_error: string | null;
 }
@@ -45,6 +69,7 @@ export interface AccountingSettingsPublic {
   auto_sync_invoices: boolean;
   auto_sync_customers: boolean;
   auto_sync_bills: boolean;
+  account_mappings: AccountingAccountMappings;
   last_sync_at: string | null;
   last_error: string | null;
 }
@@ -64,10 +89,15 @@ export async function ensureAccountingSchema(): Promise<void> {
       auto_sync_invoices INTEGER NOT NULL DEFAULT 1,
       auto_sync_customers INTEGER NOT NULL DEFAULT 1,
       auto_sync_bills INTEGER NOT NULL DEFAULT 1,
+      account_mappings_json TEXT NOT NULL DEFAULT '{}',
       last_sync_at TEXT,
       last_error TEXT
     )
   `);
+  const cols = await query<{ name: string }>("PRAGMA table_info(accounting_settings)");
+  if (!cols.some((c) => c.name === "account_mappings_json")) {
+    await run("ALTER TABLE accounting_settings ADD COLUMN account_mappings_json TEXT NOT NULL DEFAULT '{}'");
+  }
   await run("INSERT OR IGNORE INTO accounting_settings (id) VALUES (1)");
 
   await run(`
@@ -87,6 +117,38 @@ export async function ensureAccountingSchema(): Promise<void> {
   );
 
   schemaDbRef = db;
+}
+
+export function parseAccountMappings(rawJson: string | null | undefined): AccountingAccountMappings {
+  const empty: AccountingAccountMappings = {};
+  if (!rawJson) return empty;
+  try {
+    const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return empty;
+    const keys: Array<keyof AccountingAccountMappings> = [
+      "parts_revenue",
+      "labor_revenue",
+      "diagnostic_fees",
+      "sales_tax_liability",
+      "clearing_stripe",
+      "clearing_cash",
+      "clearing_check",
+    ];
+    for (const k of keys) {
+      const slot = parsed[k];
+      if (slot && typeof slot === "object") {
+        const rec = slot as Record<string, unknown>;
+        const id = String(rec.id ?? "").trim();
+        const name = String(rec.name ?? "").trim();
+        if (id || name) {
+          empty[k] = { id, name };
+        }
+      }
+    }
+  } catch {
+    // ignore malformed JSON
+  }
+  return empty;
 }
 
 export function maskApiKey(rawKey: string | null | undefined): string {
@@ -191,9 +253,69 @@ export function formatAccountingSettingsPublic(row: AccountingSettingsRow): Acco
     auto_sync_invoices: Number(row.auto_sync_invoices) === 1,
     auto_sync_customers: Number(row.auto_sync_customers) === 1,
     auto_sync_bills: Number(row.auto_sync_bills) === 1,
+    account_mappings: parseAccountMappings(row.account_mappings_json),
     last_sync_at: row.last_sync_at ?? null,
     last_error: row.last_error ?? null,
   };
+}
+
+export async function fetchBigcapitalAccounts(overrides?: {
+  bigcapital_url?: string;
+  api_key?: string;
+}): Promise<{ ok: boolean; accounts: BigcapitalAccountOption[]; error?: string }> {
+  const saved = await getAccountingSettingsRow();
+  const rawUrl = overrides?.bigcapital_url !== undefined ? overrides.bigcapital_url : saved.bigcapital_url;
+  const urlCheck = validateBigcapitalUrl(rawUrl, true);
+  if (!urlCheck.ok) {
+    return { ok: false, accounts: [], error: urlCheck.error };
+  }
+  const apiKey = isMaskedApiKeySubmission(overrides?.api_key, saved.api_key)
+    ? saved.api_key
+    : (overrides?.api_key || "").trim();
+
+  try {
+    const res = await bigcapitalRequest({
+      baseUrl: urlCheck.url,
+      apiKey,
+      method: "GET",
+      path: BIGCAPITAL_API_PATHS.accounts,
+      timeoutMs: 8_000,
+    });
+    if (!res.ok) {
+      return { ok: false, accounts: [], error: res.errorText || `HTTP ${res.status} fetching accounts` };
+    }
+    const rawList = Array.isArray(res.data)
+      ? res.data
+      : res.data && typeof res.data === "object"
+        ? (res.data as Record<string, unknown>).accounts ??
+          (res.data as Record<string, unknown>).data ??
+          []
+        : [];
+    const accounts: BigcapitalAccountOption[] = Array.isArray(rawList)
+      ? rawList
+          .map((item) => {
+            if (!item || typeof item !== "object") return null;
+            const rec = item as Record<string, unknown>;
+            const id = String(rec.id ?? rec.account_id ?? "").trim();
+            const name = String(rec.name ?? rec.account_name ?? "").trim();
+            if (!id && !name) return null;
+            return {
+              id: id || name,
+              name: name || `Account ${id}`,
+              code: rec.code ? String(rec.code).trim() : undefined,
+              account_type: rec.account_type ? String(rec.account_type).trim() : undefined,
+            } as BigcapitalAccountOption;
+          })
+          .filter((x): x is BigcapitalAccountOption => Boolean(x))
+      : [];
+    return { ok: true, accounts };
+  } catch (err) {
+    return {
+      ok: false,
+      accounts: [],
+      error: err instanceof Error ? err.message : "Unable to reach Bigcapital accounts endpoint",
+    };
+  }
 }
 
 export async function listAccountingSyncRecords(limit = 50): Promise<{
@@ -722,6 +844,33 @@ export async function syncPaidInvoiceToBigcapital(
     [invoiceId],
   );
 
+  const mappings = parseAccountMappings(settings.account_mappings_json);
+  const toAccountIdValue = (slot?: AccountingAccountMappingSlot): number | string | undefined => {
+    const raw = (slot?.id || "").trim();
+    if (!raw) return undefined;
+    return /^\d+$/.test(raw) ? parseInt(raw, 10) : raw;
+  };
+  const resolveIncomeAccountId = (line: { description: string; source_type?: string | null }): number | string | undefined => {
+    const desc = (line.description || "").toLowerCase();
+    const src = (line.source_type || "").toLowerCase();
+    if (/diag|trip|dispatch|service call|inspection/.test(desc)) {
+      return toAccountIdValue(mappings.diagnostic_fees) ?? toAccountIdValue(mappings.labor_revenue);
+    }
+    if (src === "used_part" || src === "part" || /part|oem|capacitor|motor|compressor|filter|valve|board/.test(desc)) {
+      return toAccountIdValue(mappings.parts_revenue) ?? toAccountIdValue(mappings.labor_revenue);
+    }
+    return toAccountIdValue(mappings.labor_revenue) ?? toAccountIdValue(mappings.parts_revenue);
+  };
+  const resolveClearingAccountId = (method: string): number | string | undefined => {
+    const m = (method || "").toLowerCase();
+    if (m === "cash") return toAccountIdValue(mappings.clearing_cash);
+    if (m === "check") return toAccountIdValue(mappings.clearing_check);
+    if (m.includes("stripe") || m === "card" || m === "customer_portal") {
+      return toAccountIdValue(mappings.clearing_stripe);
+    }
+    return undefined;
+  };
+
   if (existingInvMap && existingInvMap.sync_status === "synced" && existingInvMap.external_id) {
     externalInvoiceId = existingInvMap.external_id;
   } else {
@@ -730,21 +879,26 @@ export async function syncPaidInvoiceToBigcapital(
       quantity: number;
       unit_price: number;
       total: number;
-    }>("SELECT description, quantity, unit_price, total FROM invoice_lines WHERE invoice_id = ?", [invoiceId]);
+      source_type?: string;
+    }>("SELECT description, quantity, unit_price, total, COALESCE(source_type, '') AS source_type FROM invoice_lines WHERE invoice_id = ?", [invoiceId]);
 
     const invoiceDate = (invoice.paid_date || invoice.created_at || new Date().toISOString()).slice(0, 10);
     const dueDate = (invoice.due_date || invoiceDate).slice(0, 10);
 
     const entries =
       lines.length > 0
-        ? lines.map((line, idx) => ({
-            index: idx + 1,
-            name: line.description || "Service Item",
-            description: line.description || "",
-            quantity: Number(line.quantity || 1),
-            rate: Number(line.unit_price || 0),
-            amount: Number(line.total || 0),
-          }))
+        ? lines.map((line, idx) => {
+            const incomeAccountId = resolveIncomeAccountId(line);
+            return {
+              index: idx + 1,
+              name: line.description || "Service Item",
+              description: line.description || "",
+              quantity: Number(line.quantity || 1),
+              rate: Number(line.unit_price || 0),
+              amount: Number(line.total || 0),
+              ...(incomeAccountId !== undefined ? { income_account_id: incomeAccountId } : {}),
+            };
+          })
         : [
             {
               index: 1,
@@ -753,9 +907,13 @@ export async function syncPaidInvoiceToBigcapital(
               quantity: 1,
               rate: Number(invoice.total || 0),
               amount: Number(invoice.total || 0),
+              ...(toAccountIdValue(mappings.labor_revenue) !== undefined
+                ? { income_account_id: toAccountIdValue(mappings.labor_revenue) }
+                : {}),
             },
           ];
 
+    const salesTaxAccountId = toAccountIdValue(mappings.sales_tax_liability);
     const invoicePayload = {
       customer_id: externalCustomerId ?? undefined,
       local_customer_id: invoice.customer_id,
@@ -766,6 +924,7 @@ export async function syncPaidInvoiceToBigcapital(
       delivered: true,
       note: invoice.notes || undefined,
       tax_amount: Number(invoice.tax_amount || 0),
+      ...(salesTaxAccountId !== undefined ? { tax_account_id: salesTaxAccountId } : {}),
       total: Number(invoice.total || 0),
       entries,
     };
@@ -852,6 +1011,7 @@ export async function syncPaidInvoiceToBigcapital(
       continue;
     }
 
+    const depositAccountId = resolveClearingAccountId(pay.method);
     const paymentPayload = {
       customer_id: externalCustomerId ?? undefined,
       amount: pay.amount,
@@ -859,6 +1019,7 @@ export async function syncPaidInvoiceToBigcapital(
       payment_receive_no: pay.reference || invoice.identifier,
       reference_no: pay.localId,
       statement: pay.notes || `Payment for ${invoice.identifier}`,
+      ...(depositAccountId !== undefined ? { deposit_account_id: depositAccountId } : {}),
       entries: [
         {
           invoice_id: externalInvoiceId,

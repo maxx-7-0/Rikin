@@ -29,11 +29,15 @@ import {
 import { recordJobAudit } from "./fsm-intake-audit.js";
 import {
   deliverEmailWithFallback,
+  deliverManagedEmail,
+  deliverManagedSms,
   dispatchLifecycleNotification,
   ensureNotificationSchema,
+  getCommsDeliveryModes,
   getJobNotificationLogs,
   getLiveSmtpSettings,
   getSafeSmtpSettingsForUi,
+  saveCommsDeliveryModes,
   saveSmtpSettings,
   sendTestSmtpEmail,
 } from "./lib/notifications.js";
@@ -568,7 +572,27 @@ async function deliverSingleChannel(params: {
     };
   }
 
+  const deliveryModes = await getCommsDeliveryModes();
+
   if (params.channel === "sms") {
+    if (deliveryModes.sms_delivery_mode === "managed") {
+      const managedRes = await deliverManagedSms({
+        to: params.recipient,
+        body: params.body,
+        jobId: params.jobId,
+        jobIdentifier: params.jobIdentifier,
+        customerId: params.customerId,
+        customerName: params.customerName,
+        eventType: params.templateKey || "manual",
+        portalUrl: params.portalUrl,
+      });
+      return {
+        status: managedRes.status === "sent" ? "sent" : managedRes.status === "failed" ? "failed" : "logged",
+        provider: managedRes.provider,
+        responseText: managedRes.errorMessage || managedRes.providerMessageId || "Delivered via Managed SMS relay",
+      };
+    }
+
     const cfg = await resolveSmsHookConfig();
     if (!cfg.url) {
       return {
@@ -623,7 +647,28 @@ async function deliverSingleChannel(params: {
     }
   }
 
-  // Email: prefer live SMTP when enabled & configured, fallback to existing Email Delivery Hook
+  // Email: respect Managed vs. Custom Email Delivery Mode
+  if (deliveryModes.email_delivery_mode === "managed") {
+    const managedRes = await deliverManagedEmail({
+      to: params.recipient,
+      subject: params.subject,
+      text: params.body,
+      jobId: params.jobId,
+      jobIdentifier: params.jobIdentifier,
+      customerId: params.customerId,
+      customerName: params.customerName,
+      templateKey: params.templateKey,
+      portalUrl: params.portalUrl,
+      modes: deliveryModes,
+    });
+    return {
+      status: managedRes.status === "sent" ? "sent" : managedRes.status === "failed" ? "failed" : "logged",
+      provider: managedRes.provider,
+      responseText: managedRes.errorMessage || managedRes.providerMessageId || "Delivered via Managed Email relay",
+    };
+  }
+
+  // Custom Email Mode: prefer live SMTP when enabled & configured, fallback to existing Email Delivery Hook
   const liveSmtp = await getLiveSmtpSettings();
   if (liveSmtp.email_enabled && liveSmtp.smtp_host && liveSmtp.smtp_user && liveSmtp.smtp_pass) {
     const smtpRes = await deliverEmailWithFallback({
@@ -1639,7 +1684,10 @@ fsmCommsApp.get("/api/settings/comms", async (c) => {
   const hasEnvSms = Boolean((process.env.SMS_WEBHOOK_URL || "").trim());
   const hasEnvEmail = Boolean((process.env.EMAIL_WEBHOOK_URL || "").trim());
 
-  const smtp = await getSafeSmtpSettingsForUi();
+  const [smtp, delivery_modes] = await Promise.all([
+    getSafeSmtpSettingsForUi(),
+    getCommsDeliveryModes(),
+  ]);
 
   return c.json({
     sms: {
@@ -1657,6 +1705,7 @@ fsmCommsApp.get("/api/settings/comms", async (c) => {
       fromAddress: (emailFromRow?.value || process.env.EMAIL_FROM_ADDRESS || "").trim(),
     },
     smtp,
+    delivery_modes,
   });
 });
 
@@ -1875,6 +1924,9 @@ fsmCommsApp.post("/api/jobs/:id/resend-receipt", async (c) => {
 });
 
 const UpdateCommsSettingsSchema = z.object({
+  email_delivery_mode: z.enum(["managed", "custom"]).optional(),
+  managed_email_reply_to: z.string().max(254).optional(),
+  sms_delivery_mode: z.enum(["managed", "custom"]).optional(),
   sms_webhook_url: z.string().max(1000).optional(),
   sms_webhook_token: z.string().max(500).optional(),
   sms_from_number: z.string().max(64).optional(),
@@ -1898,6 +1950,18 @@ fsmCommsApp.put("/api/settings/comms", async (c) => {
     return c.json({ error: parsed.error.issues[0]?.message || "Invalid delivery settings" }, 400);
   }
   const d = parsed.data;
+
+  if (
+    d.email_delivery_mode !== undefined ||
+    d.managed_email_reply_to !== undefined ||
+    d.sms_delivery_mode !== undefined
+  ) {
+    await saveCommsDeliveryModes({
+      email_delivery_mode: d.email_delivery_mode,
+      managed_email_reply_to: d.managed_email_reply_to,
+      sms_delivery_mode: d.sms_delivery_mode,
+    });
+  }
 
   if (d.clear_sms_hook) {
     await deleteAppSetting("sms_webhook_url");
@@ -1945,7 +2009,8 @@ fsmCommsApp.put("/api/settings/comms", async (c) => {
     );
   }
 
-  return c.json({ ok: true });
+  const delivery_modes = await getCommsDeliveryModes();
+  return c.json({ ok: true, delivery_modes });
 });
 
 fsmCommsApp.post("/api/settings/comms/test", async (c) => {

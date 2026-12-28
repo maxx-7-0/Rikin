@@ -5,12 +5,14 @@ import { query, get, run, runInTransactionSync } from "./db.js";
 import {
   deleteAppSetting,
   emitWebhookEvent,
+  getAllSequenceCounterStats,
   getConfiguredWebhookUrl,
   getEncryptedAppSetting,
   getInvoicePaymentSummary,
   getWorkspaceSettings,
   hashPin,
   hasEncryptedAppSetting,
+  listTaxZones,
   reconcileInvoiceBalance,
   resolveAuthSession,
   seedJobChecklistFromServiceType,
@@ -23,7 +25,7 @@ import { getUnconfirmedBoxQuantitiesMap, nextBoxIdentifier } from "./fsm-parts-b
 import { ensurePartUnitsSchema, getPartUnitSummaryMap, mintPartUnits, recordPartUnitEvent } from "./fsm-part-units.js";
 import { ensureAiSchema } from "./lib/ai-provider.js";
 import { canViewWholesaleCosts, checkPermission, redactWholesaleFields } from "./middleware/permissions.js";
-import { getEntityTagsMap } from "./fsm-customization.js";
+import { ensureCustomizationSchema, getEntityTagsMap } from "./fsm-customization.js";
 import { parseCustomFieldsJson } from "../shared/field-rules.js";
 import { isFieldScopedSession } from "../shared/permissions.js";
 import { computeEnhancedAnalytics, getKpiTargets, saveKpiTargets } from "./fsm-analytics.js";
@@ -31,6 +33,7 @@ import { resolveRequestPublicOrigin, scheduleReviewRequestForInvoice } from "./r
 import { triggerPaidInvoiceSync, triggerVendorBillSync } from "./services/bigcapitalSync.js";
 import { emitRealtimeEvent } from "./lib/realtime-bus.js";
 import { ensureServiceReportSchema } from "./lib/service-report-pdf.js";
+import { applyIndustryPresetPack, listIndustryPresets } from "./lib/industry-presets.js";
 import {
   ensureBillingPipelineSchema,
   getAlreadyBilledPartRefsSync,
@@ -1645,10 +1648,12 @@ fsmSuiteApp.get("/api/portal/:token", async (c) => {
   if (!customer) return c.json({ error: "Customer not found" }, 404);
 
   await ensureServiceReportSchema();
+  await ensureCustomizationSchema();
 
   const jobs = await query<Record<string, unknown>>(
     `SELECT j.id, j.identifier, j.status, j.scheduled_date, j.scheduled_time, j.duration, j.address,
        j.en_route_at, j.started_at, j.completed_at, j.drive_minutes, j.notes, j.completion_notes,
+       COALESCE(j.custom_fields, '{}') AS custom_fields_json,
        COALESCE(j.service_report_published, 0) AS service_report_published,
        j.service_report_published_at, j.service_report_sent_at,
        t.name AS technician_name, st.name AS service_type_name,
@@ -1663,6 +1668,14 @@ fsmSuiteApp.get("/api/portal/:token", async (c) => {
      LIMIT 12`,
     [link.customer_id, link.job_id || ""],
   );
+
+  // Customer-visible custom field definitions (show_on_portal_pdf = 1 only; unchecked stay internal-only)
+  const portalFieldDefs = await query<{ field_key: string; label: string; field_type: string }>(
+    `SELECT field_key, display_label AS label, field_type
+     FROM custom_field_definitions
+     WHERE entity_type = 'job' AND is_active = 1 AND COALESCE(show_on_portal_pdf, 0) = 1
+     ORDER BY sort_order ASC, display_label ASC`,
+  ).catch(() => [] as Array<{ field_key: string; label: string; field_type: string }>);
 
   const jobsWithSignatures = [];
   for (const jobRow of jobs) {
@@ -1693,14 +1706,32 @@ fsmSuiteApp.get("/api/portal/:token", async (c) => {
       photos = rawPhotos.map((p) => ({ ...p, url: `/api/photos/${p.id}/file` }));
     }
 
+    const parsedCf = parseCustomFieldsJson(String(jobRow.custom_fields_json || "{}"));
+    const portalCustomFields: Array<{ field_key: string; label: string; value: string }> = [];
+    for (const def of portalFieldDefs) {
+      const rawVal = parsedCf[def.field_key];
+      if (rawVal === undefined || rawVal === null || rawVal === "") continue;
+      const formatted =
+        typeof rawVal === "boolean"
+          ? rawVal
+            ? "Yes"
+            : "No"
+          : String(rawVal).trim();
+      if (formatted) {
+        portalCustomFields.push({ field_key: def.field_key, label: def.label, value: formatted });
+      }
+    }
+
+    const { custom_fields_json: _omitCf, ...safeJobRow } = jobRow;
     jobsWithSignatures.push({
-      ...jobRow,
+      ...safeJobRow,
       notes: reportPublished ? jobRow.notes : "",
       completion_notes: reportPublished ? jobRow.completion_notes : "",
       service_report_published: reportPublished,
       service_report_pdf_url: reportPublished
         ? `/api/portal/${encodeURIComponent(token)}/jobs/${encodeURIComponent(String(jobRow.id))}/service-report.pdf`
         : null,
+      portal_custom_fields: portalCustomFields,
       signature: sig ?? null,
       checklist,
       job_materials: jobMaterials,
@@ -1767,6 +1798,14 @@ fsmSuiteApp.get("/api/portal/:token", async (c) => {
         company_tagline: branding.company_tagline,
         support_phone: branding.support_phone,
         support_email: branding.support_email,
+        company_address: branding.company_address,
+        company_timezone: branding.company_timezone,
+        company_business_hours: branding.company_business_hours,
+        company_license_number: branding.company_license_number,
+        company_epa_number: branding.company_epa_number,
+        terms_estimate_authorization: branding.terms_estimate_authorization,
+        terms_diagnostic_fee: branding.terms_diagnostic_fee,
+        terms_invoice_warranty: branding.terms_invoice_warranty,
         currency_symbol: branding.currency_symbol,
         brand_accent_color: branding.brand_accent_color,
         browser_title_suffix: branding.browser_title_suffix,
@@ -1985,13 +2024,28 @@ fsmSuiteApp.openapi(
             company_tagline: z.string().trim().max(120).optional(),
             support_phone: z.string().trim().max(40).optional(),
             support_email: z.string().trim().max(120).optional(),
+            company_address: z.string().trim().max(240).optional(),
+            company_timezone: z.string().trim().max(80).optional(),
+            company_business_hours: z.string().trim().max(160).optional(),
+            company_license_number: z.string().trim().max(80).optional(),
+            company_epa_number: z.string().trim().max(80).optional(),
             default_tax_rate: z.number().min(0).max(30).optional(),
             credit_before_tax_default: z.boolean().optional(),
+            tax_parts_default: z.boolean().optional(),
+            tax_labor_default: z.boolean().optional(),
             default_payment_terms_days: z.number().int().min(0).max(365).optional(),
             currency_symbol: z.string().trim().min(1).max(4).optional(),
             job_prefix: z.string().trim().regex(/^[A-Z0-9]{2,8}$/, "Prefix must be 2-8 uppercase alphanumeric chars").optional(),
             invoice_prefix: z.string().trim().regex(/^[A-Z0-9]{2,8}$/, "Prefix must be 2-8 uppercase alphanumeric chars").optional(),
             quote_prefix: z.string().trim().regex(/^[A-Z0-9]{2,8}$/, "Prefix must be 2-8 uppercase alphanumeric chars").optional(),
+            job_next_number: z.number().int().min(1).max(9_999_999).optional(),
+            invoice_next_number: z.number().int().min(1).max(9_999_999).optional(),
+            quote_next_number: z.number().int().min(1).max(9_999_999).optional(),
+            terms_estimate_authorization: z.string().trim().max(4000).optional(),
+            terms_diagnostic_fee: z.string().trim().max(4000).optional(),
+            terms_invoice_warranty: z.string().trim().max(4000).optional(),
+            field_photo_compression_enabled: z.boolean().optional(),
+            field_gps_tracking_mode: z.enum(["always_on", "clocked_in_only", "en_route_only", "off"]).optional(),
             brand_accent_color: z
               .union([
                 z.literal(""),
@@ -2005,6 +2059,7 @@ fsmSuiteApp.openapi(
     },
     responses: {
       200: { description: "Updated workspace customization settings", content: json(z.any()) },
+      400: { description: "Validation error", content: json(ErrorSchema) },
       401: { description: "Unauthorized", content: json(ErrorSchema) },
       403: { description: "Forbidden", content: json(ErrorSchema) },
     },
@@ -2016,6 +2071,45 @@ fsmSuiteApp.openapi(
     });
     if (errorResponse) return errorResponse as never;
     const b = c.req.valid("json");
+
+    // Enforce strictly forward-only starting sequence numbers above highest existing record
+    if (
+      b.job_next_number !== undefined ||
+      b.invoice_next_number !== undefined ||
+      b.quote_next_number !== undefined
+    ) {
+      const stats = await getAllSequenceCounterStats();
+      if (b.job_next_number !== undefined && b.job_next_number !== stats.job.next_number) {
+        if (b.job_next_number < stats.job.next_number) {
+          return c.json(
+            {
+              error: `Next Job sequence number can only advance forward (highest existing: ${stats.job.highest_existing}, minimum allowed: ${stats.job.next_number}).`,
+            },
+            400,
+          );
+        }
+      }
+      if (b.invoice_next_number !== undefined && b.invoice_next_number !== stats.invoice.next_number) {
+        if (b.invoice_next_number < stats.invoice.next_number) {
+          return c.json(
+            {
+              error: `Next Invoice sequence number can only advance forward (highest existing: ${stats.invoice.highest_existing}, minimum allowed: ${stats.invoice.next_number}).`,
+            },
+            400,
+          );
+        }
+      }
+      if (b.quote_next_number !== undefined && b.quote_next_number !== stats.quote.next_number) {
+        if (b.quote_next_number < stats.quote.next_number) {
+          return c.json(
+            {
+              error: `Next Quote sequence number can only advance forward (highest existing: ${stats.quote.highest_existing}, minimum allowed: ${stats.quote.next_number}).`,
+            },
+            400,
+          );
+        }
+      }
+    }
 
     const upsertSetting = async (key: string, val: string) => {
       await run(
@@ -2034,24 +2128,146 @@ fsmSuiteApp.openapi(
     if (b.company_tagline !== undefined) await upsertSetting("company_tagline", b.company_tagline);
     if (b.support_phone !== undefined) await upsertSetting("support_phone", b.support_phone);
     if (b.support_email !== undefined) await upsertSetting("support_email", b.support_email);
+    if (b.company_address !== undefined) await upsertSetting("company_address", b.company_address);
+    if (b.company_timezone !== undefined) await upsertSetting("company_timezone", b.company_timezone);
+    if (b.company_business_hours !== undefined) await upsertSetting("company_business_hours", b.company_business_hours);
+    if (b.company_license_number !== undefined) await upsertSetting("company_license_number", b.company_license_number);
+    if (b.company_epa_number !== undefined) await upsertSetting("company_epa_number", b.company_epa_number);
     if (b.default_tax_rate !== undefined) await upsertSetting("default_tax_rate", String(b.default_tax_rate));
     if (b.credit_before_tax_default !== undefined) {
       await upsertSetting("credit_before_tax_default", b.credit_before_tax_default ? "1" : "0");
+    }
+    if (b.tax_parts_default !== undefined) {
+      await upsertSetting("tax_parts_default", b.tax_parts_default ? "1" : "0");
+    }
+    if (b.tax_labor_default !== undefined) {
+      await upsertSetting("tax_labor_default", b.tax_labor_default ? "1" : "0");
     }
     if (b.default_payment_terms_days !== undefined) {
       await upsertSetting("default_payment_terms_days", String(b.default_payment_terms_days));
     }
     if (b.currency_symbol !== undefined) await upsertSetting("currency_symbol", b.currency_symbol);
+    if (b.terms_estimate_authorization !== undefined) {
+      await upsertSetting("terms_estimate_authorization", b.terms_estimate_authorization);
+    }
+    if (b.terms_diagnostic_fee !== undefined) {
+      await upsertSetting("terms_diagnostic_fee", b.terms_diagnostic_fee);
+    }
+    if (b.terms_invoice_warranty !== undefined) {
+      await upsertSetting("terms_invoice_warranty", b.terms_invoice_warranty);
+    }
+    if (b.field_photo_compression_enabled !== undefined) {
+      await upsertSetting("field_photo_compression_enabled", b.field_photo_compression_enabled ? "1" : "0");
+    }
+    if (b.field_gps_tracking_mode !== undefined) {
+      await upsertSetting("field_gps_tracking_mode", b.field_gps_tracking_mode);
+    }
     if (b.brand_accent_color !== undefined) await upsertSetting("brand_accent_color", b.brand_accent_color.toLowerCase());
     if (b.browser_title_suffix !== undefined) await upsertSetting("browser_title_suffix", b.browser_title_suffix);
     if (b.job_prefix !== undefined) await upsertMeta("identifier_prefix", b.job_prefix);
     if (b.invoice_prefix !== undefined) await upsertMeta("invoice_prefix", b.invoice_prefix);
     if (b.quote_prefix !== undefined) await upsertMeta("quote_prefix", b.quote_prefix);
+    if (b.job_next_number !== undefined) await upsertMeta("job_counter", String(b.job_next_number - 1));
+    if (b.invoice_next_number !== undefined) await upsertMeta("invoice_counter", String(b.invoice_next_number - 1));
+    if (b.quote_next_number !== undefined) await upsertMeta("quote_counter", String(b.quote_next_number - 1));
 
     const workspace = await getWorkspaceSettings();
     return c.json(workspace, 200);
   },
 );
+
+// ── Multi-Zone Tax Rates CRUD ──────────────────────────────────────
+
+fsmSuiteApp.get("/api/settings/tax-zones", async (c) => {
+  const zones = await listTaxZones(false);
+  return c.json({ tax_zones: zones }, 200);
+});
+
+fsmSuiteApp.post("/api/settings/tax-zones", async (c) => {
+  const { errorResponse } = await checkPermission(c, "tab.settings", {
+    requireAdminRole: true,
+    requireAdminStepUp: true,
+  });
+  if (errorResponse) return errorResponse as never;
+  const parsed = z
+    .object({
+      name: z.string().trim().min(1, "Zone name is required").max(80),
+      rate_percent: z.number().min(0).max(30),
+      is_default: z.boolean().optional(),
+    })
+    .safeParse(await c.req.json().catch(() => ({})));
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.issues.map((i) => i.message).join("; ") }, 400);
+  }
+  const { name, rate_percent, is_default } = parsed.data;
+  if (is_default) {
+    await run("UPDATE tax_zones SET is_default = 0");
+    await run(
+      "INSERT INTO app_settings (key, value, updated_at) VALUES ('default_tax_rate', ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')",
+      [String(rate_percent)],
+    );
+  }
+  const created = await get<{ id: string }>(
+    "INSERT INTO tax_zones (name, rate_percent, is_default, active) VALUES (?, ?, ?, 1) RETURNING id",
+    [name, rate_percent, is_default ? 1 : 0],
+  );
+  const zones = await listTaxZones(false);
+  return c.json({ id: created?.id, tax_zones: zones }, 201);
+});
+
+fsmSuiteApp.put("/api/settings/tax-zones/:id", async (c) => {
+  const { errorResponse } = await checkPermission(c, "tab.settings", {
+    requireAdminRole: true,
+    requireAdminStepUp: true,
+  });
+  if (errorResponse) return errorResponse as never;
+  const id = c.req.param("id");
+  const existing = await get<{ id: string }>("SELECT id FROM tax_zones WHERE id = ?", [id]);
+  if (!existing) return c.json({ error: "Tax zone not found" }, 404);
+  const parsed = z
+    .object({
+      name: z.string().trim().min(1).max(80).optional(),
+      rate_percent: z.number().min(0).max(30).optional(),
+      is_default: z.boolean().optional(),
+    })
+    .safeParse(await c.req.json().catch(() => ({})));
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.issues.map((i) => i.message).join("; ") }, 400);
+  }
+  const { name, rate_percent, is_default } = parsed.data;
+  if (is_default) {
+    await run("UPDATE tax_zones SET is_default = 0 WHERE id != ?", [id]);
+  }
+  await run(
+    `UPDATE tax_zones
+     SET name = COALESCE(?, name),
+         rate_percent = COALESCE(?, rate_percent),
+         is_default = COALESCE(?, is_default),
+         updated_at = datetime('now')
+     WHERE id = ?`,
+    [name ?? null, rate_percent ?? null, is_default === undefined ? null : is_default ? 1 : 0, id],
+  );
+  if (is_default && rate_percent !== undefined) {
+    await run(
+      "INSERT INTO app_settings (key, value, updated_at) VALUES ('default_tax_rate', ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')",
+      [String(rate_percent)],
+    );
+  }
+  const zones = await listTaxZones(false);
+  return c.json({ tax_zones: zones }, 200);
+});
+
+fsmSuiteApp.delete("/api/settings/tax-zones/:id", async (c) => {
+  const { errorResponse } = await checkPermission(c, "tab.settings", {
+    requireAdminRole: true,
+    requireAdminStepUp: true,
+  });
+  if (errorResponse) return errorResponse as never;
+  const id = c.req.param("id");
+  await run("DELETE FROM tax_zones WHERE id = ?", [id]);
+  const zones = await listTaxZones(false);
+  return c.json({ ok: true, tax_zones: zones }, 200);
+});
 
 // ════════════════════════════════════════════════════════════════════
 // 5. MULTI-LOCATION INVENTORY & PARTS ORDER QUEUE
@@ -3594,7 +3810,7 @@ fsmSuiteApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await checkPermission(c, "tab.analytics");
+    const { errorResponse } = await checkPermission(c, ["action.accounting.executive_kpis", "tab.analytics"]);
     if (errorResponse) return errorResponse as never;
     await sweepOverdueInvoices();
     await generateDueRecurringJobs();
@@ -3653,7 +3869,7 @@ fsmSuiteApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await checkPermission(c, "tab.analytics");
+    const { errorResponse } = await checkPermission(c, ["action.accounting.executive_kpis", "tab.analytics"]);
     if (errorResponse) return errorResponse as never;
     const targets = await getKpiTargets();
     return c.json({ targets }, 200);
@@ -3698,7 +3914,7 @@ fsmSuiteApp.openapi(
 );
 
 fsmSuiteApp.get("/api/analytics/export.csv", async (c) => {
-  const { errorResponse: tabErr } = await checkPermission(c, "tab.analytics");
+  const { errorResponse: tabErr } = await checkPermission(c, ["action.accounting.executive_kpis", "tab.analytics"]);
   if (tabErr) return tabErr;
   const { errorResponse: expErr } = await checkPermission(c, "action.data.export");
   if (expErr) return expErr;
@@ -3919,6 +4135,57 @@ fsmSuiteApp.openapi(
     const { id, itemId } = c.req.valid("param");
     await run("DELETE FROM service_type_checklists WHERE id = ? AND service_type_id = ?", [itemId, id]);
     return c.json({ ok: true }, 200);
+  },
+);
+
+fsmSuiteApp.openapi(
+  createRoute({
+    method: "get",
+    path: "/api/settings/industry-presets",
+    responses: {
+      200: { description: "Available append-only industry preset packs", content: json(z.any()) },
+    },
+  }),
+  async (c) => {
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+    });
+    if (errorResponse) return errorResponse as never;
+    return c.json({ presets: listIndustryPresets() }, 200);
+  },
+);
+
+fsmSuiteApp.openapi(
+  createRoute({
+    method: "post",
+    path: "/api/settings/industry-presets/apply",
+    request: {
+      body: {
+        content: json(
+          z.object({
+            pack_id: z.enum(["appliance_repair", "residential_hvac", "commercial_refrigeration", "multi_trade"]),
+          }),
+        ),
+      },
+    },
+    responses: {
+      200: { description: "Appended missing preset items without overwriting existing records", content: json(z.any()) },
+      400: { description: "Invalid preset pack", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
+    if (errorResponse) return errorResponse as never;
+    const { pack_id } = c.req.valid("json");
+    try {
+      const result = await applyIndustryPresetPack(pack_id);
+      return c.json({ ok: true, ...result }, 200);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
+    }
   },
 );
 
@@ -4163,7 +4430,7 @@ fsmSuiteApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await checkPermission(c, ["action.jobs.delete", "action.quotes.create_send"]);
+    const { errorResponse } = await checkPermission(c, "action.payments.void_refund");
     if (errorResponse) return errorResponse as never;
     await ensureTicketPaymentsSchema();
     const { paymentId } = c.req.valid("param");

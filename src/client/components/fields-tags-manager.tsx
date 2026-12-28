@@ -71,6 +71,7 @@ interface CustomFieldFormState {
   placeholder: string;
   is_required: boolean;
   show_on_hud_card: boolean;
+  show_on_portal_pdf: boolean;
   editable_role_ids: string[];
   conditionalEnabled: boolean;
   match: "ALL" | "ANY";
@@ -90,6 +91,7 @@ function emptyCustomFieldForm(entityType: EntityType): CustomFieldFormState {
     placeholder: "",
     is_required: false,
     show_on_hud_card: false,
+    show_on_portal_pdf: false,
     editable_role_ids: [],
     conditionalEnabled: false,
     match: "ALL",
@@ -419,6 +421,7 @@ export function FieldsTagsManager({
       placeholder: field.placeholder ?? "",
       is_required: field.is_required,
       show_on_hud_card: Boolean(field.show_on_hud_card),
+      show_on_portal_pdf: Boolean(field.show_on_portal_pdf),
       editable_role_ids: Array.isArray(field.editable_role_ids) ? [...field.editable_role_ids] : [],
       conditionalEnabled: Boolean(rules && rules.conditions.length > 0),
       match: rules?.match || "ALL",
@@ -492,6 +495,7 @@ export function FieldsTagsManager({
         placeholder: fieldForm.placeholder.trim() || null,
         is_required: fieldForm.is_required,
         show_on_hud_card: fieldForm.entity_type === "job" ? fieldForm.show_on_hud_card : false,
+        show_on_portal_pdf: fieldForm.show_on_portal_pdf,
         editable_role_ids: fieldForm.editable_role_ids,
         visibility_rules,
       };
@@ -533,6 +537,23 @@ export function FieldsTagsManager({
         checked
           ? `"${field.display_label}" will now show on Field HUD cards when populated.`
           : `Removed "${field.display_label}" from Field HUD cards.`,
+      );
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  const handleToggleFieldPortalPdf = async (field: CustomFieldDefinition, checked: boolean) => {
+    setSavingKey(`portal:${field.id}`);
+    try {
+      await api("PUT", `/api/admin/fields/custom/${field.id}`, { show_on_portal_pdf: checked });
+      await Promise.all([loadAdminCustomization(), refreshCustomization()]);
+      notify(
+        checked
+          ? `"${field.display_label}" will now appear on Customer Portal & Service Report PDFs.`
+          : `"${field.display_label}" is now internal-only (hidden from Customer Portal & PDFs).`,
       );
     } catch (err) {
       setError((err as Error).message);
@@ -1091,6 +1112,9 @@ export function FieldsTagsManager({
                         {entityType === "job" && field.show_on_hud_card && (
                           <span class="field-meta-chip chip-hud-card">HUD Card</span>
                         )}
+                        {field.show_on_portal_pdf && (
+                          <span class="field-meta-chip chip-portal-pdf">PDF / Portal</span>
+                        )}
                         {restrictedRoles.length > 0 && (
                           <span class="field-meta-chip chip-role-lock">
                             <Lock size={11} /> Editable: {summarizeRoleScope(restrictedRoles, availableRoles)}
@@ -1119,6 +1143,23 @@ export function FieldsTagsManager({
                             }
                           />
                           <span>HUD Card</span>
+                        </label>
+                      )}
+                      {field.is_active && (
+                        <label
+                          class="hud-card-inline-toggle"
+                          title="Show non-empty values on Customer Portal & Service Report PDFs (unchecked stays internal-only)"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={Boolean(field.show_on_portal_pdf)}
+                            disabled={savingKey === `portal:${field.id}`}
+                            aria-label={`Show ${field.display_label} on PDF / Portal`}
+                            onChange={(e) =>
+                              void handleToggleFieldPortalPdf(field, (e.target as HTMLInputElement).checked)
+                            }
+                          />
+                          <span>PDF / Portal</span>
                         </label>
                       )}
                       <button
@@ -1485,6 +1526,19 @@ export function FieldsTagsManager({
                   <span>Show on Field HUD Card (display non-empty value on collapsed mobile job cards)</span>
                 </label>
               )}
+
+              <label class="checkbox-inline-row">
+                <input
+                  type="checkbox"
+                  checked={fieldForm.show_on_portal_pdf}
+                  onChange={(e) =>
+                    setFieldForm((f) => ({ ...f, show_on_portal_pdf: (e.target as HTMLInputElement).checked }))
+                  }
+                />
+                <span>
+                  Show on PDF / Customer Portal (default off — unchecked fields stay internal-only)
+                </span>
+              </label>
 
               {/* ── Who Can Edit This Field (Role Permissions) ── */}
               <div class="role-perm-modal-box">

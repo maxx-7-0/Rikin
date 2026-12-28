@@ -54,6 +54,8 @@ interface CoreDraft {
   is_hidden: boolean;
   show_on_hud_card: boolean;
   editable_role_ids: string[];
+  options: string[];
+  optionInput: string;
   dirty: boolean;
 }
 
@@ -150,8 +152,10 @@ export function FieldsTagsManager({
   const [entityType, setEntityType] = useState<EntityType>("job");
   const [loading, setLoading] = useState(true);
   const [savingKey, setSavingKey] = useState<string | null>(null);
+  const [recentlySavedCoreKey, setRecentlySavedCoreKey] = useState<string | null>(null);
   const [banner, setBanner] = useState<string | null>(null);
   const [openCoreRoleKey, setOpenCoreRoleKey] = useState<string | null>(null);
+  const [openCoreOptionsKey, setOpenCoreOptionsKey] = useState<string | null>(null);
 
   const [data, setData] = useState<AdminCustomizationPayload>({
     coreOverrides: [],
@@ -218,12 +222,19 @@ export function FieldsTagsManager({
   // Rebuild core field drafts whenever entityType or server overrides change
   useEffect(() => {
     setOpenCoreRoleKey(null);
+    setOpenCoreOptionsKey(null);
     const specs = CORE_FIELD_REGISTRY[entityType] || [];
     const next: Record<string, CoreDraft> = {};
     for (const spec of specs) {
       const ov = data.coreOverrides.find(
         (o) => o.entity_type === entityType && o.field_key === spec.field_key,
       );
+      const resolvedOptions =
+        Array.isArray(ov?.options) && ov.options.length > 0
+          ? [...ov.options]
+          : spec.default_options
+            ? [...spec.default_options]
+            : [];
       next[spec.field_key] = {
         custom_label: ov?.custom_label ?? "",
         placeholder: ov?.placeholder ?? "",
@@ -231,6 +242,8 @@ export function FieldsTagsManager({
         is_hidden: spec.system_locked ? false : Boolean(ov?.is_hidden),
         show_on_hud_card: Boolean(ov?.show_on_hud_card),
         editable_role_ids: Array.isArray(ov?.editable_role_ids) ? [...ov.editable_role_ids] : [],
+        options: resolvedOptions,
+        optionInput: "",
         dirty: false,
       };
     }
@@ -240,7 +253,14 @@ export function FieldsTagsManager({
   const entityCustomFields = useMemo(
     () =>
       data.customFields
-        .filter((f) => f.entity_type === entityType)
+        .filter((f) => {
+          if (f.entity_type !== entityType) return false;
+          // Retired legacy duplicate consolidated into built-in `dispatch_source` core field
+          if (f.entity_type === "job" && f.field_key === "cf_dispatch_source" && !f.is_active) {
+            return false;
+          }
+          return true;
+        })
         .sort((a, b) => a.sort_order - b.sort_order),
     [data.customFields, entityType],
   );
@@ -255,7 +275,7 @@ export function FieldsTagsManager({
     [sortedTags, entityType],
   );
 
-  const updateCoreDraft = (fieldKey: string, patch: Partial<CoreDraft>) => {
+  const updateCoreDraft = (fieldKey: string, patch: Partial<CoreDraft>, markDirty = true) => {
     setCoreDrafts((prev) => ({
       ...prev,
       [fieldKey]: {
@@ -266,17 +286,43 @@ export function FieldsTagsManager({
           is_hidden: false,
           show_on_hud_card: false,
           editable_role_ids: [],
+          options: [],
+          optionInput: "",
           dirty: false,
         }),
         ...patch,
-        dirty: true,
+        dirty: markDirty ? true : Boolean(prev[fieldKey]?.dirty),
       },
     }));
+  };
+
+  const handleAddCoreOption = (fieldKey: string) => {
+    const draft = coreDrafts[fieldKey];
+    if (!draft) return;
+    const val = draft.optionInput.trim();
+    if (!val) return;
+    if (draft.options.includes(val)) {
+      updateCoreDraft(fieldKey, { optionInput: "" }, false);
+      return;
+    }
+    updateCoreDraft(fieldKey, { options: [...draft.options, val], optionInput: "" }, true);
+  };
+
+  const handleRemoveCoreOption = (fieldKey: string, opt: string) => {
+    const draft = coreDrafts[fieldKey];
+    if (!draft) return;
+    updateCoreDraft(
+      fieldKey,
+      { options: draft.options.filter((item) => item !== opt) },
+      true,
+    );
   };
 
   const handleSaveCoreField = async (fieldKey: string) => {
     const draft = coreDrafts[fieldKey];
     if (!draft) return;
+    const spec = (CORE_FIELD_REGISTRY[entityType] || []).find((s) => s.field_key === fieldKey);
+    const hasDefaultOptions = Boolean(spec?.default_options && spec.default_options.length > 0);
     setSavingKey(`core:${fieldKey}`);
     setBanner(null);
     try {
@@ -289,10 +335,49 @@ export function FieldsTagsManager({
         is_hidden: draft.is_hidden,
         show_on_hud_card: entityType === "job" ? draft.show_on_hud_card : false,
         editable_role_ids: draft.editable_role_ids,
+        ...(hasDefaultOptions ? { options: draft.options } : {}),
       });
       setOpenCoreRoleKey(null);
       await Promise.all([loadAdminCustomization(), refreshCustomization()]);
+      setRecentlySavedCoreKey(`${entityType}:${fieldKey}`);
+      window.setTimeout(() => {
+        setRecentlySavedCoreKey((prev) => (prev === `${entityType}:${fieldKey}` ? null : prev));
+      }, 3000);
       notify(`Saved core field "${fieldKey}" for ${ENTITY_LABELS[entityType]}.`);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  const handleSaveAllDirtyCoreFields = async () => {
+    const dirtyKeys = Object.entries(coreDrafts)
+      .filter(([, draft]) => draft.dirty)
+      .map(([key]) => key);
+    if (dirtyKeys.length === 0) return;
+    setSavingKey("core:__all");
+    setBanner(null);
+    try {
+      for (const fieldKey of dirtyKeys) {
+        const draft = coreDrafts[fieldKey];
+        const spec = (CORE_FIELD_REGISTRY[entityType] || []).find((s) => s.field_key === fieldKey);
+        const hasDefaultOptions = Boolean(spec?.default_options && spec.default_options.length > 0);
+        await api("PUT", "/api/admin/fields/core", {
+          entity_type: entityType,
+          field_key: fieldKey,
+          custom_label: draft.custom_label.trim() || null,
+          placeholder: draft.placeholder.trim() || null,
+          is_required: draft.is_required,
+          is_hidden: draft.is_hidden,
+          show_on_hud_card: entityType === "job" ? draft.show_on_hud_card : false,
+          editable_role_ids: draft.editable_role_ids,
+          ...(hasDefaultOptions ? { options: draft.options } : {}),
+        });
+      }
+      setOpenCoreRoleKey(null);
+      await Promise.all([loadAdminCustomization(), refreshCustomization()]);
+      notify(`Saved ${dirtyKeys.length} core field ${dirtyKeys.length === 1 ? "change" : "changes"} for ${ENTITY_LABELS[entityType]}.`);
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -622,39 +707,58 @@ export function FieldsTagsManager({
 
           {/* ── Core Field Label & Visibility Customizer ── */}
           <section class="settings-card settings-card-full">
-            <div class="settings-card-head">
-              <Sliders size={18} />
-              <div>
-                <h2>Core Field Labels — {ENTITY_LABELS[entityType]}</h2>
-                <p class="text-muted">
-                  Rename built-in labels, set custom placeholders, or hide optional fields across forms and details without altering database columns.
-                </p>
+            <div class="settings-card-head core-fields-card-head">
+              <div style={{ display: "flex", gap: "10px", alignItems: "flex-start" }}>
+                <Sliders size={18} />
+                <div>
+                  <h2>Core Field Labels — {ENTITY_LABELS[entityType]}</h2>
+                  <p class="text-muted">
+                    Rename built-in labels, configure built-in dropdown options (like Dispatch Source), set custom placeholders, or hide optional fields across forms and details.
+                  </p>
+                </div>
+              </div>
+              <div class="core-fields-header-status">
+                {Object.values(coreDrafts).some((d) => d.dirty) ? (
+                  <button
+                    type="button"
+                    class="btn btn-primary btn-sm"
+                    disabled={savingKey !== null}
+                    onClick={() => void handleSaveAllDirtyCoreFields()}
+                  >
+                    <Save size={13} /> {savingKey === "core:__all" ? "Saving..." : "Save All Changes"}
+                  </button>
+                ) : (
+                  <span class="core-saved-pill" role="status">
+                    <CheckCircle2 size={13} /> All Saved
+                  </span>
+                )}
               </div>
             </div>
 
-            <div class="table-wrap">
+            <div class="table-wrap core-fields-table-wrap">
               <table class="data-table core-fields-table">
                 <thead>
                   <tr>
-                    <th>Built-in Field</th>
-                    <th>Display Label Override</th>
-                    <th>Placeholder</th>
-                    <th style={{ width: "80px", textAlign: "center" }}>Required</th>
-                    <th style={{ width: "92px", textAlign: "center" }}>Hidden</th>
+                    <th style={{ minWidth: "155px" }}>Built-in Field</th>
+                    <th style={{ minWidth: "175px" }}>Display Label Override</th>
+                    <th style={{ minWidth: "195px" }}>Placeholder</th>
+                    <th style={{ width: "74px", textAlign: "center" }}>Required</th>
+                    <th style={{ width: "86px", textAlign: "center" }}>Hidden</th>
                     {entityType === "job" && (
                       <th
-                        style={{ width: "108px", textAlign: "center" }}
+                        style={{ width: "92px", textAlign: "center" }}
                         title="Show this field on collapsed Field HUD job cards when populated"
                       >
                         HUD Card
                       </th>
                     )}
-                    <th style={{ width: "178px" }}>Editable By</th>
-                    <th style={{ width: "136px", textAlign: "right" }}>Actions</th>
+                    <th style={{ minWidth: "155px" }}>Editable By</th>
+                    <th style={{ minWidth: "160px", textAlign: "right" }}>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
                   {coreSpecsForEntity.map((spec) => {
+                    const hasDefaultOptions = Boolean(spec.default_options && spec.default_options.length > 0);
                     const draft = coreDrafts[spec.field_key] || {
                       custom_label: "",
                       placeholder: "",
@@ -662,189 +766,285 @@ export function FieldsTagsManager({
                       is_hidden: false,
                       show_on_hud_card: false,
                       editable_role_ids: [],
+                      options: spec.default_options ? [...spec.default_options] : [],
+                      optionInput: "",
                       dirty: false,
                     };
                     const hasOverride = data.coreOverrides.some(
                       (o) => o.entity_type === entityType && o.field_key === spec.field_key,
                     );
-                    const busy = savingKey === `core:${spec.field_key}` || savingKey === `reset:${spec.field_key}`;
+                    const busy =
+                      savingKey === `core:${spec.field_key}` ||
+                      savingKey === `reset:${spec.field_key}` ||
+                      savingKey === "core:__all";
                     const roleMenuOpen = openCoreRoleKey === spec.field_key;
+                    const optionsOpen = openCoreOptionsKey === spec.field_key;
                     const isRestricted = draft.editable_role_ids.length > 0;
                     const roleSummary = summarizeRoleScope(draft.editable_role_ids, availableRoles);
                     const adminIds = availableRoles.filter((r) => r.is_system_admin).map((r) => r.id);
+                    const isRecentlySaved = recentlySavedCoreKey === `${entityType}:${spec.field_key}`;
+                    const colCount = entityType === "job" ? 8 : 7;
                     return (
-                      <tr key={spec.field_key}>
-                        <td>
-                          <div class="core-field-name">{spec.default_label}</div>
-                          <div class="mono-num text-muted" style={{ fontSize: "11.5px" }}>{spec.field_key}</div>
-                        </td>
-                        <td>
-                          <input
-                            type="text"
-                            class="compact-input"
-                            placeholder={spec.default_label}
-                            value={draft.custom_label}
-                            onInput={(e) =>
-                              updateCoreDraft(spec.field_key, { custom_label: (e.target as HTMLInputElement).value })
-                            }
-                          />
-                        </td>
-                        <td>
-                          <input
-                            type="text"
-                            class="compact-input"
-                            placeholder={spec.default_placeholder}
-                            value={draft.placeholder}
-                            onInput={(e) =>
-                              updateCoreDraft(spec.field_key, { placeholder: (e.target as HTMLInputElement).value })
-                            }
-                          />
-                        </td>
-                        <td style={{ textAlign: "center" }}>
-                          <input
-                            type="checkbox"
-                            checked={draft.is_required}
-                            disabled={Boolean(spec.system_locked)}
-                            aria-label={`Require ${spec.default_label}`}
-                            onChange={(e) =>
-                              updateCoreDraft(spec.field_key, { is_required: (e.target as HTMLInputElement).checked })
-                            }
-                          />
-                        </td>
-                        <td style={{ textAlign: "center" }}>
-                          {spec.system_locked ? (
-                            <span class="system-locked-hint" title="Mandatory system field cannot be hidden">
-                              <Lock size={12} /> System
-                            </span>
-                          ) : (
+                      <>
+                        <tr key={spec.field_key}>
+                          <td>
+                            <div class="core-field-name">{spec.default_label}</div>
+                            <div class="mono-num text-muted" style={{ fontSize: "11.5px" }}>{spec.field_key}</div>
+                            {hasDefaultOptions && (
+                              <button
+                                type="button"
+                                class="core-options-toggle-link"
+                                aria-expanded={optionsOpen}
+                                onClick={() =>
+                                  setOpenCoreOptionsKey((prev) => (prev === spec.field_key ? null : spec.field_key))
+                                }
+                              >
+                                {optionsOpen ? "Hide dropdown options" : `Dropdown options (${draft.options.length})`}
+                              </button>
+                            )}
+                          </td>
+                          <td>
                             <input
-                              type="checkbox"
-                              checked={draft.is_hidden}
-                              aria-label={`Hide ${spec.default_label}`}
-                              onChange={(e) =>
-                                updateCoreDraft(spec.field_key, { is_hidden: (e.target as HTMLInputElement).checked })
-                              }
-                            />
-                          )}
-                        </td>
-                        {entityType === "job" && (
-                          <td style={{ textAlign: "center" }}>
-                            <input
-                              type="checkbox"
-                              checked={draft.show_on_hud_card}
-                              aria-label={`Show ${spec.default_label} on Field HUD Card`}
-                              title="Show on Field HUD Card"
-                              onChange={(e) =>
-                                updateCoreDraft(spec.field_key, {
-                                  show_on_hud_card: (e.target as HTMLInputElement).checked,
-                                })
+                              type="text"
+                              class="compact-input core-field-text-input"
+                              placeholder={spec.default_label}
+                              value={draft.custom_label}
+                              onInput={(e) =>
+                                updateCoreDraft(spec.field_key, { custom_label: (e.target as HTMLInputElement).value })
                               }
                             />
                           </td>
-                        )}
-                        <td>
-                          <div class="role-perm-cell">
-                            <button
-                              type="button"
-                              class={`btn btn-sm role-perm-trigger${isRestricted ? " is-restricted" : ""}`}
-                              aria-expanded={roleMenuOpen}
-                              onClick={() =>
-                                setOpenCoreRoleKey((prev) => (prev === spec.field_key ? null : spec.field_key))
+                          <td>
+                            <input
+                              type="text"
+                              class="compact-input core-field-text-input"
+                              placeholder={spec.default_placeholder}
+                              value={draft.placeholder}
+                              onInput={(e) =>
+                                updateCoreDraft(spec.field_key, { placeholder: (e.target as HTMLInputElement).value })
                               }
-                            >
-                              {isRestricted && <Lock size={12} />}
-                              <span class="role-perm-trigger-label">{roleSummary}</span>
-                              <ChevronDown size={12} />
-                            </button>
-                            {roleMenuOpen && (
-                              <div class="role-perm-popover" role="region" aria-label={`Editable roles for ${spec.default_label}`}>
-                                <div class="role-perm-popover-actions">
-                                  <button
-                                    type="button"
-                                    class="btn btn-sm"
-                                    onClick={() => updateCoreDraft(spec.field_key, { editable_role_ids: [] })}
-                                  >
-                                    All Roles
-                                  </button>
-                                  {adminIds.length > 0 && (
+                            />
+                          </td>
+                          <td style={{ textAlign: "center" }}>
+                            <input
+                              type="checkbox"
+                              checked={draft.is_required}
+                              disabled={Boolean(spec.system_locked)}
+                              aria-label={`Require ${spec.default_label}`}
+                              onChange={(e) =>
+                                updateCoreDraft(spec.field_key, { is_required: (e.target as HTMLInputElement).checked })
+                              }
+                            />
+                          </td>
+                          <td style={{ textAlign: "center" }}>
+                            {spec.system_locked ? (
+                              <span class="system-locked-hint" title="Mandatory system field cannot be hidden">
+                                <Lock size={12} /> System
+                              </span>
+                            ) : (
+                              <input
+                                type="checkbox"
+                                checked={draft.is_hidden}
+                                aria-label={`Hide ${spec.default_label}`}
+                                onChange={(e) =>
+                                  updateCoreDraft(spec.field_key, { is_hidden: (e.target as HTMLInputElement).checked })
+                                }
+                              />
+                            )}
+                          </td>
+                          {entityType === "job" && (
+                            <td style={{ textAlign: "center" }}>
+                              <input
+                                type="checkbox"
+                                checked={draft.show_on_hud_card}
+                                aria-label={`Show ${spec.default_label} on Field HUD Card`}
+                                title="Show on Field HUD Card"
+                                onChange={(e) =>
+                                  updateCoreDraft(spec.field_key, {
+                                    show_on_hud_card: (e.target as HTMLInputElement).checked,
+                                  })
+                                }
+                              />
+                            </td>
+                          )}
+                          <td>
+                            <div class="role-perm-cell">
+                              <button
+                                type="button"
+                                class={`btn btn-sm role-perm-trigger${isRestricted ? " is-restricted" : ""}`}
+                                aria-expanded={roleMenuOpen}
+                                onClick={() =>
+                                  setOpenCoreRoleKey((prev) => (prev === spec.field_key ? null : spec.field_key))
+                                }
+                              >
+                                {isRestricted && <Lock size={12} />}
+                                <span class="role-perm-trigger-label">{roleSummary}</span>
+                                <ChevronDown size={12} />
+                              </button>
+                              {roleMenuOpen && (
+                                <div class="role-perm-popover" role="region" aria-label={`Editable roles for ${spec.default_label}`}>
+                                  <div class="role-perm-popover-actions">
                                     <button
                                       type="button"
                                       class="btn btn-sm"
-                                      onClick={() => updateCoreDraft(spec.field_key, { editable_role_ids: adminIds })}
+                                      onClick={() => updateCoreDraft(spec.field_key, { editable_role_ids: [] })}
                                     >
-                                      Admin Only
+                                      All Roles
                                     </button>
+                                    {adminIds.length > 0 && (
+                                      <button
+                                        type="button"
+                                        class="btn btn-sm"
+                                        onClick={() => updateCoreDraft(spec.field_key, { editable_role_ids: adminIds })}
+                                      >
+                                        Admin Only
+                                      </button>
+                                    )}
+                                  </div>
+                                  <div class="role-perm-checks">
+                                    {availableRoles.map((role) => {
+                                      const checked =
+                                        Boolean(role.is_system_admin) ||
+                                        draft.editable_role_ids.length === 0 ||
+                                        draft.editable_role_ids.includes(role.id);
+                                      return (
+                                        <label key={role.id} class="role-perm-check">
+                                          <input
+                                            type="checkbox"
+                                            checked={checked}
+                                            disabled={Boolean(role.is_system_admin)}
+                                            onChange={(e) =>
+                                              updateCoreDraft(spec.field_key, {
+                                                editable_role_ids: toggleRoleIdInScope(
+                                                  draft.editable_role_ids,
+                                                  role.id,
+                                                  (e.target as HTMLInputElement).checked,
+                                                  availableRoles,
+                                                ),
+                                              })
+                                            }
+                                          />
+                                          <span>
+                                            {role.name}
+                                            {role.is_system_admin ? " (always)" : ""}
+                                          </span>
+                                        </label>
+                                      );
+                                    })}
+                                  </div>
+                                  <div class="role-perm-popover-foot">
+                                    <span class="text-muted">Blocked roles see read-only.</span>
+                                    <button
+                                      type="button"
+                                      class="btn btn-sm"
+                                      onClick={() => setOpenCoreRoleKey(null)}
+                                    >
+                                      Done
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          </td>
+                          <td style={{ textAlign: "right" }}>
+                            <div class="action-btns" style={{ justifyContent: "flex-end", alignItems: "center" }}>
+                              {!draft.dirty && (hasOverride || isRecentlySaved) && (
+                                <span class="core-saved-pill" role="status">
+                                  <CheckCircle2 size={11} /> Saved
+                                </span>
+                              )}
+                              <button
+                                type="button"
+                                class="btn btn-primary btn-sm"
+                                disabled={busy || !draft.dirty}
+                                onClick={() => void handleSaveCoreField(spec.field_key)}
+                              >
+                                <Save size={13} /> {savingKey === `core:${spec.field_key}` ? "Saving..." : "Save"}
+                              </button>
+                              {hasOverride && (
+                                <button
+                                  type="button"
+                                  class="btn btn-sm"
+                                  title="Reset to default"
+                                  disabled={busy}
+                                  onClick={() => void handleResetCoreField(spec.field_key)}
+                                >
+                                  <RotateCcw size={13} />
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                        {hasDefaultOptions && optionsOpen && (
+                          <tr key={`${spec.field_key}-options`} class="core-field-options-row">
+                            <td colSpan={colCount}>
+                              <div class="core-field-options-editor">
+                                <div class="core-field-options-header">
+                                  <strong>{spec.default_label} Dropdown Options</strong>
+                                  <span class="text-muted">
+                                    Configure choices shown on ticket forms. Existing historical ticket values are preserved automatically.
+                                  </span>
+                                </div>
+                                <div class="core-field-options-chips">
+                                  {draft.options.map((opt) => (
+                                    <span key={opt} class="core-option-chip">
+                                      <span>{opt}</span>
+                                      <button
+                                        type="button"
+                                        class="core-option-remove"
+                                        aria-label={`Remove ${opt}`}
+                                        onClick={() => handleRemoveCoreOption(spec.field_key, opt)}
+                                      >
+                                        <X size={11} />
+                                      </button>
+                                    </span>
+                                  ))}
+                                  {draft.options.length === 0 && (
+                                    <span class="text-muted" style={{ fontSize: "12px" }}>No options configured yet.</span>
                                   )}
                                 </div>
-                                <div class="role-perm-checks">
-                                  {availableRoles.map((role) => {
-                                    const checked =
-                                      Boolean(role.is_system_admin) ||
-                                      draft.editable_role_ids.length === 0 ||
-                                      draft.editable_role_ids.includes(role.id);
-                                    return (
-                                      <label key={role.id} class="role-perm-check">
-                                        <input
-                                          type="checkbox"
-                                          checked={checked}
-                                          disabled={Boolean(role.is_system_admin)}
-                                          onChange={(e) =>
-                                            updateCoreDraft(spec.field_key, {
-                                              editable_role_ids: toggleRoleIdInScope(
-                                                draft.editable_role_ids,
-                                                role.id,
-                                                (e.target as HTMLInputElement).checked,
-                                                availableRoles,
-                                              ),
-                                            })
-                                          }
-                                        />
-                                        <span>
-                                          {role.name}
-                                          {role.is_system_admin ? " (always)" : ""}
-                                        </span>
-                                      </label>
-                                    );
-                                  })}
-                                </div>
-                                <div class="role-perm-popover-foot">
-                                  <span class="text-muted">Blocked roles see read-only.</span>
+                                <div class="core-field-options-add">
+                                  <input
+                                    type="text"
+                                    class="compact-input"
+                                    placeholder="Add option (e.g., Partner Referral, Website)..."
+                                    value={draft.optionInput}
+                                    onInput={(e) =>
+                                      updateCoreDraft(
+                                        spec.field_key,
+                                        { optionInput: (e.target as HTMLInputElement).value },
+                                        false,
+                                      )
+                                    }
+                                    onKeyDown={(e) => {
+                                      if (e.key === "Enter") {
+                                        e.preventDefault();
+                                        handleAddCoreOption(spec.field_key);
+                                      }
+                                    }}
+                                  />
                                   <button
                                     type="button"
                                     class="btn btn-sm"
-                                    onClick={() => setOpenCoreRoleKey(null)}
+                                    disabled={!draft.optionInput.trim()}
+                                    onClick={() => handleAddCoreOption(spec.field_key)}
                                   >
-                                    Done
+                                    <Plus size={13} /> Add Option
+                                  </button>
+                                  <button
+                                    type="button"
+                                    class="btn btn-primary btn-sm"
+                                    disabled={busy || !draft.dirty}
+                                    onClick={() => void handleSaveCoreField(spec.field_key)}
+                                  >
+                                    <Save size={13} /> Save Options
                                   </button>
                                 </div>
                               </div>
-                            )}
-                          </div>
-                        </td>
-                        <td style={{ textAlign: "right" }}>
-                          <div class="action-btns" style={{ justifyContent: "flex-end" }}>
-                            <button
-                              type="button"
-                              class="btn btn-primary btn-sm"
-                              disabled={busy || (!draft.dirty && !hasOverride)}
-                              onClick={() => void handleSaveCoreField(spec.field_key)}
-                            >
-                              <Save size={13} /> Save
-                            </button>
-                            {hasOverride && (
-                              <button
-                                type="button"
-                                class="btn btn-sm"
-                                title="Reset to default"
-                                disabled={busy}
-                                onClick={() => void handleResetCoreField(spec.field_key)}
-                              >
-                                <RotateCcw size={13} />
-                              </button>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
+                            </td>
+                          </tr>
+                        )}
+                      </>
                     );
                   })}
                 </tbody>

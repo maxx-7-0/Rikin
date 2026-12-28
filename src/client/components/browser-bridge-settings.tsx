@@ -408,17 +408,27 @@ export function BrowserBridgeSettings({
           <div>
             <strong>Enable Browser Bridge</strong>
             <div class="text-muted" style={{ fontSize: "12.5px", marginTop: "2px" }}>
-              Status: {bridgeEnabled ? "Active — accepting authenticated extension requests" : "Disabled — all bridge API routes blocked"}
+              {bridgeEnabled
+                ? "Active — accepting authenticated Chrome extension requests"
+                : "Off — all browser bridge API routes are blocked"}
             </div>
           </div>
-          <button
-            type="button"
-            class={`btn btn-sm${bridgeEnabled ? " btn-primary" : ""}`}
-            disabled={togglingMaster}
-            onClick={() => void handleToggleMaster()}
-          >
-            {togglingMaster ? "Updating..." : bridgeEnabled ? "Bridge Enabled" : "Enable Bridge"}
-          </button>
+          <div class="bridge-toggle-control">
+            <span class={`bridge-status-pill${bridgeEnabled ? " is-active" : ""}`}>
+              {togglingMaster ? "Updating..." : bridgeEnabled ? "Active" : "Off"}
+            </span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={bridgeEnabled}
+              aria-label={bridgeEnabled ? "Turn Browser Bridge off" : "Turn Browser Bridge on"}
+              class={`perm-switch${bridgeEnabled ? " is-on" : ""}`}
+              disabled={togglingMaster}
+              onClick={() => void handleToggleMaster()}
+            >
+              <span class="perm-switch-thumb" />
+            </button>
+          </div>
         </div>
 
         <div class="bridge-divider" />

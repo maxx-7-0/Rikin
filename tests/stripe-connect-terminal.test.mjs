@@ -641,6 +641,71 @@ test("Stripe Connect Standard onboarding, strict BYOK backward compatibility, an
 
     const noAuthTok = await reqJson("POST", "/api/terminal/connection-token", {});
     assert.equal(noAuthTok.status, 401, "Unauthenticated Terminal connection token must return 401");
+
+    // =========================================================================
+    // TEST 6: OPENAPI 3.1 & LLMS.TXT DOCUMENTATION FOR BOTH TERMINAL ENDPOINTS
+    // =========================================================================
+    const openApiRes = await app.request("/api/openapi.json");
+    assert.equal(openApiRes.status, 200);
+    const openApiDoc = await openApiRes.json();
+    assert.ok(openApiDoc.components?.securitySchemes?.cookieAuth, "cookieAuth securityScheme must be documented");
+    assert.equal(openApiDoc.components.securitySchemes.cookieAuth.name, "rikin_session");
+    assert.ok(openApiDoc.components?.securitySchemes?.bearerAuth, "bearerAuth securityScheme must be documented");
+
+    const connOp = openApiDoc.paths?.["/api/terminal/connection-token"]?.post;
+    assert.ok(connOp, "POST /api/terminal/connection-token must exist in /api/openapi.json");
+    assert.deepEqual(connOp.security, [{ cookieAuth: [] }, { bearerAuth: [] }]);
+    const conn200Props = connOp.responses?.["200"]?.content?.["application/json"]?.schema?.properties;
+    assert.ok(conn200Props?.secret && conn200Props?.location_id && conn200Props?.mode);
+    for (const code of ["200", "401", "403", "502", "503"]) {
+      assert.ok(connOp.responses?.[code], `connection-token must document HTTP ${code}`);
+    }
+
+    const piOp = openApiDoc.paths?.["/api/terminal/payment-intent"]?.post;
+    assert.ok(piOp, "POST /api/terminal/payment-intent must exist in /api/openapi.json");
+    assert.deepEqual(piOp.security, [{ cookieAuth: [] }, { bearerAuth: [] }]);
+    const piReqSchema = piOp.requestBody?.content?.["application/json"]?.schema;
+    assert.deepEqual(piReqSchema?.required, ["ticket_id"]);
+    for (const field of [
+      "ticket_id",
+      "amount_cents",
+      "invoice_id",
+      "allocation_mode",
+      "allocations",
+      "idempotency_key",
+      "notes",
+    ]) {
+      assert.ok(piReqSchema?.properties?.[field], `payment-intent requestBody must document ${field}`);
+    }
+    const pi201Props = piOp.responses?.["201"]?.content?.["application/json"]?.schema?.properties;
+    for (const field of [
+      "payment_id",
+      "payment_intent_id",
+      "client_secret",
+      "amount_cents",
+      "location_id",
+      "invoice_id",
+      "invoice_identifier",
+      "allocation_mode",
+      "allocations",
+      "mode",
+      "is_demo",
+    ]) {
+      assert.ok(pi201Props?.[field], `payment-intent 201 response must document ${field}`);
+    }
+    for (const code of ["201", "400", "401", "403", "404", "502", "503"]) {
+      assert.ok(piOp.responses?.[code], `payment-intent must document HTTP ${code}`);
+    }
+
+    const llmsRes = await app.request("/llms.txt");
+    assert.equal(llmsRes.status, 200);
+    const llmsLines = (await llmsRes.text()).split("\n");
+    const connLines = llmsLines.filter((l) => l.includes("`POST /api/terminal/connection-token`"));
+    const piLines = llmsLines.filter((l) => l.includes("`POST /api/terminal/payment-intent`"));
+    assert.equal(connLines.length, 1, "llms.txt must list POST /api/terminal/connection-token exactly once");
+    assert.ok(connLines[0].includes("secret") && connLines[0].includes("location_id") && connLines[0].includes("mode"));
+    assert.equal(piLines.length, 1, "llms.txt must list POST /api/terminal/payment-intent exactly once");
+    assert.ok(piLines[0].includes("action.payments.collect"));
   } finally {
     if (setStripeClientFactoryForTests) setStripeClientFactoryForTests(null);
     if (closeLocalDatabase) closeLocalDatabase();

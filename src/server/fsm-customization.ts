@@ -95,22 +95,6 @@ const STARTER_JOB_DROPDOWNS: ReadonlyArray<{
     placeholder: "Select brand",
     sort_order: 2,
   },
-  {
-    field_key: "cf_dispatch_source",
-    display_label: "Dispatch Source",
-    options: [
-      "Direct Phone",
-      "Customer Portal",
-      "Manufacturer Warranty",
-      "Home Warranty",
-      "Repeat Customer",
-      "Referral",
-      "Google / Web",
-      "Other",
-    ],
-    placeholder: "Select dispatch source",
-    sort_order: 3,
-  },
 ];
 
 const ErrorSchema = z.object({ error: z.string(), code: z.string().optional(), fieldErrors: z.record(z.string(), z.string()).optional() });
@@ -176,6 +160,7 @@ export async function ensureCustomizationSchema(): Promise<void> {
     `);
     await ensureColumn("core_field_overrides", "editable_role_ids_json", "TEXT NOT NULL DEFAULT '[]'");
     await ensureColumn("core_field_overrides", "show_on_hud_card", "INTEGER NOT NULL DEFAULT 0");
+    await ensureColumn("core_field_overrides", "options_json", "TEXT NOT NULL DEFAULT '[]'");
     await run("CREATE INDEX IF NOT EXISTS idx_core_field_overrides_entity ON core_field_overrides(entity_type)");
 
     // 3. Dynamic custom field definitions with conditional visibility rules, HUD card flag & role permissions
@@ -273,6 +258,63 @@ export async function ensureCustomizationSchema(): Promise<void> {
       }
       await run("INSERT OR IGNORE INTO _meta (key, value) VALUES ('starter_job_dropdowns_seeded', '1')");
     }
+
+    // 8. One-time lossless migration: consolidate legacy custom `cf_dispatch_source` into built-in `dispatch_source`
+    const dedupFlag = await get<{ value: string }>(
+      "SELECT value FROM _meta WHERE key = 'dispatch_source_dedup_migrated'",
+    );
+    if (!dedupFlag) {
+      const legacyCf = await get<{
+        id: string;
+        options_json: string;
+        placeholder: string | null;
+        is_required: number;
+        show_on_hud_card?: number;
+        editable_role_ids_json?: string;
+        is_active: number;
+      }>(
+        "SELECT id, options_json, placeholder, is_required, show_on_hud_card, editable_role_ids_json, is_active FROM custom_field_definitions WHERE entity_type = 'job' AND field_key = 'cf_dispatch_source'",
+      );
+      if (legacyCf) {
+        const existingCore = await get<{ id: string; options_json?: string }>(
+          "SELECT id, options_json FROM core_field_overrides WHERE entity_type = 'job' AND field_key = 'dispatch_source'",
+        );
+        const legacyOptions = (() => {
+          try {
+            const parsed = JSON.parse(legacyCf.options_json || "[]");
+            return Array.isArray(parsed)
+              ? parsed.map((o) => String(o || "").trim()).filter(Boolean)
+              : [];
+          } catch {
+            return [];
+          }
+        })();
+        if (legacyOptions.length > 0) {
+          if (!existingCore) {
+            await run(
+              `INSERT INTO core_field_overrides (
+                 entity_type, field_key, custom_label, placeholder, is_required, is_hidden, show_on_hud_card, editable_role_ids_json, options_json, updated_at
+               ) VALUES ('job', 'dispatch_source', NULL, ?, ?, 0, ?, ?, ?, datetime('now'))`,
+              [
+                legacyCf.placeholder || null,
+                Number(legacyCf.is_required) === 1 ? 1 : 0,
+                Number(legacyCf.show_on_hud_card || 0) === 1 ? 1 : 0,
+                legacyCf.editable_role_ids_json || "[]",
+                JSON.stringify(legacyOptions),
+              ],
+            );
+          } else if (!existingCore.options_json || existingCore.options_json === "[]") {
+            await run(
+              "UPDATE core_field_overrides SET options_json = ?, updated_at = datetime('now') WHERE id = ?",
+              [JSON.stringify(legacyOptions), existingCore.id],
+            );
+          }
+        }
+        // Retire legacy duplicate from new forms while preserving the row and all historical job custom_fields values
+        await run("UPDATE custom_field_definitions SET is_active = 0 WHERE id = ?", [legacyCf.id]);
+      }
+      await run("INSERT OR IGNORE INTO _meta (key, value) VALUES ('dispatch_source_dedup_migrated', '1')");
+    }
   })().catch((err) => {
     customizationSchemaPromise = null;
     throw err;
@@ -284,6 +326,27 @@ export async function ensureCustomizationSchema(): Promise<void> {
 // ROW MAPPERS & SHARED LOADERS
 // ════════════════════════════════════════════════════════════════════
 
+function parseOptionsJson(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of parsed) {
+      const s = String(item || "").trim();
+      if (!s) continue;
+      const lower = s.toLowerCase();
+      if (seen.has(lower)) continue;
+      seen.add(lower);
+      out.push(s);
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 function mapCoreOverrideRow(row: {
   id: string;
   entity_type: string;
@@ -294,10 +357,12 @@ function mapCoreOverrideRow(row: {
   is_hidden: number;
   show_on_hud_card?: number;
   editable_role_ids_json?: string;
+  options_json?: string;
   updated_at: string;
 }): CoreFieldOverride {
   const entityType = (isValidEntityType(row.entity_type) ? row.entity_type : "job") as EntityType;
   const locked = isSystemLockedCoreField(entityType, row.field_key);
+  const options = parseOptionsJson(row.options_json);
   return {
     id: row.id,
     entity_type: entityType,
@@ -308,6 +373,7 @@ function mapCoreOverrideRow(row: {
     is_hidden: locked ? false : Number(row.is_hidden) === 1,
     show_on_hud_card: Number(row.show_on_hud_card || 0) === 1,
     editable_role_ids: normalizeEditableRoleIds(row.editable_role_ids_json),
+    options: options.length > 0 ? options : undefined,
     updated_at: row.updated_at,
   };
 }
@@ -952,6 +1018,7 @@ fsmCustomizationApp.openapi(
             is_hidden: z.boolean().optional(),
             show_on_hud_card: z.boolean().optional(),
             editable_role_ids: z.array(z.string().uuid()).max(50).optional(),
+            options: z.array(z.string().trim().min(1).max(80)).max(60).optional(),
           }),
         ),
       },
@@ -993,12 +1060,20 @@ fsmCustomizationApp.openapi(
       b.editable_role_ids !== undefined
         ? JSON.stringify(normalizeEditableRoleIds(b.editable_role_ids))
         : null;
+    const optionsJson =
+      b.options !== undefined
+        ? JSON.stringify(
+            Array.from(
+              new Set(b.options.map((item) => item.trim()).filter(Boolean)),
+            ),
+          )
+        : null;
 
     await run(
       `INSERT INTO core_field_overrides (
-         entity_type, field_key, custom_label, placeholder, is_required, is_hidden, show_on_hud_card, editable_role_ids_json, updated_at
+         entity_type, field_key, custom_label, placeholder, is_required, is_hidden, show_on_hud_card, editable_role_ids_json, options_json, updated_at
        )
-       VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, 0), COALESCE(?, '[]'), datetime('now'))
+       VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, 0), COALESCE(?, '[]'), COALESCE(?, '[]'), datetime('now'))
        ON CONFLICT(entity_type, field_key) DO UPDATE SET
          custom_label = excluded.custom_label,
          placeholder = excluded.placeholder,
@@ -1006,6 +1081,7 @@ fsmCustomizationApp.openapi(
          is_hidden = excluded.is_hidden,
          show_on_hud_card = COALESCE(?, core_field_overrides.show_on_hud_card),
          editable_role_ids_json = COALESCE(?, core_field_overrides.editable_role_ids_json),
+         options_json = COALESCE(?, core_field_overrides.options_json),
          updated_at = datetime('now')`,
       [
         b.entity_type,
@@ -1016,8 +1092,10 @@ fsmCustomizationApp.openapi(
         isHidden,
         showOnHudCard,
         editableRoleIdsJson,
+        optionsJson,
         showOnHudCard,
         editableRoleIdsJson,
+        optionsJson,
       ],
     );
 
@@ -1031,6 +1109,7 @@ fsmCustomizationApp.openapi(
       is_hidden: number;
       show_on_hud_card?: number;
       editable_role_ids_json?: string;
+      options_json?: string;
       updated_at: string;
     }>("SELECT * FROM core_field_overrides WHERE entity_type = ? AND field_key = ?", [b.entity_type, b.field_key]);
 

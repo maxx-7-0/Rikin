@@ -6,6 +6,7 @@ export interface DisplayPreferences {
   theme: ThemeMode;
   density: DensityMode;
   accent: AccentPreset;
+  usePersonalAccentOverride: boolean;
   keyboardShortcutsEnabled: boolean;
 }
 
@@ -16,6 +17,7 @@ export const DEFAULT_DISPLAY_PREFERENCES: DisplayPreferences = {
   theme: "system",
   density: "comfortable",
   accent: "cobalt",
+  usePersonalAccentOverride: false,
   keyboardShortcutsEnabled: true,
 };
 
@@ -73,6 +75,8 @@ export function loadDisplayPreferences(): DisplayPreferences {
       theme: parsed.theme && VALID_THEMES.has(parsed.theme) ? parsed.theme : "system",
       density: parsed.density && VALID_DENSITIES.has(parsed.density) ? parsed.density : "comfortable",
       accent: parsed.accent && VALID_ACCENTS.has(parsed.accent) ? parsed.accent : "cobalt",
+      usePersonalAccentOverride:
+        typeof parsed.usePersonalAccentOverride === "boolean" ? parsed.usePersonalAccentOverride : false,
       keyboardShortcutsEnabled:
         typeof parsed.keyboardShortcutsEnabled === "boolean" ? parsed.keyboardShortcutsEnabled : true,
     };
@@ -98,7 +102,8 @@ export function applyDisplayPreferences(prefs: DisplayPreferences): void {
   root.dataset.theme = resolved;
   root.classList.toggle("dark", resolved === "dark");
   root.dataset.density = prefs.density;
-  root.dataset.accent = prefs.accent;
+  root.dataset.accent = prefs.usePersonalAccentOverride ? prefs.accent : "cobalt";
+  root.dataset.accentOverride = prefs.usePersonalAccentOverride ? "on" : "off";
 
   const metaTheme = document.querySelector('meta[name="theme-color"]');
   if (metaTheme) {
@@ -112,6 +117,10 @@ export function saveDisplayPreferences(next: Partial<DisplayPreferences>): Displ
     theme: next.theme && VALID_THEMES.has(next.theme) ? next.theme : current.theme,
     density: next.density && VALID_DENSITIES.has(next.density) ? next.density : current.density,
     accent: next.accent && VALID_ACCENTS.has(next.accent) ? next.accent : current.accent,
+    usePersonalAccentOverride:
+      typeof next.usePersonalAccentOverride === "boolean"
+        ? next.usePersonalAccentOverride
+        : current.usePersonalAccentOverride,
     keyboardShortcutsEnabled:
       typeof next.keyboardShortcutsEnabled === "boolean"
         ? next.keyboardShortcutsEnabled

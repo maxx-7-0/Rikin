@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { OpenAPIHono } from "../app-factory.js";
+import { OpenAPIHono, z } from "../app-factory.js";
 import { get, runInTransactionSync } from "../db.js";
 import { deleteAppSetting, getWorkspaceSettings } from "../fsm-auth-webhooks.js";
 import { checkPermission, getActorAttribution } from "../middleware/permissions.js";
@@ -27,6 +27,179 @@ import {
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export const stripeConnectTerminalApp = new OpenAPIHono();
+
+// ── OpenAPI 3.1 / llms.txt Metadata (docs-only; route handlers below stay untouched) ──
+stripeConnectTerminalApp.openAPIRegistry.registerComponent("securitySchemes", "cookieAuth", {
+  type: "apiKey",
+  in: "cookie",
+  name: "rikin_session",
+  description: "HttpOnly session cookie issued by /api/auth/login.",
+});
+stripeConnectTerminalApp.openAPIRegistry.registerComponent("securitySchemes", "bearerAuth", {
+  type: "http",
+  scheme: "bearer",
+  description: "Session bearer token accepted via Authorization: Bearer <token>.",
+});
+
+const TerminalErrorSchema = z.object({
+  error: z.string(),
+});
+
+const TerminalAuthErrorSchema = z.object({
+  error: z.string(),
+  code: z.literal("AUTH_REQUIRED"),
+});
+
+const TerminalForbiddenErrorSchema = z.object({
+  error: z.string(),
+  code: z.literal("FORBIDDEN"),
+  missing_permission: z.string(),
+});
+
+const TerminalConnectionTokenResponseSchema = z.object({
+  secret: z.string().describe("Ephemeral Stripe Terminal connection token secret."),
+  location_id: z
+    .string()
+    .nullable()
+    .describe("Configured Stripe Terminal Location ID (tml_...), or null if not set."),
+  mode: z.enum(["byok", "connect", "unconfigured"]).describe("Effective Stripe integration mode."),
+});
+
+const TerminalAllocationInputSchema = z.object({
+  invoice_id: z.string().uuid(),
+  amount_cents: z.number().int().positive(),
+});
+
+const TerminalPaymentIntentRequestSchema = z.object({
+  ticket_id: z.string().uuid().describe("Target job/ticket UUID."),
+  amount_cents: z
+    .number()
+    .optional()
+    .describe("Charge amount in cents (>= 50). Defaults to the target invoice or ticket balance due."),
+  invoice_id: z
+    .string()
+    .optional()
+    .describe("Target invoice UUID, or \"all_unpaid\" for FIFO allocation across unpaid invoices."),
+  allocation_mode: z
+    .string()
+    .optional()
+    .describe("\"single\" or \"all_unpaid\". Defaults to \"all_unpaid\" when invoice_id is \"all_unpaid\", else \"single\"."),
+  allocations: z
+    .array(TerminalAllocationInputSchema)
+    .optional()
+    .describe("Optional explicit per-invoice allocation list."),
+  idempotency_key: z
+    .string()
+    .max(128)
+    .optional()
+    .describe("Optional idempotency key (auto-generated as terminal_<ticket_id>_<payment_id> if omitted)."),
+  notes: z.string().max(500).optional().describe("Optional payment note (max 500 characters)."),
+});
+
+const TerminalPlannedAllocationSchema = z.object({
+  invoice_id: z.string(),
+  invoice_identifier: z.string(),
+  amount_cents: z.number(),
+  balance_due_cents: z.number(),
+});
+
+const TerminalPaymentIntentResponseSchema = z.object({
+  payment_id: z.string().uuid(),
+  payment_intent_id: z.string(),
+  client_secret: z.string().nullable(),
+  amount_cents: z.number().int().min(50),
+  location_id: z.string().nullable(),
+  invoice_id: z.string().nullable(),
+  invoice_identifier: z.string(),
+  allocation_mode: z.enum(["single", "all_unpaid"]),
+  allocations: z.array(TerminalPlannedAllocationSchema),
+  mode: z.enum(["byok", "connect", "unconfigured", "demo"]),
+  is_demo: z.boolean(),
+});
+
+stripeConnectTerminalApp.openAPIRegistry.registerPath({
+  method: "post",
+  path: "/api/terminal/connection-token",
+  tags: ["Stripe Terminal"],
+  summary:
+    "Create an ephemeral Stripe Terminal connection token (returns secret, location_id, and mode; requires action.payments.collect)",
+  description:
+    "Requires an authenticated session (rikin_session cookie or Authorization: Bearer token) with the action.payments.collect permission. Routes through the shop's active Stripe mode (BYOK or Stripe Connect Standard).",
+  security: [{ cookieAuth: [] }, { bearerAuth: [] }],
+  responses: {
+    200: {
+      description: "Connection token created",
+      content: { "application/json": { schema: TerminalConnectionTokenResponseSchema } },
+    },
+    401: {
+      description: "Authentication required",
+      content: { "application/json": { schema: TerminalAuthErrorSchema } },
+    },
+    403: {
+      description: "Missing action.payments.collect permission",
+      content: { "application/json": { schema: TerminalForbiddenErrorSchema } },
+    },
+    502: {
+      description: "Stripe connection token creation failed",
+      content: { "application/json": { schema: TerminalErrorSchema } },
+    },
+    503: {
+      description: "Stripe or platform Connect credentials are not configured",
+      content: { "application/json": { schema: TerminalErrorSchema } },
+    },
+  },
+});
+
+stripeConnectTerminalApp.openAPIRegistry.registerPath({
+  method: "post",
+  path: "/api/terminal/payment-intent",
+  tags: ["Stripe Terminal"],
+  summary:
+    "Create a Tap to Pay Stripe Terminal PaymentIntent for a ticket (requires action.payments.collect)",
+  description:
+    "Requires an authenticated session (rikin_session cookie or Authorization: Bearer token) with the action.payments.collect permission. Creates a pending stripe_terminal ledger payment with single or all_unpaid FIFO invoice allocations (using allowed_payment_method_types: ['card_present'] and capture_method: 'automatic'), or a local simulated intent for demo tickets (is_demo = true).",
+  security: [{ cookieAuth: [] }, { bearerAuth: [] }],
+  request: {
+    body: {
+      required: true,
+      content: {
+        "application/json": {
+          schema: TerminalPaymentIntentRequestSchema,
+        },
+      },
+    },
+  },
+  responses: {
+    201: {
+      description: "Terminal PaymentIntent created and recorded as pending in ticket_payments",
+      content: { "application/json": { schema: TerminalPaymentIntentResponseSchema } },
+    },
+    400: {
+      description: "Invalid ticket_id, invoice_id, amount_cents (< 50), or allocation plan",
+      content: { "application/json": { schema: TerminalErrorSchema } },
+    },
+    401: {
+      description: "Authentication required",
+      content: { "application/json": { schema: TerminalAuthErrorSchema } },
+    },
+    403: {
+      description: "Missing action.payments.collect permission",
+      content: { "application/json": { schema: TerminalForbiddenErrorSchema } },
+    },
+    404: {
+      description: "Ticket or invoice not found",
+      content: { "application/json": { schema: TerminalErrorSchema } },
+    },
+    502: {
+      description: "Stripe PaymentIntent creation failed",
+      content: { "application/json": { schema: TerminalErrorSchema } },
+    },
+    503: {
+      description: "Stripe or platform Connect credentials are not configured",
+      content: { "application/json": { schema: TerminalErrorSchema } },
+    },
+  },
+});
 
 // ── 1. POST /api/stripe/connect/onboard (Admin + Step-Up) ─────────────
 stripeConnectTerminalApp.post("/api/stripe/connect/onboard", async (c) => {

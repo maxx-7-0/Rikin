@@ -564,6 +564,34 @@ export function CollectPaymentModal({
     };
   }, [open, tapToPaySupported]);
 
+  // Honor explicit server-side TAP_TO_PAY_ENABLED=false override without altering default behavior
+  useEffect(() => {
+    if (!open || isOffline || !isNativeTapToPaySupported()) return;
+    let cancelled = false;
+    void api<{ tapToPayEnabled?: boolean }>("GET", "/api/runtime-config")
+      .then((cfg) => {
+        if (cancelled) return;
+        if (cfg?.tapToPayEnabled === false) {
+          setTapToPaySupported(false);
+          setActiveTab((prev) =>
+            prev === "tap_to_pay"
+              ? stripeCardEnabled || isDemo
+                ? "card"
+                : stripeConfigured
+                  ? "qr"
+                  : "cash"
+              : prev,
+          );
+        }
+      })
+      .catch(() => {
+        // Leave existing client bridge detection intact if runtime-config cannot be reached
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, isOffline, isDemo, stripeCardEnabled, stripeConfigured]);
+
   // Load available customer credit memos when Account Credit tab is available
   useEffect(() => {
     if (!open || !showCreditTab || !customerId) return;

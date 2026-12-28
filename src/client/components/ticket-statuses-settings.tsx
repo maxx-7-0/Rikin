@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  Bell,
   CheckCircle2,
   Edit3,
   Plus,
@@ -55,6 +56,20 @@ function slugifyKey(raw: string): string {
     .replace(/[^a-z0-9]+/g, "_")
     .replace(/^_+|_+$/g, "")
     .slice(0, 48);
+}
+
+function getAutomatedNotificationTrigger(st: TicketStatus): { label: string; slug: string } | null {
+  const key = (st.key || "").trim().toLowerCase();
+  if (key === "confirmed" || key === "booking_confirmed") {
+    return { label: "Booking Confirmed", slug: "booking_confirmed" };
+  }
+  if (key === "en_route" || key === "tech_en_route" || key === "on_my_way") {
+    return { label: "Tech En Route", slug: "tech_en_route" };
+  }
+  if (st.system_effect === "completed") {
+    return { label: "Job Completed & Invoice", slug: "job_completed" };
+  }
+  return null;
 }
 
 export function TicketStatusesSettings({
@@ -518,6 +533,17 @@ export function TicketStatusesSettings({
                           </div>
                         ) : (
                           <div style={{ display: "flex", flexWrap: "wrap", gap: "4px", fontSize: "11.5px" }}>
+                            {(() => {
+                              const notif = getAutomatedNotificationTrigger(st);
+                              return notif ? (
+                                <span
+                                  class="badge-chip badge-chip-notif"
+                                  title={`Triggers automated "${notif.label}" notification configured in Communications`}
+                                >
+                                  <Bell size={11} /> {notif.label}
+                                </span>
+                              ) : null;
+                            })()}
                             {st.tech_selectable ? <span class="badge-chip">Tech HUD</span> : <span class="text-muted">Office Only</span>}
                             {st.requires_note ? <span class="badge-chip">Requires Note</span> : null}
                             {st.triggers_review ? <span class="badge-chip">Review Funnel</span> : null}
@@ -581,6 +607,27 @@ export function TicketStatusesSettings({
             </table>
           </div>
         )}
+
+        <div class="status-notification-map-box">
+          <div class="status-notification-map-head">
+            <Bell size={14} />
+            <strong>Automated Customer Notification Triggers (Communications Tab)</strong>
+          </div>
+          <div class="status-notification-map-grid">
+            <div class="status-notification-map-item">
+              <span class="mono-num">confirmed</span>
+              <span>→ Sends <strong>Booking Confirmed</strong> alert (appointment window, address, equipment).</span>
+            </div>
+            <div class="status-notification-map-item">
+              <span class="mono-num">en_route</span>
+              <span>→ Sends <strong>Tech En Route</strong> alert (assigned technician name &amp; live ETA).</span>
+            </div>
+            <div class="status-notification-map-item">
+              <span class="mono-num">complete</span>
+              <span>→ Sends <strong>Job Completed &amp; Invoice Link</strong> (any status with <em>Completed</em> effect).</span>
+            </div>
+          </div>
+        </div>
 
         <p class="text-muted" style={{ fontSize: "12px", marginTop: "12px" }}>
           {activeCount} active status{activeCount === 1 ? "" : "es"}. At least one active <strong>Open</strong> and one active{" "}

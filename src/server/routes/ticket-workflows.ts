@@ -91,6 +91,28 @@ const DEFAULT_TICKET_STATUSES: ReadonlyArray<{
     tech_selectable: 1,
   },
   {
+    key: "confirmed",
+    label: "Confirmed",
+    color_hex: "#4f46e5",
+    sort_order: 15,
+    system_effect: "open",
+    triggers_review: 0,
+    requires_note: 0,
+    prompts_invoice: 0,
+    tech_selectable: 1,
+  },
+  {
+    key: "en_route",
+    label: "En Route",
+    color_hex: "#0284c7",
+    sort_order: 18,
+    system_effect: "open",
+    triggers_review: 0,
+    requires_note: 0,
+    prompts_invoice: 0,
+    tech_selectable: 1,
+  },
+  {
     key: "in_progress",
     label: "In Progress",
     color_hex: "#0891b2",
@@ -176,12 +198,21 @@ export function mapSystemEffectToLegacyStatus(effect: SystemEffect): string {
   }
 }
 
+export function mapTicketStatusToLegacyJobStatus(statusKey: string, effect: SystemEffect): string {
+  const key = (statusKey || "").trim().toLowerCase();
+  if (key === "confirmed" || key === "booking_confirmed") return "confirmed";
+  if (key === "en_route" || key === "tech_en_route" || key === "on_my_way") return "en_route";
+  return mapSystemEffectToLegacyStatus(effect);
+}
+
 export function mapLegacyStatusToDefaultKey(legacyStatus: string): string {
   const s = (legacyStatus || "").trim().toLowerCase();
+  if (s === "confirmed" || s === "booking_confirmed") return "confirmed";
+  if (s === "en_route" || s === "tech_en_route" || s === "on_my_way") return "en_route";
   if (s === "completed" || s === "complete") return "complete";
   if (s === "cancelled" || s === "canceled" || s === "cancel") return "cancel";
   if (s === "parts_pending" || s === "parts_ordered" || s === "waiting_parts") return "parts_ordered";
-  if (s === "in_progress" || s === "en_route") return "in_progress";
+  if (s === "in_progress") return "in_progress";
   if (s === "rescheduled" || s === "reschedule") return "reschedule";
   return "open";
 }
@@ -782,6 +813,39 @@ async function fireStatusSideEffects(params: {
     } catch {
       // non-fatal
     }
+  }
+
+  const targetKeyLower = (params.targetStatus.key || "").trim().toLowerCase();
+  const prevLegacyStatus = String(params.existingJob.status || "").trim().toLowerCase();
+
+  if (
+    (targetKeyLower === "confirmed" || targetKeyLower === "booking_confirmed") &&
+    prevLegacyStatus !== "confirmed"
+  ) {
+    const ws = await getWorkspaceSettings();
+    void dispatchLifecycleNotification({
+      jobId: params.ticketId,
+      eventType: "booking_confirmed",
+      origin: params.origin,
+      triggeredBy: params.actorName,
+      triggeredByName: ws.company_name,
+      triggeredByRole: "Automated Alert",
+      postToPortalThread: true,
+    });
+  } else if (
+    (targetKeyLower === "en_route" || targetKeyLower === "tech_en_route" || targetKeyLower === "on_my_way") &&
+    prevLegacyStatus !== "en_route"
+  ) {
+    const ws = await getWorkspaceSettings();
+    void dispatchLifecycleNotification({
+      jobId: params.ticketId,
+      eventType: "tech_en_route",
+      origin: params.origin,
+      triggeredBy: params.actorName,
+      triggeredByName: ws.company_name,
+      triggeredByRole: "Automated Alert",
+      postToPortalThread: true,
+    });
   }
 
   if (params.targetStatus.system_effect === "completed") {
@@ -1391,7 +1455,7 @@ async function handleStatusTransition(c: import("hono").Context) {
       };
     }
 
-    const legacyStatus = mapSystemEffectToLegacyStatus(targetStatus.system_effect);
+    const legacyStatus = mapTicketStatusToLegacyJobStatus(targetStatus.key, targetStatus.system_effect);
     const updates: string[] = [
       "status_id = ?",
       "status = ?",
@@ -1583,7 +1647,7 @@ async function handleResolveStatusConflict(c: import("hono").Context) {
     const hasMoreConflicts = Number(remaining?.n ?? 0) > 0 ? 1 : 0;
 
     if (resolution === "apply_offline") {
-      const legacyStatus = mapSystemEffectToLegacyStatus(targetStatus.system_effect);
+      const legacyStatus = mapTicketStatusToLegacyJobStatus(targetStatus.key, targetStatus.system_effect);
       const updates = [
         "status_id = ?",
         "status = ?",

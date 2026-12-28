@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import type { Context } from "hono";
 import { get, getRawDatabase, query, run } from "../db.js";
 import {
@@ -387,7 +388,7 @@ export async function ensureAuthRbacSchema(): Promise<void> {
       }
     }
 
-    // 3. Seed default `admin` account if no active Admin user exists yet
+    // 3. Seed initial Admin account if no active Admin user exists yet
     const activeAdmins = await get<{ n: number }>(
       `SELECT COUNT(*) AS n
        FROM users u
@@ -395,27 +396,54 @@ export async function ensureAuthRbacSchema(): Promise<void> {
        WHERE u.is_active = 1 AND lower(r.name) = 'admin'`,
     );
     if ((activeAdmins?.n ?? 0) === 0) {
-      const existingAdminUsername = await get<{ id: string }>(
-        "SELECT id FROM users WHERE lower(username) = 'admin'",
-      );
+      const envEmail = normalizeEmail(process.env.ADMIN_EMAIL || "");
+      const envName = (process.env.ADMIN_NAME || process.env.ADMIN_DISPLAY_NAME || "").trim();
+      const rawEnvUsername = (process.env.ADMIN_USERNAME || "").trim();
       const envPassword = (process.env.ADMIN_PASSWORD || "").trim();
       const envPin = (process.env.ADMIN_PIN || "").trim();
-      const initialPassword = envPassword.length >= 4 ? envPassword : "admin1234";
+
+      const derivedFromEmail = envEmail ? envEmail.split("@")[0] : "";
+      const targetUsername = normalizeUsername(rawEnvUsername || derivedFromEmail || "admin");
+      const safeUsername = targetUsername.length >= 2 ? targetUsername : "admin";
+      const safeDisplayName = envName || "System Admin";
+
+      const existingAdminUsername = await get<{ id: string }>(
+        "SELECT id FROM users WHERE lower(username) = lower(?)",
+        [safeUsername],
+      );
+
+      let initialPassword: string;
+      let mustChangePassword = 0;
+      if (envPassword.length >= 4) {
+        initialPassword = envPassword;
+      } else if (envEmail) {
+        // Never assign a weak hardcoded password when provisioning a named admin via ADMIN_EMAIL without ADMIN_PASSWORD.
+        initialPassword = randomBytes(18).toString("base64url");
+        mustChangePassword = 1;
+        console.warn(
+          `[config] ADMIN_EMAIL (${envEmail}) is set without ADMIN_PASSWORD (min 4 chars). Generated a random bootstrap password; set ADMIN_PASSWORD and reset the user password before sign-in.`,
+        );
+      } else {
+        initialPassword = "admin1234";
+      }
+
       const initialPin = envPin.length >= 4 ? envPin : "1234";
       const [pwHash, pinHash] = await Promise.all([hashSecret(initialPassword), hashSecret(initialPin)]);
 
       if (existingAdminUsername) {
         await run(
           `UPDATE users
-           SET role_id = ?, password_hash = ?, admin_pin_hash = ?, is_active = 1, must_change_password = 0
+           SET role_id = ?, password_hash = ?, admin_pin_hash = ?, is_active = 1, must_change_password = ?,
+               email = COALESCE(NULLIF(trim(email), ''), ?),
+               display_name = CASE WHEN ? != '' THEN ? ELSE display_name END
            WHERE id = ?`,
-          [adminRoleId, pwHash, pinHash, existingAdminUsername.id],
+          [adminRoleId, pwHash, pinHash, mustChangePassword, envEmail, envName, safeDisplayName, existingAdminUsername.id],
         );
       } else {
         await run(
-          `INSERT INTO users (username, display_name, role_id, password_hash, admin_pin_hash, is_active, must_change_password)
-           VALUES ('admin', 'System Admin', ?, ?, ?, 1, 0)`,
-          [adminRoleId, pwHash, pinHash],
+          `INSERT INTO users (username, email, display_name, role_id, password_hash, admin_pin_hash, is_active, must_change_password)
+           VALUES (?, ?, ?, ?, ?, ?, 1, ?)`,
+          [safeUsername, envEmail, safeDisplayName, adminRoleId, pwHash, pinHash, mustChangePassword],
         );
       }
     }
@@ -856,16 +884,33 @@ export async function recordAuthAuditLog(params: {
   metadata?: Record<string, unknown>;
 }): Promise<void> {
   await ensureAuthRbacSchema();
+  const actorUserId = params.actorUserId ?? null;
+  const actorUsername = (params.actorUsername || "").trim();
+  const targetUserId = params.targetUserId ?? null;
+  const metadataJson = sanitizeAuditMetadata(params.metadata);
+
+  // Deduplicate rapid identical audit events (e.g., double-clicks or duplicate client requests)
+  // occurring within a 3-second window for the same actor, target, action, and payload.
+  const recentDuplicate = await get<{ id: number }>(
+    `SELECT id
+     FROM auth_audit_log
+     WHERE COALESCE(actor_user_id, '') = COALESCE(?, '')
+       AND COALESCE(target_user_id, '') = COALESCE(?, '')
+       AND action = ?
+       AND metadata_json = ?
+       AND created_at >= datetime('now', '-3 seconds')
+     ORDER BY id DESC
+     LIMIT 1`,
+    [actorUserId, targetUserId, params.action, metadataJson],
+  );
+  if (recentDuplicate) {
+    return;
+  }
+
   await run(
     `INSERT INTO auth_audit_log (actor_user_id, actor_username, target_user_id, action, metadata_json)
      VALUES (?, ?, ?, ?, ?)`,
-    [
-      params.actorUserId ?? null,
-      (params.actorUsername || "").trim(),
-      params.targetUserId ?? null,
-      params.action,
-      sanitizeAuditMetadata(params.metadata),
-    ],
+    [actorUserId, actorUsername, targetUserId, params.action, metadataJson],
   );
 }
 

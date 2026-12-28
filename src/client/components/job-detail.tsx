@@ -114,6 +114,7 @@ export function JobDetail() {
     refreshAll,
     setError,
     authStatus,
+    getCoreFieldMeta,
   } = useApp();
   const { readOnly, canEditOffline, isOffline } = useConnectivity();
   const editDisabled = readOnly && !canEditOffline;
@@ -581,6 +582,43 @@ export function JobDetail() {
           )}
 
           <div class="detail-section">
+            {(() => {
+              const dispatchSourceMeta = getCoreFieldMeta("job", "dispatch_source");
+              if (dispatchSourceMeta.is_hidden) return null;
+              const currentSource = String(
+                customFieldsDraft.dispatch_source ?? customFieldsDraft.cf_dispatch_source ?? "",
+              ).trim();
+              const locked = editDisabled || !dispatchSourceMeta.can_edit;
+              return (
+                <div class={`form-group${locked ? " is-field-locked" : ""}`} style={{ marginBottom: "12px", maxWidth: "360px" }}>
+                  <label htmlFor="detail-dispatch-source" class="field-label-with-lock">
+                    <span>
+                      {dispatchSourceMeta.label}
+                      {dispatchSourceMeta.is_required ? " *" : ""}
+                    </span>
+                    {locked && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+                  </label>
+                  <select
+                    id="detail-dispatch-source"
+                    disabled={locked}
+                    value={currentSource}
+                    onChange={(e) => {
+                      const val = (e.target as HTMLSelectElement).value;
+                      setCustomFieldsDraft((prev) => ({ ...prev, dispatch_source: val }));
+                      setCustomFieldsDirty(true);
+                    }}
+                  >
+                    <option value="">{dispatchSourceMeta.placeholder || "Select dispatch source..."}</option>
+                    {currentSource && !dispatchSourceMeta.options.includes(currentSource) && (
+                      <option value={currentSource}>{currentSource}</option>
+                    )}
+                    {dispatchSourceMeta.options.map((opt) => (
+                      <option key={opt} value={opt}>{opt}</option>
+                    ))}
+                  </select>
+                </div>
+              );
+            })()}
             <DynamicCustomFields
               entityType="job"
               values={customFieldsDraft}
@@ -599,6 +637,9 @@ export function JobDetail() {
                 price: job.price,
                 notes: job.notes,
                 completion_notes: job.completion_notes,
+                dispatch_source: String(
+                  customFieldsDraft.dispatch_source ?? customFieldsDraft.cf_dispatch_source ?? "",
+                ).trim(),
               }}
               assignedTags={job.tags || []}
               readOnly={editDisabled}

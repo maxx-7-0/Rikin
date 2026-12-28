@@ -2,6 +2,7 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync, 
 import { isIP } from "node:net";
 import type { Context } from "hono";
 import { query, get, run } from "./db.js";
+import { getRuntimeConfig } from "./config.js";
 import { getSessionFromContext, isAgentBypassRequest } from "./middleware/permissions.js";
 import { isAccountingActive } from "./services/bigcapitalSync.js";
 import type { EffectivePermissionsMap } from "../shared/permissions.js";
@@ -626,7 +627,8 @@ export async function getWorkspaceSettings(): Promise<WorkspaceSettings> {
     app_icon_180_url: assetUrl("app_icon_180"),
     app_icon_192_url: assetUrl("app_icon_192"),
     app_icon_512_url: assetUrl("app_icon_512"),
-    accounting_enabled: accountingEnabled,
+    accounting_enabled:
+      getRuntimeConfig().bigcapitalEnabled === false ? false : accountingEnabled,
   };
 }
 

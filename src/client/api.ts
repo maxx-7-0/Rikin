@@ -119,19 +119,24 @@ export async function api<T>(
   if (!r.ok) {
     const payload = (data && typeof data === "object" ? data : {}) as {
       error?: string;
+      message?: string;
       code?: string;
       retry_after_seconds?: number;
     };
+    const errorMessage =
+      (typeof payload.message === "string" && payload.message.trim()) ||
+      payload.error ||
+      "Request failed";
     if (canUseSavedData && r.status === 503 && (usedSavedData || !navigator.onLine)) {
-      throw new OfflineError(payload.error || "Request failed", "read");
+      throw new OfflineError(errorMessage, "read");
     }
     if (r.status === 401 && !usedSavedData && shouldBroadcastAuthExpired(path) && typeof window !== "undefined") {
       window.dispatchEvent(new Event(AUTH_EXPIRED_EVENT));
     }
     throw new ApiError(
-      payload.error || "Request failed",
+      errorMessage,
       r.status,
-      payload.code,
+      payload.code || (payload.message ? payload.error : undefined),
       payload.retry_after_seconds,
     );
   }

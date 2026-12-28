@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Copy,
   Eye,
   EyeOff,
   Landmark,
@@ -51,6 +55,89 @@ export function AccountingSettingsTab({
   const [syncCounts, setSyncCounts] = useState<{ synced: number; failed: number }>({ synced: 0, failed: 0 });
   const [logFilter, setLogFilter] = useState<"failed" | "recent">("failed");
   const [testResult, setTestResult] = useState<AccountingConnectionTestResult | null>(null);
+  const [copiedIdKey, setCopiedIdKey] = useState<string | null>(null);
+  const [expandedErrorIds, setExpandedErrorIds] = useState<Record<string, boolean>>({});
+
+  const formatSyncError = (raw: unknown): string => {
+    if (raw === null || raw === undefined) return "";
+    const extract = (val: unknown, depth = 0): string[] => {
+      if (val === null || val === undefined || depth > 4) return [];
+      if (typeof val === "string") {
+        const t = val.trim();
+        if (!t || t === "[object Object]") return [];
+        const httpMatch = t.match(/^(HTTP\s+\d{3}):\s*(.+)$/is);
+        if (httpMatch) {
+          const rest = httpMatch[2].trim();
+          if (rest === "[object Object]") {
+            return [`${httpMatch[1].toUpperCase()}: Bigcapital rejected the request`];
+          }
+          const inner = extract(rest, depth + 1);
+          return inner.length > 0 ? [`${httpMatch[1].toUpperCase()}: ${inner.join(" — ")}`] : [t];
+        }
+        if ((t.startsWith("{") && t.endsWith("}")) || (t.startsWith("[") && t.endsWith("]"))) {
+          try {
+            const parsed = JSON.parse(t);
+            const inner = extract(parsed, depth + 1);
+            if (inner.length > 0) return inner;
+          } catch {
+            // plain text
+          }
+        }
+        return [t];
+      }
+      if (Array.isArray(val)) return val.flatMap((item) => extract(item, depth + 1));
+      if (typeof val === "object") {
+        const rec = val as Record<string, unknown>;
+        const out: string[] = [];
+        if (rec.constraints && typeof rec.constraints === "object") {
+          for (const msg of Object.values(rec.constraints as Record<string, unknown>)) {
+            if (typeof msg === "string" && msg.trim()) out.push(msg.trim());
+          }
+        }
+        for (const k of ["message", "detail", "error", "errors"]) {
+          if (rec[k] !== undefined && rec[k] !== null && rec[k] !== "") {
+            out.push(...extract(rec[k], depth + 1));
+          }
+        }
+        if (out.length > 0) return out;
+        return Object.entries(rec)
+          .map(([k, v]) => {
+            const inner = extract(v, depth + 1);
+            return inner.length > 0 ? `${k}: ${inner.join(", ")}` : "";
+          })
+          .filter(Boolean);
+      }
+      return [String(val)];
+    };
+    const parts = Array.from(new Set(extract(raw)));
+    if (parts.length > 0) return parts.join(" — ");
+    return typeof raw === "string" && raw.trim() && raw.trim() !== "[object Object]"
+      ? raw.trim()
+      : "Bigcapital sync error (click Retry Failed after verifying settings).";
+  };
+
+  const formatCompactId = (raw: string | null | undefined): { display: string; full: string; truncated: boolean } => {
+    const full = (raw || "").trim();
+    if (!full) return { display: "—", full: "", truncated: false };
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(full);
+    if (isUuid || full.length > 14) {
+      return { display: `${full.slice(0, 8)}…`, full, truncated: true };
+    }
+    return { display: full, full, truncated: false };
+  };
+
+  const handleCopyId = async (key: string, value: string) => {
+    if (!value) return;
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedIdKey(key);
+      window.setTimeout(() => {
+        setCopiedIdKey((prev) => (prev === key ? null : prev));
+      }, 1600);
+    } catch {
+      // clipboard unavailable
+    }
+  };
 
   const applyResponse = useCallback((res: AccountingSettingsPublic) => {
     setEnabled(Boolean(res.enabled));
@@ -327,9 +414,9 @@ export function AccountingSettingsTab({
             {lastError && (
               <div class="accounting-error-banner" role="alert">
                 <AlertTriangle size={16} />
-                <div>
+                <div style={{ minWidth: 0, overflowWrap: "anywhere" }}>
                   <strong>Last Sync Error</strong>
-                  <div>{lastError}</div>
+                  <div>{formatSyncError(lastError)}</div>
                 </div>
               </div>
             )}
@@ -419,8 +506,8 @@ export function AccountingSettingsTab({
               : "No synchronization records recorded yet."}
           </div>
         ) : (
-          <div class="table-scroll">
-            <table class="data-table">
+          <div class="table-wrap accounting-sync-table-wrap">
+            <table class="data-table accounting-sync-table">
               <thead>
                 <tr>
                   <th>Entity</th>
@@ -432,22 +519,91 @@ export function AccountingSettingsTab({
                 </tr>
               </thead>
               <tbody>
-                {displayedRows.map((row) => (
-                  <tr key={row.id}>
-                    <td>
-                      <span class="accounting-entity-tag">{row.entity_type}</span>
-                    </td>
-                    <td>
-                      <span class={`accounting-sync-state is-${row.sync_status}`}>{row.sync_status}</span>
-                    </td>
-                    <td class="mono-num">{row.local_id}</td>
-                    <td class="mono-num">{row.external_id || "—"}</td>
-                    <td>{formatTimestamp(row.last_synced_at)}</td>
-                    <td class={row.error_message ? "text-danger" : "text-muted"}>
-                      {row.error_message || "Synced"}
-                    </td>
-                  </tr>
-                ))}
+                {displayedRows.map((row) => {
+                  const localCompact = formatCompactId(row.local_id);
+                  const extCompact = formatCompactId(row.external_id);
+                  const cleanErr = row.error_message ? formatSyncError(row.error_message) : "";
+                  const isLongErr = cleanErr.length > 72;
+                  const isExpanded = Boolean(expandedErrorIds[row.id]);
+                  const localKey = `${row.id}:local`;
+                  const extKey = `${row.id}:ext`;
+                  return (
+                    <>
+                      <tr key={row.id}>
+                        <td>
+                          <span class="accounting-entity-tag">{row.entity_type}</span>
+                        </td>
+                        <td>
+                          <span class={`accounting-sync-state is-${row.sync_status}`}>{row.sync_status}</span>
+                        </td>
+                        <td class="mono-num">
+                          {localCompact.full ? (
+                            <button
+                              type="button"
+                              class="accounting-id-copy-btn"
+                              title={`Click to copy full ID: ${localCompact.full}`}
+                              onClick={() => void handleCopyId(localKey, localCompact.full)}
+                            >
+                              <span>{localCompact.display}</span>
+                              {copiedIdKey === localKey ? <Check size={11} /> : <Copy size={11} />}
+                            </button>
+                          ) : (
+                            "—"
+                          )}
+                        </td>
+                        <td class="mono-num">
+                          {extCompact.full ? (
+                            <button
+                              type="button"
+                              class="accounting-id-copy-btn"
+                              title={`Click to copy full ID: ${extCompact.full}`}
+                              onClick={() => void handleCopyId(extKey, extCompact.full)}
+                            >
+                              <span>{extCompact.display}</span>
+                              {copiedIdKey === extKey ? <Check size={11} /> : <Copy size={11} />}
+                            </button>
+                          ) : (
+                            "—"
+                          )}
+                        </td>
+                        <td style={{ whiteSpace: "nowrap" }}>{formatTimestamp(row.last_synced_at)}</td>
+                        <td class={cleanErr ? "text-danger accounting-details-cell" : "text-muted accounting-details-cell"}>
+                          {cleanErr ? (
+                            <div class="accounting-error-cell-inner">
+                              <span class={isExpanded ? "accounting-error-full" : "accounting-error-preview"} title={cleanErr}>
+                                {cleanErr}
+                              </span>
+                              {isLongErr && (
+                                <button
+                                  type="button"
+                                  class="accounting-error-expand-btn"
+                                  aria-expanded={isExpanded}
+                                  onClick={() =>
+                                    setExpandedErrorIds((prev) => ({ ...prev, [row.id]: !prev[row.id] }))
+                                  }
+                                >
+                                  {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                                  <span>{isExpanded ? "Hide" : "Details"}</span>
+                                </button>
+                              )}
+                            </div>
+                          ) : (
+                            "Synced"
+                          )}
+                        </td>
+                      </tr>
+                      {isExpanded && cleanErr && (
+                        <tr key={`${row.id}-detail`} class="accounting-error-detail-row">
+                          <td colSpan={6}>
+                            <div class="accounting-error-detail-box">
+                              <strong>Full Error Message:</strong> {cleanErr}
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </>
+                  );
+                })}
               </tbody>
             </table>
           </div>

@@ -208,7 +208,7 @@ function formatCoreJobFieldValue(
       const direct = String((job as unknown as Record<string, unknown>).dispatch_source || "").trim();
       if (direct) return { value: direct };
       const cf = parseCustomFieldsJson(job.custom_fields);
-      return { value: String(cf.cf_dispatch_source || "").trim() };
+      return { value: String(cf.dispatch_source || cf.cf_dispatch_source || "").trim() };
     }
     case "address":
       return { value: formatJobNavigationAddress(job) || String(job.address || "").trim(), isLong: true };

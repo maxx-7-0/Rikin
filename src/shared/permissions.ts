@@ -47,6 +47,8 @@ export interface PermissionDefinition {
   label: string;
   description: string;
   adminOnly?: boolean;
+  /** Legacy/duplicate key superseded by a consolidated permission in the UI matrix. */
+  deprecatedAliasFor?: PermissionKey;
 }
 
 export type EffectivePermissionsMap = Record<PermissionKey, boolean>;
@@ -202,14 +204,15 @@ export const PERMISSIONS_CATALOG: readonly PermissionDefinition[] = [
   {
     key: "action.financials.view_costs",
     group: "action",
-    label: "View Wholesale Costs & Margins",
-    description: "View wholesale P-xxxx unit costs, distributor invoice numbers/totals, and profit margins.",
+    label: "View Wholesale Costs, Margins & Supplier Bills",
+    description: "Legacy alias consolidated into View Wholesale Costs, Margins & Supplier Bills.",
+    deprecatedAliasFor: "action.view_part_cost",
   },
   {
     key: "action.view_part_cost",
     group: "action",
-    label: "View Part Wholesale Cost & Supplier Bills",
-    description: "View wholesale part costs, markup %, margins, and supplier invoice dollar totals across Materials, Vans, Tickets, and Parts Queue.",
+    label: "View Wholesale Costs, Margins & Supplier Bills",
+    description: "View wholesale P-xxxx unit costs, markup %, profit margins, and distributor/supplier invoice totals across Materials, Vans, Tickets, Quotes, and Parts Queue.",
   },
   {
     key: "action.quotes.create_send",
@@ -280,9 +283,118 @@ export const PERMISSIONS_CATALOG: readonly PermissionDefinition[] = [
   },
 ] as const;
 
+export const VISIBLE_PERMISSIONS_CATALOG: readonly PermissionDefinition[] = PERMISSIONS_CATALOG.filter(
+  (p) => !p.deprecatedAliasFor,
+);
+
+export type PermissionUiCategoryId =
+  | "navigation"
+  | "dispatch_jobs"
+  | "inventory_parts"
+  | "billing_finance"
+  | "admin_security";
+
+export interface PermissionUiGroup {
+  id: PermissionUiCategoryId;
+  title: string;
+  description: string;
+  keys: readonly PermissionKey[];
+}
+
+export const PERMISSION_UI_GROUPS: readonly PermissionUiGroup[] = [
+  {
+    id: "navigation",
+    title: "Navigation & Screens",
+    description: "Controls which workspace tabs and primary modules appear in the sidebar.",
+    keys: [
+      "tab.dispatch",
+      "tab.jobs",
+      "tab.customers",
+      "tab.inventory",
+      "tab.boxes",
+      "tab.rmas",
+      "tab.pricebook",
+      "tab.recurring",
+      "tab.analytics",
+      "tab.ai_import",
+      "tab.settings",
+      "can_access_accounting",
+    ],
+  },
+  {
+    id: "dispatch_jobs",
+    title: "Dispatch & Jobs",
+    description: "Work order creation, technician scheduling, fleet management, reports, and messaging.",
+    keys: [
+      "action.jobs.create_edit",
+      "action.jobs.assign_dispatch",
+      "action.field_assignable",
+      "action.fleet.manage_technicians",
+      "action.fleet.manage_vans",
+      "action.fleet.manage_warehouses",
+      "action.dispatch.view_live_location",
+      "action.jobs.delete",
+      "action.tags.assign",
+      "action.comms.internal_chat",
+      "action.comms.send_customer",
+      "action.report.publish",
+      "action.report.send",
+    ],
+  },
+  {
+    id: "inventory_parts",
+    title: "Inventory & Parts",
+    description: "PO receiving, P-xxxx QR minting, BO-xxxx parts boxes, field scanning, and vendor RMAs.",
+    keys: [
+      "action.inventory.receive_mint",
+      "action.inventory.manage_boxes",
+      "action.inventory.scan_use",
+      "action.inventory.manage_rmas",
+    ],
+  },
+  {
+    id: "billing_finance",
+    title: "Billing & Finance",
+    description: "Wholesale cost visibility, quotes, payment collection, credits, pricebook, and exports.",
+    keys: [
+      "action.view_part_cost",
+      "action.quotes.create_send",
+      "action.payments.collect",
+      "action.invoice.apply_credit",
+      "action.pricebook.edit",
+      "action.data.export",
+    ],
+  },
+  {
+    id: "admin_security",
+    title: "Admin & Security",
+    description: "Staff accounts, role permission ceilings, per-user overrides, and session revocation.",
+    keys: ["action.users.manage"],
+  },
+] as const;
+
+export const WHOLESALE_COST_PRIMARY_KEY: PermissionKey = "action.view_part_cost";
+export const WHOLESALE_COST_LEGACY_KEY: PermissionKey = "action.financials.view_costs";
+
 export const ALL_PERMISSION_KEYS: readonly PermissionKey[] = PERMISSIONS_CATALOG.map((p) => p.key);
 
 export const PERMISSION_KEY_SET = new Set<string>(ALL_PERMISSION_KEYS);
+
+/**
+ * Keeps the consolidated wholesale cost permission (`action.view_part_cost`) and its legacy
+ * alias (`action.financials.view_costs`) in sync whenever roles or overrides are edited.
+ */
+export function syncConsolidatedPermissionRecord<T extends Record<string, boolean>>(input: T): T {
+  const out: Record<string, boolean> = { ...input };
+  const hasPrimary = typeof out[WHOLESALE_COST_PRIMARY_KEY] === "boolean";
+  const hasLegacy = typeof out[WHOLESALE_COST_LEGACY_KEY] === "boolean";
+  if (hasPrimary) {
+    out[WHOLESALE_COST_LEGACY_KEY] = out[WHOLESALE_COST_PRIMARY_KEY];
+  } else if (hasLegacy) {
+    out[WHOLESALE_COST_PRIMARY_KEY] = out[WHOLESALE_COST_LEGACY_KEY];
+  }
+  return out as T;
+}
 
 export function isValidPermissionKey(key: string): key is PermissionKey {
   return PERMISSION_KEY_SET.has(key);
@@ -325,6 +437,18 @@ export function resolveEffectivePermissions(
       effective[key] = roleEnabled && userOverride !== false;
     }
   }
+  // Consolidated wholesale cost permission: preserve backwards compatibility if either
+  // `action.view_part_cost` or legacy `action.financials.view_costs` is granted on the role.
+  const roleAllowsWholesale =
+    rolePermissions[WHOLESALE_COST_PRIMARY_KEY] === true ||
+    rolePermissions[WHOLESALE_COST_LEGACY_KEY] === true;
+  const userDeniesWholesale =
+    userOverrides[WHOLESALE_COST_PRIMARY_KEY] === false ||
+    (userOverrides[WHOLESALE_COST_PRIMARY_KEY] === undefined &&
+      userOverrides[WHOLESALE_COST_LEGACY_KEY] === false);
+  const effectiveWholesale = roleAllowsWholesale && !userDeniesWholesale;
+  effective[WHOLESALE_COST_PRIMARY_KEY] = effectiveWholesale;
+  effective[WHOLESALE_COST_LEGACY_KEY] = effectiveWholesale;
   return effective;
 }
 

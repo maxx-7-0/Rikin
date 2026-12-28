@@ -108,12 +108,28 @@ export function computeAccentPalette(hexColor: string, theme: "light" | "dark"):
 export function applyWorkspaceAccentColor(brandAccentColor?: string | null): void {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
+  const prefs = loadDisplayPreferences();
   const themeAttr = root.dataset.theme;
   const theme: "light" | "dark" =
     themeAttr === "dark" || themeAttr === "light"
       ? themeAttr
-      : resolveEffectiveTheme(loadDisplayPreferences().theme);
+      : resolveEffectiveTheme(prefs.theme);
 
+  if (prefs.usePersonalAccentOverride) {
+    root.dataset.accent = prefs.accent;
+    root.style.removeProperty("--accent");
+    root.style.removeProperty("--accent-hover");
+    root.style.removeProperty("--accent-tint");
+    root.style.removeProperty("--on-accent");
+    root.style.removeProperty("--ring");
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute("content", theme === "dark" ? "#0B1120" : "#0F172A");
+    }
+    return;
+  }
+
+  root.dataset.accent = "cobalt";
   if (isValidHexColor(brandAccentColor)) {
     const palette = computeAccentPalette(brandAccentColor.trim(), theme);
     root.style.setProperty("--accent", palette.accent);

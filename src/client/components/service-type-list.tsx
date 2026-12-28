@@ -272,8 +272,8 @@ export function ServiceTypeList({ embedded = false }: { embedded?: boolean }) {
       ) : (
         <>
           {/* Desktop Table */}
-          <div class="table-scroll desktop-only-table">
-            <table class="table">
+          <div class="table-scroll desktop-only-table service-types-table-wrap">
+            <table class="table service-types-table">
               <thead>
                 <tr>
                   <th>Color</th>
@@ -282,7 +282,7 @@ export function ServiceTypeList({ embedded = false }: { embedded?: boolean }) {
                   <th>Duration</th>
                   <th>Default Price</th>
                   <th>Auto-Checklist</th>
-                  <th>Actions</th>
+                  <th class="text-right">Actions</th>
                 </tr>
               </thead>
               <tbody>

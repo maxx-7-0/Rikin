@@ -1,0 +1,129 @@
+# Coolify deployment template for NEW Rikin client containers.
+# NOTE: Existing production deployments (e.g. Service Elite) continue using docker-compose.yml untouched.
+#
+# STORAGE NOTE:
+# Rikin uses embedded SQLite (`node:sqlite`), NOT PostgreSQL.
+# All persistent state lives inside the single `/data` volume below:
+#   - SQLite database:  /data/rikin.db
+#   - Uploads/media:    /data/uploads (photos, PDFs, receipts, AI attachments)
+#   - Mobile APK:       /data/mobile/rikin-locked.apk
+#
+# SHARED PLATFORM SECRETS (Coolify Shared Variables):
+# You can reference shared environment variables in Coolify UI using `{{environment.KEY}}`.
+# Do NOT commit real API keys, passwords, tokens, Account IDs, or Location IDs to this file.
+
+services:
+  rikin:
+    image: ${RIKIN_IMAGE:-rikin:latest}
+    # To build from source in Coolify instead of pulling a prebuilt image, uncomment:
+    # build:
+    #   context: .
+    #   dockerfile: Dockerfile
+    restart: unless-stopped
+    expose:
+      - "3000"
+    environment:
+      NODE_ENV: production
+      HOST: "0.0.0.0"
+      PORT: "3000"
+      DATABASE_PATH: /data/rikin.db
+      UPLOADS_DIR: /data/uploads
+      MOBILE_APK_PATH: /data/mobile/rikin-locked.apk
+      ALLOW_AGENT_BYPASS: "false"
+
+      # Auto-generated per-container encryption secret via Coolify magic variable.
+      # Explicit SETTINGS_ENCRYPTION_KEY takes priority if set.
+      # Sessions use opaque random DB-backed tokens (no SESSION_SECRET env var required).
+      SETTINGS_ENCRYPTION_KEY: ${SETTINGS_ENCRYPTION_KEY:-${SERVICE_PASSWORD_64_SETTINGSENCRYPTIONKEY}}
+
+      # Core Identity & Public URL
+      APP_URL: ${APP_URL:-}
+      TRUST_PROXY: ${TRUST_PROXY:-true}
+      # Leave CORS_ALLOWED_ORIGINS blank to keep default same-origin/WebView behavior unchanged.
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+
+      # First-Boot Shop Provisioning (applied ONCE on an empty database; never overwrites Admin UI edits)
+      COMPANY_NAME: ${COMPANY_NAME:-}
+      COMPANY_TAGLINE: ${COMPANY_TAGLINE:-}
+      SUPPORT_PHONE: ${SUPPORT_PHONE:-}
+      SUPPORT_EMAIL: ${SUPPORT_EMAIL:-}
+      DEFAULT_TAX_RATE: ${DEFAULT_TAX_RATE:-}
+      CREDIT_BEFORE_TAX_DEFAULT: ${CREDIT_BEFORE_TAX_DEFAULT:-}
+      DEFAULT_PAYMENT_TERMS_DAYS: ${DEFAULT_PAYMENT_TERMS_DAYS:-}
+      CURRENCY_SYMBOL: ${CURRENCY_SYMBOL:-}
+      BRAND_ACCENT_COLOR: ${BRAND_ACCENT_COLOR:-}
+      BROWSER_TITLE_SUFFIX: ${BROWSER_TITLE_SUFFIX:-}
+      JOB_PREFIX: ${JOB_PREFIX:-}
+      INVOICE_PREFIX: ${INVOICE_PREFIX:-}
+      QUOTE_PREFIX: ${QUOTE_PREFIX:-}
+      GOOGLE_REVIEW_URL: ${GOOGLE_REVIEW_URL:-}
+      SHOP_PRESET: ${SHOP_PRESET:-}
+
+      # First-Boot Admin Account (set ADMIN_PASSWORD before first boot)
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      ADMIN_NAME: ${ADMIN_NAME:-}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      ADMIN_PIN: ${ADMIN_PIN:-}
+
+      # Seat Limits & Feature Flags (0 or empty = unlimited / unchanged)
+      MAX_USERS: ${MAX_USERS:-0}
+      MAX_ADMIN_USERS: ${MAX_ADMIN_USERS:-0}
+      MEDIA_RETENTION_DAYS: ${MEDIA_RETENTION_DAYS:-0}
+      BIGCAPITAL_ENABLED: ${BIGCAPITAL_ENABLED:-}
+      TAP_TO_PAY_ENABLED: ${TAP_TO_PAY_ENABLED:-true}
+
+      # Stripe BYOK & First-Boot Terminal Defaults (encrypted at rest when seeded into SQLite)
+      STRIPE_MODE: ${STRIPE_MODE:-}
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+      STRIPE_PUBLISHABLE_KEY: ${STRIPE_PUBLISHABLE_KEY:-}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+      STRIPE_CARD_PMC_ID: ${STRIPE_CARD_PMC_ID:-}
+      STRIPE_TERMINAL_LOCATION_ID: ${STRIPE_TERMINAL_LOCATION_ID:-}
+
+      # Stripe Connect Standard Platform Credentials (configure via Coolify Shared Variables)
+      RIKIN_STRIPE_SECRET_KEY: ${RIKIN_STRIPE_SECRET_KEY:-}
+      RIKIN_STRIPE_PUBLISHABLE_KEY: ${RIKIN_STRIPE_PUBLISHABLE_KEY:-}
+      RIKIN_STRIPE_WEBHOOK_SECRET: ${RIKIN_STRIPE_WEBHOOK_SECRET:-}
+
+      # Optional Maps & AI
+      GOOGLE_MAPS_API_KEY: ${GOOGLE_MAPS_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      AI_PROVIDER_MODE: ${AI_PROVIDER_MODE:-}
+      AI_BASE_URL: ${AI_BASE_URL:-}
+      AI_API_KEY: ${AI_API_KEY:-}
+      AI_MODEL: ${AI_MODEL:-}
+      AI_CLI_COMMAND: ${AI_CLI_COMMAND:-}
+      DISABLE_AI_CLI: ${DISABLE_AI_CLI:-}
+
+      # Optional Comms / Webhooks / SMTP (credentials encrypted at rest on first-boot seed)
+      WEBHOOK_URL: ${WEBHOOK_URL:-}
+      SMS_WEBHOOK_URL: ${SMS_WEBHOOK_URL:-}
+      SMS_WEBHOOK_TOKEN: ${SMS_WEBHOOK_TOKEN:-}
+      SMS_FROM_NUMBER: ${SMS_FROM_NUMBER:-}
+      EMAIL_WEBHOOK_URL: ${EMAIL_WEBHOOK_URL:-}
+      EMAIL_WEBHOOK_TOKEN: ${EMAIL_WEBHOOK_TOKEN:-}
+      EMAIL_FROM_ADDRESS: ${EMAIL_FROM_ADDRESS:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-}
+      SMTP_SECURE: ${SMTP_SECURE:-}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_FROM_ADDRESS: ${SMTP_FROM_ADDRESS:-}
+    volumes:
+      - rikin_data:/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/api/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+
+volumes:
+  rikin_data:

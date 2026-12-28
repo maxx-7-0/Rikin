@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
 import {
+  Bell,
   CheckCircle2,
   Lock,
   Mail,
@@ -37,27 +38,30 @@ const DEFAULT_EVENT_TOGGLES: NotificationEventToggles = {
   job_completed: { email: true, sms: true },
 };
 
-const EVENT_ROWS: Array<{
-  key: keyof NotificationEventToggles;
-  label: string;
-  description: string;
-}> = [
+const TEMPLATE_LIFECYCLE_MAP: Record<
+  string,
   {
-    key: "booking_confirmed",
-    label: "Booking Confirmed",
-    description: "Fires when job status changes to Confirmed (window, address, appliance info).",
+    eventKey: keyof NotificationEventToggles;
+    statusSlug: string;
+    triggerHint: string;
+  }
+> = {
+  appointment_confirmed: {
+    eventKey: "booking_confirmed",
+    statusSlug: "confirmed",
+    triggerHint: "Fires automatically when ticket status moves to Confirmed (slug: confirmed).",
   },
-  {
-    key: "tech_en_route",
-    label: "Tech En Route",
-    description: "Fires when status moves to En Route (technician name and ETA).",
+  tech_en_route: {
+    eventKey: "tech_en_route",
+    statusSlug: "en_route",
+    triggerHint: "Fires automatically when ticket status moves to En Route (slug: en_route).",
   },
-  {
-    key: "job_completed",
-    label: "Job Completed & Invoice Link",
-    description: "Fires when Completed (Brand Studio HTML receipt, notes, and portal invoice link).",
+  job_completed: {
+    eventKey: "job_completed",
+    statusSlug: "complete / completed",
+    triggerHint: "Fires automatically when ticket reaches a Completed status (slug: complete / completed).",
   },
-];
+};
 
 const TOKEN_HINTS = [
   "{{customer_name}}",
@@ -74,9 +78,11 @@ const TOKEN_HINTS = [
 export function CommsSettingsTab({
   adminUnlocked,
   onRequestAdminPin,
+  section = "all",
 }: {
   adminUnlocked: boolean;
   onRequestAdminPin: () => void;
+  section?: "channels" | "templates" | "all";
 }) {
   const { setError } = useApp();
   const [hooks, setHooks] = useState<CommsHookSettings | null>(null);
@@ -110,7 +116,7 @@ export function CommsSettingsTab({
   const [testingSmtp, setTestingSmtp] = useState(false);
   const [testSmtpResult, setTestSmtpResult] = useState<{ ok: boolean; text: string } | null>(null);
 
-  // Template editing state
+  // Template editing & inline toggle state
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const [tplDraft, setTplDraft] = useState<{
     channel: "sms" | "email" | "both";
@@ -120,6 +126,11 @@ export function CommsSettingsTab({
     is_active: boolean;
   } | null>(null);
   const [savingTemplate, setSavingTemplate] = useState(false);
+  const [savingToggleKey, setSavingToggleKey] = useState<string | null>(null);
+
+  const showChannels = section === "all" || section === "channels";
+  const showTemplates = section === "all" || section === "templates";
+  const showReviewsInline = section === "all";
 
   const loadData = useCallback(async () => {
     if (!adminUnlocked) return;
@@ -162,7 +173,7 @@ export function CommsSettingsTab({
           <Lock size={24} style={{ color: "var(--accent)", marginBottom: 8 }} />
           <h3>Admin PIN Required</h3>
           <p class="text-muted" style={{ maxWidth: 460, margin: "6px auto 16px" }}>
-            Unlock Admin PIN to configure SMS/Email delivery hooks and edit automated customer notification templates.
+            Unlock Admin PIN to configure SMS/Email delivery hooks, SMTP credentials, and automated customer notification templates.
           </p>
           <button type="button" class="btn btn-primary" onClick={onRequestAdminPin}>
             <Lock size={14} /> Unlock Admin Settings
@@ -247,7 +258,6 @@ export function CommsSettingsTab({
         smtp_user: smtpUser.trim(),
         smtp_pass: smtpPass.trim() ? smtpPass.trim() : undefined,
         smtp_from_name: smtpFromName.trim() || "Service Elite",
-        event_toggles: eventToggles,
       });
       setSmtpPass("");
       if (res.smtp) {
@@ -255,7 +265,7 @@ export function CommsSettingsTab({
         setSmtpPassMasked(res.smtp.smtp_pass_masked);
         setEventToggles(res.smtp.event_toggles);
       }
-      setBanner("SMTP Email & notification event settings saved — live immediately without restarting.");
+      setBanner("Direct SMTP email settings saved — live immediately without restarting.");
       await loadData();
     } catch (err) {
       setError((err as Error).message);
@@ -310,14 +320,86 @@ export function CommsSettingsTab({
     }
   };
 
-  const toggleEventChannel = (eventKey: keyof NotificationEventToggles, ch: "email" | "sms") => {
-    setEventToggles((prev) => ({
-      ...prev,
-      [eventKey]: {
-        ...prev[eventKey],
-        [ch]: !prev[eventKey][ch],
-      },
-    }));
+  const getTemplateAutoChannels = (tpl: NotificationTemplate): { email: boolean; sms: boolean } => {
+    const lifecycle = TEMPLATE_LIFECYCLE_MAP[tpl.template_key];
+    if (lifecycle) {
+      const row = eventToggles[lifecycle.eventKey];
+      return { email: Boolean(row?.email), sms: Boolean(row?.sms) };
+    }
+    const autoOn = Number(tpl.auto_send) === 1;
+    return {
+      email: autoOn && (tpl.channel === "email" || tpl.channel === "both"),
+      sms: autoOn && (tpl.channel === "sms" || tpl.channel === "both"),
+    };
+  };
+
+  const handleToggleTemplateAutoChannel = async (
+    tpl: NotificationTemplate,
+    channelKind: "email" | "sms",
+  ) => {
+    if (savingToggleKey) return;
+    const keyId = `${tpl.template_key}:${channelKind}`;
+    setSavingToggleKey(keyId);
+    setBanner(null);
+
+    const current = getTemplateAutoChannels(tpl);
+    const nextEmail = channelKind === "email" ? !current.email : current.email;
+    const nextSms = channelKind === "sms" ? !current.sms : current.sms;
+    const nextAutoSend = nextEmail || nextSms;
+    const nextChannel: "sms" | "email" | "both" =
+      nextEmail && nextSms
+        ? "both"
+        : nextEmail
+          ? "email"
+          : nextSms
+            ? "sms"
+            : tpl.channel;
+
+    try {
+      const lifecycle = TEMPLATE_LIFECYCLE_MAP[tpl.template_key];
+      if (lifecycle) {
+        const nextToggles: NotificationEventToggles = {
+          ...eventToggles,
+          [lifecycle.eventKey]: { email: nextEmail, sms: nextSms },
+        };
+        const smtpRes = await api<{ ok: boolean; smtp: SafeSmtpSettings }>(
+          "PUT",
+          "/api/settings/comms/smtp",
+          {
+            event_toggles: {
+              [lifecycle.eventKey]: { email: nextEmail, sms: nextSms },
+            },
+          },
+        );
+        if (smtpRes.smtp?.event_toggles) {
+          setEventToggles(smtpRes.smtp.event_toggles);
+        } else {
+          setEventToggles(nextToggles);
+        }
+      }
+
+      await api("PUT", `/api/comms/templates/${encodeURIComponent(tpl.template_key)}`, {
+        channel: nextChannel,
+        auto_send: nextAutoSend,
+      });
+
+      setTemplates((prev) =>
+        prev.map((item) =>
+          item.template_key === tpl.template_key
+            ? { ...item, channel: nextChannel, auto_send: nextAutoSend ? 1 : 0 }
+            : item,
+        ),
+      );
+      setBanner(
+        `${tpl.name}: ${channelKind.toUpperCase()} auto-send ${
+          (channelKind === "email" ? nextEmail : nextSms) ? "enabled" : "disabled"
+        }.`,
+      );
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSavingToggleKey(null);
+    }
   };
 
   const startEditTemplate = (tpl: NotificationTemplate) => {
@@ -338,6 +420,23 @@ export function CommsSettingsTab({
     setBanner(null);
     try {
       await api("PUT", `/api/comms/templates/${encodeURIComponent(editingKey)}`, tplDraft);
+      const lifecycle = TEMPLATE_LIFECYCLE_MAP[editingKey];
+      if (lifecycle) {
+        const nextEmail = tplDraft.auto_send && (tplDraft.channel === "email" || tplDraft.channel === "both");
+        const nextSms = tplDraft.auto_send && (tplDraft.channel === "sms" || tplDraft.channel === "both");
+        const smtpRes = await api<{ ok: boolean; smtp: SafeSmtpSettings }>(
+          "PUT",
+          "/api/settings/comms/smtp",
+          {
+            event_toggles: {
+              [lifecycle.eventKey]: { email: nextEmail, sms: nextSms },
+            },
+          },
+        );
+        if (smtpRes.smtp?.event_toggles) {
+          setEventToggles(smtpRes.smtp.event_toggles);
+        }
+      }
       setBanner("Notification template updated.");
       setEditingKey(null);
       setTplDraft(null);
@@ -358,442 +457,470 @@ export function CommsSettingsTab({
         </div>
       )}
 
-      {/* Delivery Hooks Card */}
-      <form class="settings-section-card" onSubmit={handleSaveHooks}>
-        <div class="settings-section-head">
-          <div>
-            <h2>SMS &amp; Email Delivery Hooks</h2>
-            <p class="text-muted">
-              Optional server-side webhook relays for external SMS (Twilio, Zapier, Make) and Email/SMTP (Resend,
-              Postmark, Mailgun). Even without external hooks, all alerts are saved in the Outbound Log and shown in the
-              Customer Portal.
-            </p>
-          </div>
-        </div>
-
-        {loading && !hooks ? (
-          <div class="text-muted">Loading delivery configuration...</div>
-        ) : (
-          <div class="comms-hooks-grid">
-            {/* SMS Hook */}
-            <div class="comms-hook-block">
-              <div class="comms-hook-title">
-                <Smartphone size={15} />
-                <strong>SMS Delivery Hook</strong>
-                <span class="text-muted">
-                  · {hooks?.sms.configured ? (hooks.sms.hasSavedUrl ? "Saved in Vault" : "Configured via ENV") : "Portal Log Only"}
-                </span>
-              </div>
-              <div class="form-group">
-                <label>SMS Webhook Endpoint (HTTPS)</label>
-                <input
-                  type="url"
-                  placeholder={hooks?.sms.hasSavedUrl ? "Saved (leave blank to keep current URL)" : "https://hooks.example.com/sms"}
-                  value={smsUrl}
-                  onInput={(e) => setSmsUrl((e.target as HTMLInputElement).value)}
-                />
-              </div>
-              <div class="form-group">
-                <label>Bearer Auth Token (Optional, write-only)</label>
-                <input
-                  type="password"
-                  autoComplete="new-password"
-                  placeholder={hooks?.sms.hasSavedToken ? "Saved (enter new token to rotate)" : "Optional secret token"}
-                  value={smsToken}
-                  onInput={(e) => setSmsToken((e.target as HTMLInputElement).value)}
-                />
-              </div>
-              <div class="form-group">
-                <label>Sender Phone / Number</label>
-                <input
-                  type="text"
-                  placeholder="+1 (512) 555-0199"
-                  value={smsFrom}
-                  onInput={(e) => setSmsFrom((e.target as HTMLInputElement).value)}
-                />
-              </div>
-              <div class="action-btns">
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  disabled={testingChannel === "sms"}
-                  onClick={() => void handleTestHook("sms")}
-                >
-                  <Send size={12} /> {testingChannel === "sms" ? "Testing..." : "Test SMS"}
-                </button>
-                {hooks?.sms.hasSavedUrl && (
-                  <button
-                    type="button"
-                    class="btn btn-sm btn-danger"
-                    disabled={savingHooks}
-                    onClick={() => void handleClearHook("sms")}
-                  >
-                    <Trash2 size={12} /> Clear
-                  </button>
-                )}
+      {showChannels && (
+        <>
+          {/* Delivery Hooks Card */}
+          <form class="settings-section-card" onSubmit={handleSaveHooks}>
+            <div class="settings-section-head">
+              <div>
+                <h2>SMS &amp; Email Delivery Hooks</h2>
+                <p class="text-muted">
+                  Optional server-side webhook relays for external SMS (Twilio, Zapier, Make) and Email/SMTP (Resend,
+                  Postmark, Mailgun). Even without external hooks, all alerts are saved in the Outbound Log and shown in the
+                  Customer Portal.
+                </p>
               </div>
             </div>
 
-            {/* Email / SMTP Hook */}
-            <div class="comms-hook-block">
-              <div class="comms-hook-title">
-                <Mail size={15} />
-                <strong>Email / SMTP Delivery Hook</strong>
-                <span class="text-muted">
-                  · {hooks?.email.configured ? (hooks.email.hasSavedUrl ? "Saved in Vault" : "Configured via ENV") : "Portal Log Only"}
-                </span>
-              </div>
-              <div class="form-group">
-                <label>Email Relay / Webhook Endpoint (HTTPS)</label>
-                <input
-                  type="url"
-                  placeholder={hooks?.email.hasSavedUrl ? "Saved (leave blank to keep current URL)" : "https://api.resend.com/emails or relay URL"}
-                  value={emailUrl}
-                  onInput={(e) => setEmailUrl((e.target as HTMLInputElement).value)}
-                />
-              </div>
-              <div class="form-group">
-                <label>API Key / Bearer Token (Optional, write-only)</label>
-                <input
-                  type="password"
-                  autoComplete="new-password"
-                  placeholder={hooks?.email.hasSavedToken ? "Saved (enter new key to rotate)" : "Optional API key"}
-                  value={emailToken}
-                  onInput={(e) => setEmailToken((e.target as HTMLInputElement).value)}
-                />
-              </div>
-              <div class="form-group">
-                <label>From Email Address</label>
-                <input
-                  type="email"
-                  placeholder="dispatch@yourcompany.com"
-                  value={emailFrom}
-                  onInput={(e) => setEmailFrom((e.target as HTMLInputElement).value)}
-                />
-              </div>
-              <div class="action-btns">
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  disabled={testingChannel === "email"}
-                  onClick={() => void handleTestHook("email")}
-                >
-                  <Send size={12} /> {testingChannel === "email" ? "Testing..." : "Test Email"}
-                </button>
-                {hooks?.email.hasSavedUrl && (
-                  <button
-                    type="button"
-                    class="btn btn-sm btn-danger"
-                    disabled={savingHooks}
-                    onClick={() => void handleClearHook("email")}
-                  >
-                    <Trash2 size={12} /> Clear
-                  </button>
-                )}
-              </div>
-            </div>
-          </div>
-        )}
-
-        <div style={{ marginTop: 14, display: "flex", justifyContent: "flex-end" }}>
-          <button type="submit" class="btn btn-primary btn-sm" disabled={savingHooks}>
-            <Save size={13} /> {savingHooks ? "Saving..." : "Save Delivery Hooks"}
-          </button>
-        </div>
-      </form>
-
-      {/* Email Notifications (SMTP) Card — Pre-filled with Titan Email Defaults */}
-      <form class="settings-section-card" onSubmit={handleSaveSmtp}>
-        <div class="settings-section-head">
-          <div>
-            <h2>Email Notifications (SMTP)</h2>
-            <p class="text-muted">
-              Direct SMTP email delivery (pre-configured for Titan Email SSL/TLS on 465 or STARTTLS on 587). When
-              enabled, SMTP is preferred for outbound emails and falls back to the Email Delivery Hook above when
-              disabled. Changes apply live on the next trigger.
-            </p>
-          </div>
-          <label class="comms-master-toggle">
-            <input
-              type="checkbox"
-              checked={emailEnabled}
-              onChange={(e) => setEmailEnabled((e.target as HTMLInputElement).checked)}
-            />
-            <span>{emailEnabled ? "SMTP Enabled" : "SMTP Disabled"}</span>
-          </label>
-        </div>
-
-        <div class="smtp-config-grid">
-          <div class="form-group">
-            <label>SMTP Host</label>
-            <input
-              type="text"
-              placeholder="smtp.titan.email"
-              value={smtpHost}
-              onInput={(e) => setSmtpHost((e.target as HTMLInputElement).value)}
-              required
-            />
-          </div>
-          <div class="form-group">
-            <label>SMTP Port</label>
-            <input
-              type="number"
-              min={1}
-              max={65535}
-              value={smtpPort}
-              onInput={(e) => setSmtpPort((e.target as HTMLInputElement).value)}
-              required
-            />
-          </div>
-          <div class="form-group">
-            <label>Connection Security</label>
-            <select
-              value={smtpSecure ? "ssl" : "starttls"}
-              onChange={(e) => {
-                const isSsl = (e.target as HTMLSelectElement).value === "ssl";
-                setSmtpSecure(isSsl);
-                if (isSsl && smtpPort === "587") setSmtpPort("465");
-                if (!isSsl && smtpPort === "465") setSmtpPort("587");
-              }}
-            >
-              <option value="ssl">SSL / TLS (Port 465)</option>
-              <option value="starttls">STARTTLS (Port 587)</option>
-            </select>
-          </div>
-          <div class="form-group">
-            <label>From Display Name</label>
-            <input
-              type="text"
-              placeholder="Service Elite"
-              value={smtpFromName}
-              onInput={(e) => setSmtpFromName((e.target as HTMLInputElement).value)}
-            />
-          </div>
-          <div class="form-group">
-            <label>SMTP Username / Sender Email</label>
-            <input
-              type="email"
-              placeholder="service@yourdomain.com"
-              value={smtpUser}
-              onInput={(e) => setSmtpUser((e.target as HTMLInputElement).value)}
-            />
-          </div>
-          <div class="form-group">
-            <label>
-              SMTP Password (Encrypted)
-              {hasSmtpPass && <span class="text-muted"> · Saved ({smtpPassMasked || "••••••••"})</span>}
-            </label>
-            <div class="smtp-pass-row">
-              <input
-                type="password"
-                autoComplete="new-password"
-                placeholder={hasSmtpPass ? "•••••••• (leave blank to keep saved password)" : "Enter SMTP mailbox password"}
-                value={smtpPass}
-                onInput={(e) => setSmtpPass((e.target as HTMLInputElement).value)}
-              />
-              {hasSmtpPass && (
-                <button
-                  type="button"
-                  class="btn btn-sm btn-danger"
-                  disabled={savingSmtp}
-                  onClick={() => void handleClearSmtpPassword()}
-                  title="Remove stored SMTP password"
-                >
-                  <Trash2 size={12} /> Clear
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
-
-        {/* Per-Event Email & SMS Toggle Matrix */}
-        <div class="smtp-event-matrix">
-          <div class="smtp-event-matrix-head">
-            <span>Automated Lifecycle Event</span>
-            <span class="smtp-matrix-col">Email</span>
-            <span class="smtp-matrix-col">SMS</span>
-          </div>
-          {EVENT_ROWS.map((ev) => (
-            <div key={ev.key} class="smtp-event-matrix-row">
-              <div class="smtp-event-label-cell">
-                <strong>{ev.label}</strong>
-                <span class="text-muted">{ev.description}</span>
-              </div>
-              <label class="smtp-matrix-col smtp-matrix-check" aria-label={`${ev.label} Email`}>
-                <input
-                  type="checkbox"
-                  checked={eventToggles[ev.key].email}
-                  onChange={() => toggleEventChannel(ev.key, "email")}
-                />
-              </label>
-              <label class="smtp-matrix-col smtp-matrix-check" aria-label={`${ev.label} SMS`}>
-                <input
-                  type="checkbox"
-                  checked={eventToggles[ev.key].sms}
-                  onChange={() => toggleEventChannel(ev.key, "sms")}
-                />
-              </label>
-            </div>
-          ))}
-        </div>
-
-        {/* Test Email & Save Footer */}
-        <div class="smtp-footer-bar">
-          <div class="smtp-test-group">
-            <input
-              type="email"
-              placeholder={smtpUser || "recipient@example.com"}
-              value={testEmailTo}
-              onInput={(e) => setTestEmailTo((e.target as HTMLInputElement).value)}
-              aria-label="Test email recipient"
-            />
-            <button
-              type="button"
-              class="btn btn-sm"
-              disabled={testingSmtp || savingSmtp}
-              onClick={() => void handleSendTestEmail()}
-            >
-              <Send size={12} /> {testingSmtp ? "Sending..." : "Send Test Email"}
-            </button>
-          </div>
-          <button type="submit" class="btn btn-primary btn-sm" disabled={savingSmtp}>
-            <Save size={13} /> {savingSmtp ? "Saving..." : "Save SMTP Settings"}
-          </button>
-        </div>
-
-        {testSmtpResult && (
-          <div
-            class={`smtp-test-feedback ${testSmtpResult.ok ? "is-ok" : "is-error"}`}
-            role={testSmtpResult.ok ? "status" : "alert"}
-          >
-            {testSmtpResult.text}
-          </div>
-        )}
-      </form>
-
-      {/* Notification Templates Card */}
-      <div class="settings-section-card">
-        <div class="settings-section-head">
-          <div>
-            <h2>Customer Notification Templates</h2>
-            <p class="text-muted">
-              Customize automated lifecycle messages and one-click job alerts. Supported tokens:{" "}
-              <span class="mono-num" style={{ fontSize: 12 }}>
-                {TOKEN_HINTS.join(" · ")}
-              </span>
-            </p>
-          </div>
-        </div>
-
-        <div class="comms-templates-list">
-          {templates.map((tpl) => {
-            const isEditing = editingKey === tpl.template_key && tplDraft;
-            return (
-              <div key={tpl.template_key} class="comms-template-item">
-                {isEditing ? (
-                  <form onSubmit={handleSaveTemplate}>
-                    <div class="comms-template-item-head">
-                      <strong>{tpl.name}</strong>
-                      <span class="text-muted">{tpl.template_key}</span>
-                    </div>
-                    <div class="comms-template-row" style={{ marginTop: 10 }}>
-                      <div class="form-group">
-                        <label>Default Channel</label>
-                        <select
-                          value={tplDraft.channel}
-                          onChange={(e) =>
-                            setTplDraft({
-                              ...tplDraft,
-                              channel: (e.target as HTMLSelectElement).value as "sms" | "email" | "both",
-                            })
-                          }
-                        >
-                          <option value="both">SMS + Email</option>
-                          <option value="sms">SMS Only</option>
-                          <option value="email">Email Only</option>
-                        </select>
-                      </div>
-                      <label class="comms-checkbox-inline">
-                        <input
-                          type="checkbox"
-                          checked={tplDraft.auto_send}
-                          onChange={(e) =>
-                            setTplDraft({ ...tplDraft, auto_send: (e.target as HTMLInputElement).checked })
-                          }
-                        />
-                        <span>Auto-send on trigger</span>
-                      </label>
-                      <label class="comms-checkbox-inline">
-                        <input
-                          type="checkbox"
-                          checked={tplDraft.is_active}
-                          onChange={(e) =>
-                            setTplDraft({ ...tplDraft, is_active: (e.target as HTMLInputElement).checked })
-                          }
-                        />
-                        <span>Active</span>
-                      </label>
-                    </div>
-                    <div class="form-group">
-                      <label>Subject (Email)</label>
-                      <input
-                        type="text"
-                        value={tplDraft.subject}
-                        onInput={(e) => setTplDraft({ ...tplDraft, subject: (e.target as HTMLInputElement).value })}
-                      />
-                    </div>
-                    <div class="form-group">
-                      <label>Message Body</label>
-                      <textarea
-                        rows={3}
-                        value={tplDraft.body}
-                        onInput={(e) => setTplDraft({ ...tplDraft, body: (e.target as HTMLTextAreaElement).value })}
-                      />
-                    </div>
-                    <div class="comms-template-actions">
+            {loading && !hooks ? (
+              <div class="text-muted">Loading delivery configuration...</div>
+            ) : (
+              <div class="comms-hooks-grid">
+                {/* SMS Hook */}
+                <div class="comms-hook-block">
+                  <div class="comms-hook-title">
+                    <Smartphone size={15} />
+                    <strong>SMS Delivery Hook</strong>
+                    <span class="text-muted">
+                      · {hooks?.sms.configured ? (hooks.sms.hasSavedUrl ? "Saved in Vault" : "Configured via ENV") : "Portal Log Only"}
+                    </span>
+                  </div>
+                  <div class="form-group">
+                    <label>SMS Webhook Endpoint (HTTPS)</label>
+                    <input
+                      type="url"
+                      placeholder={hooks?.sms.hasSavedUrl ? "Saved (leave blank to keep current URL)" : "https://hooks.example.com/sms"}
+                      value={smsUrl}
+                      onInput={(e) => setSmsUrl((e.target as HTMLInputElement).value)}
+                    />
+                  </div>
+                  <div class="form-group">
+                    <label>Bearer Auth Token (Optional, write-only)</label>
+                    <input
+                      type="password"
+                      autoComplete="new-password"
+                      placeholder={hooks?.sms.hasSavedToken ? "Saved (enter new token to rotate)" : "Optional secret token"}
+                      value={smsToken}
+                      onInput={(e) => setSmsToken((e.target as HTMLInputElement).value)}
+                    />
+                  </div>
+                  <div class="form-group">
+                    <label>Sender Phone / Number</label>
+                    <input
+                      type="text"
+                      placeholder="+1 (512) 555-0199"
+                      value={smsFrom}
+                      onInput={(e) => setSmsFrom((e.target as HTMLInputElement).value)}
+                    />
+                  </div>
+                  <div class="action-btns">
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      disabled={testingChannel === "sms"}
+                      onClick={() => void handleTestHook("sms")}
+                    >
+                      <Send size={12} /> {testingChannel === "sms" ? "Testing..." : "Test SMS"}
+                    </button>
+                    {hooks?.sms.hasSavedUrl && (
                       <button
                         type="button"
-                        class="btn btn-sm"
-                        onClick={() => {
-                          setEditingKey(null);
-                          setTplDraft(null);
-                        }}
+                        class="btn btn-sm btn-danger"
+                        disabled={savingHooks}
+                        onClick={() => void handleClearHook("sms")}
                       >
-                        Cancel
+                        <Trash2 size={12} /> Clear
                       </button>
-                      <button type="submit" class="btn btn-primary btn-sm" disabled={savingTemplate}>
-                        <Save size={12} /> {savingTemplate ? "Saving..." : "Save Template"}
-                      </button>
-                    </div>
-                  </form>
-                ) : (
-                  <>
-                    <div class="comms-template-item-head">
-                      <div>
-                        <strong>{tpl.name}</strong>
-                        <span class="text-muted">
-                          {" "}
-                          · {tpl.channel.toUpperCase()} · {Number(tpl.auto_send) === 1 ? "Auto-send ON" : "Manual"} ·{" "}
-                          {Number(tpl.is_active) === 1 ? "Active" : "Disabled"}
-                        </span>
-                      </div>
-                      <button type="button" class="btn btn-sm" onClick={() => startEditTemplate(tpl)}>
-                        Edit
-                      </button>
-                    </div>
-                    <p class="text-muted" style={{ fontSize: 12.5, margin: "4px 0 6px" }}>
-                      {tpl.description}
-                    </p>
-                    <div class="comms-template-preview-body">{tpl.body}</div>
-                  </>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      </div>
+                    )}
+                  </div>
+                </div>
 
-      <GoogleReviewsSettingsCard adminUnlocked={adminUnlocked} />
+                {/* Email / SMTP Hook */}
+                <div class="comms-hook-block">
+                  <div class="comms-hook-title">
+                    <Mail size={15} />
+                    <strong>Email / SMTP Delivery Hook</strong>
+                    <span class="text-muted">
+                      · {hooks?.email.configured ? (hooks.email.hasSavedUrl ? "Saved in Vault" : "Configured via ENV") : "Portal Log Only"}
+                    </span>
+                  </div>
+                  <div class="form-group">
+                    <label>Email Relay / Webhook Endpoint (HTTPS)</label>
+                    <input
+                      type="url"
+                      placeholder={hooks?.email.hasSavedUrl ? "Saved (leave blank to keep current URL)" : "https://api.resend.com/emails or relay URL"}
+                      value={emailUrl}
+                      onInput={(e) => setEmailUrl((e.target as HTMLInputElement).value)}
+                    />
+                  </div>
+                  <div class="form-group">
+                    <label>API Key / Bearer Token (Optional, write-only)</label>
+                    <input
+                      type="password"
+                      autoComplete="new-password"
+                      placeholder={hooks?.email.hasSavedToken ? "Saved (enter new key to rotate)" : "Optional API key"}
+                      value={emailToken}
+                      onInput={(e) => setEmailToken((e.target as HTMLInputElement).value)}
+                    />
+                  </div>
+                  <div class="form-group">
+                    <label>From Email Address</label>
+                    <input
+                      type="email"
+                      placeholder="dispatch@yourcompany.com"
+                      value={emailFrom}
+                      onInput={(e) => setEmailFrom((e.target as HTMLInputElement).value)}
+                    />
+                  </div>
+                  <div class="action-btns">
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      disabled={testingChannel === "email"}
+                      onClick={() => void handleTestHook("email")}
+                    >
+                      <Send size={12} /> {testingChannel === "email" ? "Testing..." : "Test Email"}
+                    </button>
+                    {hooks?.email.hasSavedUrl && (
+                      <button
+                        type="button"
+                        class="btn btn-sm btn-danger"
+                        disabled={savingHooks}
+                        onClick={() => void handleClearHook("email")}
+                      >
+                        <Trash2 size={12} /> Clear
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div style={{ marginTop: 14, display: "flex", justifyContent: "flex-end" }}>
+              <button type="submit" class="btn btn-primary btn-sm" disabled={savingHooks}>
+                <Save size={13} /> {savingHooks ? "Saving..." : "Save Delivery Hooks"}
+              </button>
+            </div>
+          </form>
+
+          {/* Direct SMTP Email Notifications Card (lifecycle toggles moved onto Templates & Automations cards) */}
+          <form class="settings-section-card" onSubmit={handleSaveSmtp}>
+            <div class="settings-section-head">
+              <div>
+                <h2>Direct SMTP Email Notifications</h2>
+                <p class="text-muted">
+                  Direct SMTP email delivery (pre-configured for Titan Email SSL/TLS on 465 or STARTTLS on 587). When
+                  enabled, SMTP is preferred for outbound emails and falls back to the Email Delivery Hook above when
+                  disabled. Manage per-template Email &amp; SMS auto-send triggers under{" "}
+                  <strong>Templates &amp; Automations</strong>.
+                </p>
+              </div>
+              <label class="comms-master-toggle">
+                <input
+                  type="checkbox"
+                  checked={emailEnabled}
+                  onChange={(e) => setEmailEnabled((e.target as HTMLInputElement).checked)}
+                />
+                <span>{emailEnabled ? "SMTP Enabled" : "SMTP Disabled"}</span>
+              </label>
+            </div>
+
+            <div class="smtp-config-grid">
+              <div class="form-group">
+                <label>SMTP Host</label>
+                <input
+                  type="text"
+                  placeholder="smtp.titan.email"
+                  value={smtpHost}
+                  onInput={(e) => setSmtpHost((e.target as HTMLInputElement).value)}
+                  required
+                />
+              </div>
+              <div class="form-group">
+                <label>SMTP Port</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={65535}
+                  class="mono-num"
+                  value={smtpPort}
+                  onInput={(e) => setSmtpPort((e.target as HTMLInputElement).value)}
+                  required
+                />
+              </div>
+              <div class="form-group">
+                <label>Connection Security</label>
+                <select
+                  value={smtpSecure ? "ssl" : "starttls"}
+                  onChange={(e) => {
+                    const isSsl = (e.target as HTMLSelectElement).value === "ssl";
+                    setSmtpSecure(isSsl);
+                    if (isSsl && smtpPort === "587") setSmtpPort("465");
+                    if (!isSsl && smtpPort === "465") setSmtpPort("587");
+                  }}
+                >
+                  <option value="ssl">SSL / TLS (Port 465)</option>
+                  <option value="starttls">STARTTLS (Port 587)</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label>From Display Name</label>
+                <input
+                  type="text"
+                  placeholder="Service Elite"
+                  value={smtpFromName}
+                  onInput={(e) => setSmtpFromName((e.target as HTMLInputElement).value)}
+                />
+              </div>
+              <div class="form-group">
+                <label>SMTP Username / Sender Email</label>
+                <input
+                  type="email"
+                  placeholder="service@yourdomain.com"
+                  value={smtpUser}
+                  onInput={(e) => setSmtpUser((e.target as HTMLInputElement).value)}
+                />
+              </div>
+              <div class="form-group">
+                <label>
+                  SMTP Password (Encrypted)
+                  {hasSmtpPass && <span class="text-muted"> · Saved ({smtpPassMasked || "••••••••"})</span>}
+                </label>
+                <div class="smtp-pass-row">
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    placeholder={hasSmtpPass ? "•••••••• (leave blank to keep saved password)" : "Enter SMTP mailbox password"}
+                    value={smtpPass}
+                    onInput={(e) => setSmtpPass((e.target as HTMLInputElement).value)}
+                  />
+                  {hasSmtpPass && (
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-danger"
+                      disabled={savingSmtp}
+                      onClick={() => void handleClearSmtpPassword()}
+                      title="Remove stored SMTP password"
+                    >
+                      <Trash2 size={12} /> Clear
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Test Email & Save Footer */}
+            <div class="smtp-footer-bar">
+              <div class="smtp-test-group">
+                <input
+                  type="email"
+                  placeholder={smtpUser || "recipient@example.com"}
+                  value={testEmailTo}
+                  onInput={(e) => setTestEmailTo((e.target as HTMLInputElement).value)}
+                  aria-label="Test email recipient"
+                />
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  disabled={testingSmtp || savingSmtp}
+                  onClick={() => void handleSendTestEmail()}
+                >
+                  <Send size={12} /> {testingSmtp ? "Sending..." : "Send Test Email"}
+                </button>
+              </div>
+              <button type="submit" class="btn btn-primary btn-sm" disabled={savingSmtp}>
+                <Save size={13} /> {savingSmtp ? "Saving..." : "Save SMTP Settings"}
+              </button>
+            </div>
+
+            {testSmtpResult && (
+              <div
+                class={`smtp-test-feedback ${testSmtpResult.ok ? "is-ok" : "is-error"}`}
+                role={testSmtpResult.ok ? "status" : "alert"}
+              >
+                {testSmtpResult.text}
+              </div>
+            )}
+          </form>
+        </>
+      )}
+
+      {showTemplates && (
+        <div class="settings-section-card">
+          <div class="settings-section-head">
+            <div>
+              <h2>Customer Notification Templates &amp; Automations</h2>
+              <p class="text-muted">
+                Customize automated lifecycle messages and toggle inline Email / SMS auto-send directly on each template. Supported tokens:{" "}
+                <span class="mono-num" style={{ fontSize: 12 }}>
+                  {TOKEN_HINTS.join(" · ")}
+                </span>
+              </p>
+            </div>
+          </div>
+
+          {loading && templates.length === 0 ? (
+            <div class="text-muted">Loading notification templates...</div>
+          ) : (
+            <div class="comms-templates-list">
+              {templates.map((tpl) => {
+                const isEditing = editingKey === tpl.template_key && tplDraft;
+                const lifecycle = TEMPLATE_LIFECYCLE_MAP[tpl.template_key];
+                const autoChannels = getTemplateAutoChannels(tpl);
+                const emailBusy = savingToggleKey === `${tpl.template_key}:email`;
+                const smsBusy = savingToggleKey === `${tpl.template_key}:sms`;
+                const anyAuto = autoChannels.email || autoChannels.sms;
+
+                return (
+                  <div key={tpl.template_key} class="comms-template-item">
+                    {isEditing ? (
+                      <form onSubmit={handleSaveTemplate}>
+                        <div class="comms-template-item-head">
+                          <strong>{tpl.name}</strong>
+                          <span class="text-muted mono-num">{tpl.template_key}</span>
+                        </div>
+                        <div class="comms-template-row" style={{ marginTop: 10 }}>
+                          <div class="form-group">
+                            <label>Default Channel</label>
+                            <select
+                              value={tplDraft.channel}
+                              onChange={(e) =>
+                                setTplDraft({
+                                  ...tplDraft,
+                                  channel: (e.target as HTMLSelectElement).value as "sms" | "email" | "both",
+                                })
+                              }
+                            >
+                              <option value="both">SMS + Email</option>
+                              <option value="sms">SMS Only</option>
+                              <option value="email">Email Only</option>
+                            </select>
+                          </div>
+                          <label class="comms-checkbox-inline">
+                            <input
+                              type="checkbox"
+                              checked={tplDraft.auto_send}
+                              onChange={(e) =>
+                                setTplDraft({ ...tplDraft, auto_send: (e.target as HTMLInputElement).checked })
+                              }
+                            />
+                            <span>Auto-send on trigger</span>
+                          </label>
+                          <label class="comms-checkbox-inline">
+                            <input
+                              type="checkbox"
+                              checked={tplDraft.is_active}
+                              onChange={(e) =>
+                                setTplDraft({ ...tplDraft, is_active: (e.target as HTMLInputElement).checked })
+                              }
+                            />
+                            <span>Active</span>
+                          </label>
+                        </div>
+                        <div class="form-group">
+                          <label>Subject (Email)</label>
+                          <input
+                            type="text"
+                            value={tplDraft.subject}
+                            onInput={(e) => setTplDraft({ ...tplDraft, subject: (e.target as HTMLInputElement).value })}
+                          />
+                        </div>
+                        <div class="form-group">
+                          <label>Message Body</label>
+                          <textarea
+                            rows={3}
+                            value={tplDraft.body}
+                            onInput={(e) => setTplDraft({ ...tplDraft, body: (e.target as HTMLTextAreaElement).value })}
+                          />
+                        </div>
+                        <div class="comms-template-actions">
+                          <button
+                            type="button"
+                            class="btn btn-sm"
+                            onClick={() => {
+                              setEditingKey(null);
+                              setTplDraft(null);
+                            }}
+                          >
+                            Cancel
+                          </button>
+                          <button type="submit" class="btn btn-primary btn-sm" disabled={savingTemplate}>
+                            <Save size={12} /> {savingTemplate ? "Saving..." : "Save Template"}
+                          </button>
+                        </div>
+                      </form>
+                    ) : (
+                      <>
+                        <div class="comms-template-item-head">
+                          <div class="comms-template-title-block">
+                            <div class="comms-template-title-row">
+                              <strong>{tpl.name}</strong>
+                              {lifecycle && (
+                                <span class="ticket-status-trigger-badge">
+                                  <Bell size={11} /> Trigger: <code>{lifecycle.statusSlug}</code>
+                                </span>
+                              )}
+                            </div>
+                            <div class="comms-template-meta text-muted">
+                              <span>{tpl.channel.toUpperCase()}</span>
+                              <span aria-hidden="true">·</span>
+                              <span>{anyAuto ? "Auto-send ON" : "Manual"}</span>
+                              <span aria-hidden="true">·</span>
+                              <span>{Number(tpl.is_active) === 1 ? "Active" : "Disabled"}</span>
+                            </div>
+                          </div>
+
+                          <div class="comms-template-head-controls">
+                            <div class="comms-inline-auto-toggles" role="group" aria-label={`${tpl.name} auto-send channels`}>
+                              <label class="comms-inline-switch-label">
+                                <span>Email Auto-Send</span>
+                                <button
+                                  type="button"
+                                  role="switch"
+                                  aria-checked={autoChannels.email}
+                                  aria-label={`${tpl.name} Email Auto-Send`}
+                                  disabled={Boolean(savingToggleKey)}
+                                  class={`perm-switch perm-switch-sm${autoChannels.email ? " is-on" : ""}${emailBusy ? " is-busy" : ""}`}
+                                  onClick={() => void handleToggleTemplateAutoChannel(tpl, "email")}
+                                >
+                                  <span class="perm-switch-thumb" />
+                                </button>
+                              </label>
+                              <label class="comms-inline-switch-label">
+                                <span>SMS Auto-Send</span>
+                                <button
+                                  type="button"
+                                  role="switch"
+                                  aria-checked={autoChannels.sms}
+                                  aria-label={`${tpl.name} SMS Auto-Send`}
+                                  disabled={Boolean(savingToggleKey)}
+                                  class={`perm-switch perm-switch-sm${autoChannels.sms ? " is-on" : ""}${smsBusy ? " is-busy" : ""}`}
+                                  onClick={() => void handleToggleTemplateAutoChannel(tpl, "sms")}
+                                >
+                                  <span class="perm-switch-thumb" />
+                                </button>
+                              </label>
+                            </div>
+                            <button type="button" class="btn btn-sm" onClick={() => startEditTemplate(tpl)}>
+                              Edit
+                            </button>
+                          </div>
+                        </div>
+                        <p class="text-muted" style={{ fontSize: 12.5, margin: "6px 0 6px" }}>
+                          {lifecycle ? lifecycle.triggerHint : tpl.description}
+                        </p>
+                        <div class="comms-template-preview-body">{tpl.body}</div>
+                      </>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {showReviewsInline && <GoogleReviewsSettingsCard adminUnlocked={adminUnlocked} showAuditLog={false} />}
     </div>
   );
 }

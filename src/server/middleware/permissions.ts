@@ -282,14 +282,20 @@ export async function canViewPartCost(c: Context): Promise<boolean> {
   if (isAgentBypassRequest(c)) return true;
   const session = await getSessionFromContext(c);
   if (!session) return false;
-  return session.effectivePermissions["action.view_part_cost"] === true;
+  return (
+    session.effectivePermissions["action.view_part_cost"] === true ||
+    session.effectivePermissions["action.financials.view_costs"] === true
+  );
 }
 
 export async function canViewWholesaleCosts(c: Context): Promise<boolean> {
   if (isAgentBypassRequest(c)) return true;
   const session = await getSessionFromContext(c);
   if (!session) return false;
-  return session.effectivePermissions["action.view_part_cost"] === true;
+  return (
+    session.effectivePermissions["action.view_part_cost"] === true ||
+    session.effectivePermissions["action.financials.view_costs"] === true
+  );
 }
 
 export async function getActorAttribution(c: Context): Promise<{

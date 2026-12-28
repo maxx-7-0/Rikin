@@ -101,6 +101,7 @@ const navGroups: NavGroup[] = [
 
 export function Sidebar({
   currentView,
+  currentId = null,
   authStatus,
   mobileOpen = false,
   onCloseMobile = () => {},
@@ -114,6 +115,7 @@ export function Sidebar({
   onOpenAndroidModal,
 }: {
   currentView: View;
+  currentId?: string | null;
   authStatus: AuthStatusState;
   mobileOpen?: boolean;
   onCloseMobile?: () => void;
@@ -172,8 +174,10 @@ export function Sidebar({
   const canRapidIntake = hasPermission("action.jobs.create_edit");
   const canSeeSettings = hasPermission("tab.settings");
   const canManageUsers = Boolean(authStatus.user?.isSystemAdmin && hasPermission("action.users.manage"));
-  const settingsActive = currentView === "settings" || currentView === "services";
-  const usersActive = currentView === "users";
+  const usersActive =
+    currentView === "users" || (currentView === "settings" && currentId === "users-roles");
+  const settingsActive =
+    (currentView === "settings" && currentId !== "users-roles") || currentView === "services";
   const adminUnlocked = Boolean(authStatus.adminUnlocked || authStatus.user?.adminUnlocked);
 
   const [unreadMessages, setUnreadMessages] = useState(0);
@@ -308,7 +312,7 @@ export function Sidebar({
                   aria-current={usersActive ? "page" : undefined}
                   class={`sidebar-item ${usersActive ? "active" : ""}`}
                   onClick={() => {
-                    navigate("/users");
+                    navigate("/settings/users-roles");
                     onCloseMobile();
                   }}
                 >

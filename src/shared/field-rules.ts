@@ -63,6 +63,8 @@ export interface CoreFieldSpec {
   default_label: string;
   default_placeholder: string;
   default_required: boolean;
+  /** Default selectable options for built-in dropdown core fields (e.g., dispatch_source). */
+  default_options?: readonly string[];
   /** True for system-mandatory columns that Admins are blocked from hiding. */
   system_locked?: boolean;
 }
@@ -84,6 +86,7 @@ export interface CoreFieldOverride {
   is_hidden: boolean;
   show_on_hud_card?: boolean;
   editable_role_ids?: string[];
+  options?: string[];
   updated_at?: string;
 }
 
@@ -97,6 +100,7 @@ export interface ResolvedCoreFieldMeta {
   system_locked: boolean;
   editable_role_ids: string[];
   editable_role_names: string[];
+  options: string[];
   can_edit: boolean;
 }
 
@@ -163,7 +167,23 @@ export const CORE_FIELD_REGISTRY: Record<EntityType, readonly CoreFieldSpec[]> =
     { entity_type: "job", field_key: "scheduled_time", default_label: "Arrival Time", default_placeholder: "09:00", default_required: false },
     { entity_type: "job", field_key: "service_type", default_label: "Service Type", default_placeholder: "Select service type", default_required: false },
     { entity_type: "job", field_key: "priority", default_label: "Priority", default_placeholder: "normal / high / urgent", default_required: false },
-    { entity_type: "job", field_key: "dispatch_source", default_label: "Dispatch Source", default_placeholder: "Direct, Warranty, Portal...", default_required: false },
+    {
+      entity_type: "job",
+      field_key: "dispatch_source",
+      default_label: "Dispatch Source",
+      default_placeholder: "Select dispatch source",
+      default_required: false,
+      default_options: [
+        "Direct Phone",
+        "Customer Portal",
+        "Manufacturer Warranty",
+        "Home Warranty",
+        "Repeat Customer",
+        "Referral",
+        "Google / Web",
+        "Other",
+      ],
+    },
     { entity_type: "job", field_key: "address", default_label: "Service Address", default_placeholder: "Street address, city, state", default_required: false },
     { entity_type: "job", field_key: "duration", default_label: "Duration (min)", default_placeholder: "60", default_required: false },
     { entity_type: "job", field_key: "price", default_label: "Estimated Price", default_placeholder: "0.00", default_required: false },
@@ -322,6 +342,12 @@ export function resolveCoreFieldMeta(
   const ov = overrides.find((o) => o.entity_type === entityType && o.field_key === canonical);
   const systemLocked = Boolean(spec?.system_locked);
   const editableRoleIds = normalizeEditableRoleIds(ov?.editable_role_ids);
+  const resolvedOptions =
+    Array.isArray(ov?.options) && ov.options.length > 0
+      ? ov.options
+      : Array.isArray(spec?.default_options)
+        ? [...spec.default_options]
+        : [];
   return {
     field_key: canonical,
     label: (ov?.custom_label && ov.custom_label.trim()) || spec?.default_label || canonical,
@@ -332,6 +358,7 @@ export function resolveCoreFieldMeta(
     system_locked: systemLocked,
     editable_role_ids: editableRoleIds,
     editable_role_names: resolveEditableRoleNames(editableRoleIds, roleCtx?.roles),
+    options: resolvedOptions,
     can_edit: canRoleEditField({
       editableRoleIds,
       roleId: roleCtx?.roleId,

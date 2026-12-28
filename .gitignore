@@ -8,3 +8,8 @@ docs/
 data/
 .preview-build/
 .data/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example

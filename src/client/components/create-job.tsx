@@ -58,7 +58,11 @@ export function CreateJob({
   const priorityMeta = getCoreFieldMeta("job", "priority");
   const addressMeta = getCoreFieldMeta("job", "address");
   const notesMeta = getCoreFieldMeta("job", "notes");
+  const dispatchSourceMeta = getCoreFieldMeta("job", "dispatch_source");
   const canAssignDispatch = hasPermission("action.jobs.assign_dispatch");
+  const dispatchSourceValue = String(
+    customFields.dispatch_source ?? customFields.cf_dispatch_source ?? "",
+  ).trim();
 
   useEffect(() => {
     let active = true;
@@ -289,6 +293,40 @@ export function CreateJob({
                   </select>
                 </div>
               )}
+              {!dispatchSourceMeta.is_hidden && (
+                <div class={`form-group${!dispatchSourceMeta.can_edit ? " is-field-locked" : ""}`}>
+                  <label htmlFor="job-dispatch-source" class="field-label-with-lock">
+                    <span>
+                      {dispatchSourceMeta.label}
+                      {dispatchSourceMeta.is_required ? " *" : ""}
+                    </span>
+                    {!dispatchSourceMeta.can_edit && (
+                      <span class="field-lock-hint"><Lock size={11} /> Read-only</span>
+                    )}
+                  </label>
+                  <select
+                    id="job-dispatch-source"
+                    disabled={!dispatchSourceMeta.can_edit}
+                    required={dispatchSourceMeta.is_required && dispatchSourceMeta.can_edit}
+                    value={dispatchSourceValue}
+                    onChange={(e) => {
+                      const val = (e.target as HTMLSelectElement).value;
+                      setCustomFields((prev) => ({
+                        ...prev,
+                        dispatch_source: val,
+                      }));
+                    }}
+                  >
+                    <option value="">{dispatchSourceMeta.placeholder || "Select dispatch source..."}</option>
+                    {dispatchSourceValue && !dispatchSourceMeta.options.includes(dispatchSourceValue) && (
+                      <option value={dispatchSourceValue}>{dispatchSourceValue}</option>
+                    )}
+                    {dispatchSourceMeta.options.map((opt) => (
+                      <option key={opt} value={opt}>{opt}</option>
+                    ))}
+                  </select>
+                </div>
+              )}
               <div class="form-group full-width">
                 <AssetPicker key={customerId} customerId={customerId} value={assetId} onChange={setAssetId} initialAsset={initialAsset} />
               </div>
@@ -359,6 +397,7 @@ export function CreateJob({
                 priority,
                 address,
                 notes,
+                dispatch_source: dispatchSourceValue,
               }}
               assignedTags={getAllowedTags("job").filter((t) => selectedTagIds.includes(t.id))}
             />

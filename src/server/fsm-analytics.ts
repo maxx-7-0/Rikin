@@ -309,7 +309,7 @@ function extractJobApplianceType(cf: Record<string, unknown>, assetName: string 
 }
 
 function extractDispatchSource(cf: Record<string, unknown>, serviceTypeName: string | null): string {
-  const src = cf.cf_dispatch_source ?? cf.dispatch_source ?? cf.source ?? cf.lead_source;
+  const src = cf.dispatch_source ?? cf.cf_dispatch_source ?? cf.source ?? cf.lead_source;
   if (typeof src === "string" && src.trim()) return src.trim();
   if (serviceTypeName && serviceTypeName.trim()) return serviceTypeName.trim();
   return "Direct / Standard";

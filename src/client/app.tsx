@@ -24,7 +24,6 @@ import { DispatchBoard } from "./components/dispatch-board";
 import { FieldHud } from "./components/field-hud";
 import { TimesheetsView } from "./components/timesheets-view";
 import { SettingsView } from "./components/settings-view";
-import { UsersRolesView } from "./components/users-roles-view";
 import { ScheduleView } from "./components/schedule-view";
 import { JobList } from "./components/job-list";
 import { JobDetail } from "./components/job-detail";
@@ -631,9 +630,13 @@ export function App() {
     }
     if (view === "users") {
       return (
-        <UsersRolesView
+        <SettingsView
+          subPage="users-roles"
+          onNavigate={navigate}
           authStatus={authStatus}
           onRequestAdminPin={openAdminPinModal}
+          onLockAdminPin={handleLockAdminPin}
+          onLogout={handleLogout}
           onRefreshAuth={() => refreshAuthStatus().then(() => undefined)}
         />
       );
@@ -681,9 +684,11 @@ export function App() {
     }
     if (view === "settings" || view === "services") {
       const canManageSettings = isAgent || appState.hasPermission("tab.settings");
+      const subPage = view === "services" ? (canManageSettings ? "service-types" : "preferences") : id;
       return (
         <SettingsView
-          initialTab={view === "services" && canManageSettings ? "services" : "appearance"}
+          subPage={subPage}
+          onNavigate={navigate}
           authStatus={authStatus}
           onRequestAdminPin={openAdminPinModal}
           onLockAdminPin={handleLockAdminPin}
@@ -817,6 +822,7 @@ export function App() {
 
         <Sidebar
           currentView={view}
+          currentId={id}
           authStatus={authStatus}
           mobileOpen={mobileNavOpen}
           onCloseMobile={() => setMobileNavOpen(false)}

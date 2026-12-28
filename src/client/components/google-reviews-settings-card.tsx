@@ -81,8 +81,10 @@ function formatAuditTime(iso: string): string {
 
 export function GoogleReviewsSettingsCard({
   adminUnlocked,
+  showAuditLog = false,
 }: {
   adminUnlocked: boolean;
+  showAuditLog?: boolean;
 }) {
   const { setError } = useApp();
   const [loading, setLoading] = useState(false);
@@ -186,7 +188,7 @@ export function GoogleReviewsSettingsCard({
   };
 
   return (
-    <div class="settings-card" style={{ marginTop: "20px" }}>
+    <div class="settings-card">
       <div class="settings-card-header">
         <Star size={18} />
         <div>
@@ -239,7 +241,7 @@ export function GoogleReviewsSettingsCard({
 
           {!emailConfigured && (
             <p class="text-muted" style={{ fontSize: 12.5, margin: "8px 0 0" }}>
-              Note: Configure and enable SMTP Email above so queued review invitations can be delivered.
+              Note: Configure and enable SMTP Email in Channels (Email &amp; SMS) so queued review invitations can be delivered.
             </p>
           )}
 
@@ -378,16 +380,20 @@ export function GoogleReviewsSettingsCard({
               </div>
             </label>
 
-            {gatingEnabled && (
-              <div class="review-warning-banner" role="alert" style={{ marginTop: "12px" }}>
-                <AlertTriangle size={18} style={{ flexShrink: 0, marginTop: "1px" }} />
-                <div>
-                  <strong>Google Business Profile Policy Warning:</strong> Hiding or suppressing public review links
-                  based on customer rating violates Google Business Profile policies and may result in review removal
-                  or profile suspension. This change is logged to the admin audit log.
-                </div>
+            <div
+              class={`review-warning-banner${gatingEnabled ? " is-active-warning" : ""}`}
+              role="note"
+              style={{ marginTop: "12px" }}
+            >
+              <AlertTriangle size={18} style={{ flexShrink: 0, marginTop: "1px" }} />
+              <div>
+                <strong>Google Business Profile &amp; FTC Policy Notice:</strong> Selectively suppressing or gating
+                public review links based on star ratings violates Google Business Profile policies and FTC review
+                guidance, and may result in review removal or profile suspension. Keep this toggle{" "}
+                <strong>OFF</strong> to show every customer an equal-prominence Google review option alongside private
+                issue resolution. Any toggle change is recorded in the admin audit log.
               </div>
-            )}
+            </div>
           </div>
 
           <div class="review-save-row">
@@ -398,43 +404,45 @@ export function GoogleReviewsSettingsCard({
         </form>
       )}
 
-      {/* Admin Audit Log */}
-      <div class="review-audit-section">
-        <div class="review-audit-head">
-          <History size={15} />
-          <strong>Compliance &amp; Settings Audit Log</strong>
-          <span class="text-muted tabular-nums" style={{ fontSize: 12 }}>
-            {auditLogs.length} recent {auditLogs.length === 1 ? "entry" : "entries"}
-          </span>
-        </div>
-
-        {auditLogs.length === 0 ? (
-          <p class="text-muted" style={{ fontSize: 12.5, margin: "8px 0 0" }}>
-            No review configuration changes recorded yet.
-          </p>
-        ) : (
-          <div class="review-audit-table-wrap">
-            <table class="review-audit-table">
-              <thead>
-                <tr>
-                  <th>Action</th>
-                  <th>Admin</th>
-                  <th>Timestamp</th>
-                </tr>
-              </thead>
-              <tbody>
-                {auditLogs.map((entry) => (
-                  <tr key={entry.id}>
-                    <td>{AUDIT_LABELS[entry.action] || entry.action}</td>
-                    <td>{entry.display_name || entry.username || entry.user_id || "System"}</td>
-                    <td class="tabular-nums text-muted">{formatAuditTime(entry.created_at)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+      {/* Optional Admin Audit Log (moved to Integrations & System > Audit Log & Data by default) */}
+      {showAuditLog && (
+        <div class="review-audit-section">
+          <div class="review-audit-head">
+            <History size={15} />
+            <strong>Compliance &amp; Settings Audit Log</strong>
+            <span class="text-muted tabular-nums" style={{ fontSize: 12 }}>
+              {auditLogs.length} recent {auditLogs.length === 1 ? "entry" : "entries"}
+            </span>
           </div>
-        )}
-      </div>
+
+          {auditLogs.length === 0 ? (
+            <p class="text-muted" style={{ fontSize: 12.5, margin: "8px 0 0" }}>
+              No review configuration changes recorded yet.
+            </p>
+          ) : (
+            <div class="review-audit-table-wrap">
+              <table class="review-audit-table">
+                <thead>
+                  <tr>
+                    <th>Action</th>
+                    <th>Admin</th>
+                    <th>Timestamp</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {auditLogs.map((entry) => (
+                    <tr key={entry.id}>
+                      <td>{AUDIT_LABELS[entry.action] || entry.action}</td>
+                      <td>{entry.display_name || entry.username || entry.user_id || "System"}</td>
+                      <td class="tabular-nums text-muted">{formatAuditTime(entry.created_at)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

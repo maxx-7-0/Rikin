@@ -32,8 +32,8 @@ export function ForcePasswordChangeView({
       setErr("Enter your current or temporary password.");
       return;
     }
-    if (newPassword.length < 6) {
-      setErr("New password must be at least 6 characters.");
+    if (newPassword.length < 12) {
+      setErr("New password must be at least 12 characters.");
       return;
     }
     if (newPassword !== confirmPassword) {
@@ -125,11 +125,11 @@ export function ForcePasswordChangeView({
                 type={showNew ? "text" : "password"}
                 autoComplete="new-password"
                 required
-                minLength={6}
+                minLength={12}
                 disabled={busy}
                 value={newPassword}
                 onInput={(e) => setNewPassword((e.target as HTMLInputElement).value)}
-                placeholder="At least 6 characters"
+                placeholder="At least 12 characters"
               />
               <button
                 type="button"
@@ -150,7 +150,7 @@ export function ForcePasswordChangeView({
               type={showNew ? "text" : "password"}
               autoComplete="new-password"
               required
-              minLength={6}
+              minLength={12}
               disabled={busy}
               value={confirmPassword}
               onInput={(e) => setConfirmPassword((e.target as HTMLInputElement).value)}

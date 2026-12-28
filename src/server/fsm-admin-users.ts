@@ -1,11 +1,13 @@
 import { OpenAPIHono, createRoute, z } from "./app-factory.js";
-import { get, query, run } from "./db.js";
+import { get, query, run, runInTransactionSync } from "./db.js";
+import { getRuntimeConfig } from "./config.js";
 import {
   ALL_PERMISSION_KEYS,
   PERMISSIONS_CATALOG,
   canUserOptInAboveRole,
   getDefaultLandingRoute,
   isValidPermissionKey,
+  syncConsolidatedPermissionRecord,
   type PermissionKey,
 } from "../shared/permissions.js";
 import {
@@ -637,7 +639,7 @@ fsmAdminUsersApp.openapi(
 
 const ChangeOwnPasswordSchema = z.object({
   current_password: z.string().min(1, "Current password is required").max(128),
-  new_password: z.string().min(6, "New password must be at least 6 characters").max(128),
+  new_password: z.string().min(12, "New password must be at least 12 characters").max(128),
 });
 
 async function handleChangeOwnPassword(
@@ -864,7 +866,7 @@ fsmAdminUsersApp.openapi(
         content: json(
           z.object({
             token: z.string().trim().min(10, "Reset token is required").max(200),
-            new_password: z.string().min(6, "New password must be at least 6 characters").max(128),
+            new_password: z.string().min(12, "New password must be at least 12 characters").max(128),
           }),
         ),
       },
@@ -1421,13 +1423,15 @@ fsmAdminUsersApp.openapi(
       session.sessionId,
     ]);
     const revokedCount = Number(res.changes ?? 0);
-    await recordAuthAuditLog({
-      actorUserId: session.userId,
-      actorUsername: session.username,
-      targetUserId: session.userId,
-      action: "self_session_revoked",
-      metadata: { scope: "other_devices", revoked_count: revokedCount },
-    });
+    if (revokedCount > 0) {
+      await recordAuthAuditLog({
+        actorUserId: session.userId,
+        actorUsername: session.username,
+        targetUserId: session.userId,
+        action: "self_session_revoked",
+        metadata: { scope: "other_devices", revoked_count: revokedCount },
+      });
+    }
     return c.json({ ok: true, revokedCount }, 200);
   },
 );
@@ -1510,7 +1514,7 @@ fsmAdminUsersApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await checkPermission(c, "action.users.manage", {
+    const { session, errorResponse } = await checkPermission(c, "action.users.manage", {
       requireAdminRole: true,
       requireAdminStepUp: true,
     });
@@ -1541,6 +1545,16 @@ fsmAdminUsersApp.openapi(
     }
 
     const permissions = await getRolePermissionsMap(roleId);
+    await recordAuthAuditLog({
+      actorUserId: session?.userId ?? null,
+      actorUsername: session?.username || "admin",
+      targetUserId: null,
+      action: "role_created",
+      metadata: {
+        role_name: created!.name,
+        cloned: Boolean(b.clone_from_role_id),
+      },
+    });
     return c.json(
       {
         role: {
@@ -1579,7 +1593,7 @@ fsmAdminUsersApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await checkPermission(c, "action.users.manage", {
+    const { session, errorResponse } = await checkPermission(c, "action.users.manage", {
       requireAdminRole: true,
       requireAdminStepUp: true,
     });
@@ -1610,7 +1624,8 @@ fsmAdminUsersApp.openapi(
     }
 
     if (b.permissions) {
-      for (const [key, val] of Object.entries(b.permissions)) {
+      const normalizedPerms = syncConsolidatedPermissionRecord(b.permissions);
+      for (const [key, val] of Object.entries(normalizedPerms)) {
         if (!isValidPermissionKey(key)) continue;
         // Lock action.users.manage ON for built-in Admin role so Admins can never lock themselves out
         const effectiveVal = isBuiltInAdmin && key === "action.users.manage" ? true : Boolean(val);
@@ -1642,6 +1657,16 @@ fsmAdminUsersApp.openapi(
     void emitRealtimeEvent({ type: "user.updated", id: `role:${id}` });
 
     const permissions = await getRolePermissionsMap(id);
+    await recordAuthAuditLog({
+      actorUserId: session?.userId ?? null,
+      actorUsername: session?.username || "admin",
+      targetUserId: null,
+      action: "role_updated",
+      metadata: {
+        role_name: updated!.name,
+        affected_users: affectedUsers.length,
+      },
+    });
     return c.json({ role: { ...updated!, is_system: Number(updated!.is_system) === 1, permissions } }, 200);
   },
 );
@@ -1658,7 +1683,7 @@ fsmAdminUsersApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await checkPermission(c, "action.users.manage", {
+    const { session, errorResponse } = await checkPermission(c, "action.users.manage", {
       requireAdminRole: true,
       requireAdminStepUp: true,
     });
@@ -1678,6 +1703,15 @@ fsmAdminUsersApp.openapi(
       return c.json({ error: "Reassign all users out of this role before deleting it." }, 400);
     }
     await run("DELETE FROM roles WHERE id = ?", [id]);
+    await recordAuthAuditLog({
+      actorUserId: session?.userId ?? null,
+      actorUsername: session?.username || "admin",
+      targetUserId: null,
+      action: "role_deleted",
+      metadata: {
+        role_name: role.name,
+      },
+    });
     return c.json({ ok: true }, 200);
   },
 );
@@ -1773,7 +1807,23 @@ fsmAdminUsersApp.openapi(
     });
     if (errorResponse) return errorResponse as never;
     const users = await loadAllUsersSummary();
-    return c.json({ users }, 200);
+    const cfg = getRuntimeConfig();
+    const activeUsers = users.filter((u) => Boolean(u.is_active)).length;
+    const activeAdmins = users.filter(
+      (u) => Boolean(u.is_active) && (u.role_name || "").trim().toLowerCase() === "admin",
+    ).length;
+    return c.json(
+      {
+        users,
+        seatLimits: {
+          activeUsers,
+          maxUsers: cfg.maxUsers,
+          activeAdmins,
+          maxAdminUsers: cfg.maxAdminUsers,
+        },
+      },
+      200,
+    );
   },
 );
 
@@ -1803,6 +1853,7 @@ fsmAdminUsersApp.openapi(
     responses: {
       201: { description: "User created", content: json(z.any()) },
       400: { description: "Validation error", content: json(ErrorSchema) },
+      403: { description: "Forbidden or seat limit reached", content: json(z.any()) },
       409: { description: "Duplicate username", content: json(ErrorSchema) },
     },
   }),
@@ -1850,21 +1901,73 @@ fsmAdminUsersApp.openapi(
       adminPinHash = await hashSecret((process.env.ADMIN_PIN || "1234").trim());
     }
 
-    const created = await get<{ id: string }>(
-      `INSERT INTO users (username, email, display_name, role_id, technician_id, assigned_box_id, password_hash, admin_pin_hash, is_active, must_change_password)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0) RETURNING id`,
-      [
-        cleanUsername,
-        normalizedEmail,
-        b.display_name,
-        b.role_id,
-        b.technician_id ?? null,
-        b.assigned_box_id ?? null,
-        passwordHash,
-        adminPinHash,
-        b.is_active ? 1 : 0,
-      ],
-    );
+    const cfg = getRuntimeConfig();
+    const isAdminTarget = role.name.trim().toLowerCase() === "admin";
+    const txResult = runInTransactionSync((db) => {
+      if (b.is_active) {
+        if (cfg.maxUsers > 0) {
+          const row = db.prepare("SELECT COUNT(*) AS n FROM users WHERE is_active = 1").get() as
+            | { n: number }
+            | undefined;
+          const activeUsers = Number(row?.n ?? 0);
+          if (activeUsers >= cfg.maxUsers) {
+            return {
+              blocked: {
+                error: "user_limit_reached" as const,
+                message: `Active user limit reached (${activeUsers}/${cfg.maxUsers}). Deactivate an existing user to free a seat.`,
+                activeUsers,
+                maxUsers: cfg.maxUsers,
+              },
+            };
+          }
+        }
+        if (isAdminTarget && cfg.maxAdminUsers > 0) {
+          const row = db
+            .prepare(
+              `SELECT COUNT(*) AS n FROM users u
+               JOIN roles r ON r.id = u.role_id
+               WHERE u.is_active = 1 AND lower(r.name) = 'admin'`,
+            )
+            .get() as { n: number } | undefined;
+          const activeAdmins = Number(row?.n ?? 0);
+          if (activeAdmins >= cfg.maxAdminUsers) {
+            return {
+              blocked: {
+                error: "admin_limit_reached" as const,
+                message: `Active Admin limit reached (${activeAdmins}/${cfg.maxAdminUsers}). Demote or deactivate an existing Admin to free a seat.`,
+                activeAdmins,
+                maxAdminUsers: cfg.maxAdminUsers,
+                activeUsers: activeAdmins,
+                maxUsers: cfg.maxAdminUsers,
+              },
+            };
+          }
+        }
+      }
+
+      const row = db
+        .prepare(
+          `INSERT INTO users (username, email, display_name, role_id, technician_id, assigned_box_id, password_hash, admin_pin_hash, is_active, must_change_password)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0) RETURNING id`,
+        )
+        .get(
+          cleanUsername,
+          normalizedEmail,
+          b.display_name,
+          b.role_id,
+          b.technician_id ?? null,
+          b.assigned_box_id ?? null,
+          passwordHash,
+          adminPinHash,
+          b.is_active ? 1 : 0,
+        ) as { id: string };
+      return { createdId: row.id };
+    });
+
+    if ("blocked" in txResult && txResult.blocked) {
+      return c.json(txResult.blocked, 403);
+    }
+    const created = { id: txResult.createdId };
 
     await syncUserTechnicianProfile(created!.id, {
       email: normalizedEmail ?? "",
@@ -1907,6 +2010,7 @@ fsmAdminUsersApp.openapi(
     responses: {
       200: { description: "User updated", content: json(z.any()) },
       400: { description: "Validation or last-admin protection error", content: json(ErrorSchema) },
+      403: { description: "Forbidden or seat limit reached", content: json(z.any()) },
       404: { description: "User not found", content: json(ErrorSchema) },
       409: { description: "Duplicate email address", content: json(ErrorSchema) },
     },
@@ -2023,9 +2127,59 @@ fsmAdminUsersApp.openapi(
       params.push(await hashSecret((process.env.ADMIN_PIN || "1234").trim()));
     }
 
-    if (updates.length > 0) {
-      params.push(id);
-      await run(`UPDATE users SET ${updates.join(", ")} WHERE id = ?`, params);
+    const cfg = getRuntimeConfig();
+    const wasActive = Number(existing.is_active) === 1;
+    // Transition-only guards: only block edits that actually consume a NEW seat.
+    const consumesUserSeat = !wasActive && nextIsActive;
+    const consumesAdminSeat = !currentlyActiveAdmin && willBeActiveAdmin;
+
+    const updateBlocked = runInTransactionSync((db) => {
+      if (consumesUserSeat && cfg.maxUsers > 0) {
+        const row = db.prepare("SELECT COUNT(*) AS n FROM users WHERE is_active = 1").get() as
+          | { n: number }
+          | undefined;
+        const activeUsers = Number(row?.n ?? 0);
+        if (activeUsers >= cfg.maxUsers) {
+          return {
+            error: "user_limit_reached" as const,
+            message: `Active user limit reached (${activeUsers}/${cfg.maxUsers}). Deactivate an existing user to free a seat.`,
+            activeUsers,
+            maxUsers: cfg.maxUsers,
+          };
+        }
+      }
+      if (consumesAdminSeat && cfg.maxAdminUsers > 0) {
+        const row = db
+          .prepare(
+            `SELECT COUNT(*) AS n FROM users u
+             JOIN roles r ON r.id = u.role_id
+             WHERE u.is_active = 1 AND lower(r.name) = 'admin'`,
+          )
+          .get() as { n: number } | undefined;
+        const activeAdmins = Number(row?.n ?? 0);
+        if (activeAdmins >= cfg.maxAdminUsers) {
+          return {
+            error: "admin_limit_reached" as const,
+            message: `Active Admin limit reached (${activeAdmins}/${cfg.maxAdminUsers}). Demote or deactivate an existing Admin to free a seat.`,
+            activeAdmins,
+            maxAdminUsers: cfg.maxAdminUsers,
+            activeUsers: activeAdmins,
+            maxUsers: cfg.maxAdminUsers,
+          };
+        }
+      }
+
+      if (updates.length > 0) {
+        const boundParams = [...params, id].map((v) =>
+          v === undefined || v === null ? null : typeof v === "boolean" ? (v ? 1 : 0) : v,
+        ) as Array<string | number | null>;
+        db.prepare(`UPDATE users SET ${updates.join(", ")} WHERE id = ?`).run(...boundParams);
+      }
+      return null;
+    });
+
+    if (updateBlocked) {
+      return c.json(updateBlocked, 403);
     }
 
     // Revoke active sessions immediately if user was deactivated or password was reset
@@ -2325,7 +2479,8 @@ fsmAdminUsersApp.openapi(
     const rolePerms = await getRolePermissionsMap(user.role_id);
     const isAdminUser = user.role_name.trim().toLowerCase() === "admin";
 
-    for (const [key, desired] of Object.entries(overrides)) {
+    const normalizedOverrides = syncConsolidatedPermissionRecord(overrides);
+    for (const [key, desired] of Object.entries(normalizedOverrides)) {
       if (!isValidPermissionKey(key)) continue;
 
       if (canUserOptInAboveRole(key)) {
@@ -2645,5 +2800,137 @@ fsmAdminUsersApp.openapi(
       },
       200,
     );
+  },
+);
+
+fsmAdminUsersApp.openapi(
+  createRoute({
+    method: "get",
+    path: "/api/admin/audit-log/billing-credits",
+    request: {
+      query: z.object({
+        limit: z.string().trim().optional(),
+      }),
+    },
+    responses: {
+      200: { description: "Recent billing credit issuance and application audit entries", content: json(z.any()) },
+      403: { description: "Admin sudo required", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const { errorResponse } = await checkPermission(c, "action.users.manage", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
+    if (errorResponse) return errorResponse as never;
+
+    const parsedLimit = Number.parseInt(c.req.valid("query").limit || "100", 10);
+    const limit = Number.isFinite(parsedLimit) ? Math.max(1, Math.min(250, parsedLimit)) : 100;
+
+    type BillingCreditAuditRow = {
+      id: string;
+      event_type: "credit_issued" | "credit_applied";
+      actor: string;
+      customer_name: string;
+      invoice_number: string;
+      amount_cents: number;
+      reason: string;
+      created_at: string;
+    };
+
+    const entries: BillingCreditAuditRow[] = [];
+
+    try {
+      const issuedRows = await query<{
+        id: string;
+        created_by_name: string;
+        actor_username: string | null;
+        customer_name: string | null;
+        invoice_number: string | null;
+        amount_cents: number;
+        reason: string;
+        created_at: string;
+      }>(
+        `SELECT
+           cc.id,
+           cc.created_by_name,
+           u.username AS actor_username,
+           cust.name AS customer_name,
+           inv.invoice_number AS invoice_number,
+           cc.amount_cents,
+           cc.reason,
+           cc.created_at
+         FROM customer_credits cc
+         LEFT JOIN users u ON u.id = cc.created_by_user_id
+         LEFT JOIN customers cust ON cust.id = cc.customer_id
+         LEFT JOIN invoices inv ON inv.id = cc.source_invoice_id
+         ORDER BY cc.created_at DESC
+         LIMIT ?`,
+        [limit],
+      );
+      for (const r of issuedRows) {
+        entries.push({
+          id: `credit-issued-${r.id}`,
+          event_type: "credit_issued",
+          actor: r.actor_username ? `@${r.actor_username}` : r.created_by_name || "system",
+          customer_name: r.customer_name || "Customer",
+          invoice_number: r.invoice_number || "",
+          amount_cents: Number(r.amount_cents || 0),
+          reason: r.reason || "",
+          created_at: r.created_at,
+        });
+      }
+    } catch {
+      // Table may not be initialized on brand-new instances before billing pipeline runs
+    }
+
+    try {
+      const appliedRows = await query<{
+        id: string;
+        actor_username: string | null;
+        actor_display_name: string | null;
+        customer_name: string | null;
+        invoice_number: string | null;
+        amount_cents: number;
+        reason: string | null;
+        created_at: string;
+      }>(
+        `SELECT
+           cca.id,
+           u.username AS actor_username,
+           u.display_name AS actor_display_name,
+           cust.name AS customer_name,
+           inv.invoice_number AS invoice_number,
+           cca.amount_cents,
+           cc.reason AS reason,
+           cca.created_at
+         FROM customer_credit_applications cca
+         JOIN customer_credits cc ON cc.id = cca.credit_id
+         LEFT JOIN users u ON u.id = cca.applied_by_user_id
+         LEFT JOIN customers cust ON cust.id = cc.customer_id
+         LEFT JOIN invoices inv ON inv.id = cca.invoice_id
+         ORDER BY cca.created_at DESC
+         LIMIT ?`,
+        [limit],
+      );
+      for (const r of appliedRows) {
+        entries.push({
+          id: `credit-applied-${r.id}`,
+          event_type: "credit_applied",
+          actor: r.actor_username ? `@${r.actor_username}` : r.actor_display_name || "system",
+          customer_name: r.customer_name || "Customer",
+          invoice_number: r.invoice_number || "",
+          amount_cents: Number(r.amount_cents || 0),
+          reason: r.reason || "",
+          created_at: r.created_at,
+        });
+      }
+    } catch {
+      // Ignore if table not initialized yet
+    }
+
+    entries.sort((a, b) => (b.created_at || "").localeCompare(a.created_at || ""));
+
+    return c.json({ entries: entries.slice(0, limit) }, 200);
   },
 );

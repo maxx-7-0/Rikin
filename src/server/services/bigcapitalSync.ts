@@ -6,6 +6,14 @@ const UUID_DEFAULT_EXPR =
 
 export type AccountingEntityType = "customer" | "invoice" | "payment" | "bill";
 
+export const BIGCAPITAL_API_PATHS = {
+  customers: "/api/customers",
+  saleInvoices: "/api/sale-invoices",
+  paymentsReceived: "/api/payments-received",
+  saleEstimates: "/api/sale-estimates",
+  bills: "/api/bills",
+} as const;
+
 export interface AccountingSettingsRow {
   id: number;
   enabled: number;
@@ -215,9 +223,13 @@ export async function listAccountingSyncRecords(limit = 50): Promise<{
     if (r.sync_status === "synced") synced = Number(r.n || 0);
     if (r.sync_status === "failed") failedCount = Number(r.n || 0);
   }
+  const sanitizeRow = (row: AccountingSyncMapRow): AccountingSyncMapRow => ({
+    ...row,
+    error_message: row.error_message ? normalizeStoredBigcapitalError(row.error_message) : null,
+  });
   return {
-    failed,
-    recent,
+    failed: failed.map(sanitizeRow),
+    recent: recent.map(sanitizeRow),
     counts: { synced, failed: failedCount },
   };
 }
@@ -273,57 +285,129 @@ function extractExternalId(payload: unknown): string {
   return "";
 }
 
+function extractReadableErrorFragments(value: unknown, depth = 0): string[] {
+  if (value === null || value === undefined || depth > 5) return [];
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed || trimmed === "[object Object]") return [];
+    if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        const nested = extractReadableErrorFragments(parsed, depth + 1);
+        if (nested.length > 0) return nested;
+      } catch {
+        // treat as plain text
+      }
+    }
+    return [trimmed];
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    return [String(value)];
+  }
+  if (Array.isArray(value)) {
+    const parts: string[] = [];
+    for (const item of value) {
+      parts.push(...extractReadableErrorFragments(item, depth + 1));
+    }
+    return parts;
+  }
+  if (typeof value === "object") {
+    const rec = value as Record<string, unknown>;
+    const parts: string[] = [];
+
+    // Handle NestJS / class-validator validation error objects: { property, constraints: { isNotEmpty: "..." }, children }
+    if (rec.constraints && typeof rec.constraints === "object") {
+      const constraintMsgs = Object.values(rec.constraints as Record<string, unknown>)
+        .map((v) => (typeof v === "string" ? v.trim() : ""))
+        .filter(Boolean);
+      if (constraintMsgs.length > 0) {
+        parts.push(...constraintMsgs);
+      }
+    }
+    if (Array.isArray(rec.children) && rec.children.length > 0) {
+      parts.push(...extractReadableErrorFragments(rec.children, depth + 1));
+    }
+
+    // Handle standard { message, error, errors, detail, type } shapes
+    const primaryKeys = ["message", "detail", "error", "errors", "type"] as const;
+    let foundStructured = parts.length > 0;
+    for (const key of primaryKeys) {
+      const val = rec[key];
+      if (val === undefined || val === null || val === "") continue;
+      if (key === "type" && parts.length > 0) continue;
+      const extracted = extractReadableErrorFragments(val, depth + 1);
+      if (extracted.length > 0) {
+        foundStructured = true;
+        parts.push(...extracted);
+      }
+    }
+
+    if (!foundStructured) {
+      const entries = Object.entries(rec)
+        .filter(([, v]) => v !== undefined && v !== null && v !== "")
+        .map(([k, v]) => {
+          const inner = extractReadableErrorFragments(v, depth + 1);
+          return inner.length > 0 ? `${k}: ${inner.join(", ")}` : "";
+        })
+        .filter(Boolean);
+      if (entries.length > 0) {
+        parts.push(entries.join("; "));
+      }
+    }
+
+    return parts;
+  }
+  return [];
+}
+
+export function normalizeStoredBigcapitalError(raw: unknown): string {
+  if (raw === null || raw === undefined) return "";
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return "";
+    // Handle prefixed strings like "HTTP 400: [object Object]", "Bigcapital HTTP 400: [object Object]", or "HTTP 400: {...}"
+    const httpPrefixMatch = trimmed.match(/^(?:Bigcapital\s+)?(HTTP\s+\d{3}):\s*(.+)$/is);
+    if (httpPrefixMatch) {
+      const prefix = httpPrefixMatch[1].toUpperCase();
+      const rest = httpPrefixMatch[2].trim();
+      if (rest === "[object Object]" || /^\[object\s+[^\]]+\]$/i.test(rest)) {
+        return `${prefix}: Bigcapital rejected the request (check payload or endpoint details).`;
+      }
+      const fragments = extractReadableErrorFragments(rest);
+      const deduped = Array.from(new Set(fragments));
+      return deduped.length > 0
+        ? `${prefix}: ${deduped.join(" — ")}`
+        : `${prefix}: ${rest.replace(/\[object\s+[^\]]+\]/gi, "unparsed error object")}`;
+    }
+    if (trimmed === "[object Object]" || /^\[object\s+[^\]]+\]$/i.test(trimmed)) {
+      return "Bigcapital returned an unrecognized error response.";
+    }
+    const fragments = extractReadableErrorFragments(trimmed);
+    const deduped = Array.from(new Set(fragments));
+    const result = deduped.length > 0 ? deduped.join(" — ") : trimmed;
+    return result.replace(/\[object\s+[^\]]+\]/gi, "Bigcapital validation error");
+  }
+  const fragments = extractReadableErrorFragments(raw);
+  const deduped = Array.from(new Set(fragments));
+  return deduped.length > 0 ? deduped.join(" — ") : "Bigcapital sync error";
+}
+
 export function formatBigcapitalErrorMessage(
   parsed: unknown,
   rawText: string,
   status: number,
   statusText: string,
 ): string {
-  const stringifyValue = (value: unknown): string => {
-    if (value === null || value === undefined) return "";
-    if (typeof value === "string") return value.trim();
-    if (typeof value === "object") {
-      try {
-        return JSON.stringify(value);
-      } catch {
-        return String(value);
-      }
-    }
-    return String(value);
-  };
-
-  let msg = "";
-  if (parsed && typeof parsed === "object") {
-    const record = parsed as Record<string, unknown>;
-    const candidate =
-      record.message !== undefined && record.message !== null && record.message !== ""
-        ? record.message
-        : record.error !== undefined && record.error !== null && record.error !== ""
-          ? record.error
-          : record.errors !== undefined && record.errors !== null
-            ? record.errors
-            : undefined;
-    if (candidate !== undefined) {
-      msg = stringifyValue(candidate);
-      if (
-        typeof candidate === "string" &&
-        record.errors !== undefined &&
-        record.errors !== null &&
-        candidate !== record.errors
-      ) {
-        const details = stringifyValue(record.errors);
-        if (details && details !== "{}" && details !== "[]") {
-          msg = `${msg}: ${details}`;
-        }
-      }
-    } else {
-      msg = stringifyValue(parsed);
-    }
-  } else if (rawText.trim()) {
-    msg = rawText.trim().slice(0, 400);
+  const fragments = extractReadableErrorFragments(parsed);
+  const deduped = Array.from(new Set(fragments));
+  if (deduped.length > 0) {
+    return deduped.join(" — ").slice(0, 460);
   }
-
-  return msg || `HTTP ${status} ${statusText}`.trim();
+  const cleanedRaw = rawText.trim();
+  if (cleanedRaw && cleanedRaw !== "[object Object]") {
+    return cleanedRaw.slice(0, 400);
+  }
+  return `HTTP ${status} ${statusText}`.trim();
 }
 
 async function bigcapitalRequest(params: {
@@ -459,11 +543,61 @@ export async function testBigcapitalConnection(override?: {
   };
 }
 
-function splitName(fullName: string): { firstName: string; lastName: string } {
-  const parts = (fullName || "").trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return { firstName: "Customer", lastName: "" };
-  if (parts.length === 1) return { firstName: parts[0], lastName: "" };
-  return { firstName: parts[0], lastName: parts.slice(1).join(" ") };
+function splitName(
+  fullName: string,
+  fallbackLabel = "Customer",
+): { displayName: string; firstName: string; lastName: string } {
+  const cleanFull = (fullName || "").replace(/\s+/g, " ").trim();
+  const displayName = cleanFull || fallbackLabel;
+  const parts = displayName.split(" ").filter(Boolean);
+  if (parts.length === 0) {
+    return { displayName: "Customer", firstName: "Customer", lastName: "Customer" };
+  }
+  if (parts.length === 1) {
+    // Bigcapital validates first_name and last_name with isNotEmpty on individual contacts.
+    return { displayName: parts[0], firstName: parts[0], lastName: parts[0] };
+  }
+  return {
+    displayName,
+    firstName: parts[0],
+    lastName: parts.slice(1).join(" "),
+  };
+}
+
+export function buildBigcapitalCustomerPayload(customer: {
+  id: string;
+  name?: string | null;
+  phone?: string | null;
+  email?: string | null;
+  address?: string | null;
+  city?: string | null;
+  state?: string | null;
+  zip?: string | null;
+  notes?: string | null;
+}) {
+  const trimOpt = (v: string | null | undefined): string | undefined => {
+    const cleaned = (v || "").trim();
+    return cleaned.length > 0 ? cleaned : undefined;
+  };
+  const email = trimOpt(customer.email);
+  const phone = trimOpt(customer.phone);
+  const fallbackName = email?.split("@")[0]?.trim() || phone || "Customer";
+  const { displayName, firstName, lastName } = splitName(customer.name || "", fallbackName);
+
+  return {
+    customer_type: "individual",
+    display_name: displayName,
+    first_name: firstName,
+    last_name: lastName,
+    email,
+    work_phone: phone,
+    billing_address_1: trimOpt(customer.address),
+    billing_address_city: trimOpt(customer.city),
+    billing_address_state: trimOpt(customer.state),
+    billing_address_zip: trimOpt(customer.zip),
+    note: trimOpt(customer.notes),
+    reference_id: customer.id,
+  };
 }
 
 /**
@@ -500,28 +634,14 @@ export async function syncCustomerToBigcapital(
 
   if (!customer) return null;
 
-  const { firstName, lastName } = splitName(customer.name);
-  const payload = {
-    customer_type: "individual",
-    display_name: customer.name || "Customer",
-    first_name: firstName,
-    last_name: lastName,
-    email: customer.email || undefined,
-    work_phone: customer.phone || undefined,
-    billing_address_1: customer.address || undefined,
-    billing_address_city: customer.city || undefined,
-    billing_address_state: customer.state || undefined,
-    billing_address_zip: customer.zip || undefined,
-    note: customer.notes || undefined,
-    reference_id: customer.id,
-  };
+  const payload = buildBigcapitalCustomerPayload(customer);
 
   try {
     const res = await bigcapitalRequest({
       baseUrl: settings.bigcapital_url,
       apiKey: settings.api_key,
       method: "POST",
-      path: "/api/customers",
+      path: BIGCAPITAL_API_PATHS.customers,
       body: payload,
       timeoutMs: 10_000,
     });
@@ -655,7 +775,7 @@ export async function syncPaidInvoiceToBigcapital(
         baseUrl: settings.bigcapital_url,
         apiKey: settings.api_key,
         method: "POST",
-        path: "/api/sales/invoices",
+        path: BIGCAPITAL_API_PATHS.saleInvoices,
         body: invoicePayload,
         timeoutMs: 10_000,
       });
@@ -752,7 +872,7 @@ export async function syncPaidInvoiceToBigcapital(
         baseUrl: settings.bigcapital_url,
         apiKey: settings.api_key,
         method: "POST",
-        path: "/api/payments-received",
+        path: BIGCAPITAL_API_PATHS.paymentsReceived,
         body: paymentPayload,
         timeoutMs: 10_000,
       });

@@ -80,7 +80,11 @@ export function EditJobModal({
   const addressMeta = getCoreFieldMeta("job", "address");
   const notesMeta = getCoreFieldMeta("job", "notes");
   const completionMeta = getCoreFieldMeta("job", "completion_notes");
+  const dispatchSourceMeta = getCoreFieldMeta("job", "dispatch_source");
   const canAssignDispatch = hasPermission("action.jobs.assign_dispatch");
+  const dispatchSourceValue = String(
+    customFields.dispatch_source ?? customFields.cf_dispatch_source ?? "",
+  ).trim();
 
   const selectedServiceType = serviceTypes.find((st) => st.id === serviceTypeId);
 
@@ -363,6 +367,38 @@ export function EditJobModal({
               </div>
             </div>
 
+            {!dispatchSourceMeta.is_hidden && (
+              <div class={`form-group${!dispatchSourceMeta.can_edit ? " is-field-locked" : ""}`}>
+                <label class="field-label-with-lock">
+                  <span>
+                    {dispatchSourceMeta.label}
+                    {dispatchSourceMeta.is_required ? " *" : ""}
+                  </span>
+                  <LockBadge show={!dispatchSourceMeta.can_edit} />
+                </label>
+                <select
+                  disabled={!dispatchSourceMeta.can_edit}
+                  required={dispatchSourceMeta.is_required && dispatchSourceMeta.can_edit}
+                  value={dispatchSourceValue}
+                  onChange={(e) => {
+                    const val = (e.target as HTMLSelectElement).value;
+                    setCustomFields((prev) => ({
+                      ...prev,
+                      dispatch_source: val,
+                    }));
+                  }}
+                >
+                  <option value="">{dispatchSourceMeta.placeholder || "Select dispatch source..."}</option>
+                  {dispatchSourceValue && !dispatchSourceMeta.options.includes(dispatchSourceValue) && (
+                    <option value={dispatchSourceValue}>{dispatchSourceValue}</option>
+                  )}
+                  {dispatchSourceMeta.options.map((opt) => (
+                    <option key={opt} value={opt}>{opt}</option>
+                  ))}
+                </select>
+              </div>
+            )}
+
             {!addressMeta.is_hidden && (
               <div class={`form-group full-width${!addressMeta.can_edit ? " is-field-locked" : ""}`}>
                 <label class="field-label-with-lock">
@@ -454,6 +490,7 @@ export function EditJobModal({
                   price,
                   notes,
                   completion_notes: completionNotes,
+                  dispatch_source: dispatchSourceValue,
                 }}
                 assignedTags={jobTags}
               />

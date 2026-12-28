@@ -2,18 +2,16 @@ import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
 import {
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Copy,
-  Download,
-  FileText,
   KeyRound,
   Lock,
   MonitorSmartphone,
   Pencil,
   Plus,
-  RefreshCw,
   RotateCcw,
   Save,
-  Search,
   Shield,
   ShieldAlert,
   ShieldCheck,
@@ -26,21 +24,27 @@ import {
   Users,
   X,
 } from "lucide-preact";
-import { api, getAuthToken } from "../api";
+import { api } from "../api";
 import { useApp } from "../context";
 import { useBackLayer } from "../hooks/use-back-layer";
 import { TECHNICIANS_REFRESH_EVENT } from "../hooks/use-realtime-sync";
 import {
   canUserOptInAboveRole,
+  PERMISSION_UI_GROUPS,
   PERMISSIONS_CATALOG,
+  syncConsolidatedPermissionRecord,
+  VISIBLE_PERMISSIONS_CATALOG,
+  WHOLESALE_COST_LEGACY_KEY,
+  WHOLESALE_COST_PRIMARY_KEY,
   type EffectivePermissionsMap,
+  type PermissionDefinition,
   type PermissionKey,
+  type PermissionUiCategoryId,
 } from "../../shared/permissions";
 import type {
   AdminRoleRecord,
   AdminUserRecord,
   AdminUserSessionRecord,
-  AuthAuditLogEntry,
   AuthStatusState,
   PartsBox,
 } from "../types";
@@ -66,8 +70,16 @@ interface UserPermissionsPayload {
   effectivePermissions: EffectivePermissionsMap;
 }
 
-const TAB_PERMS = PERMISSIONS_CATALOG.filter((p) => p.group === "tab");
-const ACTION_PERMS = PERMISSIONS_CATALOG.filter((p) => p.group === "action");
+const PERM_DEF_BY_KEY = new Map<PermissionKey, PermissionDefinition>(
+  VISIBLE_PERMISSIONS_CATALOG.map((p) => [p.key, p]),
+);
+
+const RESOLVED_PERMISSION_GROUPS = PERMISSION_UI_GROUPS.map((group) => ({
+  ...group,
+  items: group.keys
+    .map((key) => PERM_DEF_BY_KEY.get(key))
+    .filter((item): item is PermissionDefinition => Boolean(item)),
+}));
 
 function formatRelativeDate(iso: string | null | undefined): string {
   if (!iso) return "Never";
@@ -107,29 +119,6 @@ function summarizeUserAgent(ua: string): string {
   return `${browser} on ${os}${isMobile ? " (Mobile)" : ""}`;
 }
 
-const AUDIT_ACTION_LABELS: Record<string, { label: string; badgeClass: string }> = {
-  admin_password_reset: { label: "Admin Password Reset", badgeClass: "badge-warning" },
-  admin_password_set: { label: "Admin Set Password", badgeClass: "badge-warning" },
-  self_password_change: { label: "Password Changed", badgeClass: "badge-info" },
-  password_reset_requested: { label: "Reset Link Requested", badgeClass: "badge-info" },
-  self_password_reset_completed: { label: "Reset Link Completed", badgeClass: "badge-success" },
-  totp_enabled: { label: "2FA Enabled", badgeClass: "badge-success" },
-  totp_disabled: { label: "2FA Disabled", badgeClass: "badge-warning" },
-  totp_backup_codes_regenerated: { label: "Backup Codes Regenerated", badgeClass: "badge-info" },
-  totp_backup_code_used: { label: "Backup Code Used", badgeClass: "badge-warning" },
-  admin_totp_reset: { label: "Admin Reset 2FA", badgeClass: "badge-warning" },
-  self_email_updated: { label: "Recovery Email Updated", badgeClass: "badge-info" },
-  self_session_revoked: { label: "Device Session Revoked", badgeClass: "badge-info" },
-};
-
-function formatAuditDetails(meta: Record<string, unknown>): string {
-  const entries = Object.entries(meta || {});
-  if (entries.length === 0) return "—";
-  return entries
-    .map(([k, v]) => `${k.replace(/_/g, " ")}: ${String(v)}`)
-    .join(" · ");
-}
-
 export function UsersRolesView({
   embedded = false,
   authStatus,
@@ -137,13 +126,20 @@ export function UsersRolesView({
   onRefreshAuth,
 }: UsersRolesViewProps) {
   const { technicianLookup, refreshTechnicians, hasPermission, setError } = useApp();
-  const [subTab, setSubTab] = useState<"users" | "roles" | "audit">("users");
+  const [subTab, setSubTab] = useState<"users" | "roles">("users");
   const [loading, setLoading] = useState(false);
   const [roles, setRoles] = useState<AdminRoleRecord[]>([]);
   const [users, setUsers] = useState<AdminUserRecord[]>([]);
+  const [seatLimits, setSeatLimits] = useState<{
+    activeUsers: number;
+    maxUsers: number;
+    activeAdmins: number;
+    maxAdminUsers: number;
+  } | null>(null);
   const [boxes, setBoxes] = useState<PartsBox[]>([]);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [userModalError, setUserModalError] = useState<string | null>(null);
 
   // Selected role in Roles tab
   const [selectedRoleId, setSelectedRoleId] = useState<string | null>(null);
@@ -151,6 +147,13 @@ export function UsersRolesView({
   const [roleDraftDesc, setRoleDraftDesc] = useState("");
   const [roleDraftPerms, setRoleDraftPerms] = useState<EffectivePermissionsMap>({} as EffectivePermissionsMap);
   const [savingRole, setSavingRole] = useState(false);
+  const [collapsedPermGroups, setCollapsedPermGroups] = useState<Record<PermissionUiCategoryId, boolean>>({
+    navigation: false,
+    dispatch_jobs: false,
+    inventory_parts: false,
+    billing_finance: false,
+    admin_security: false,
+  });
 
   // New / Clone Role modal
   const [showRoleModal, setShowRoleModal] = useState(false);
@@ -202,15 +205,6 @@ export function UsersRolesView({
   const [reset2faPinInput, setReset2faPinInput] = useState("");
   const [reset2faBusy, setReset2faBusy] = useState(false);
   const [reset2faError, setReset2faError] = useState<string | null>(null);
-
-  // Security Audit Log sub-tab
-  const [auditEntries, setAuditEntries] = useState<AuthAuditLogEntry[]>([]);
-  const [auditActions, setAuditActions] = useState<string[]>([]);
-  const [auditTotal, setAuditTotal] = useState(0);
-  const [auditLoading, setAuditLoading] = useState(false);
-  const [auditActionFilter, setAuditActionFilter] = useState("all");
-  const [auditQuery, setAuditQuery] = useState("");
-  const [exportingAuditCsv, setExportingAuditCsv] = useState(false);
 
   // Delete confirmation modal
   const [pendingDelete, setPendingDelete] = useState<
@@ -283,7 +277,13 @@ export function UsersRolesView({
     if (!role) return;
     setRoleDraftName(role.name);
     setRoleDraftDesc(role.description || "");
-    setRoleDraftPerms({ ...role.permissions });
+    const nextPerms: EffectivePermissionsMap = { ...role.permissions };
+    const wholesaleEnabled =
+      nextPerms[WHOLESALE_COST_PRIMARY_KEY] === true ||
+      nextPerms[WHOLESALE_COST_LEGACY_KEY] === true;
+    nextPerms[WHOLESALE_COST_PRIMARY_KEY] = wholesaleEnabled;
+    nextPerms[WHOLESALE_COST_LEGACY_KEY] = wholesaleEnabled;
+    setRoleDraftPerms(nextPerms);
   }, []);
 
   const loadAdminData = useCallback(async () => {
@@ -293,12 +293,21 @@ export function UsersRolesView({
     try {
       const [rolesRes, usersRes, boxesRes] = await Promise.all([
         api<{ roles: AdminRoleRecord[] }>("GET", "/api/admin/roles"),
-        api<{ users: AdminUserRecord[] }>("GET", "/api/admin/users"),
+        api<{
+          users: AdminUserRecord[];
+          seatLimits?: {
+            activeUsers: number;
+            maxUsers: number;
+            activeAdmins: number;
+            maxAdminUsers: number;
+          };
+        }>("GET", "/api/admin/users"),
         api<{ boxes: PartsBox[] }>("GET", "/api/parts-boxes").catch(() => ({ boxes: [] })),
       ]);
       const nextRoles = rolesRes.roles || [];
       setRoles(nextRoles);
       setUsers(usersRes.users || []);
+      setSeatLimits(usersRes.seatLimits ?? null);
       setBoxes(boxesRes.boxes || []);
       setSelectedRoleId((prev) => {
         const match = nextRoles.find((r) => r.id === prev);
@@ -317,75 +326,27 @@ export function UsersRolesView({
     void loadAdminData();
   }, [loadAdminData]);
 
-  const loadAuditLog = useCallback(async () => {
-    if (!isAdmin || !isUnlocked) return;
-    setAuditLoading(true);
-    setLocalError(null);
-    try {
-      const params = new URLSearchParams({ limit: "150" });
-      if (auditActionFilter && auditActionFilter !== "all") {
-        params.set("action", auditActionFilter);
-      }
-      if (auditQuery.trim()) {
-        params.set("q", auditQuery.trim());
-      }
-      const res = await api<{
-        entries: AuthAuditLogEntry[];
-        total: number;
-        actions: string[];
-      }>("GET", `/api/admin/audit-log?${params.toString()}`);
-      setAuditEntries(res.entries || []);
-      setAuditTotal(Number(res.total || 0));
-      setAuditActions(res.actions || []);
-    } catch (err) {
-      setLocalError((err as Error).message || "Unable to load security audit log.");
-    } finally {
-      setAuditLoading(false);
-    }
-  }, [isAdmin, isUnlocked, auditActionFilter, auditQuery]);
+  const allPermGroupsCollapsed = useMemo(
+    () => RESOLVED_PERMISSION_GROUPS.every((g) => Boolean(collapsedPermGroups[g.id])),
+    [collapsedPermGroups],
+  );
 
-  useEffect(() => {
-    if (subTab === "audit") {
-      void loadAuditLog();
-    }
-  }, [subTab, loadAuditLog]);
+  const togglePermGroup = (groupId: PermissionUiCategoryId) => {
+    setCollapsedPermGroups((prev) => ({
+      ...prev,
+      [groupId]: !prev[groupId],
+    }));
+  };
 
-  const handleExportAuditCsv = async () => {
-    if (exportingAuditCsv) return;
-    setExportingAuditCsv(true);
-    setLocalError(null);
-    try {
-      const params = new URLSearchParams({ format: "csv", limit: "500" });
-      if (auditActionFilter && auditActionFilter !== "all") {
-        params.set("action", auditActionFilter);
-      }
-      if (auditQuery.trim()) {
-        params.set("q", auditQuery.trim());
-      }
-      const headers: Record<string, string> = { "X-Requested-With": "Rikin" };
-      const token = getAuthToken();
-      if (token) headers["Authorization"] = `Bearer ${token}`;
-      const res = await fetch(`/api/admin/audit-log?${params.toString()}`, {
-        headers,
-        credentials: "include",
-      });
-      if (!res.ok) {
-        throw new Error("Unable to export security audit log CSV.");
-      }
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `rikin-security-audit-log-${new Date().toISOString().slice(0, 10)}.csv`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-    } catch (err) {
-      setLocalError((err as Error).message || "Unable to export audit log CSV.");
-    } finally {
-      setExportingAuditCsv(false);
-    }
+  const toggleAllPermGroups = () => {
+    const nextCollapsed = !allPermGroupsCollapsed;
+    setCollapsedPermGroups({
+      navigation: nextCollapsed,
+      dispatch_jobs: nextCollapsed,
+      inventory_parts: nextCollapsed,
+      billing_finance: nextCollapsed,
+      admin_security: nextCollapsed,
+    });
   };
 
   const handleSelectRole = (role: AdminRoleRecord) => {
@@ -399,7 +360,15 @@ export function UsersRolesView({
     if (!selectedRole) return;
     const isBuiltInAdmin = selectedRole.is_system && selectedRole.name.trim().toLowerCase() === "admin";
     if (isBuiltInAdmin && key === "action.users.manage") return;
-    setRoleDraftPerms((prev) => ({ ...prev, [key]: !prev[key] }));
+    setRoleDraftPerms((prev) => {
+      const nextVal = !prev[key];
+      const next = { ...prev, [key]: nextVal };
+      if (key === WHOLESALE_COST_PRIMARY_KEY || key === WHOLESALE_COST_LEGACY_KEY) {
+        next[WHOLESALE_COST_PRIMARY_KEY] = nextVal;
+        next[WHOLESALE_COST_LEGACY_KEY] = nextVal;
+      }
+      return next;
+    });
   };
 
   const handleSaveRole = async () => {
@@ -411,7 +380,7 @@ export function UsersRolesView({
       await api("PUT", `/api/admin/roles/${selectedRole.id}`, {
         ...(!selectedRole.is_system ? { name: roleDraftName.trim() } : {}),
         description: roleDraftDesc.trim(),
-        permissions: roleDraftPerms,
+        permissions: syncConsolidatedPermissionRecord(roleDraftPerms),
       });
       await loadAdminData();
       await refreshTechnicians();
@@ -628,10 +597,13 @@ export function UsersRolesView({
     if (savingUser) return;
     const trimmedEmail = userForm.email.trim();
     if (selectedModalRoleRequiresEmail && !trimmedEmail) {
-      setLocalError(`A valid email address is required for ${selectedModalRole?.name || "Admin"} accounts.`);
+      const msg = `A valid email address is required for ${selectedModalRole?.name || "Admin"} accounts.`;
+      setUserModalError(msg);
+      setLocalError(msg);
       return;
     }
     setSavingUser(true);
+    setUserModalError(null);
     setLocalError(null);
     setStatusMessage(null);
     try {
@@ -674,12 +646,15 @@ export function UsersRolesView({
         setStatusMessage(`Created account @${userForm.username.trim().toLowerCase()}.`);
       }
       setUserModalOpen(false);
+      setUserModalError(null);
       await loadAdminData();
       await refreshTechnicians();
       window.dispatchEvent(new Event(TECHNICIANS_REFRESH_EVENT));
       await onRefreshAuth();
     } catch (err) {
-      setLocalError((err as Error).message);
+      const msg = (err as Error).message;
+      setUserModalError(msg);
+      setLocalError(msg);
     } finally {
       setSavingUser(false);
     }
@@ -730,13 +705,18 @@ export function UsersRolesView({
     setLocalError(null);
     try {
       const payload: Record<string, boolean> = {};
-      for (const perm of PERMISSIONS_CATALOG) {
-        if (overrideData.rolePermissions[perm.key] || canUserOptInAboveRole(perm.key)) {
+      for (const perm of VISIBLE_PERMISSIONS_CATALOG) {
+        const roleAllows =
+          perm.key === WHOLESALE_COST_PRIMARY_KEY
+            ? overrideData.rolePermissions[WHOLESALE_COST_PRIMARY_KEY] === true ||
+              overrideData.rolePermissions[WHOLESALE_COST_LEGACY_KEY] === true
+            : overrideData.rolePermissions[perm.key] === true;
+        if (roleAllows || canUserOptInAboveRole(perm.key)) {
           payload[perm.key] = Boolean(overrideDraft[perm.key]);
         }
       }
       await api("PUT", `/api/admin/users/${overrideTarget.id}/permissions`, {
-        overrides: payload,
+        overrides: syncConsolidatedPermissionRecord(payload),
       });
       setOverrideTarget(null);
       await loadAdminData();
@@ -798,8 +778,12 @@ export function UsersRolesView({
     }
   };
 
+  const [revokingAdminSessionId, setRevokingAdminSessionId] = useState<string | null>(null);
+  const [revokingAllAdminSessions, setRevokingAllAdminSessions] = useState(false);
+
   const handleRevokeSession = async (sessionId: string) => {
-    if (!sessionsTarget) return;
+    if (!sessionsTarget || revokingAdminSessionId || revokingAllAdminSessions) return;
+    setRevokingAdminSessionId(sessionId);
     try {
       await api("DELETE", `/api/admin/sessions/${sessionId}`);
       setSessionsList((prev) => prev.filter((s) => s.id !== sessionId));
@@ -807,11 +791,14 @@ export function UsersRolesView({
       setStatusMessage(`Revoked device session for @${sessionsTarget.username}.`);
     } catch (err) {
       setError((err as Error).message);
+    } finally {
+      setRevokingAdminSessionId(null);
     }
   };
 
   const handleRevokeAllSessions = async () => {
-    if (!sessionsTarget) return;
+    if (!sessionsTarget || revokingAllAdminSessions || revokingAdminSessionId) return;
+    setRevokingAllAdminSessions(true);
     try {
       await api("DELETE", `/api/admin/users/${sessionsTarget.id}/sessions`);
       setSessionsList([]);
@@ -819,6 +806,8 @@ export function UsersRolesView({
       setStatusMessage(`Signed out all devices for @${sessionsTarget.username}.`);
     } catch (err) {
       setError((err as Error).message);
+    } finally {
+      setRevokingAllAdminSessions(false);
     }
   };
 
@@ -919,45 +908,34 @@ export function UsersRolesView({
           >
             <ShieldCheck size={15} /> Roles &amp; Permission Matrix ({roles.length})
           </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subTab === "audit"}
-            class={`segmented-tab${subTab === "audit" ? " active" : ""}`}
-            onClick={() => setSubTab("audit")}
-          >
-            <FileText size={15} /> Security Audit Log
-          </button>
         </div>
 
         <div class="action-btns">
           {subTab === "users" ? (
-            <button type="button" class="btn btn-primary btn-sm" onClick={openNewUserModal}>
-              <UserPlus size={14} /> Add User
-            </button>
-          ) : subTab === "roles" ? (
-            <button type="button" class="btn btn-primary btn-sm" onClick={() => openCreateRoleModal()}>
-              <Plus size={14} /> New Role
-            </button>
-          ) : (
             <>
-              <button
-                type="button"
-                class="btn btn-sm"
-                disabled={auditLoading}
-                onClick={() => void loadAuditLog()}
-              >
-                <RefreshCw size={13} /> Refresh
-              </button>
+              {seatLimits && seatLimits.maxUsers > 0 && (
+                <span
+                  class="text-muted"
+                  style={{ fontSize: "12.5px", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}
+                >
+                  {seatLimits.activeUsers} / {seatLimits.maxUsers} active seats
+                </span>
+              )}
               <button
                 type="button"
                 class="btn btn-primary btn-sm"
-                disabled={exportingAuditCsv}
-                onClick={() => void handleExportAuditCsv()}
+                onClick={() => {
+                  setUserModalError(null);
+                  openNewUserModal();
+                }}
               >
-                <Download size={13} /> {exportingAuditCsv ? "Exporting..." : "Export CSV"}
+                <UserPlus size={14} /> Add User
               </button>
             </>
+          ) : (
+            <button type="button" class="btn btn-primary btn-sm" onClick={() => openCreateRoleModal()}>
+              <Plus size={14} /> New Role
+            </button>
           )}
         </div>
       </div>
@@ -979,8 +957,8 @@ export function UsersRolesView({
       {loading ? (
         <div class="loading-text">Loading users and role permissions...</div>
       ) : subTab === "users" ? (
-        <div class="table-wrap">
-          <table class="data-table">
+        <div class="table-wrap users-accounts-table-wrap">
+          <table class="data-table users-accounts-table">
             <thead>
               <tr>
                 <th>User</th>
@@ -1127,165 +1105,56 @@ export function UsersRolesView({
             </tbody>
           </table>
         </div>
-      ) : subTab === "audit" ? (
-        <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: "10px",
-              flexWrap: "wrap",
-            }}
-          >
-            <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap", flex: 1 }}>
-              <div style={{ position: "relative", minWidth: "220px", flex: "1 1 240px", maxWidth: "340px" }}>
-                <Search
-                  size={14}
-                  style={{
-                    position: "absolute",
-                    left: "10px",
-                    top: "50%",
-                    transform: "translateY(-50%)",
-                    opacity: 0.6,
-                    pointerEvents: "none",
-                  }}
-                />
-                <input
-                  type="search"
-                  placeholder="Filter by actor, target user, or action..."
-                  value={auditQuery}
-                  onInput={(e) => setAuditQuery((e.target as HTMLInputElement).value)}
-                  style={{ paddingLeft: "30px", width: "100%" }}
-                />
-              </div>
-              <select
-                aria-label="Filter by security event type"
-                value={auditActionFilter}
-                onChange={(e) => setAuditActionFilter((e.target as HTMLSelectElement).value)}
-                style={{ minWidth: "210px" }}
-              >
-                <option value="all">All Security Events</option>
-                {auditActions.map((act) => (
-                  <option key={act} value={act}>
-                    {AUDIT_ACTION_LABELS[act]?.label || act}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <span class="text-muted mono-num" style={{ fontSize: "12px" }}>
-              Showing {auditEntries.length} of {auditTotal} events
-            </span>
-          </div>
-
-          {auditLoading && auditEntries.length === 0 ? (
-            <div class="loading-text">Loading security audit log...</div>
-          ) : auditEntries.length === 0 ? (
-            <div class="empty-state" style={{ padding: "32px 16px" }}>
-              <ShieldCheck size={30} />
-              <h3>No security events match your filter</h3>
-              <p class="text-muted">
-                Password resets, 2FA changes, backup code redemptions, recovery email updates, and session revocations
-                are recorded here automatically.
-              </p>
-            </div>
-          ) : (
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>Timestamp</th>
-                    <th>Event</th>
-                    <th>Actor</th>
-                    <th>Target Account</th>
-                    <th>Details</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {auditEntries.map((entry) => {
-                    const meta = AUDIT_ACTION_LABELS[entry.action];
-                    return (
-                      <tr key={entry.id}>
-                        <td class="mono-num text-muted" style={{ fontSize: "12px", whiteSpace: "nowrap" }}>
-                          {formatRelativeDate(entry.created_at)}
-                        </td>
-                        <td>
-                          <span class={`badge ${meta?.badgeClass || "badge-info"}`}>
-                            {meta?.label || entry.action}
-                          </span>
-                        </td>
-                        <td class="mono-num" style={{ fontSize: "12.5px" }}>
-                          {entry.actor_username ? `@${entry.actor_username}` : "system"}
-                        </td>
-                        <td style={{ fontSize: "12.5px" }}>
-                          {entry.target_username ? (
-                            <span>
-                              <strong>{entry.target_display_name || entry.target_username}</strong>{" "}
-                              <span class="mono-num text-muted">@{entry.target_username}</span>
-                            </span>
-                          ) : (
-                            <span class="text-muted">—</span>
-                          )}
-                        </td>
-                        <td class="text-muted" style={{ fontSize: "12px" }}>
-                          {formatAuditDetails(entry.metadata)}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
       ) : (
-        <div class="users-roles-grid">
-          <aside class="roles-sidebar-list">
+        <div class="roles-matrix-stack">
+          <div class="role-selector-bar" role="tablist" aria-label="Select role to configure permissions">
             {roles.map((r) => {
               const active = selectedRole?.id === r.id;
               return (
                 <button
                   key={r.id}
                   type="button"
-                  class={`role-list-card${active ? " is-selected" : ""}`}
+                  role="tab"
+                  aria-selected={active}
+                  class={`role-selector-pill${active ? " is-selected" : ""}`}
                   onClick={() => handleSelectRole(r)}
                 >
-                  <div class="role-list-card-top">
-                    <strong>{r.name}</strong>
-                    <span class="mono-num text-muted" style={{ fontSize: "11.5px" }}>
-                      {r.user_count} {r.user_count === 1 ? "user" : "users"}
-                    </span>
-                  </div>
-                  <div class="role-list-card-desc">
-                    {r.description || (r.is_system ? "Built-in role preset" : "Custom role")}
-                  </div>
-                  {r.is_system && <span class="role-system-tag">System Preset</span>}
+                  <span class="role-selector-pill-name">{r.name}</span>
+                  <span class="role-selector-pill-count mono-num">
+                    {r.user_count}
+                  </span>
                 </button>
               );
             })}
-          </aside>
+          </div>
 
           {selectedRole && (
             <section class="role-matrix-panel">
               <div class="role-matrix-head">
                 <div class="role-matrix-meta">
-                  {selectedRole.is_system ? (
-                    <h2>{selectedRole.name}</h2>
-                  ) : (
-                    <input
-                      type="text"
-                      class="role-title-input"
-                      value={roleDraftName}
-                      onInput={(e) => setRoleDraftName((e.target as HTMLInputElement).value)}
-                      maxLength={60}
-                    />
-                  )}
-                  <input
-                    type="text"
+                  <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                    {selectedRole.is_system ? (
+                      <h2 style={{ margin: 0 }}>{selectedRole.name}</h2>
+                    ) : (
+                      <input
+                        type="text"
+                        class="role-title-input"
+                        value={roleDraftName}
+                        onInput={(e) => setRoleDraftName((e.target as HTMLInputElement).value)}
+                        maxLength={60}
+                      />
+                    )}
+                    {selectedRole.is_system && <span class="role-system-tag">System Preset</span>}
+                    <span class="text-muted mono-num" style={{ fontSize: "12px" }}>
+                      {selectedRole.user_count} {selectedRole.user_count === 1 ? "user assigned" : "users assigned"}
+                    </span>
+                  </div>
+                  <textarea
+                    rows={2}
                     class="role-desc-input"
                     placeholder="Role description..."
                     value={roleDraftDesc}
-                    onInput={(e) => setRoleDraftDesc((e.target as HTMLInputElement).value)}
+                    onInput={(e) => setRoleDraftDesc((e.target as HTMLTextAreaElement).value)}
                     maxLength={240}
                   />
                 </div>
@@ -1329,75 +1198,91 @@ export function UsersRolesView({
                 </div>
               </div>
 
-              <p class="role-ceiling-note">
-                Role permissions act as a strict ceiling: disabling a permission here immediately locks it OFF for
-                every user in this role, regardless of per-user settings.
-              </p>
+              <div class="role-matrix-subbar">
+                <p class="role-ceiling-note" style={{ margin: 0, flex: 1 }}>
+                  Role permissions act as a strict ceiling: disabling a permission here immediately locks it OFF for
+                  every user in this role, regardless of per-user settings.
+                </p>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  onClick={toggleAllPermGroups}
+                  style={{ flexShrink: 0 }}
+                >
+                  {allPermGroupsCollapsed ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
+                  {allPermGroupsCollapsed ? "Expand All" : "Collapse All"}
+                </button>
+              </div>
 
-              <div class="perm-groups-grid">
-                <div class="perm-group-card">
-                  <h3>Tab &amp; Screen Visibility</h3>
-                  <div class="perm-list">
-                    {TAB_PERMS.map((perm) => {
-                      const enabled = Boolean(roleDraftPerms[perm.key]);
-                      return (
-                        <label key={perm.key} class="perm-toggle-row">
-                          <div class="perm-toggle-info">
-                            <strong>{perm.label}</strong>
-                            <span>{perm.description}</span>
-                          </div>
-                          <button
-                            type="button"
-                            role="switch"
-                            aria-checked={enabled}
-                            class={`perm-switch${enabled ? " is-on" : ""}`}
-                            onClick={() => handleToggleRolePerm(perm.key)}
-                          >
-                            <span class="perm-switch-thumb" />
-                          </button>
-                        </label>
-                      );
-                    })}
-                  </div>
-                </div>
+              <div class="perm-accordion-grid">
+                {RESOLVED_PERMISSION_GROUPS.map((group) => {
+                  const collapsed = Boolean(collapsedPermGroups[group.id]);
+                  const enabledCount = group.items.reduce((acc, perm) => {
+                    const lockedOn = isSelectedBuiltInAdmin && perm.key === "action.users.manage";
+                    return acc + (lockedOn || Boolean(roleDraftPerms[perm.key]) ? 1 : 0);
+                  }, 0);
+                  return (
+                    <div
+                      key={group.id}
+                      class={`perm-group-card perm-accordion-card${collapsed ? " is-collapsed" : ""}`}
+                    >
+                      <button
+                        type="button"
+                        class="perm-accordion-trigger"
+                        aria-expanded={!collapsed}
+                        onClick={() => togglePermGroup(group.id)}
+                      >
+                        <div class="perm-accordion-heading">
+                          <h3>{group.title}</h3>
+                          <span class="perm-accordion-desc">{group.description}</span>
+                        </div>
+                        <div class="perm-accordion-meta">
+                          <span class="perm-accordion-count mono-num">
+                            {enabledCount} / {group.items.length}
+                          </span>
+                          {collapsed ? <ChevronDown size={15} /> : <ChevronUp size={15} />}
+                        </div>
+                      </button>
 
-                <div class="perm-group-card">
-                  <h3>Operational &amp; Financial Actions</h3>
-                  <div class="perm-list">
-                    {ACTION_PERMS.map((perm) => {
-                      const lockedOn = isSelectedBuiltInAdmin && perm.key === "action.users.manage";
-                      const enabled = lockedOn ? true : Boolean(roleDraftPerms[perm.key]);
-                      return (
-                        <label
-                          key={perm.key}
-                          class={`perm-toggle-row${lockedOn ? " is-locked" : ""}`}
-                        >
-                          <div class="perm-toggle-info">
-                            <div class="perm-title-line">
-                              <strong>{perm.label}</strong>
-                              {lockedOn && (
-                                <span class="perm-locked-badge">
-                                  <Lock size={11} /> Locked ON for Admin
-                                </span>
-                              )}
-                            </div>
-                            <span>{perm.description}</span>
-                          </div>
-                          <button
-                            type="button"
-                            role="switch"
-                            aria-checked={enabled}
-                            disabled={lockedOn}
-                            class={`perm-switch${enabled ? " is-on" : ""}`}
-                            onClick={() => handleToggleRolePerm(perm.key)}
-                          >
-                            <span class="perm-switch-thumb" />
-                          </button>
-                        </label>
-                      );
-                    })}
-                  </div>
-                </div>
+                      {!collapsed && (
+                        <div class="perm-list">
+                          {group.items.map((perm) => {
+                            const lockedOn = isSelectedBuiltInAdmin && perm.key === "action.users.manage";
+                            const enabled = lockedOn ? true : Boolean(roleDraftPerms[perm.key]);
+                            return (
+                              <label
+                                key={perm.key}
+                                class={`perm-toggle-row${lockedOn ? " is-locked" : ""}`}
+                              >
+                                <div class="perm-toggle-info">
+                                  <div class="perm-title-line">
+                                    <strong>{perm.label}</strong>
+                                    {lockedOn && (
+                                      <span class="perm-locked-badge">
+                                        <Lock size={11} /> Locked ON for Admin
+                                      </span>
+                                    )}
+                                  </div>
+                                  <span>{perm.description}</span>
+                                </div>
+                                <button
+                                  type="button"
+                                  role="switch"
+                                  aria-checked={enabled}
+                                  disabled={lockedOn}
+                                  class={`perm-switch${enabled ? " is-on" : ""}`}
+                                  onClick={() => handleToggleRolePerm(perm.key)}
+                                >
+                                  <span class="perm-switch-thumb" />
+                                </button>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             </section>
           )}
@@ -1478,6 +1363,12 @@ export function UsersRolesView({
               </button>
             </div>
             <form onSubmit={(e) => void handleSaveUser(e)} class="modal-body">
+              {userModalError && (
+                <div class="login-error" role="alert" style={{ marginBottom: "12px" }}>
+                  <ShieldAlert size={15} />
+                  <span>{userModalError}</span>
+                </div>
+              )}
               <div class="settings-form-grid">
                 <div class="form-group">
                   <label htmlFor="u-username">Username</label>
@@ -1939,15 +1830,16 @@ export function UsersRolesView({
                 <div class="loading-text">Loading permission overrides...</div>
               ) : (
                 <div class="perm-groups-grid">
-                  {[
-                    { title: "Tab & Screen Visibility", items: TAB_PERMS },
-                    { title: "Operational & Financial Actions", items: ACTION_PERMS },
-                  ].map((group) => (
-                    <div key={group.title} class="perm-group-card">
+                  {RESOLVED_PERMISSION_GROUPS.map((group) => (
+                    <div key={group.id} class="perm-group-card">
                       <h3>{group.title}</h3>
                       <div class="perm-list">
                         {group.items.map((perm) => {
-                          const roleAllowed = overrideData.rolePermissions[perm.key] === true;
+                          const roleAllowed =
+                            perm.key === WHOLESALE_COST_PRIMARY_KEY
+                              ? overrideData.rolePermissions[WHOLESALE_COST_PRIMARY_KEY] === true ||
+                                overrideData.rolePermissions[WHOLESALE_COST_LEGACY_KEY] === true
+                              : overrideData.rolePermissions[perm.key] === true;
                           const allowOptIn = canUserOptInAboveRole(perm.key);
                           const canToggle = roleAllowed || allowOptIn;
                           const effectiveOn = canToggle && Boolean(overrideDraft[perm.key]);
@@ -1983,10 +1875,14 @@ export function UsersRolesView({
                                 class={`perm-switch${effectiveOn ? " is-on" : ""}`}
                                 onClick={() =>
                                   canToggle &&
-                                  setOverrideDraft((prev) => ({
-                                    ...prev,
-                                    [perm.key]: !prev[perm.key],
-                                  }))
+                                  setOverrideDraft((prev) => {
+                                    const nextVal = !prev[perm.key];
+                                    const next = { ...prev, [perm.key]: nextVal };
+                                    if (perm.key === WHOLESALE_COST_PRIMARY_KEY) {
+                                      next[WHOLESALE_COST_LEGACY_KEY] = nextVal;
+                                    }
+                                    return next;
+                                  })
                                 }
                               >
                                 <span class="perm-switch-thumb" />
@@ -2065,9 +1961,10 @@ export function UsersRolesView({
                       <button
                         type="button"
                         class="btn btn-sm"
+                        disabled={revokingAdminSessionId !== null || revokingAllAdminSessions}
                         onClick={() => void handleRevokeSession(s.id)}
                       >
-                        Revoke
+                        {revokingAdminSessionId === s.id ? "Revoking..." : "Revoke"}
                       </button>
                     </div>
                   ))}
@@ -2078,9 +1975,10 @@ export function UsersRolesView({
                   <button
                     type="button"
                     class="btn btn-danger btn-sm"
+                    disabled={revokingAllAdminSessions || revokingAdminSessionId !== null}
                     onClick={() => void handleRevokeAllSessions()}
                   >
-                    Sign Out All Devices
+                    {revokingAllAdminSessions ? "Signing Out..." : "Sign Out All Devices"}
                   </button>
                 ) : (
                   <span />

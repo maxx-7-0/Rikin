@@ -228,8 +228,8 @@ export function LoginView({
       setErr("Reset token is missing. Please open the full link from your email or request a new one.");
       return;
     }
-    if (newPassword.length < 6) {
-      setErr("New password must be at least 6 characters.");
+    if (newPassword.length < 12) {
+      setErr("New password must be at least 12 characters.");
       return;
     }
     if (newPassword !== confirmPassword) {
@@ -508,12 +508,12 @@ export function LoginView({
                   type={showNewPassword ? "text" : "password"}
                   autoComplete="new-password"
                   required
-                  minLength={6}
+                  minLength={12}
                   autoFocus={Boolean(initialResetToken)}
                   disabled={busy || isOffline}
                   value={newPassword}
                   onInput={(e) => setNewPassword((e.target as HTMLInputElement).value)}
-                  placeholder="At least 6 characters"
+                  placeholder="At least 12 characters"
                 />
                 <button
                   type="button"
@@ -534,7 +534,7 @@ export function LoginView({
                 type={showNewPassword ? "text" : "password"}
                 autoComplete="new-password"
                 required
-                minLength={6}
+                minLength={12}
                 disabled={busy || isOffline}
                 value={confirmPassword}
                 onInput={(e) => setConfirmPassword((e.target as HTMLInputElement).value)}

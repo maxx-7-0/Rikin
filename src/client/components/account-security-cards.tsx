@@ -315,6 +315,7 @@ export function AccountSecurityCards({
   };
 
   const handleRevokeSession = async (sessionRecord: AdminUserSessionRecord) => {
+    if (revokingSessionId || revokingOthers) return;
     setRevokingSessionId(sessionRecord.id);
     onError(null);
     try {
@@ -333,6 +334,7 @@ export function AccountSecurityCards({
   };
 
   const handleRevokeOtherSessions = async () => {
+    if (revokingOthers || revokingSessionId) return;
     setRevokingOthers(true);
     onError(null);
     try {
@@ -777,7 +779,7 @@ export function AccountSecurityCards({
               <button
                 type="button"
                 class="btn btn-sm btn-danger"
-                disabled={revokingOthers}
+                disabled={revokingOthers || revokingSessionId !== null}
                 onClick={() => void handleRevokeOtherSessions()}
               >
                 <Trash2 size={13} /> {revokingOthers ? "Signing Out..." : `Sign Out Other Devices (${otherSessionsCount})`}
@@ -823,7 +825,7 @@ export function AccountSecurityCards({
                 <button
                   type="button"
                   class={`btn btn-sm ${s.is_current ? "" : "btn-danger"}`}
-                  disabled={revokingSessionId === s.id}
+                  disabled={revokingSessionId !== null || revokingOthers}
                   onClick={() => void handleRevokeSession(s)}
                 >
                   {revokingSessionId === s.id

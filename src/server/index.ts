@@ -1,6 +1,11 @@
 import { createApp, createRoute, z } from "./app-factory.js";
 import type { DBEnv } from "./db.js";
-import { query, get, run, runInTransactionSync } from "./db.js";
+import { query, get, getRawDatabase, run, runInTransactionSync } from "./db.js";
+import { getPublicRuntimeConfig, getRuntimeConfig } from "./config.js";
+import {
+  detectFreshDatabaseForProvisioning,
+  ensureFirstBootProvisioning,
+} from "./lib/first-boot-provision.js";
 import { equipmentApp } from "./equipment.js";
 import { fsmExtensionsApp, ensureFsmMigrations } from "./fsm-extensions.js";
 import {
@@ -150,7 +155,9 @@ const app = createApp<Env>({
 });
 
 let uuidReady = false;
+let firstBootDbRef: unknown = null;
 app.use("*", async (c, next) => {
+  const cfg = getRuntimeConfig();
   if (!uuidReady) {
     const column = await get<{ type: string }>("SELECT type FROM pragma_table_info('customers') WHERE name = 'id'");
     if (column?.type !== "TEXT") return c.json({ error: "Database upgrade required: back up the database and apply the UUID migration before using this version." }, 503);
@@ -163,6 +170,11 @@ app.use("*", async (c, next) => {
   await ensurePartsBoxesSchema();
   await ensurePartUnitsSchema();
   await ensureAiSchema();
+  const currentDb = getRawDatabase();
+  const shouldRunFirstBoot = firstBootDbRef !== currentDb;
+  const wasFreshBeforeAuthSeed = shouldRunFirstBoot
+    ? await detectFreshDatabaseForProvisioning()
+    : false;
   await ensureAuthRbacSchema();
   await ensureCustomizationSchema();
   await ensureCommsSchema();
@@ -171,11 +183,32 @@ app.use("*", async (c, next) => {
   await ensureLiveGpsSchema();
   await ensureBridgeSchema();
   await ensureReviewSchema();
+  if (shouldRunFirstBoot) {
+    await ensureFirstBootProvisioning(wasFreshBeforeAuthSeed);
+    firstBootDbRef = currentDb;
+  }
   await ensureAccountingSchema();
   await ensureMobileSchema();
   await ensureRealtimeSchema();
   await ensureTicketWorkflowSchema();
   await ensureBillingPipelineSchema();
+
+  // Opt-in CORS allow-list: stays completely inactive when CORS_ALLOWED_ORIGINS is unset
+  // so existing Service Elite, Rikin Field WebView, and extension bridge requests are unchanged.
+  if (cfg.corsAllowedOrigins.length > 0 && c.req.path.startsWith("/api/")) {
+    const reqOrigin = (c.req.header("origin") || "").trim().replace(/\/+$/, "");
+    if (reqOrigin && cfg.corsAllowedOrigins.includes(reqOrigin)) {
+      c.header("Access-Control-Allow-Origin", reqOrigin);
+      c.header("Vary", "Origin");
+      c.header("Access-Control-Allow-Credentials", "true");
+      c.header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+      c.header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Idempotency-Key");
+      if (c.req.method.toUpperCase() === "OPTIONS") {
+        return c.body(null, 204);
+      }
+    }
+  }
+
   c.header("X-Content-Type-Options", "nosniff");
   c.header("Referrer-Policy", "strict-origin-when-cross-origin");
   c.header("Permissions-Policy", "camera=(self), microphone=(self), geolocation=(self), fullscreen=(self)");
@@ -207,6 +240,10 @@ app.get("/api/health", async (c) => {
 
 app.use("/api/*", globalApiAuthMiddleware);
 app.use("/api/*", idempotentMutationMiddleware);
+
+app.get("/api/runtime-config", (c) => {
+  return c.json(getPublicRuntimeConfig(), 200);
+});
 
 app.route("/", realtimeEventsApp);
 app.route("/", ticketWorkflowsApp);

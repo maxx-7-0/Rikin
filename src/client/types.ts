@@ -81,6 +81,8 @@ export interface StaffSessionUser {
   adminUnlocked: boolean;
   adminUnlockedUntil: string | null;
   sessionExpiresAt: string;
+  defaultOfflineStorage?: boolean;
+  default_offline_storage?: boolean;
   offlineCached?: boolean;
 }
 
@@ -92,7 +94,10 @@ export interface AuthStatusState {
   offlineCached?: boolean;
   adminUnlocked?: boolean;
   adminUnlockedUntil?: string | null;
+  expires_at?: string | null;
   sessionExpiresAt?: string | null;
+  defaultOfflineStorage?: boolean;
+  default_offline_storage?: boolean;
   landingRoute?: string;
   accounting_enabled?: boolean;
   user: StaffSessionUser | null;
@@ -103,6 +108,7 @@ export interface AdminRoleRecord {
   name: string;
   description: string;
   is_system: boolean;
+  default_offline_storage?: boolean;
   user_count: number;
   permissions: EffectivePermissionsMap;
   created_at: string;
@@ -1420,6 +1426,25 @@ export interface AiPresetDefinition {
   notes: string;
 }
 
+export type EncryptedSettingVaultStatus =
+  | "valid"
+  | "unreadable_or_invalid"
+  | "env_fallback"
+  | "unset";
+
+export type AiPlaintextSettingKey =
+  | "ai_provider_mode"
+  | "ai_base_url"
+  | "ai_model"
+  | "ai_cli_command";
+
+export interface AiPlaintextFieldWarning {
+  key: AiPlaintextSettingKey;
+  label: string;
+  value_preview: string;
+  reason: string;
+}
+
 export interface AiSettingsPublic {
   enabled: boolean;
   configured: boolean;
@@ -1449,6 +1474,17 @@ export interface AiSettingsPublic {
   cli_unavailable_reason: string;
   allowed_cli_executables: string[];
   presets: AiPresetDefinition[];
+  ai_api_key_vault_status?: EncryptedSettingVaultStatus;
+  ai_managed_virtual_api_key_vault_status?: EncryptedSettingVaultStatus;
+  vault_status?: {
+    ai_api_key: EncryptedSettingVaultStatus;
+    ai_managed_virtual_api_key: EncryptedSettingVaultStatus;
+  };
+  vault_env_fallback?: {
+    ai_api_key: boolean;
+    ai_managed_virtual_api_key: boolean;
+  };
+  field_warnings?: AiPlaintextFieldWarning[];
 }
 
 export interface AiIngestionLog {
@@ -1657,6 +1693,7 @@ export interface SafeSmtpSettings {
   smtp_user: string;
   smtp_pass_masked: string;
   has_smtp_pass: boolean;
+  smtp_pass_vault_status?: EncryptedSettingVaultStatus;
   smtp_from_name: string;
   event_toggles: NotificationEventToggles;
 }

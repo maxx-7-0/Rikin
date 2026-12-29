@@ -19,6 +19,7 @@ import { ensureFsmMigrations } from "../fsm-extensions.js";
 import { dispatchLifecycleNotification } from "../lib/notifications.js";
 import { resolveRequestPublicOrigin, scheduleReviewRequestForWorkOrder } from "./reviews.js";
 import { emitRealtimeEvent } from "../lib/realtime-bus.js";
+import { isTimestampNewer, mergeStaleOfflineNote } from "../lib/offline-conflict.js";
 
 const rootDir = fileURLToPath(new URL("../../..", import.meta.url));
 const uploadsDir = (process.env.UPLOADS_DIR || "").trim()
@@ -1191,10 +1192,19 @@ async function handlePatchTicket(c: import("hono").Context) {
     return c.json({ ok: true, ticket, merged_fields: [] }, 200);
   }
 
+  const baseUpdatedAt = typeof body.base_updated_at === "string" ? body.base_updated_at : null;
+  const offlineEditedAt = typeof body.offline_edited_at === "string" ? body.offline_edited_at : null;
+  const actorInfo = await resolveActorFromContext(c);
+
   // Atomic field-level diff merge inside one SQLite transaction
   const txResult = runInTransactionSync((db) => {
     const fresh = db.prepare("SELECT * FROM jobs WHERE id = ?").get(id) as Record<string, unknown> | undefined;
     if (!fresh) return { status: "not_found" as const };
+
+    const isStaleByTimestamp = isTimestampNewer(
+      typeof fresh.updated_at === "string" ? fresh.updated_at : null,
+      baseUpdatedAt,
+    );
 
     const conflictingFields: Array<{
       field: string;
@@ -1205,10 +1215,64 @@ async function handlePatchTicket(c: import("hono").Context) {
       client: unknown;
       server: unknown;
     }> = [];
+    const statusConflicts: Array<{
+      field: string;
+      reason: string;
+      base_updated_at: string | null;
+      server_updated_at: string | null;
+      server_value: unknown;
+      client_value: unknown;
+    }> = [];
+    const mergedNoteFields: string[] = [];
     const fieldsToUpdate: Record<string, unknown> = {};
 
     for (const [field, clientVal] of Object.entries(sanitizedChanges)) {
       const serverVal = fresh[field];
+
+      // Auto-merge stale notes / completion_notes on base_updated_at offline replays
+      // while preserving existing base_version / base_snapshot 409 conflict contract.
+      if (
+        (field === "notes" || field === "completion_notes") &&
+        typeof clientVal === "string" &&
+        !valuesEqual(serverVal, clientVal) &&
+        isStaleByTimestamp
+      ) {
+        const merged = mergeStaleOfflineNote({
+          serverNote: typeof serverVal === "string" ? serverVal : "",
+          clientNote: clientVal,
+          baseNote:
+            baseValues && typeof baseValues[field] === "string"
+              ? (baseValues[field] as string)
+              : null,
+          authorName: actorInfo.actorName || "Offline user",
+          timestampIso: offlineEditedAt || new Date().toISOString(),
+          mutationId: clientMutationId || null,
+        });
+        if (merged.appended) {
+          fieldsToUpdate[field] = merged.merged;
+          mergedNoteFields.push(field);
+        }
+        continue;
+      }
+
+      // Non-destructive status conflict record when base_updated_at is older than live server row
+      if (
+        field === "status" &&
+        isStaleByTimestamp &&
+        !valuesEqual(serverVal, clientVal)
+      ) {
+        statusConflicts.push({
+          field: "status",
+          reason: "Offline status change conflicted with a newer online update; server status preserved.",
+          base_updated_at: baseUpdatedAt,
+          server_updated_at: typeof fresh.updated_at === "string" ? fresh.updated_at : null,
+          server_value: serverVal ?? null,
+          client_value: clientVal ?? null,
+        });
+        fieldsToUpdate.has_sync_conflict = 1;
+        continue;
+      }
+
       if (baseValues && Object.prototype.hasOwnProperty.call(baseValues, field)) {
         const baseVal = baseValues[field];
         // Conflict ONLY when both server and client changed the exact same field to different values
@@ -1243,6 +1307,8 @@ async function handlePatchTicket(c: import("hono").Context) {
         status: "noop" as const,
         version: Number(fresh.version || 1),
         mergedFields: [] as string[],
+        mergedNoteFields,
+        statusConflicts,
       };
     }
 
@@ -1262,6 +1328,8 @@ async function handlePatchTicket(c: import("hono").Context) {
       status: "updated" as const,
       version: Number(updatedRow?.version || Number(fresh.version || 1) + 1),
       mergedFields: keys,
+      mergedNoteFields,
+      statusConflicts,
       applied: fieldsToUpdate,
     };
   });
@@ -1305,11 +1373,16 @@ async function handlePatchTicket(c: import("hono").Context) {
   }
 
   const ticket = await hydrateTicketPayload(id, allowCosts);
+  const statusConflicts = "statusConflicts" in txResult ? txResult.statusConflicts || [] : [];
+  const mergedNoteFields = "mergedNoteFields" in txResult ? txResult.mergedNoteFields || [] : [];
   return c.json(
     {
       ok: true,
       version: txResult.version,
       merged_fields: txResult.mergedFields,
+      merged_note_fields: mergedNoteFields,
+      sync_conflict: statusConflicts.length > 0,
+      conflicts: statusConflicts,
       ticket,
     },
     200,

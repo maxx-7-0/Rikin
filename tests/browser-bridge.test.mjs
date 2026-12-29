@@ -315,12 +315,12 @@ test("Browser Bridge schema, PIN-gated admin settings, constant-time Bearer auth
     const spCf = JSON.parse(spJob.custom_fields || "{}");
     assert.equal(spCf[warrantyFieldKey], "RNN261216055699");
     assert.equal(spCf.cf_brand, "LG");
-    assert.equal(spCf.cf_dispatch_source, "ServicePower");
+    assert.equal(spCf.dispatch_source, "ServicePower");
     assert.equal(spCf.cf_appliance_type, "Dryer");
 
-    // Verify "ServicePower" was auto-added to cf_dispatch_source dropdown options
+    // Verify "ServicePower" was auto-added to built-in dispatch_source dropdown options
     const sourceDefRow = await get(
-      "SELECT options_json FROM custom_field_definitions WHERE entity_type = 'job' AND field_key = 'cf_dispatch_source'",
+      "SELECT options_json FROM core_field_overrides WHERE entity_type = 'job' AND field_key = 'dispatch_source'",
     );
     const sourceOptions = JSON.parse(sourceDefRow.options_json || "[]");
     assert.ok(sourceOptions.includes("ServicePower"), "ServicePower should be auto-added to Dispatch Source options");
@@ -439,12 +439,12 @@ test("Browser Bridge schema, PIN-gated admin settings, constant-time Bearer auth
     assert.equal(partialAfter.notes, "Original dispatcher issue note", "Dedupe backfill must leave notes intact");
     assert.ok(partialAfter.asset_id, "Dedupe backfill should link missing equipment");
     const backfilledCf = JSON.parse(partialAfter.custom_fields || "{}");
-    assert.equal(backfilledCf.cf_dispatch_source, "ServicePower", "Already-populated custom fields must not be overwritten");
+    assert.equal(backfilledCf.dispatch_source, "ServicePower", "Already-populated custom fields must not be overwritten");
     assert.equal(backfilledCf.cf_brand, "Bosch");
     assert.equal(backfilledCf.cf_appliance_type, "Dishwasher");
     assert.equal(backfilledCf[warrantyFieldKey], "RNN261216000099");
     const sourceDefAfterBackfill = await get(
-      "SELECT options_json FROM custom_field_definitions WHERE entity_type = 'job' AND field_key = 'cf_dispatch_source'",
+      "SELECT options_json FROM core_field_overrides WHERE entity_type = 'job' AND field_key = 'dispatch_source'",
     );
     const sourceOptionsAfterBackfill = JSON.parse(sourceDefAfterBackfill.options_json || "[]");
     assert.equal(

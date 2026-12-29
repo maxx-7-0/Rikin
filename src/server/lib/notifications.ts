@@ -4,12 +4,15 @@ import {
   deleteAppSetting,
   emitWebhookEvent,
   getEncryptedAppSetting,
+  getEncryptedSettingStatus,
   getWorkspaceSettings,
   hasEncryptedAppSetting,
   resolveAndValidateWebhookUrl,
   setEncryptedAppSetting,
+  type EncryptedSettingVaultStatus,
   type WorkspaceSettings,
 } from "../fsm-auth-webhooks.js";
+import { isObviousPlaceholder } from "./first-boot-provision.js";
 import { getOrCreatePortalToken } from "../fsm-suite.js";
 import {
   broadcastJobMessage,
@@ -45,6 +48,7 @@ export interface LiveSmtpSettings {
   smtp_user: string;
   smtp_pass: string;
   has_smtp_pass: boolean;
+  smtp_pass_vault_status: EncryptedSettingVaultStatus;
   smtp_from_name: string;
   event_toggles: NotificationEventToggles;
 }
@@ -69,6 +73,7 @@ export interface SafeSmtpSettings {
   smtp_user: string;
   smtp_pass_masked: string;
   has_smtp_pass: boolean;
+  smtp_pass_vault_status: EncryptedSettingVaultStatus;
   smtp_from_name: string;
   event_toggles: NotificationEventToggles;
 }
@@ -210,10 +215,10 @@ export async function getLiveSmtpSettings(): Promise<LiveSmtpSettings> {
     [...SETTING_KEYS],
   );
   const map = new Map(rows.map((r) => [r.key, r.value]));
-  const [decryptedPass, hasPass] = await Promise.all([
-    getEncryptedAppSetting("smtp_pass_encrypted"),
-    hasEncryptedAppSetting("smtp_pass_encrypted"),
-  ]);
+  const smtpPassStatus = await getEncryptedSettingStatus("smtp_pass_encrypted", {
+    validator: (v) => v.length > 0 && !isObviousPlaceholder(v),
+  });
+  const decryptedPass = smtpPassStatus.isValid ? await getEncryptedAppSetting("smtp_pass_encrypted") : "";
 
   const rawPort = parseInt(map.get("smtp_port") || String(SMTP_DEFAULTS.smtp_port), 10);
   const smtpPort = Number.isFinite(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : SMTP_DEFAULTS.smtp_port;
@@ -225,7 +230,8 @@ export async function getLiveSmtpSettings(): Promise<LiveSmtpSettings> {
     smtp_secure: parseBoolSetting(map.get("smtp_secure"), SMTP_DEFAULTS.smtp_secure),
     smtp_user: (map.get("smtp_user") || SMTP_DEFAULTS.smtp_user).trim(),
     smtp_pass: decryptedPass,
-    has_smtp_pass: hasPass && decryptedPass.length > 0,
+    has_smtp_pass: smtpPassStatus.isValid,
+    smtp_pass_vault_status: smtpPassStatus.vaultStatus,
     smtp_from_name: (map.get("smtp_from_name") || SMTP_DEFAULTS.smtp_from_name).trim() || SMTP_DEFAULTS.smtp_from_name,
     event_toggles: {
       booking_confirmed: {
@@ -254,6 +260,7 @@ export async function getSafeSmtpSettingsForUi(): Promise<SafeSmtpSettings> {
     smtp_user: live.smtp_user,
     smtp_pass_masked: live.has_smtp_pass ? MASKED_PASSWORD_SENTINEL : "",
     has_smtp_pass: live.has_smtp_pass,
+    smtp_pass_vault_status: live.smtp_pass_vault_status,
     smtp_from_name: live.smtp_from_name,
     event_toggles: live.event_toggles,
   };

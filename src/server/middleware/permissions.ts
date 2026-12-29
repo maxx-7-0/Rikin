@@ -4,10 +4,12 @@ import type { PermissionKey } from "../../shared/permissions.js";
 import {
   ensureAuthRbacSchema,
   resolveUserSession,
+  unlockAdminSudoWindow,
   type AuthenticatedSession,
 } from "../lib/auth-store.js";
 
 const SESSION_CTX_KEY = "__rikin_auth_session";
+const ADMIN_PIN_REFRESHED_CTX_KEY = "__rikin_admin_pin_refreshed";
 
 const PUBLIC_EXACT_PATHS = new Set<string>([
   "/api/auth/login",
@@ -237,17 +239,34 @@ export async function checkPermission(
     };
   }
 
-  if (options?.requireAdminStepUp && !session.adminUnlocked) {
-    return {
-      session,
-      errorResponse: c.json(
-        {
-          error: "Admin PIN verification is required to unlock sensitive settings.",
-          code: "ADMIN_PIN_REQUIRED",
-        },
-        403,
-      ),
-    };
+  if (options?.requireAdminStepUp) {
+    if (!session.adminUnlocked) {
+      return {
+        session,
+        errorResponse: c.json(
+          {
+            error: "Admin PIN verification is required to unlock sensitive settings.",
+            code: "ADMIN_PIN_REQUIRED",
+          },
+          403,
+        ),
+      };
+    }
+
+    const reqPath = new URL(c.req.url).pathname;
+    if (reqPath !== "/api/auth/lock-admin-pin") {
+      const ctxBag = c as unknown as Record<string, unknown>;
+      const existingRefreshed = ctxBag[ADMIN_PIN_REFRESHED_CTX_KEY] as string | undefined;
+      if (existingRefreshed) {
+        session.adminUnlockedUntil = existingRefreshed;
+        c.header("X-Admin-Unlocked-Until", existingRefreshed);
+      } else {
+        const refreshedUntil = await unlockAdminSudoWindow(session.sessionId);
+        session.adminUnlockedUntil = refreshedUntil;
+        ctxBag[ADMIN_PIN_REFRESHED_CTX_KEY] = refreshedUntil;
+        c.header("X-Admin-Unlocked-Until", refreshedUntil);
+      }
+    }
   }
 
   return { session, errorResponse: null };
@@ -268,7 +287,7 @@ export function requirePermission(
 }
 
 /**
- * Hono middleware factory requiring Admin role + `action.users.manage` + active 15-min Step-Up PIN window.
+ * Hono middleware factory requiring Admin role + `action.users.manage` + active 20-min sliding Step-Up PIN window.
  */
 export function requireAdminSudo(): MiddlewareHandler {
   return requirePermission("action.users.manage", {
@@ -411,3 +430,102 @@ export function redactWholesaleFields<T>(value: T, allowCosts: boolean): T {
   }
   return value;
 }
+
+const SENSITIVE_NO_STORE_EXACT_OR_PREFIXES = [
+  "/api/admin",
+  "/api/settings",
+  "/api/vault",
+  "/api/stripe",
+  "/api/payments",
+  "/api/payment-methods",
+  "/api/invoices",
+  "/api/billing",
+  "/api/webhooks",
+  "/api/terminal",
+  "/api/audit-log",
+  "/api/auth/",
+];
+
+const SENSITIVE_TICKET_PAYMENT_RE =
+  /^\/api\/(?:tickets|jobs|invoices)\/[^/]+\/(?:payments|payment-attempts|terminal|checkout|refund|void|pay)(?:\/|$)/i;
+
+const WHOLESALE_CACHEABLE_GET_RE =
+  /^\/api\/(?:materials|pricebook|inventory\/stock|parts-boxes|part-units|parts-orders|jobs\/[^/]+|tickets\/[^/]+|quotes(?:\/[^/]+)?)$/i;
+
+/**
+ * Returns true for admin, vault, settings, Stripe, payment, invoice, billing,
+ * webhook, auth, and audit endpoints that must never be cached offline or in HTTP caches.
+ */
+export function isSensitiveNoStoreApiPath(pathname: string): boolean {
+  const lower = (pathname || "").toLowerCase();
+  if (
+    SENSITIVE_NO_STORE_EXACT_OR_PREFIXES.some(
+      (prefix) => lower === prefix || lower.startsWith(prefix.endsWith("/") ? prefix : `${prefix}/`),
+    )
+  ) {
+    return true;
+  }
+  return SENSITIVE_TICKET_PAYMENT_RE.test(lower);
+}
+
+/**
+ * Returns true when a JSON payload contains any wholesale cost/margin key anywhere in its object graph.
+ */
+export function containsWholesaleCostFields(value: unknown, depth = 0): boolean {
+  if (depth > 8 || value === null || value === undefined || typeof value !== "object") return false;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (containsWholesaleCostFields(item, depth + 1)) return true;
+    }
+    return false;
+  }
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (COST_REDACTED_KEYS.has(k) && v !== undefined && v !== null) {
+      return true;
+    }
+    if (containsWholesaleCostFields(v, depth + 1)) return true;
+  }
+  return false;
+}
+
+/**
+ * Sets Cache-Control: no-store on all sensitive admin/vault/Stripe/payment/billing/auth routes
+ * AND on any allowed GET response that carries wholesale cost/margin data (or when the requester
+ * lacks wholesale cost permission on a cost-bearing endpoint).
+ */
+export const sensitiveNoStoreCacheMiddleware: MiddlewareHandler = async (c, next) => {
+  await next();
+
+  const pathname = new URL(c.req.url).pathname;
+  const sensitive = isSensitiveNoStoreApiPath(pathname);
+
+  if (sensitive) {
+    c.header("Cache-Control", "no-store, no-cache, must-revalidate");
+    c.header("Pragma", "no-cache");
+    c.header("Expires", "0");
+    return;
+  }
+
+  if (c.req.method.toUpperCase() === "GET" && WHOLESALE_CACHEABLE_GET_RE.test(pathname)) {
+    const contentType = (c.res.headers.get("content-type") || "").toLowerCase();
+    if (!contentType.includes("application/json")) return;
+    const allowCosts = await canViewWholesaleCosts(c);
+    // Users without wholesale cost permission get no-store on cost-bearing endpoints to prevent shared-device leakage
+    if (!allowCosts) {
+      c.header("Cache-Control", "no-store, no-cache, must-revalidate");
+      c.header("Pragma", "no-cache");
+      return;
+    }
+    // Admins/users WITH wholesale cost permission: inspect JSON clone and emit no-store if cost keys are present
+    try {
+      const cloned = c.res.clone();
+      const body = await cloned.json();
+      if (containsWholesaleCostFields(body)) {
+        c.header("Cache-Control", "no-store, no-cache, must-revalidate");
+        c.header("Pragma", "no-cache");
+      }
+    } catch {
+      // Ignore non-JSON or unreadable streams
+    }
+  }
+};

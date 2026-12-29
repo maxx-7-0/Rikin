@@ -24,11 +24,17 @@ import {
 } from "../../preferences";
 import { isValidHexColor } from "../../branding";
 import { useConnectivity } from "../../hooks/use-connectivity";
+import { useApp } from "../../context";
 import {
   clearSavedFieldData,
-  enableOfflineStorage,
+  disableOfflineStorageCacheSentinel,
   getPendingOutboxCount,
+  isNonStandaloneIosSafari,
   purgeCostReadCachesOnly,
+  resetOfflineStorageOverride,
+  setOfflineStorageOverride,
+  syncOfflineStoragePolicy,
+  type OfflineStorageOverrideMode,
 } from "../../offline";
 import type { WorkspaceSettings } from "../../types";
 import { PortalModal } from "../portal-modal";
@@ -40,24 +46,85 @@ export function MyPreferencesSection({
   workspace: WorkspaceSettings;
   onSavedBanner: (msg: string) => void;
 }) {
+  const { authStatus } = useApp();
   const [prefs, setPrefs] = useState<DisplayPreferences>(() => loadDisplayPreferences());
   const {
     isOffline,
     usingSavedData,
     hasSavedData,
     offlineStorageEnabled,
+    overrideMode,
+    persistenceStatus,
     pendingCount,
     failedMutations,
+    conflictMutations,
     syncing,
     syncNow,
   } = useConnectivity();
+
+  const roleDefaultOffline = Boolean(
+    authStatus.user?.defaultOfflineStorage ??
+      authStatus.user?.default_offline_storage ??
+      authStatus.defaultOfflineStorage ??
+      authStatus.default_offline_storage,
+  );
+  const showIosSafariTip = isNonStandaloneIosSafari();
 
   const [clearModalOpen, setClearModalOpen] = useState(false);
   const [clearOutboxCount, setClearOutboxCount] = useState(0);
   const [confirmDiscardOutbox, setConfirmDiscardOutbox] = useState(false);
   const [clearingOfflineData, setClearingOfflineData] = useState(false);
+  const [overrideWarning, setOverrideWarning] = useState<string | null>(null);
+  const [updatingOverride, setUpdatingOverride] = useState(false);
 
   useEffect(() => subscribeDisplayPreferences(setPrefs), []);
+
+  const handleSetOfflineMode = async (nextMode: OfflineStorageOverrideMode) => {
+    setOverrideWarning(null);
+    setUpdatingOverride(true);
+    try {
+      const nextEffective =
+        nextMode === "on" ? true : nextMode === "off" ? false : roleDefaultOffline;
+      if (!nextEffective) {
+        // Safeguard #3: Guard switching Offline Storage to Off if unsynced outbox items exist
+        const dbPending = await getPendingOutboxCount();
+        const totalPending = Math.max(dbPending, pendingCount + failedMutations.length + conflictMutations.length);
+        if (totalPending > 0) {
+          setOverrideWarning(
+            `Cannot turn Offline Storage off while ${totalPending} unsynced offline change${totalPending === 1 ? "" : "s"} remain queued. Sync now or use Clear saved data to discard them first.`,
+          );
+          return;
+        }
+      }
+      if (nextMode === "auto") {
+        resetOfflineStorageOverride();
+      } else {
+        setOfflineStorageOverride(nextMode);
+      }
+      if (nextEffective) {
+        const res = await syncOfflineStoragePolicy(roleDefaultOffline);
+        onSavedBanner(
+          res.persistenceStatus === "granted"
+            ? nextMode === "auto"
+              ? `Following role default (On). Persistent storage granted.`
+              : "Offline storage turned On for this device. Persistent storage granted."
+            : nextMode === "auto"
+              ? `Following role default (On).`
+              : "Offline storage turned On for this device.",
+        );
+      } else {
+        // Purge cached job packets immediately when switching Off with an empty outbox
+        await disableOfflineStorageCacheSentinel({ purgeReadCaches: true });
+        onSavedBanner(
+          nextMode === "auto"
+            ? "Following role default (Off). Cached job packets cleared from this device."
+            : "Offline storage turned Off on this device. Cached job packets cleared.",
+        );
+      }
+    } finally {
+      setUpdatingOverride(false);
+    }
+  };
 
   const updateAppearance = (patch: Partial<DisplayPreferences>, msg: string) => {
     const next = saveDisplayPreferences(patch);
@@ -281,33 +348,94 @@ export function MyPreferencesSection({
           </div>
         </div>
 
+        <div class="settings-choice-grid cols-3" role="radiogroup" aria-label="Offline storage mode on this device" style={{ marginBottom: "14px" }}>
+          <button
+            type="button"
+            disabled={updatingOverride}
+            class={`settings-choice-card${overrideMode === "auto" ? " is-selected" : ""}`}
+            onClick={() => void handleSetOfflineMode("auto")}
+          >
+            <strong>Follow role default</strong>
+            <span>Following role default: {roleDefaultOffline ? "On" : "Off"}</span>
+          </button>
+          <button
+            type="button"
+            disabled={updatingOverride}
+            class={`settings-choice-card${overrideMode === "on" ? " is-selected" : ""}`}
+            onClick={() => void handleSetOfflineMode("on")}
+          >
+            <strong>Always On</strong>
+            <span>Override ON for this device only</span>
+          </button>
+          <button
+            type="button"
+            disabled={updatingOverride}
+            class={`settings-choice-card${overrideMode === "off" ? " is-selected" : ""}`}
+            onClick={() => void handleSetOfflineMode("off")}
+          >
+            <strong>Off on this device</strong>
+            <span>Clear read cache &amp; disable locally</span>
+          </button>
+        </div>
+
+        {overrideWarning && (
+          <div class="portal-modal-error" role="alert" style={{ marginBottom: "12px" }}>
+            <AlertTriangle size={16} />
+            <span>{overrideWarning}</span>
+          </div>
+        )}
+
+        {showIosSafariTip && (
+          <div
+            role="note"
+            style={{
+              display: "flex",
+              alignItems: "flex-start",
+              gap: "8px",
+              padding: "10px 12px",
+              marginBottom: "12px",
+              borderRadius: "8px",
+              border: "1px solid rgba(217, 119, 6, 0.35)",
+              background: "rgba(245, 158, 11, 0.1)",
+              color: "var(--text)",
+              fontSize: "13px",
+              lineHeight: 1.45,
+            }}
+          >
+            <AlertTriangle size={15} style={{ color: "#d97706", flexShrink: 0, marginTop: "2px" }} />
+            <span>
+              <strong>iOS Safari Tip:</strong> Tap Share &rarr; <strong>Add to Home Screen</strong> so Safari does not evict cached field packets after 7 days of inactivity.
+            </span>
+          </div>
+        )}
+
         <div class="settings-offline-summary">
-          <div class="settings-offline-metrics">
+          <div class="settings-offline-metrics" style={{ flexWrap: "wrap", gap: "8px" }}>
             <span class={`badge ${offlineStorageEnabled ? "badge-success" : "badge-muted"}`}>
               {offlineStorageEnabled ? "Offline access enabled" : "Offline access disabled"}
+            </span>
+            <span class={`badge ${persistenceStatus === "granted" ? "badge-success" : "badge-muted"}`}>
+              {persistenceStatus === "granted" ? "Persistent storage granted" : "Standard browser storage"}
             </span>
             <span class="text-muted" style={{ fontSize: "13px" }}>
               {hasSavedData ? "Saved schedule & job packets present on device" : "No cached offline packets stored"}
             </span>
-            {(pendingCount > 0 || failedMutations.length > 0) && (
+            {(pendingCount > 0 || failedMutations.length > 0 || conflictMutations.length > 0) && (
               <span class="text-warning text-bold" style={{ fontSize: "13px" }}>
-                {pendingCount} pending · {failedMutations.length} needs review
+                {pendingCount} pending · {failedMutations.length + conflictMutations.length} needs review
               </span>
             )}
           </div>
 
           <div class="action-btns" style={{ flexWrap: "wrap" }}>
-            {!offlineStorageEnabled && (
+            {overrideMode !== "auto" && (
               <button
                 type="button"
                 class="btn btn-sm"
-                onClick={() => {
-                  void enableOfflineStorage().then(() => {
-                    onSavedBanner("Offline access enabled on this device.");
-                  });
-                }}
+                disabled={updatingOverride}
+                onClick={() => void handleSetOfflineMode("auto")}
               >
-                <HardDriveDownload size={14} /> Enable Offline Access
+                Reset to role default ({roleDefaultOffline ? "On" : "Off"})
               </button>
             )}
             {!isOffline && pendingCount > 0 && (
@@ -323,10 +451,10 @@ export function MyPreferencesSection({
             <button
               type="button"
               class="btn btn-sm btn-danger"
-              disabled={!hasSavedData && pendingCount === 0 && failedMutations.length === 0}
+              disabled={!hasSavedData && pendingCount === 0 && failedMutations.length === 0 && conflictMutations.length === 0}
               onClick={() => {
                 void getPendingOutboxCount().then((dbCount) => {
-                  const total = Math.max(dbCount, pendingCount + failedMutations.length);
+                  const total = Math.max(dbCount, pendingCount + failedMutations.length + conflictMutations.length);
                   setClearOutboxCount(total);
                   setConfirmDiscardOutbox(false);
                   setClearModalOpen(true);

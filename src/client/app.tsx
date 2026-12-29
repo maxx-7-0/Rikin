@@ -7,12 +7,23 @@ import { useBackLayer } from "./hooks/use-back-layer";
 import { useRealtimeSync } from "./hooks/use-realtime-sync";
 import { TechLocationContext, useTechLocationTracker } from "./hooks/use-tech-location-tracker";
 import {
-  clearOfflineOutbox,
+  canCompleteSyncFirstLogout,
+  evaluateLogoutQueueAction,
   getPendingOutboxCount,
+  listOfflineMutations,
   purgeCostReadCachesOnly,
   shouldRedirectToScheduleOffline,
+  syncOfflineStoragePolicy,
+  wipeOfflineWorkspaceOnSignOut,
 } from "./offline";
-import { AUTH_EXPIRED_EVENT, api, setAuthToken } from "./api";
+import {
+  ADMIN_UNLOCKED_UNTIL_EVENT,
+  AUTH_EXPIRED_EVENT,
+  api,
+  isAdminPinLockEpochCurrent,
+  markAdminPinLocked,
+  setAuthToken,
+} from "./api";
 import { clearCachedSession, loadCachedSession, saveCachedSession } from "./offline-auth";
 import { resetNativeTerminalSafely } from "./lib/rikin-terminal-bridge";
 import { getDefaultLandingRoute } from "../shared/permissions";
@@ -94,7 +105,7 @@ export function App() {
     userNavigatedRef.current = true;
     rawNavigate(to);
   }, [rawNavigate]);
-  const { readOnly, isOffline } = useConnectivity();
+  const { readOnly, isOffline, syncNow } = useConnectivity();
   const [detailError, setDetailError] = useState<string | null>(null);
   const [showGlobalScanner, setShowGlobalScanner] = useState(false);
   const [showGlobalSearch, setShowGlobalSearch] = useState(false);
@@ -108,6 +119,7 @@ export function App() {
   const [mobileAppVersion, setMobileAppVersion] = useState<MobileAppVersionInfo | null>(null);
   const [showAndroidAppModal, setShowAndroidAppModal] = useState(false);
   const [logoutOutboxPromptCount, setLogoutOutboxPromptCount] = useState<number>(0);
+  const [logoutSyncError, setLogoutSyncError] = useState<string | null>(null);
   const [logoutBusy, setLogoutBusy] = useState(false);
   const prevSessionRef = useRef<{ userId: string | null; canViewCost: boolean }>({
     userId: null,
@@ -201,10 +213,27 @@ export function App() {
     return subscribeDisplayPreferences(() => sync());
   }, [appState.workspace, view]);
 
+  const roleDefaultOffline = Boolean(
+    authStatus.user?.defaultOfflineStorage ??
+      authStatus.user?.default_offline_storage ??
+      authStatus.defaultOfflineStorage ??
+      authStatus.default_offline_storage,
+  );
+
+  // Sync effective offline storage policy (role default vs per-device override) and request persistence when active
+  useEffect(() => {
+    if (!authStatus.authenticated || !authStatus.user) return;
+    void syncOfflineStoragePolicy(roleDefaultOffline);
+  }, [authStatus.authenticated, authStatus.user?.userId, roleDefaultOffline]);
+
   const forceSignOutToLogin = useCallback(
-    async (notice?: string) => {
+    async (notice?: string, options?: { wipeAllOfflineData?: boolean }) => {
       await resetNativeTerminalSafely();
-      await purgeCostReadCachesOnly();
+      if (options?.wipeAllOfflineData) {
+        await wipeOfflineWorkspaceOnSignOut();
+      } else {
+        await purgeCostReadCachesOnly();
+      }
       await clearCachedSession();
       setAuthToken(null);
       setAuthStatus(INITIAL_AUTH);
@@ -349,6 +378,33 @@ export function App() {
     window.addEventListener(AUTH_EXPIRED_EVENT, onExpired);
     return () => window.removeEventListener(AUTH_EXPIRED_EVENT, onExpired);
   }, [isAgent, view, forceSignOutToLogin]);
+
+  // Keep Admin Step-Up PIN expiration synced from X-Admin-Unlocked-Until header with lock-race guard
+  useEffect(() => {
+    if (isAgent || view === "portal" || view === "rate") return;
+    const onRefreshed = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ adminUnlockedUntil?: string; lockEpoch?: number }>).detail;
+      const refreshedUntil = detail?.adminUnlockedUntil;
+      if (!refreshedUntil) return;
+      if (typeof detail.lockEpoch === "number" && !isAdminPinLockEpochCurrent(detail.lockEpoch)) {
+        return;
+      }
+      setAuthStatus((prev) => {
+        if (!prev.authenticated || !prev.user?.isSystemAdmin) return prev;
+        return {
+          ...prev,
+          adminUnlocked: true,
+          adminUnlockedUntil: refreshedUntil,
+          expires_at: refreshedUntil,
+          user: prev.user
+            ? { ...prev.user, adminUnlocked: true, adminUnlockedUntil: refreshedUntil }
+            : prev.user,
+        };
+      });
+    };
+    window.addEventListener(ADMIN_UNLOCKED_UNTIL_EVENT, onRefreshed);
+    return () => window.removeEventListener(ADMIN_UNLOCKED_UNTIL_EVENT, onRefreshed);
+  }, [isAgent, view]);
 
   const canRapidIntake = isAgent || appState.hasPermission("action.jobs.create_edit");
   const [shortcutsEnabled, setShortcutsEnabled] = useState<boolean>(
@@ -506,34 +562,96 @@ export function App() {
     replace(resolvedLanding || "/");
   };
 
-  const executeLogout = async (discardOutbox: boolean) => {
+  const executeLogout = async () => {
     setLogoutBusy(true);
     try {
-      if (discardOutbox) {
-        await clearOfflineOutbox();
-      }
       try {
         await api("POST", "/api/auth/logout", {});
       } catch {
         // Ignore network errors on sign out
       }
       setLogoutOutboxPromptCount(0);
-      await forceSignOutToLogin();
+      setLogoutSyncError(null);
+      await forceSignOutToLogin(undefined, { wipeAllOfflineData: true });
+    } finally {
+      setLogoutBusy(false);
+    }
+  };
+
+  const handleSyncFirstThenLogout = async () => {
+    setLogoutSyncError(null);
+    if (typeof navigator !== "undefined" && !navigator.onLine) {
+      const remaining = await getPendingOutboxCount();
+      setLogoutOutboxPromptCount(Math.max(remaining, logoutOutboxPromptCount));
+      setLogoutSyncError(
+        "You are currently offline. Reconnect to sync queued changes, or choose Discard & Sign Out.",
+      );
+      return;
+    }
+    setLogoutBusy(true);
+    try {
+      const res = await syncNow();
+      const remainingItems = await listOfflineMutations();
+      const remainingPending = remainingItems.filter((m) => m.status === "pending").length;
+      const failedCount = remainingItems.filter((m) => m.status === "failed").length;
+      const conflictCount = remainingItems.filter((m) => m.status === "conflict").length;
+      const totalRemaining = remainingItems.length;
+
+      setLogoutOutboxPromptCount(totalRemaining);
+
+      const safeToProceed = canCompleteSyncFirstLogout({
+        isOnline: typeof navigator === "undefined" ? true : navigator.onLine,
+        authFailed: res?.authFailed,
+        remainingPending,
+        failedCount,
+        conflictCount,
+      });
+      if (!safeToProceed) {
+        const parts: string[] = [];
+        if (res?.authFailed) parts.push("session expired during sync");
+        if (failedCount > 0) parts.push(`${failedCount} failed`);
+        if (conflictCount > 0) parts.push(`${conflictCount} status/field conflict${conflictCount === 1 ? "" : "s"}`);
+        if (remainingPending > 0) parts.push(`${remainingPending} still pending`);
+        const summary = parts.length > 0 ? parts.join(", ") : "some items could not be uploaded";
+        setLogoutSyncError(
+          `Sign-out paused so local work is not lost (${summary}). Resolve items or choose Discard & Sign Out.`,
+        );
+        return;
+      }
+
+      // Queue is 100% clean — proceed with full sign-out & wipe
+      try {
+        await api("POST", "/api/auth/logout", {});
+      } catch {
+        // Ignore network errors on sign out
+      }
+      setLogoutOutboxPromptCount(0);
+      setLogoutSyncError(null);
+      await forceSignOutToLogin(undefined, { wipeAllOfflineData: true });
     } finally {
       setLogoutBusy(false);
     }
   };
 
   const handleLogout = async () => {
+    setLogoutSyncError(null);
     const pendingCount = await getPendingOutboxCount();
-    if (pendingCount > 0) {
+    if (evaluateLogoutQueueAction(pendingCount) === "confirm_modal") {
       setLogoutOutboxPromptCount(pendingCount);
       return;
     }
-    await executeLogout(false);
+    await executeLogout();
   };
 
   const handleLockAdminPin = async () => {
+    markAdminPinLocked();
+    setAuthStatus((prev) => ({
+      ...prev,
+      adminUnlocked: false,
+      adminUnlockedUntil: null,
+      expires_at: null,
+      user: prev.user ? { ...prev.user, adminUnlocked: false, adminUnlockedUntil: null } : prev.user,
+    }));
     try {
       await api("POST", "/api/auth/lock-admin-pin", {});
     } catch {
@@ -603,7 +721,7 @@ export function App() {
             );
             replace(target || "/");
           }}
-          onLogout={() => void executeLogout(false)}
+          onLogout={() => void executeLogout()}
         />
       );
     }
@@ -690,6 +808,7 @@ export function App() {
           authStatus={authStatus}
           onRequestAdminPin={openAdminPinModal}
           onLockAdminPin={handleLockAdminPin}
+          onRefreshAuth={() => refreshAuthStatus().then(() => undefined)}
         />
       );
     }
@@ -755,6 +874,7 @@ export function App() {
             authStatus={authStatus}
             onRequestAdminPin={openAdminPinModal}
             onLockAdminPin={handleLockAdminPin}
+            onRefreshAuth={() => refreshAuthStatus().then(() => undefined)}
           />
         );
       }
@@ -974,7 +1094,10 @@ export function App() {
               </button>
             </div>
           )}
-          <OfflineBanner />
+          <OfflineBanner
+            roleDefaultOffline={roleDefaultOffline}
+            isFieldRoute={view === "field"}
+          />
           {appState.loading ? (
             <div class="loading-text">Loading...</div>
           ) : (
@@ -1006,8 +1129,15 @@ export function App() {
       {showAdminPinModal && (
         <AdminPinModal
           onClose={() => setShowAdminPinModal(false)}
-          onUnlocked={() => {
+          onUnlocked={(adminUnlockedUntil) => {
             setShowAdminPinModal(false);
+            setAuthStatus((prev) => ({
+              ...prev,
+              adminUnlocked: true,
+              adminUnlockedUntil,
+              expires_at: adminUnlockedUntil,
+              user: prev.user ? { ...prev.user, adminUnlocked: true, adminUnlockedUntil } : prev.user,
+            }));
             void refreshAuthStatus();
           }}
         />
@@ -1016,22 +1146,43 @@ export function App() {
       <PortalModal
         open={logoutOutboxPromptCount > 0}
         title="Unsynced Offline Changes"
-        subtitle={`You have ${logoutOutboxPromptCount} queued offline change${logoutOutboxPromptCount === 1 ? "" : "s"} not yet uploaded to the server.`}
-        onClose={() => setLogoutOutboxPromptCount(0)}
+        subtitle={`You have ${logoutOutboxPromptCount} unsynced offline item${logoutOutboxPromptCount === 1 ? "" : "s"} queued on this device.`}
+        onClose={() => {
+          if (!logoutBusy) {
+            setLogoutOutboxPromptCount(0);
+            setLogoutSyncError(null);
+          }
+        }}
         busy={logoutBusy}
         size="sm"
         testId="logout-outbox-warning-modal"
       >
-        <p style={{ margin: "0 0 14px", fontSize: "13.5px", lineHeight: 1.5 }}>
-          Cached cost &amp; inventory read data will be cleared immediately on sign-out, while your pending offline
-          mutations can be kept safely on this device or discarded.
+        <p style={{ margin: "0 0 12px", fontSize: "13.5px", lineHeight: 1.5 }}>
+          Signing out wipes local offline tables, cached packets, and resets this device&apos;s offline preference to follow role default.
         </p>
+        {logoutSyncError && (
+          <div class="portal-modal-error" role="alert" style={{ marginBottom: "12px" }}>
+            <ShieldAlert size={16} />
+            <span>{logoutSyncError}</span>
+          </div>
+        )}
         <div class="action-btns" style={{ flexWrap: "wrap", justifyContent: "flex-end" }}>
+          <button
+            type="button"
+            class="btn btn-primary"
+            disabled={logoutBusy}
+            onClick={() => void handleSyncFirstThenLogout()}
+          >
+            {logoutBusy ? "Syncing..." : "Sync Now First"}
+          </button>
           <button
             type="button"
             class="btn"
             disabled={logoutBusy}
-            onClick={() => setLogoutOutboxPromptCount(0)}
+            onClick={() => {
+              setLogoutOutboxPromptCount(0);
+              setLogoutSyncError(null);
+            }}
           >
             Cancel
           </button>
@@ -1039,17 +1190,9 @@ export function App() {
             type="button"
             class="btn btn-danger"
             disabled={logoutBusy}
-            onClick={() => void executeLogout(true)}
+            onClick={() => void executeLogout()}
           >
-            Discard Queued &amp; Sign Out
-          </button>
-          <button
-            type="button"
-            class="btn btn-primary"
-            disabled={logoutBusy}
-            onClick={() => void executeLogout(false)}
-          >
-            Sign Out &amp; Keep Queued
+            Discard &amp; Sign Out
           </button>
         </div>
       </PortalModal>

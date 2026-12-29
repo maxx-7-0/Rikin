@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
+import { useAdminPinCountdown } from "../hooks/use-admin-pin-countdown";
 import {
   Check,
   CheckCircle2,
@@ -145,6 +146,7 @@ export function UsersRolesView({
   const [selectedRoleId, setSelectedRoleId] = useState<string | null>(null);
   const [roleDraftName, setRoleDraftName] = useState("");
   const [roleDraftDesc, setRoleDraftDesc] = useState("");
+  const [roleDraftDefaultOffline, setRoleDraftDefaultOffline] = useState(false);
   const [roleDraftPerms, setRoleDraftPerms] = useState<EffectivePermissionsMap>({} as EffectivePermissionsMap);
   const [savingRole, setSavingRole] = useState(false);
   const [collapsedPermGroups, setCollapsedPermGroups] = useState<Record<PermissionUiCategoryId, boolean>>({
@@ -267,6 +269,11 @@ export function UsersRolesView({
 
   const isAdmin = Boolean(authStatus.user?.isSystemAdmin) && hasPermission("action.users.manage");
   const isUnlocked = Boolean(authStatus.adminUnlocked);
+  const adminUnlockedUntil =
+    authStatus.adminUnlockedUntil ?? authStatus.expires_at ?? authStatus.user?.adminUnlockedUntil ?? null;
+  const adminPinCountdown = useAdminPinCountdown(isUnlocked, adminUnlockedUntil, () => {
+    void onRefreshAuth();
+  });
 
   const selectedRole = useMemo(
     () => roles.find((r) => r.id === selectedRoleId) || roles[0] || null,
@@ -277,6 +284,7 @@ export function UsersRolesView({
     if (!role) return;
     setRoleDraftName(role.name);
     setRoleDraftDesc(role.description || "");
+    setRoleDraftDefaultOffline(Boolean(role.default_offline_storage));
     const nextPerms: EffectivePermissionsMap = { ...role.permissions };
     const wholesaleEnabled =
       nextPerms[WHOLESALE_COST_PRIMARY_KEY] === true ||
@@ -380,6 +388,7 @@ export function UsersRolesView({
       await api("PUT", `/api/admin/roles/${selectedRole.id}`, {
         ...(!selectedRole.is_system ? { name: roleDraftName.trim() } : {}),
         description: roleDraftDesc.trim(),
+        default_offline_storage: roleDraftDefaultOffline,
         permissions: syncConsolidatedPermissionRecord(roleDraftPerms),
       });
       await loadAdminData();
@@ -857,7 +866,7 @@ export function UsersRolesView({
           <h2>Admin Step-Up PIN Required</h2>
           <p class="text-muted">
             User management, role permission toggles, and device session revocation are protected by Admin Sudo Mode.
-            Verify your Admin PIN to unlock access for 15 minutes.
+            Verify your Admin PIN to unlock access for 20 minutes (sliding while active).
           </p>
           <button type="button" class="btn btn-primary" onClick={onRequestAdminPin}>
             <KeyRound size={15} /> Unlock with Admin PIN
@@ -881,8 +890,8 @@ export function UsersRolesView({
             </p>
           </div>
           <div class="page-header-right">
-            <span class="sudo-active-pill">
-              <Unlock size={13} /> Admin PIN Unlocked
+            <span class="sudo-active-pill tabular-nums" title={adminPinCountdown.tooltip}>
+              <Unlock size={13} /> {adminPinCountdown.badgeLabel}
             </span>
           </div>
         </div>
@@ -1234,8 +1243,8 @@ export function UsersRolesView({
                 </div>
               </div>
 
-              <div class="role-matrix-subbar">
-                <p class="role-ceiling-note" style={{ margin: 0, flex: 1 }}>
+              <div class="role-matrix-subbar" style={{ flexWrap: "wrap", gap: "12px" }}>
+                <p class="role-ceiling-note" style={{ margin: 0, flex: "1 1 280px" }}>
                   Role permissions act as a strict ceiling: disabling a permission here immediately locks it OFF for
                   every user in this role, regardless of per-user settings.
                 </p>
@@ -1249,6 +1258,36 @@ export function UsersRolesView({
                   {allPermGroupsCollapsed ? "Expand All" : "Collapse All"}
                 </button>
               </div>
+
+              <label
+                class="perm-toggle-row"
+                style={{
+                  marginBottom: "14px",
+                  padding: "12px 14px",
+                  border: "1px solid var(--border)",
+                  borderRadius: "10px",
+                  background: "var(--surface)",
+                }}
+              >
+                <div class="perm-toggle-info">
+                  <div class="perm-title-line">
+                    <strong>Default Offline Storage</strong>
+                  </div>
+                  <span>
+                    Automatically enable local schedule &amp; job packet caching for users with this role unless overridden on a specific device.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={roleDraftDefaultOffline}
+                  aria-label="Default Offline Storage"
+                  class={`perm-switch${roleDraftDefaultOffline ? " is-on" : ""}`}
+                  onClick={() => setRoleDraftDefaultOffline((v) => !v)}
+                >
+                  <span class="perm-switch-thumb" />
+                </button>
+              </label>
 
               <div class="perm-accordion-grid">
                 {RESOLVED_PERMISSION_GROUPS.map((group) => {

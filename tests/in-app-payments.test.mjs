@@ -301,7 +301,7 @@ test("In-App Ticket Payments: unified ledger, cash/check + photo, portal sync, S
     );
     assert.equal(dupPortalPay.status, 400, "Customer portal must block paying an already-paid invoice");
 
-    // ── 8. Void RBAC: Technician blocked (403), Dispatcher allowed with reason & updates balance ──
+    // ── 8. Void RBAC: Technician & Dispatcher blocked (403), Admin allowed with reason & updates balance ──
     const techVoid = await reqJson(
       "POST",
       `/api/tickets/${ticketId}/payments/${checkPaymentId}/void`,
@@ -310,27 +310,35 @@ test("In-App Ticket Payments: unified ledger, cash/check + photo, portal sync, S
     );
     assert.equal(techVoid.status, 403, "Technician must receive 403 Forbidden on void");
 
-    const dispVoidMissingReason = await reqJson(
-      "POST",
-      `/api/tickets/${ticketId}/payments/${checkPaymentId}/void`,
-      { void_reason: "" },
-      dispToken,
-    );
-    assert.equal(dispVoidMissingReason.status, 400, "Void reason must be required");
-
     const dispVoid = await reqJson(
       "POST",
       `/api/tickets/${ticketId}/payments/${checkPaymentId}/void`,
-      { void_reason: "Check bounced / wrong amount entered" },
+      { void_reason: "Trying to void as dispatcher" },
       dispToken,
     );
-    assert.equal(dispVoid.status, 200);
-    assert.equal(dispVoid.data.payment.status, "voided");
-    assert.equal(dispVoid.data.payment.void_reason, "Check bounced / wrong amount entered");
-    assert.ok(dispVoid.data.payment.voided_by_user_id);
-    assert.equal(dispVoid.data.amount_paid_cents, 10000);
-    assert.equal(dispVoid.data.balance_due_cents, 15000);
-    assert.equal(dispVoid.data.payment_status, "partial");
+    assert.equal(dispVoid.status, 403, "Dispatcher must receive 403 Forbidden on Admin-only void");
+
+    const adminVoidMissingReason = await reqJson(
+      "POST",
+      `/api/tickets/${ticketId}/payments/${checkPaymentId}/void`,
+      { void_reason: "" },
+      adminToken,
+    );
+    assert.equal(adminVoidMissingReason.status, 400, "Void reason must be required");
+
+    const adminVoid = await reqJson(
+      "POST",
+      `/api/tickets/${ticketId}/payments/${checkPaymentId}/void`,
+      { void_reason: "Check bounced / wrong amount entered" },
+      adminToken,
+    );
+    assert.equal(adminVoid.status, 200);
+    assert.equal(adminVoid.data.payment.status, "voided");
+    assert.equal(adminVoid.data.payment.void_reason, "Check bounced / wrong amount entered");
+    assert.ok(adminVoid.data.payment.voided_by_user_id);
+    assert.equal(adminVoid.data.amount_paid_cents, 10000);
+    assert.equal(adminVoid.data.balance_due_cents, 15000);
+    assert.equal(adminVoid.data.payment_status, "partial");
 
     // Portal immediately reflects restored $150.00 balance after void
     const portalAfterVoid = await reqJson("GET", `/api/portal/${portalToken}`, undefined, null);

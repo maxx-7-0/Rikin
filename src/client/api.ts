@@ -7,6 +7,18 @@ import {
 } from "./offline";
 
 export const AUTH_EXPIRED_EVENT = "rikin:auth-expired";
+export const ADMIN_UNLOCKED_UNTIL_EVENT = "rikin:admin-unlocked-until";
+
+let adminPinLockEpoch = 0;
+
+export function markAdminPinLocked(): number {
+  adminPinLockEpoch += 1;
+  return adminPinLockEpoch;
+}
+
+export function isAdminPinLockEpochCurrent(epoch: number): boolean {
+  return epoch === adminPinLockEpoch;
+}
 
 export class OfflineError extends Error {
   readonly kind: "read" | "write";
@@ -80,6 +92,7 @@ export async function api<T>(
   }
   let r: Response;
   let usedSavedData = false;
+  const requestLockEpoch = adminPinLockEpoch;
   try {
     r = await fetch(path, opts);
   } catch (err) {
@@ -108,6 +121,21 @@ export async function api<T>(
     usedSavedData = true;
   }
   if (usedSavedData) announceOfflineData();
+  if (
+    !usedSavedData &&
+    typeof window !== "undefined" &&
+    !path.startsWith("/api/auth/lock-admin-pin") &&
+    isAdminPinLockEpochCurrent(requestLockEpoch)
+  ) {
+    const refreshedUntil = r.headers.get("X-Admin-Unlocked-Until");
+    if (refreshedUntil) {
+      window.dispatchEvent(
+        new CustomEvent(ADMIN_UNLOCKED_UNTIL_EVENT, {
+          detail: { adminUnlockedUntil: refreshedUntil, lockEpoch: requestLockEpoch },
+        }),
+      );
+    }
+  }
   const responseForCache = canUseSavedData && !usedSavedData && r.ok ? r.clone() : null;
   const text = await r.text();
   let data: unknown;

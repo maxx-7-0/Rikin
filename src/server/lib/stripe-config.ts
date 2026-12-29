@@ -3,8 +3,14 @@ import { get, run } from "../db.js";
 import {
   deleteAppSetting,
   getEncryptedAppSetting,
+  getEncryptedSettingStatus,
   hasEncryptedAppSetting,
 } from "../fsm-auth-webhooks.js";
+import {
+  isValidFirstBootStripePublishableKey,
+  isValidFirstBootStripeSecretKey,
+  isValidFirstBootStripeWebhookSecret,
+} from "./first-boot-provision.js";
 
 export type StripeMode = "byok" | "connect" | "unconfigured";
 
@@ -306,27 +312,44 @@ export function resolveSafeAppOrigin(c: { req: { header: (name: string) => strin
 }
 
 export async function getPaymentSettingsSummary() {
+  const envStripeKey = (process.env.STRIPE_SECRET_KEY || "").trim();
+  const envPublishableKey = (process.env.STRIPE_PUBLISHABLE_KEY || "").trim();
+  const envWebhookSecret = (process.env.STRIPE_WEBHOOK_SECRET || "").trim();
+
   const [
-    hasSavedStripeKey,
-    hasSavedPublishableKey,
-    hasSavedWebhookSecret,
+    stripeKeyStatus,
+    publishableKeyStatus,
+    webhookSecretStatus,
     byokPublishableKey,
     connectSettings,
     ctx,
   ] = await Promise.all([
-    hasEncryptedAppSetting("stripe_secret_key"),
-    hasEncryptedAppSetting("stripe_publishable_key"),
-    hasEncryptedAppSetting("stripe_webhook_secret"),
+    getEncryptedSettingStatus("stripe_secret_key", {
+      validator: isValidFirstBootStripeSecretKey,
+      envValue: envStripeKey,
+    }),
+    getEncryptedSettingStatus("stripe_publishable_key", {
+      validator: isValidFirstBootStripePublishableKey,
+      envValue: envPublishableKey,
+    }),
+    getEncryptedSettingStatus("stripe_webhook_secret", {
+      validator: isValidFirstBootStripeWebhookSecret,
+      envValue: envWebhookSecret,
+    }),
     getStripePublishableKey(),
     getStripeConnectSettings(),
     getStripeClientContext(),
   ]);
 
-  const hasEnvStripeKey = Boolean((process.env.STRIPE_SECRET_KEY || "").trim());
-  const hasEnvPublishableKey = Boolean((process.env.STRIPE_PUBLISHABLE_KEY || "").trim());
-  const hasEnvWebhookSecret = Boolean((process.env.STRIPE_WEBHOOK_SECRET || "").trim());
+  const hasSavedStripeKey = stripeKeyStatus.isValid;
+  const hasSavedPublishableKey = publishableKeyStatus.isValid;
+  const hasSavedWebhookSecret = webhookSecretStatus.isValid;
 
-  const byokConfigured = hasSavedStripeKey || hasEnvStripeKey;
+  const hasEnvStripeKey = envStripeKey.length > 0;
+  const hasEnvPublishableKey = envPublishableKey.length > 0;
+  const hasEnvWebhookSecret = envWebhookSecret.length > 0;
+
+  const byokConfigured = hasSavedStripeKey || stripeKeyStatus.envValid;
   const platformConnectConfigured = Boolean(getPlatformStripeSecretKey());
   const platformPublishableConfigured = Boolean(getPlatformStripePublishableKey());
   const platformWebhookConfigured = Boolean(getPlatformStripeWebhookSecret());
@@ -353,7 +376,7 @@ export async function getPaymentSettingsSummary() {
     publishableKeyConfigured:
       ctx.mode === "connect"
         ? platformPublishableConfigured
-        : hasSavedPublishableKey || hasEnvPublishableKey,
+        : hasSavedPublishableKey || publishableKeyStatus.envValid,
     hasSavedPublishableKey,
     hasEnvPublishableKey,
     stripePublishableKeyPreview: activePublishableKey
@@ -361,9 +384,23 @@ export async function getPaymentSettingsSummary() {
       : "",
     webhookSecretConfigured:
       ctx.mode === "connect"
-        ? platformWebhookConfigured || hasSavedWebhookSecret || hasEnvWebhookSecret
-        : hasSavedWebhookSecret || hasEnvWebhookSecret,
+        ? platformWebhookConfigured || hasSavedWebhookSecret || webhookSecretStatus.envValid
+        : hasSavedWebhookSecret || webhookSecretStatus.envValid,
     hasSavedWebhookSecret,
     hasEnvWebhookSecret,
+    // Additive structured vault diagnostics
+    stripe_secret_key_vault_status: stripeKeyStatus.vaultStatus,
+    stripe_publishable_key_vault_status: publishableKeyStatus.vaultStatus,
+    stripe_webhook_secret_vault_status: webhookSecretStatus.vaultStatus,
+    vault_status: {
+      stripe_secret_key: stripeKeyStatus.vaultStatus,
+      stripe_publishable_key: publishableKeyStatus.vaultStatus,
+      stripe_webhook_secret: webhookSecretStatus.vaultStatus,
+    },
+    vault_env_fallback: {
+      stripe_secret_key: stripeKeyStatus.hasEnvFallback && stripeKeyStatus.envValid,
+      stripe_publishable_key: publishableKeyStatus.hasEnvFallback && publishableKeyStatus.envValid,
+      stripe_webhook_secret: webhookSecretStatus.hasEnvFallback && webhookSecretStatus.envValid,
+    },
   };
 }

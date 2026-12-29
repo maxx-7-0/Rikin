@@ -308,7 +308,7 @@ test("mobile ergonomics, SW v4 bump, viewport-fit=cover, and Clear saved data gu
   const indexHtml = fs.readFileSync(path.join(root, "index.html"), "utf8");
   const stylesCss = fs.readFileSync(path.join(root, "src/client/styles.css"), "utf8");
   const offlineBannerSrc = fs.readFileSync(path.join(root, "src/client/components/offline-banner.tsx"), "utf8");
-  const settingsViewSrc = fs.readFileSync(path.join(root, "src/client/components/settings-view.tsx"), "utf8");
+  const settingsViewSrc = fs.readFileSync(path.join(root, "src/client/components/settings/my-preferences-section.tsx"), "utf8");
 
   assert.ok(/version:\s*"v4"/.test(serverSrc), "Expected SW offline cache version v4 in src/server/index.ts");
   assert.ok(indexHtml.includes("viewport-fit=cover"), "Expected viewport-fit=cover in index.html");

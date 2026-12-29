@@ -709,6 +709,48 @@ export async function resolveBridgeCustomFields(params: {
         values[sourceDef.field_key] = sourceDef.field_type === "multiselect" ? [resolvedSource] : resolvedSource;
       }
     }
+  } else if (rawSource) {
+    const alreadyPopulated =
+      params.existingValues &&
+      (!isEmptyCustomFieldValue(params.existingValues.dispatch_source) ||
+        !isEmptyCustomFieldValue(params.existingValues.cf_dispatch_source));
+    if (!alreadyPopulated) {
+      const cleanSource = rawSource.slice(0, 80);
+      const coreRow = await get<{ id: string; options_json: string | null }>(
+        "SELECT id, options_json FROM core_field_overrides WHERE entity_type = 'job' AND field_key = 'dispatch_source'",
+      );
+      let existingOpts: string[] = [];
+      if (coreRow?.options_json) {
+        try {
+          const parsed = JSON.parse(coreRow.options_json);
+          if (Array.isArray(parsed)) {
+            existingOpts = parsed.map((o) => String(o || "").trim()).filter(Boolean);
+          }
+        } catch {
+          existingOpts = [];
+        }
+      }
+      const matched = matchDropdownOption(existingOpts, cleanSource, false);
+      if (matched) {
+        values.dispatch_source = matched;
+      } else {
+        const nextOpts = [...existingOpts, cleanSource];
+        if (coreRow) {
+          await run(
+            "UPDATE core_field_overrides SET options_json = ?, updated_at = datetime('now') WHERE id = ?",
+            [JSON.stringify(nextOpts), coreRow.id],
+          );
+        } else {
+          await run(
+            `INSERT INTO core_field_overrides (
+               entity_type, field_key, custom_label, placeholder, is_required, is_hidden, show_on_hud_card, editable_role_ids_json, options_json, updated_at
+             ) VALUES ('job', 'dispatch_source', NULL, NULL, 0, 0, 0, '[]', ?, datetime('now'))`,
+            [JSON.stringify(nextOpts)],
+          );
+        }
+        values.dispatch_source = cleanSource;
+      }
+    }
   }
 
   const normalizedProductInput = normalizeProductLabel(params.product || params.applianceType || "");

@@ -8,6 +8,7 @@ import {
   Unlock,
 } from "lucide-preact";
 import { useApp } from "../context";
+import { useAdminPinCountdown } from "../hooks/use-admin-pin-countdown";
 import {
   getSettingsTabDef,
   getVisibleSettingsTabs,
@@ -67,6 +68,11 @@ export function SettingsView({
 
   const isSystemAdmin = Boolean(authStatus.user?.isSystemAdmin);
   const isAdminUnlocked = Boolean(authStatus.adminUnlocked);
+  const adminUnlockedUntil =
+    authStatus.adminUnlockedUntil ?? authStatus.expires_at ?? authStatus.user?.adminUnlockedUntil ?? null;
+  const adminPinCountdown = useAdminPinCountdown(isAdminUnlocked, adminUnlockedUntil, () => {
+    void onRefreshAuth();
+  });
   const canManageSettings = hasPermission("tab.settings") || isSystemAdmin;
   const requiresPinUnlock = isSystemAdmin && !isAdminUnlocked;
 
@@ -176,7 +182,7 @@ export function SettingsView({
       </div>
       <h2>Admin Step-Up PIN Required</h2>
       <p class="text-muted">
-        Verify your Admin PIN to unlock <strong>{sectionLabel}</strong> and system credentials for 15 minutes.
+        Verify your Admin PIN to unlock <strong>{sectionLabel}</strong> and system credentials for 20 minutes (sliding while active).
       </p>
       <button type="button" data-tour="admin-pin-unlock" class="btn btn-primary" onClick={onRequestAdminPin}>
         <KeyRound size={15} /> Unlock with Admin PIN
@@ -415,14 +421,19 @@ export function SettingsView({
         {isSystemAdmin && (
           <div class="page-header-right">
             {isAdminUnlocked ? (
-              <button
-                type="button"
-                data-tour="admin-pin-unlock"
-                class="btn btn-sm"
-                onClick={() => void onLockAdminPin()}
-              >
-                <Unlock size={14} /> Lock Admin PIN
-              </button>
+              <div class="admin-pin-status-group">
+                <span class="sudo-active-pill tabular-nums" title={adminPinCountdown.tooltip}>
+                  <Unlock size={13} /> {adminPinCountdown.badgeLabel}
+                </span>
+                <button
+                  type="button"
+                  data-tour="admin-pin-unlock"
+                  class="btn btn-sm"
+                  onClick={() => void onLockAdminPin()}
+                >
+                  <Lock size={14} /> Lock Admin PIN
+                </button>
+              </div>
             ) : (
               <button
                 type="button"

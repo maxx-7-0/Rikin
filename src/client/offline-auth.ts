@@ -18,6 +18,7 @@ export interface OfflineAuthSnapshot {
   assignedBoxId: string | null;
   totpEnabled?: boolean;
   effectivePermissions: EffectivePermissionsMap;
+  defaultOfflineStorage?: boolean;
   sessionExpiresAt: string;
   cachedAt: string;
 }
@@ -59,6 +60,7 @@ export async function saveCachedSession(user: StaffSessionUser): Promise<void> {
     assignedBoxId: user.assignedBoxId ?? null,
     totpEnabled: Boolean(user.totpEnabled),
     effectivePermissions: user.effectivePermissions,
+    defaultOfflineStorage: Boolean(user.defaultOfflineStorage ?? user.default_offline_storage),
     sessionExpiresAt: user.sessionExpiresAt,
     cachedAt: new Date().toISOString(),
   };
@@ -149,6 +151,8 @@ export async function loadCachedSession(): Promise<StaffSessionUser | null> {
     adminUnlocked: false,
     adminUnlockedUntil: null,
     sessionExpiresAt: record.sessionExpiresAt,
+    defaultOfflineStorage: Boolean(record.defaultOfflineStorage),
+    default_offline_storage: Boolean(record.defaultOfflineStorage),
     offlineCached: true,
   };
 }

@@ -417,6 +417,10 @@ fsmAiIngestionApp.openapi(
             model: z.string().max(160).optional(),
             cli_command: z.string().max(400).optional(),
             timeout_sec: z.number().int().min(5).max(180).optional(),
+            reset_fields: z
+              .array(z.enum(["ai_provider_mode", "ai_base_url", "ai_model", "ai_cli_command"]))
+              .max(4)
+              .optional(),
           }),
         ),
       },

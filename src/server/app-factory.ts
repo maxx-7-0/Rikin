@@ -105,7 +105,64 @@ function isNonCacheableProxyResponse(res) {
   return cc.includes("no-store");
 }
 
+const SENSITIVE_SW_PATH_RE =
+  /^\\/api\\/(?:admin|settings|vault|stripe|payments|payment-methods|invoices|billing|webhooks|terminal|audit-log|auth)(?:\\/|$)|^\\/api\\/(?:tickets|jobs|invoices)\\/[^/]+\\/(?:payments|payment-attempts|terminal|checkout|refund|void|pay)(?:\\/|$)/i;
+
+const SW_COST_REDACTED_KEYS = new Set([
+  "unit_cost",
+  "unit_cost_snapshot",
+  "markup_pct",
+  "extended_cost",
+  "distributor_invoice_number",
+  "vendor_invoice_number",
+  "vendor_bill_total",
+  "supplier_bill_total",
+  "supplier_cost",
+  "margin",
+  "margin_dollars",
+  "margin_percent",
+  "labor_cost",
+  "parts_cost",
+  "total_cost",
+  "resolved_unit_cost",
+  "line_cost",
+  "avg_unit_cost",
+  "inventory_value",
+  "cost_source",
+  "credit_amount",
+]);
+
+function stripSwCostFields(val, depth) {
+  if (depth > 8 || val === null || val === undefined || typeof val !== "object") return val;
+  if (Array.isArray(val)) return val.map((item) => stripSwCostFields(item, depth + 1));
+  const out = {};
+  for (const [k, v] of Object.entries(val)) {
+    if (SW_COST_REDACTED_KEYS.has(k)) continue;
+    out[k] = stripSwCostFields(v, depth + 1);
+  }
+  return out;
+}
+
+async function sanitizeResponseForSwCache(res) {
+  try {
+    const ct = (res.headers.get("Content-Type") || "").toLowerCase();
+    if (!ct.includes("application/json")) return res.clone();
+    const json = await res.clone().json();
+    const cleaned = stripSwCostFields(json, 0);
+    const headers = new Headers(res.headers);
+    headers.delete("Content-Length");
+    return new Response(JSON.stringify(cleaned), {
+      status: res.status,
+      statusText: res.statusText,
+      headers,
+    });
+  } catch {
+    return null;
+  }
+}
+
 function isAllowedDataPath(pathname) {
+  if (SENSITIVE_SW_PATH_RE.test(pathname)) return false;
   return DATA_PATTERNS.some((re) => re.test(pathname));
 }
 
@@ -211,9 +268,12 @@ self.addEventListener("fetch", (event) => {
             return networkRes;
           }
           if (networkRes.ok && !isNonCacheableProxyResponse(networkRes) && (await isOfflineEnabled())) {
-            const cache = await caches.open(DATA_CACHE);
-            await cache.put(req, networkRes.clone());
-            await trimCache(cache, MAX_DATA_ENTRIES).catch(() => undefined);
+            const safeRes = await sanitizeResponseForSwCache(networkRes);
+            if (safeRes) {
+              const cache = await caches.open(DATA_CACHE);
+              await cache.put(req, safeRes);
+              await trimCache(cache, MAX_DATA_ENTRIES).catch(() => undefined);
+            }
           }
           return networkRes;
         } catch {

@@ -215,8 +215,8 @@ test("GET/PUT /api/settings/ai and POST /api/ai/test return standardized snake_c
   }
 });
 
-test("settings-view.tsx initializes aiForm strings to empty and guards trim calls", () => {
-  const src = readFileSync("src/client/components/settings-view.tsx", "utf8");
+test("ai-intake-section.tsx initializes aiForm strings to empty and guards trim calls", () => {
+  const src = readFileSync("src/client/components/settings/ai-intake-section.tsx", "utf8");
   assert.match(src, /provider_mode:\s*""/);
   assert.match(src, /base_url:\s*""/);
   assert.match(src, /model:\s*""/);

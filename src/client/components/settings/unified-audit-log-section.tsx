@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
 import { Download, FileText, RefreshCw, Search, ShieldAlert, ShieldCheck } from "lucide-preact";
 import { api } from "../../api";
+import { formatCents } from "../../utils/billing-format";
 import type { AuthAuditLogEntry } from "../../types";
 import type { ReviewAuditEntry } from "../google-reviews-settings-card";
 
@@ -116,11 +117,6 @@ function formatAuditTimestamp(iso: string | null | undefined): string {
     hour: "numeric",
     minute: "2-digit",
   });
-}
-
-function formatCents(cents: number): string {
-  const dollars = (Number(cents || 0) / 100).toFixed(2);
-  return `$${dollars}`;
 }
 
 function formatAuthDetailBadges(meta: Record<string, unknown> | null | undefined): AuditDetailChip[] {

@@ -5,6 +5,7 @@ import {
   announceOfflineSyncResult,
   discardOfflineMutation,
   flushOutboxWithBackoff,
+  getOfflineStorageOverride,
   hasSavedFieldData,
   isOfflineOutboxSupported,
   isOfflineStorageEnabled,
@@ -14,9 +15,12 @@ import {
   OFFLINE_DATA_EVENT,
   OFFLINE_STORAGE_CHANGE_EVENT,
   OFFLINE_SYNC_COMPLETE_EVENT,
+  queryPersistentStorage,
   retryOfflineMutation,
   subscribeOfflineOutbox,
   type FlushOutboxResult,
+  type OfflineStorageOverrideMode,
+  type PersistenceStatus,
   type QueuedMutation,
 } from "../offline";
 
@@ -25,6 +29,8 @@ export function useConnectivity() {
   const [usingSavedData, setUsingSavedData] = useState(isUsingSavedData);
   const [hasSavedData, setHasSavedData] = useState(false);
   const [offlineStorageEnabled, setOfflineStorageEnabled] = useState(true);
+  const [overrideMode, setOverrideMode] = useState<OfflineStorageOverrideMode>(() => getOfflineStorageOverride());
+  const [persistenceStatus, setPersistenceStatus] = useState<PersistenceStatus>("unsupported");
   const [pendingMutations, setPendingMutations] = useState<QueuedMutation[]>([]);
   const [syncing, setSyncing] = useState(false);
   const [syncAuthError, setSyncAuthError] = useState(false);
@@ -82,16 +88,19 @@ export function useConnectivity() {
     const usedSavedData = () => setUsingSavedData(true);
     const receivedLiveData = () => setUsingSavedData(false);
     const offlineStorageChanged = () => {
-      void Promise.all([hasSavedFieldData(), isOfflineStorageEnabled()])
-        .then(([available, enabled]) => {
+      setOverrideMode(getOfflineStorageOverride());
+      void Promise.all([hasSavedFieldData(), isOfflineStorageEnabled(), queryPersistentStorage()])
+        .then(([available, enabled, persist]) => {
           if (!active) return;
           setHasSavedData(available);
           setOfflineStorageEnabled(enabled);
+          setPersistenceStatus(persist);
         })
         .catch(() => {
           if (!active) return;
           setHasSavedData(false);
           setOfflineStorageEnabled(false);
+          setPersistenceStatus("unsupported");
         });
     };
     const unsubOutbox = subscribeOfflineOutbox(() => {
@@ -126,17 +135,21 @@ export function useConnectivity() {
 
   const pendingCount = pendingMutations.filter((m) => m.status === "pending").length;
   const failedMutations = pendingMutations.filter((m) => m.status === "failed");
+  const conflictMutations = pendingMutations.filter((m) => m.status === "conflict");
 
   return {
     isOffline,
     usingSavedData,
     hasSavedData,
     offlineStorageEnabled,
+    overrideMode,
+    persistenceStatus,
     readOnly: isOffline || usingSavedData,
     canEditOffline,
     pendingMutations,
     pendingCount,
     failedMutations,
+    conflictMutations,
     syncing,
     syncAuthError,
     syncNow,

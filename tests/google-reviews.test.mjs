@@ -338,6 +338,12 @@ test("Automated Google Review Funnel: kill-switch, selectable triggers, idempote
       },
     });
     assert.equal(inv3.status, 201);
+    const sendInv3 = await req(`/api/invoices/${inv3.json.id}`, {
+      method: "PUT",
+      token: adminSess.rawToken,
+      body: { status: "sent" },
+    });
+    assert.equal(sendInv3.status, 200);
     const payRes = await req(`/api/invoices/${inv3.json.id}/payments`, {
       method: "POST",
       token: adminSess.rawToken,

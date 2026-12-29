@@ -98,7 +98,10 @@ function formatClientSessionUser(session: AuthenticatedSession) {
     effectivePermissions: session.effectivePermissions,
     adminUnlocked: session.adminUnlocked,
     adminUnlockedUntil: session.adminUnlockedUntil,
+    expires_at: session.adminUnlockedUntil,
     sessionExpiresAt: session.sessionExpiresAt,
+    defaultOfflineStorage: Boolean(session.defaultOfflineStorage),
+    default_offline_storage: Boolean(session.defaultOfflineStorage),
   };
 }
 
@@ -205,7 +208,10 @@ fsmAdminUsersApp.openapi(
         effectivePermissions: session ? session.effectivePermissions : null,
         adminUnlocked: session ? session.adminUnlocked : false,
         adminUnlockedUntil: session ? session.adminUnlockedUntil : null,
+        expires_at: session ? session.adminUnlockedUntil : null,
         sessionExpiresAt: session ? session.sessionExpiresAt : null,
+        default_offline_storage: session ? Boolean(session.defaultOfflineStorage) : false,
+        defaultOfflineStorage: session ? Boolean(session.defaultOfflineStorage) : false,
         permissionsCatalog: PERMISSIONS_CATALOG,
       },
       200,
@@ -330,6 +336,10 @@ fsmAdminUsersApp.openapi(
     const { effectivePermissions } = await getUserEffectivePermissions(userRow.id, userRow.role_id);
     const isSystemAdmin = userRow.role_name.trim().toLowerCase() === "admin";
     if (isSystemAdmin) effectivePermissions["action.users.manage"] = true;
+    const roleMeta = await get<{ default_offline_storage: number }>(
+      "SELECT default_offline_storage FROM roles WHERE id = ?",
+      [userRow.role_id],
+    );
 
     const sessionUser: AuthenticatedSession = {
       sessionId: created.sessionId,
@@ -355,6 +365,7 @@ fsmAdminUsersApp.openapi(
       adminUnlockedUntil: null,
       sessionExpiresAt: created.expiresAt,
       authSource: "cookie",
+      defaultOfflineStorage: Number(roleMeta?.default_offline_storage ?? 0) === 1,
     };
 
     const cookieHeader = buildSessionCookieHeader(created.rawToken, isRequestSecure(c), false);
@@ -540,6 +551,10 @@ fsmAdminUsersApp.openapi(
     const { effectivePermissions } = await getUserEffectivePermissions(userRow.id, userRow.role_id);
     const isSystemAdmin = userRow.role_name.trim().toLowerCase() === "admin";
     if (isSystemAdmin) effectivePermissions["action.users.manage"] = true;
+    const roleMeta = await get<{ default_offline_storage: number }>(
+      "SELECT default_offline_storage FROM roles WHERE id = ?",
+      [userRow.role_id],
+    );
 
     const sessionUser: AuthenticatedSession = {
       sessionId: created.sessionId,
@@ -565,6 +580,7 @@ fsmAdminUsersApp.openapi(
       adminUnlockedUntil: null,
       sessionExpiresAt: created.expiresAt,
       authSource: "cookie",
+      defaultOfflineStorage: Number(roleMeta?.default_offline_storage ?? 0) === 1,
     };
 
     const cookieHeader = buildSessionCookieHeader(created.rawToken, isRequestSecure(c), false);
@@ -618,7 +634,7 @@ fsmAdminUsersApp.openapi(
       },
     },
     responses: {
-      200: { description: "Admin sudo mode unlocked for 15 minutes", content: json(z.any()) },
+      200: { description: "Admin sudo mode unlocked for 20 minutes (sliding)", content: json(z.any()) },
       401: { description: "Invalid PIN or unauthenticated", content: json(ErrorSchema) },
       403: { description: "Admin role required", content: json(ErrorSchema) },
       429: { description: "Too many failed PIN attempts", content: json(ErrorSchema) },
@@ -668,7 +684,11 @@ fsmAdminUsersApp.openapi(
     });
 
     const until = await unlockAdminSudoWindow(session.sessionId);
-    return c.json({ ok: true, adminUnlocked: true, adminUnlockedUntil: until }, 200);
+    c.header("X-Admin-Unlocked-Until", until);
+    return c.json(
+      { ok: true, adminUnlocked: true, adminUnlockedUntil: until, expires_at: until },
+      200,
+    );
   },
 );
 
@@ -1498,10 +1518,11 @@ async function loadAllRolesWithPermissions() {
     name: string;
     description: string;
     is_system: number;
+    default_offline_storage: number;
     created_at: string;
     user_count: number;
   }>(
-    `SELECT r.id, r.name, r.description, r.is_system, r.created_at,
+    `SELECT r.id, r.name, r.description, r.is_system, r.default_offline_storage, r.created_at,
             (SELECT COUNT(*) FROM users u WHERE u.role_id = r.id) AS user_count
      FROM roles r
      ORDER BY r.is_system DESC, r.name ASC`,
@@ -1516,6 +1537,7 @@ async function loadAllRolesWithPermissions() {
       return {
         ...r,
         is_system: Number(r.is_system) === 1,
+        default_offline_storage: Number(r.default_offline_storage) === 1,
         user_count: Number(r.user_count || 0),
         permissions,
       };
@@ -1554,6 +1576,7 @@ fsmAdminUsersApp.openapi(
             name: z.string().trim().min(2, "Role name must be at least 2 characters").max(60),
             description: z.string().trim().max(240).optional().default(""),
             clone_from_role_id: z.string().uuid().nullable().optional(),
+            default_offline_storage: z.boolean().optional(),
             permissions: z.record(z.string(), z.boolean()).optional(),
           }),
         ),
@@ -1576,16 +1599,32 @@ fsmAdminUsersApp.openapi(
     const dup = await get<{ id: string }>("SELECT id FROM roles WHERE lower(name) = lower(?)", [b.name]);
     if (dup) return c.json({ error: `A role named "${b.name}" already exists.` }, 409);
 
-    const created = await get<{ id: string; name: string; description: string; is_system: number; created_at: string }>(
-      "INSERT INTO roles (name, description, is_system) VALUES (?, ?, 0) RETURNING id, name, description, is_system, created_at",
-      [b.name, b.description || ""],
-    );
-    const roleId = created!.id;
-
+    let defaultOffline = b.default_offline_storage;
     let basePerms: Partial<Record<PermissionKey, boolean>> = {};
     if (b.clone_from_role_id) {
       basePerms = await getRolePermissionsMap(b.clone_from_role_id);
+      if (defaultOffline === undefined) {
+        const srcRole = await get<{ default_offline_storage: number }>(
+          "SELECT default_offline_storage FROM roles WHERE id = ?",
+          [b.clone_from_role_id],
+        );
+        defaultOffline = Number(srcRole?.default_offline_storage ?? 0) === 1;
+      }
     }
+    const defaultOfflineInt = defaultOffline ? 1 : 0;
+
+    const created = await get<{
+      id: string;
+      name: string;
+      description: string;
+      is_system: number;
+      default_offline_storage: number;
+      created_at: string;
+    }>(
+      "INSERT INTO roles (name, description, is_system, default_offline_storage) VALUES (?, ?, 0, ?) RETURNING id, name, description, is_system, default_offline_storage, created_at",
+      [b.name, b.description || "", defaultOfflineInt],
+    );
+    const roleId = created!.id;
 
     for (const key of ALL_PERMISSION_KEYS) {
       const explicitVal = b.permissions && typeof b.permissions[key] === "boolean" ? b.permissions[key] : undefined;
@@ -1605,6 +1644,7 @@ fsmAdminUsersApp.openapi(
       metadata: {
         role_name: created!.name,
         cloned: Boolean(b.clone_from_role_id),
+        default_offline_storage: Boolean(defaultOfflineInt),
       },
     });
     return c.json(
@@ -1612,6 +1652,7 @@ fsmAdminUsersApp.openapi(
         role: {
           ...created!,
           is_system: false,
+          default_offline_storage: Number(created!.default_offline_storage) === 1,
           user_count: 0,
           permissions,
         },
@@ -1632,6 +1673,7 @@ fsmAdminUsersApp.openapi(
           z.object({
             name: z.string().trim().min(2).max(60).optional(),
             description: z.string().trim().max(240).optional(),
+            default_offline_storage: z.boolean().optional(),
             permissions: z.record(z.string(), z.boolean()).optional(),
           }),
         ),
@@ -1653,8 +1695,15 @@ fsmAdminUsersApp.openapi(
 
     const { id } = c.req.valid("param");
     const b = c.req.valid("json");
-    const role = await get<{ id: string; name: string; description: string; is_system: number; created_at: string }>(
-      "SELECT id, name, description, is_system, created_at FROM roles WHERE id = ?",
+    const role = await get<{
+      id: string;
+      name: string;
+      description: string;
+      is_system: number;
+      default_offline_storage: number;
+      created_at: string;
+    }>(
+      "SELECT id, name, description, is_system, default_offline_storage, created_at FROM roles WHERE id = ?",
       [id],
     );
     if (!role) return c.json({ error: "Role not found." }, 404);
@@ -1673,6 +1722,12 @@ fsmAdminUsersApp.openapi(
     }
     if (b.description !== undefined) {
       await run("UPDATE roles SET description = ? WHERE id = ?", [b.description, id]);
+    }
+    if (b.default_offline_storage !== undefined) {
+      await run("UPDATE roles SET default_offline_storage = ? WHERE id = ?", [
+        b.default_offline_storage ? 1 : 0,
+        id,
+      ]);
     }
 
     if (b.permissions) {
@@ -1697,8 +1752,15 @@ fsmAdminUsersApp.openapi(
       );
     }
 
-    const updated = await get<{ id: string; name: string; description: string; is_system: number; created_at: string }>(
-      "SELECT id, name, description, is_system, created_at FROM roles WHERE id = ?",
+    const updated = await get<{
+      id: string;
+      name: string;
+      description: string;
+      is_system: number;
+      default_offline_storage: number;
+      created_at: string;
+    }>(
+      "SELECT id, name, description, is_system, default_offline_storage, created_at FROM roles WHERE id = ?",
       [id],
     );
     const affectedUsers = await query<{ id: string }>("SELECT id FROM users WHERE role_id = ?", [id]);
@@ -1717,9 +1779,20 @@ fsmAdminUsersApp.openapi(
       metadata: {
         role_name: updated!.name,
         affected_users: affectedUsers.length,
+        default_offline_storage: Number(updated!.default_offline_storage) === 1,
       },
     });
-    return c.json({ role: { ...updated!, is_system: Number(updated!.is_system) === 1, permissions } }, 200);
+    return c.json(
+      {
+        role: {
+          ...updated!,
+          is_system: Number(updated!.is_system) === 1,
+          default_offline_storage: Number(updated!.default_offline_storage) === 1,
+          permissions,
+        },
+      },
+      200,
+    );
   },
 );
 

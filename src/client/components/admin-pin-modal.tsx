@@ -5,7 +5,7 @@ import { useBackLayer } from "../hooks/use-back-layer";
 
 export function AdminPinModal({
   title = "Admin Verification Required",
-  description = "Enter your Admin PIN to unlock sensitive system settings, AI provider credentials, and user permissions for 15 minutes.",
+  description = "Enter your Admin PIN to unlock sensitive system settings, AI provider credentials, and user permissions for 20 minutes (sliding while active).",
   onClose,
   onUnlocked,
 }: {
@@ -99,7 +99,7 @@ export function AdminPinModal({
               Cancel
             </button>
             <button type="submit" class="btn btn-primary" disabled={busy || pin.trim().length < 4}>
-              {busy ? "Verifying..." : "Unlock for 15 Minutes"}
+              {busy ? "Verifying..." : "Unlock for 20 Minutes"}
             </button>
           </div>
         </form>

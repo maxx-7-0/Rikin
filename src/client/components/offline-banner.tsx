@@ -1,8 +1,18 @@
 import { AlertTriangle, CloudOff, HardDriveDownload, RotateCw, X } from "lucide-preact";
 import { useConnectivity } from "../hooks/use-connectivity";
-import { enableOfflineStorage } from "../offline";
+import {
+  enableOfflineStorage,
+  setOfflineStorageOverride,
+  shouldShowOfflineDisabledBanner,
+} from "../offline";
 
-export function OfflineBanner() {
+export function OfflineBanner({
+  roleDefaultOffline = false,
+  isFieldRoute = false,
+}: {
+  roleDefaultOffline?: boolean;
+  isFieldRoute?: boolean;
+}) {
   const {
     isOffline,
     usingSavedData,
@@ -11,6 +21,7 @@ export function OfflineBanner() {
     canEditOffline,
     pendingCount,
     failedMutations,
+    conflictMutations,
     syncing,
     syncAuthError,
     syncNow,
@@ -19,13 +30,19 @@ export function OfflineBanner() {
   } = useConnectivity();
 
   const hasConnectionIssue = isOffline || usingSavedData;
-  const totalQueued = pendingCount + failedMutations.length;
+  const totalQueued = pendingCount + failedMutations.length + conflictMutations.length;
+  const showDisabledBanner = shouldShowOfflineDisabledBanner({
+    roleDefault: roleDefaultOffline,
+    offlineStorageEnabled,
+    isFieldRoute,
+  });
 
-  if (!hasConnectionIssue && !hasSavedData && offlineStorageEnabled && totalQueued === 0 && !syncAuthError) {
+  if (!hasConnectionIssue && !hasSavedData && !showDisabledBanner && totalQueued === 0 && !syncAuthError) {
     return null;
   }
 
   const enableStorage = async () => {
+    setOfflineStorageOverride("on");
     await enableOfflineStorage();
     window.location.reload();
   };
@@ -39,6 +56,9 @@ export function OfflineBanner() {
     }
     if (failedMutations.length > 0 && !hasConnectionIssue) {
       return `${failedMutations.length} offline ${failedMutations.length === 1 ? "change needs" : "changes need"} review (remaining queue synced).`;
+    }
+    if (conflictMutations.length > 0 && !hasConnectionIssue) {
+      return `${conflictMutations.length} offline ${conflictMutations.length === 1 ? "conflict needs" : "conflicts need"} review in Needs Review.`;
     }
     if (hasConnectionIssue) {
       const prefix = isOffline ? "Offline" : "Connection issue";
@@ -59,7 +79,7 @@ export function OfflineBanner() {
     return "Offline access ready: schedule and jobs are saved on this device.";
   })();
 
-  const isWarning = hasConnectionIssue || failedMutations.length > 0 || syncAuthError;
+  const isWarning = hasConnectionIssue || failedMutations.length > 0 || conflictMutations.length > 0 || syncAuthError;
 
   return (
     <div class={`connection-banner ${isWarning ? "" : "ready"}`} role="status" style={{ flexWrap: "wrap" }}>

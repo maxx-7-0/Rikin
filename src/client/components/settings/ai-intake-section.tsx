@@ -1,5 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
 import {
+  AlertTriangle,
   ChevronDown,
   ChevronRight,
   Eye,
@@ -32,8 +33,6 @@ export function AiIntakeSettingsSection({
     enabled: boolean;
     routing_mode: "managed_gateway" | "byok";
     managed_gateway_url: string;
-    managed_monthly_budget_usd: number;
-    managed_fallback_model: string;
     pii_redaction_enabled: boolean;
     provider_mode: AiProviderMode | "";
     base_url: string;
@@ -44,8 +43,6 @@ export function AiIntakeSettingsSection({
     enabled: true,
     routing_mode: "byok",
     managed_gateway_url: "",
-    managed_monthly_budget_usd: 25,
-    managed_fallback_model: "local-fallback",
     pii_redaction_enabled: true,
     provider_mode: "",
     base_url: "",
@@ -86,10 +83,6 @@ export function AiIntakeSettingsSection({
       enabled: Boolean(res.enabled),
       routing_mode: res.routing_mode === "managed_gateway" ? "managed_gateway" : "byok",
       managed_gateway_url: res.managed_gateway_url || "",
-      managed_monthly_budget_usd: Number.isFinite(Number(res.managed_monthly_budget_usd))
-        ? Number(res.managed_monthly_budget_usd)
-        : 25,
-      managed_fallback_model: res.managed_fallback_model || "local-fallback",
       pii_redaction_enabled: res.pii_redaction_enabled !== false,
       provider_mode: res.provider_mode || "",
       base_url: res.base_url || "",
@@ -151,8 +144,6 @@ export function AiIntakeSettingsSection({
         enabled: aiForm.enabled,
         routing_mode: aiForm.routing_mode,
         managed_gateway_url: (aiForm.managed_gateway_url || "").trim(),
-        managed_monthly_budget_usd: Math.max(0, Number(aiForm.managed_monthly_budget_usd) || 0),
-        managed_fallback_model: (aiForm.managed_fallback_model || "").trim() || "local-fallback",
         pii_redaction_enabled: aiForm.pii_redaction_enabled,
         ...(trimmedManagedKey ? { managed_virtual_api_key: trimmedManagedKey } : {}),
         ...(trimmedMode ? { provider_mode: trimmedMode as AiProviderMode } : {}),
@@ -177,20 +168,19 @@ export function AiIntakeSettingsSection({
     }
   };
 
-  const handleClearAiKey = async () => {
-    if (!confirmClearKey) return;
+  const handleClearAiKeyDirect = async (target: "byok" | "managed") => {
     setSavingAi(true);
     onSavedBanner(null);
     try {
       const updated = await api<AiSettingsPublic>(
         "PUT",
         "/api/settings/ai",
-        confirmClearKey === "managed" ? { clear_managed_virtual_api_key: true } : { clear_api_key: true },
+        target === "managed" ? { clear_managed_virtual_api_key: true } : { clear_api_key: true },
       );
       applyAiSettingsState(updated);
       setConfirmClearKey(false);
       onSavedBanner(
-        confirmClearKey === "managed"
+        target === "managed"
           ? "Removed saved Managed AI Gateway virtual API key from server."
           : "Removed saved AI Provider API key from server.",
       );
@@ -201,8 +191,41 @@ export function AiIntakeSettingsSection({
     }
   };
 
+  const handleClearAiKey = async () => {
+    if (!confirmClearKey) return;
+    await handleClearAiKeyDirect(confirmClearKey);
+  };
+
+  const handleResetInvalidAiFields = async () => {
+    const warnings = aiSettings?.field_warnings || [];
+    if (warnings.length === 0 || savingAi) return;
+    setSavingAi(true);
+    onSavedBanner(null);
+    try {
+      const updated = await api<AiSettingsPublic>("PUT", "/api/settings/ai", {
+        reset_fields: warnings.map((w) => w.key),
+      });
+      applyAiSettingsState(updated);
+      onSavedBanner("Reset invalid AI configuration fields. Enter valid values or choose a preset.");
+    } catch (err) {
+      onError((err as Error).message);
+    } finally {
+      setSavingAi(false);
+    }
+  };
+
   const handleTestAiConnection = async () => {
     if (testingAi) return;
+    if (aiForm.routing_mode === "managed_gateway") {
+      if (!(aiForm.managed_gateway_url || "").trim()) {
+        setAiTestResult({ ok: false, error: "Gateway Base URL is required for Managed Gateway mode." });
+        return;
+      }
+      if (!(aiForm.model || "").trim()) {
+        setAiTestResult({ ok: false, error: "Model Alias is required for Managed Gateway mode." });
+        return;
+      }
+    }
     setTestingAi(true);
     setAiTestResult(null);
     const trimmedKey = (aiKeyInput || "").trim();
@@ -219,8 +242,6 @@ export function AiIntakeSettingsSection({
       }>("POST", "/api/ai/test", {
         routing_mode: aiForm.routing_mode,
         managed_gateway_url: (aiForm.managed_gateway_url || "").trim(),
-        managed_monthly_budget_usd: Math.max(0, Number(aiForm.managed_monthly_budget_usd) || 0),
-        managed_fallback_model: (aiForm.managed_fallback_model || "").trim() || "local-fallback",
         pii_redaction_enabled: aiForm.pii_redaction_enabled,
         ...(trimmedManagedKey ? { managed_virtual_api_key: trimmedManagedKey } : {}),
         ...(trimmedMode ? { provider_mode: trimmedMode as AiProviderMode } : {}),
@@ -288,6 +309,41 @@ export function AiIntakeSettingsSection({
           </div>
         )}
 
+        {(aiSettings?.field_warnings || []).length > 0 && (
+          <div
+            class="vault-status-box"
+            role="alert"
+            style={{
+              borderColor: "var(--warning)",
+              background: "var(--warning-tint)",
+              marginBottom: "14px",
+            }}
+          >
+            <div class="vault-status-info">
+              <AlertTriangle size={16} style={{ color: "var(--warning)", flexShrink: 0, marginTop: 2 }} />
+              <div>
+                <strong>AI Settings Contain Invalid or Placeholder Values</strong>
+                <span style={{ fontSize: "12.5px", color: "var(--warning)", fontWeight: 500, display: "block", marginTop: 2 }}>
+                  {(aiSettings?.field_warnings || [])
+                    .map((w) => `${w.label} ("${w.value_preview}")`)
+                    .join(", ")}{" "}
+                  failed validation. Values are preserved in the database until you click Reset.
+                </span>
+              </div>
+            </div>
+            <div class="vault-status-actions">
+              <button
+                type="button"
+                class="btn btn-sm"
+                disabled={savingAi}
+                onClick={() => void handleResetInvalidAiFields()}
+              >
+                <Trash2 size={14} /> Reset
+              </button>
+            </div>
+          </div>
+        )}
+
         <div class="settings-mode-selector" role="radiogroup" aria-label="AI Routing Mode" style={{ marginBottom: 14 }}>
           <button
             type="button"
@@ -296,9 +352,9 @@ export function AiIntakeSettingsSection({
             class={`settings-mode-option${aiForm.routing_mode === "managed_gateway" ? " is-active" : ""}`}
             onClick={() => setAiForm({ ...aiForm, routing_mode: "managed_gateway" })}
           >
-            <strong>Managed Gateway (ManageLLM / Included Allowance)</strong>
+            <strong>Managed Gateway (LiteLLM / OpenAI-Compatible)</strong>
             <span class="text-muted">
-              Route document extraction through a managed AI gateway with virtual key vault, monthly spend cap, and fallback alias.
+              Connect via a LiteLLM or OpenAI-compatible gateway URL, vaulted virtual key, and model alias. Routing, fallbacks, and virtual-key budgets are managed by the gateway.
             </span>
           </button>
           <button
@@ -350,11 +406,11 @@ export function AiIntakeSettingsSection({
             <>
               <div class="settings-form-grid">
                 <div class="form-group full-width">
-                  <label htmlFor="ai-managed-gateway-url">Managed Gateway URL (OpenAI-Compatible)</label>
+                  <label htmlFor="ai-managed-gateway-url">Gateway Base URL (OpenAI-Compatible)</label>
                   <input
                     id="ai-managed-gateway-url"
                     type="url"
-                    placeholder="https://gateway.managellm.example/v1"
+                    placeholder="https://litellm.example.com/v1"
                     value={aiForm.managed_gateway_url}
                     onInput={(e) =>
                       setAiForm({ ...aiForm, managed_gateway_url: (e.target as HTMLInputElement).value })
@@ -362,7 +418,7 @@ export function AiIntakeSettingsSection({
                   />
                 </div>
                 <div class="form-group">
-                  <label htmlFor="ai-managed-primary-model">Primary Model Alias</label>
+                  <label htmlFor="ai-managed-primary-model">Model Alias</label>
                   <input
                     id="ai-managed-primary-model"
                     type="text"
@@ -370,37 +426,6 @@ export function AiIntakeSettingsSection({
                     placeholder="rikin-intake-default"
                     value={aiForm.model}
                     onInput={(e) => setAiForm({ ...aiForm, model: (e.target as HTMLInputElement).value })}
-                  />
-                </div>
-                <div class="form-group">
-                  <label htmlFor="ai-managed-fallback-model">Local Fallback Model Alias</label>
-                  <input
-                    id="ai-managed-fallback-model"
-                    type="text"
-                    class="mono-num"
-                    placeholder="local-fallback"
-                    value={aiForm.managed_fallback_model}
-                    onInput={(e) =>
-                      setAiForm({ ...aiForm, managed_fallback_model: (e.target as HTMLInputElement).value })
-                    }
-                  />
-                </div>
-                <div class="form-group">
-                  <label htmlFor="ai-managed-budget">Monthly Spend Budget Cap (USD)</label>
-                  <input
-                    id="ai-managed-budget"
-                    type="number"
-                    min={0}
-                    max={100000}
-                    step="1"
-                    class="mono-num"
-                    value={aiForm.managed_monthly_budget_usd}
-                    onInput={(e) =>
-                      setAiForm({
-                        ...aiForm,
-                        managed_monthly_budget_usd: Math.max(0, Number((e.target as HTMLInputElement).value) || 0),
-                      })
-                    }
                   />
                 </div>
                 <div class="form-group">
@@ -419,7 +444,49 @@ export function AiIntakeSettingsSection({
                 </div>
               </div>
 
-              {aiSettings?.has_managed_virtual_api_key && !editingManagedKey ? (
+              {aiSettings?.ai_managed_virtual_api_key_vault_status === "unreadable_or_invalid" && !editingManagedKey ? (
+                <div
+                  class="vault-status-box"
+                  role="alert"
+                  style={{ borderColor: "var(--warning)", background: "var(--warning-tint)" }}
+                >
+                  <div class="vault-status-info">
+                    <AlertTriangle size={16} style={{ color: "var(--warning)", flexShrink: 0, marginTop: 2 }} />
+                    <div>
+                      <strong>Managed Gateway Virtual API Key</strong>
+                      <span style={{ fontSize: "12.5px", color: "var(--warning)", fontWeight: 500 }}>
+                        Stored value could not be decrypted or failed validation. Replace or clear it.
+                      </span>
+                      {aiSettings.vault_env_fallback?.ai_managed_virtual_api_key && (
+                        <span class="text-muted" style={{ fontSize: "12px", display: "block", marginTop: 2 }}>
+                          Server environment <code>MANAGED_AI_VIRTUAL_API_KEY</code> fallback is currently active.
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <div class="vault-status-actions">
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      onClick={() => {
+                        setEditingManagedKey(true);
+                        setManagedKeyInput("");
+                        setShowManagedKey(false);
+                      }}
+                    >
+                      Replace Key
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      disabled={savingAi}
+                      onClick={() => void handleClearAiKeyDirect("managed")}
+                    >
+                      <Trash2 size={14} /> Clear Stored Value
+                    </button>
+                  </div>
+                </div>
+              ) : aiSettings?.has_managed_virtual_api_key && !editingManagedKey ? (
                 <div class="vault-status-box">
                   <div class="vault-status-info">
                     <Lock size={15} class="vault-lock-icon" />
@@ -589,7 +656,49 @@ export function AiIntakeSettingsSection({
               </div>
 
               {aiForm.provider_mode !== "cli" && (
-                aiSettings?.has_saved_key && !editingAiKey ? (
+                aiSettings?.ai_api_key_vault_status === "unreadable_or_invalid" && !editingAiKey ? (
+                  <div
+                    class="vault-status-box"
+                    role="alert"
+                    style={{ borderColor: "var(--warning)", background: "var(--warning-tint)" }}
+                  >
+                    <div class="vault-status-info">
+                      <AlertTriangle size={16} style={{ color: "var(--warning)", flexShrink: 0, marginTop: 2 }} />
+                      <div>
+                        <strong>AI Provider API Key</strong>
+                        <span style={{ fontSize: "12.5px", color: "var(--warning)", fontWeight: 500 }}>
+                          Stored value could not be decrypted or failed validation. Replace or clear it.
+                        </span>
+                        {aiSettings.vault_env_fallback?.ai_api_key && (
+                          <span class="text-muted" style={{ fontSize: "12px", display: "block", marginTop: 2 }}>
+                            Server environment <code>AI_API_KEY</code> fallback is currently active.
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div class="vault-status-actions">
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        onClick={() => {
+                          setEditingAiKey(true);
+                          setAiKeyInput("");
+                          setShowAiKey(false);
+                        }}
+                      >
+                        Replace Key
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        disabled={savingAi}
+                        onClick={() => void handleClearAiKeyDirect("byok")}
+                      >
+                        <Trash2 size={14} /> Clear Stored Value
+                      </button>
+                    </div>
+                  </div>
+                ) : aiSettings?.has_saved_key && !editingAiKey ? (
                   <div class="vault-status-box">
                     <div class="vault-status-info">
                       <Lock size={15} class="vault-lock-icon" />
@@ -674,7 +783,10 @@ export function AiIntakeSettingsSection({
               <div>
                 <strong>Pre-Call PII Redaction</strong>
                 <span class="vault-status-text">
-                  Automatically strips Social Security Numbers and credit/debit card numbers from extracted text before sending to external cloud AI models.
+                  Automatically strips Social Security Numbers and Luhn-valid payment card numbers from extracted text before sending to external cloud AI models.
+                </span>
+                <span class="text-muted" style={{ fontSize: "11.5px", display: "block", marginTop: 2 }}>
+                  Applies to text payloads only — not raw image or screenshot pixels sent to vision models.
                 </span>
               </div>
             </div>

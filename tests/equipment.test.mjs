@@ -226,7 +226,8 @@ test("UUID API contracts cover all record types and concurrent creation", async 
   assert.equal(invoice.job_id, job.id); assert.equal(invoice.subtotal, 145); assert.equal(invoice.total, 156.96);
   assert.ok(invoice.lines.every((line) => uuid.test(line.id) && line.invoice_id === invoice.id));
   await api("PUT", `/api/jobs/${job.id}`, { status: "completed" });
-  await api("PUT", `/api/invoices/${invoice.id}`, { status: "paid" });
+  await api("PUT", `/api/invoices/${invoice.id}`, { status: "sent" });
+  await api("POST", `/api/invoices/${invoice.id}/payments`, { amount: invoice.total, method: "card" }, 201);
   await api("PUT", `/api/jobs/${jobs[2].id}`, { status: "cancelled", scheduled_date: "2027-01-01" });
   const customerContext = (await api("GET", `/api/jobs/${jobs[1].id}`)).job;
   assert.equal(customerContext.customer_job_count, 4);

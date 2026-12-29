@@ -630,6 +630,18 @@ export function useAppState(
       await refresh();
       return;
     }
+    const baseJob =
+      (selectedJob && selectedJob.id === id ? selectedJob : null) ||
+      jobs.find((j) => j.id === id) ||
+      scheduleJobs.find((j) => j.id === id) ||
+      null;
+    const queuedPayload: Record<string, unknown> = {
+      ...data,
+      ...(baseJob?.updated_at ? { base_updated_at: baseJob.updated_at } : {}),
+      ...(baseJob && "notes" in data ? { base_notes: baseJob.notes ?? "" } : {}),
+      ...(baseJob && "completion_notes" in data ? { base_completion_notes: baseJob.completion_notes ?? "" } : {}),
+      offline_edited_at: new Date().toISOString(),
+    };
     const label = data.status
       ? `Set job status to ${data.status.replaceAll("_", " ")}`
       : "custom_fields" in data
@@ -640,11 +652,11 @@ export function useAppState(
             ? "Update assigned technician"
             : "Update job";
     await enqueueIfOffline(
-      { method: "PUT", url: `/api/jobs/${id}`, body: data, entityKey: `job:${id}`, label },
+      { method: "PUT", url: `/api/jobs/${id}`, body: queuedPayload, entityKey: `job:${id}`, label },
       () => api("PUT", `/api/jobs/${id}`, data).then(() => undefined),
       refresh,
     );
-  }, [enqueueIfOffline, jobsPag, jobsSearch, jobsStatusFilter, jobsSlaFilter, jobsTagFilter, jobsTagMatch, selectedJob, scheduleStart, scheduleEnd, fetchJobs, fetchStats, fetchSchedule]);
+  }, [enqueueIfOffline, jobs, scheduleJobs, jobsPag, jobsSearch, jobsStatusFilter, jobsSlaFilter, jobsTagFilter, jobsTagMatch, selectedJob, scheduleStart, scheduleEnd, fetchJobs, fetchStats, fetchSchedule]);
 
   const deleteJob = useCallback(async (id: string) => {
     await api("DELETE", `/api/jobs/${id}`);

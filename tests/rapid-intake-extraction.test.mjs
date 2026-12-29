@@ -236,14 +236,17 @@ test("POST /api/ai/parse-dispatch returns guaranteed nested extracted shape, aut
     // Verify auto-mapped Job Custom Fields (Warranty #, normalized Brand, auto-added Dispatch Source & Product)
     assert.equal(body1.suggested_custom_fields.warranty_number, "RNN261216055699");
     assert.equal(body1.suggested_custom_fields.cf_brand, "LG");
-    assert.equal(body1.suggested_custom_fields.cf_dispatch_source, "ServicePower");
+    assert.equal(body1.suggested_custom_fields.dispatch_source, "ServicePower");
     assert.equal(body1.suggested_custom_fields.cf_appliance_type, "Electric Dryer");
 
     const updatedDefs = await getActiveCustomFieldDefinitions("job");
     const productDef = updatedDefs.find((d) => d.field_key === "cf_appliance_type");
-    const sourceDef = updatedDefs.find((d) => d.field_key === "cf_dispatch_source");
+    const coreSourceRow = await get(
+      "SELECT options_json FROM core_field_overrides WHERE entity_type = 'job' AND field_key = 'dispatch_source'",
+    );
+    const coreSourceOptions = JSON.parse(coreSourceRow?.options_json || "[]");
     assert.ok(productDef?.options.includes("Electric Dryer"));
-    assert.ok(sourceDef?.options.includes("ServicePower"));
+    assert.ok(coreSourceOptions.includes("ServicePower"));
 
     // Case 2: Model omits equipment/unit object entirely -> must still return guaranteed empty objects, never undefined
     nextMockPayload = {

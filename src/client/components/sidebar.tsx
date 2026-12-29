@@ -1,5 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
 import { useApp } from "../context";
+import { useAdminPinCountdown } from "../hooks/use-admin-pin-countdown";
 import {
   getShortcutLabels,
   resolveEffectiveTheme,
@@ -181,6 +182,9 @@ export function Sidebar({
   const auditActive = currentView === "audit-log";
   const settingsActive = currentView === "settings" || currentView === "services";
   const adminUnlocked = Boolean(authStatus.adminUnlocked || authStatus.user?.adminUnlocked);
+  const adminUnlockedUntil =
+    authStatus.adminUnlockedUntil ?? authStatus.expires_at ?? authStatus.user?.adminUnlockedUntil ?? null;
+  const adminPinCountdown = useAdminPinCountdown(adminUnlocked, adminUnlockedUntil);
 
   const [unreadMessages, setUnreadMessages] = useState(0);
 
@@ -451,20 +455,16 @@ export function Sidebar({
                   <button
                     type="button"
                     data-tour="admin-pin-unlock"
-                    class={`sidebar-sudo-btn ${adminUnlocked ? "unlocked" : ""}`}
+                    class={`sidebar-sudo-btn ${adminPinCountdown.active ? "unlocked is-unlocked" : ""}`}
                     onClick={() => {
                       onCloseMobile();
-                      if (adminUnlocked) onLockAdminPin();
+                      if (adminPinCountdown.active) onLockAdminPin();
                       else onOpenAdminPin();
                     }}
-                    title={
-                      adminUnlocked
-                        ? "Admin settings unlocked (click to lock now)"
-                        : "Verify Admin PIN to unlock sensitive settings"
-                    }
+                    title={adminPinCountdown.tooltip}
                   >
-                    {adminUnlocked ? <Unlock size={12} /> : <Lock size={12} />}
-                    <span>{adminUnlocked ? "Admin Unlocked · Lock" : "Unlock Admin PIN"}</span>
+                    {adminPinCountdown.active ? <Unlock size={12} /> : <Lock size={12} />}
+                    <span class="tabular-nums">{adminPinCountdown.sidebarLabel}</span>
                   </button>
                 )}
               </div>

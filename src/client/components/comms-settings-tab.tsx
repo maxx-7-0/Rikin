@@ -24,12 +24,18 @@ interface CommsDeliveryModes {
   managed_sms_relay_configured: boolean;
 }
 
+type VaultStatus = "valid" | "unreadable_or_invalid" | "env_fallback" | "unset";
+
 interface CommsHookSettings {
   sms: {
     configured: boolean;
     hasSavedUrl: boolean;
     hasSavedToken: boolean;
     hasEnvUrl: boolean;
+    hasEnvFallback?: boolean;
+    vaultStatus?: VaultStatus;
+    urlVaultStatus?: VaultStatus;
+    tokenVaultStatus?: VaultStatus;
     fromNumber: string;
   };
   email: {
@@ -37,10 +43,15 @@ interface CommsHookSettings {
     hasSavedUrl: boolean;
     hasSavedToken: boolean;
     hasEnvUrl: boolean;
+    hasEnvFallback?: boolean;
+    vaultStatus?: VaultStatus;
+    urlVaultStatus?: VaultStatus;
+    tokenVaultStatus?: VaultStatus;
     fromAddress: string;
   };
   smtp?: SafeSmtpSettings;
   delivery_modes?: CommsDeliveryModes;
+  vault_status?: Record<string, VaultStatus>;
 }
 
 const DEFAULT_EVENT_TOGGLES: NotificationEventToggles = {
@@ -728,6 +739,39 @@ export function CommsSettingsTab({
                           · {hooks?.sms.configured ? (hooks.sms.hasSavedUrl ? "Saved in Vault" : "Configured via ENV") : "Portal Log Only"}
                         </span>
                       </div>
+                      {(hooks?.sms.urlVaultStatus === "unreadable_or_invalid" ||
+                        hooks?.sms.tokenVaultStatus === "unreadable_or_invalid") && (
+                        <div
+                          class="vault-status-box"
+                          role="alert"
+                          style={{ borderColor: "var(--warning)", background: "var(--warning-tint)", marginBottom: 10 }}
+                        >
+                          <div class="vault-status-info">
+                            <AlertTriangle size={15} style={{ color: "var(--warning)", flexShrink: 0, marginTop: 2 }} />
+                            <div>
+                              <strong>SMS Delivery Credentials</strong>
+                              <span style={{ fontSize: "12px", color: "var(--warning)", fontWeight: 500, display: "block" }}>
+                                Stored value could not be decrypted or failed validation. Replace or clear it.
+                              </span>
+                              {hooks?.sms.hasEnvFallback && (
+                                <span class="text-muted" style={{ fontSize: "11.5px", display: "block", marginTop: 2 }}>
+                                  Server environment <code>SMS_WEBHOOK_URL</code> fallback is currently active.
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          <div class="vault-status-actions">
+                            <button
+                              type="button"
+                              class="btn btn-sm"
+                              disabled={savingHooks}
+                              onClick={() => void handleClearHook("sms")}
+                            >
+                              <Trash2 size={12} /> Clear Stored Value
+                            </button>
+                          </div>
+                        </div>
+                      )}
                       <div class="form-group">
                         <label>SMS Webhook Endpoint (HTTPS)</label>
                         <input
@@ -789,6 +833,39 @@ export function CommsSettingsTab({
                           · {hooks?.email.configured ? (hooks.email.hasSavedUrl ? "Saved in Vault" : "Configured via ENV") : "Portal Log Only"}
                         </span>
                       </div>
+                      {(hooks?.email.urlVaultStatus === "unreadable_or_invalid" ||
+                        hooks?.email.tokenVaultStatus === "unreadable_or_invalid") && (
+                        <div
+                          class="vault-status-box"
+                          role="alert"
+                          style={{ borderColor: "var(--warning)", background: "var(--warning-tint)", marginBottom: 10 }}
+                        >
+                          <div class="vault-status-info">
+                            <AlertTriangle size={15} style={{ color: "var(--warning)", flexShrink: 0, marginTop: 2 }} />
+                            <div>
+                              <strong>Email Delivery Credentials</strong>
+                              <span style={{ fontSize: "12px", color: "var(--warning)", fontWeight: 500, display: "block" }}>
+                                Stored value could not be decrypted or failed validation. Replace or clear it.
+                              </span>
+                              {hooks?.email.hasEnvFallback && (
+                                <span class="text-muted" style={{ fontSize: "11.5px", display: "block", marginTop: 2 }}>
+                                  Server environment <code>EMAIL_WEBHOOK_URL</code> fallback is currently active.
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          <div class="vault-status-actions">
+                            <button
+                              type="button"
+                              class="btn btn-sm"
+                              disabled={savingHooks}
+                              onClick={() => void handleClearHook("email")}
+                            >
+                              <Trash2 size={12} /> Clear Stored Value
+                            </button>
+                          </div>
+                        </div>
+                      )}
                       <div class="form-group">
                         <label>Email Relay / Webhook Endpoint (HTTPS)</label>
                         <input
@@ -954,6 +1031,33 @@ export function CommsSettingsTab({
                       </button>
                     )}
                   </div>
+                  {hooks?.smtp?.smtp_pass_vault_status === "unreadable_or_invalid" && (
+                    <div
+                      class="vault-status-box"
+                      role="alert"
+                      style={{ borderColor: "var(--warning)", background: "var(--warning-tint)", marginTop: 8 }}
+                    >
+                      <div class="vault-status-info">
+                        <AlertTriangle size={15} style={{ color: "var(--warning)", flexShrink: 0, marginTop: 2 }} />
+                        <div>
+                          <strong>SMTP Password</strong>
+                          <span style={{ fontSize: "12px", color: "var(--warning)", fontWeight: 500, display: "block" }}>
+                            Stored value could not be decrypted or failed validation. Replace or clear it.
+                          </span>
+                        </div>
+                      </div>
+                      <div class="vault-status-actions">
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          disabled={savingSmtp}
+                          onClick={() => void handleClearSmtpPassword()}
+                        >
+                          <Trash2 size={12} /> Clear Stored Value
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
 

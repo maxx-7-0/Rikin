@@ -135,9 +135,207 @@ const DATA_CACHE = "rikin-data-v1";
 const DISABLED_CACHE = "rikin-data-disabled-v1";
 let savedDataActive = false;
 
+export const OFFLINE_DEVICE_OVERRIDE_KEY = "rikin_offline_storage_override_v1";
+export type OfflineStorageOverrideMode = "auto" | "on" | "off";
+export type PersistenceStatus = "granted" | "standard" | "unsupported";
+
+const SENSITIVE_OFFLINE_BLOCKED_PREFIXES = [
+  "/api/admin",
+  "/api/settings",
+  "/api/vault",
+  "/api/stripe",
+  "/api/payments",
+  "/api/payment-methods",
+  "/api/invoices",
+  "/api/billing",
+  "/api/webhooks",
+  "/api/terminal",
+  "/api/audit-log",
+  "/api/auth/",
+];
+
+const SENSITIVE_OFFLINE_PAYMENT_RE =
+  /^\/api\/(?:tickets|jobs|invoices)\/[^/]+\/(?:payments|payment-attempts|terminal|checkout|refund|void|pay)(?:\/|$)/i;
+
+const CACHE_COST_REDACTED_KEYS = new Set<string>([
+  "unit_cost",
+  "unit_cost_snapshot",
+  "markup_pct",
+  "extended_cost",
+  "distributor_invoice_number",
+  "vendor_invoice_number",
+  "vendor_bill_total",
+  "supplier_bill_total",
+  "supplier_cost",
+  "margin",
+  "margin_dollars",
+  "margin_percent",
+  "labor_cost",
+  "parts_cost",
+  "total_cost",
+  "resolved_unit_cost",
+  "line_cost",
+  "avg_unit_cost",
+  "inventory_value",
+  "cost_source",
+  "credit_amount",
+]);
+
+export function isSensitiveOfflineBlockedPath(pathname: string): boolean {
+  const lower = (pathname || "").toLowerCase();
+  if (
+    SENSITIVE_OFFLINE_BLOCKED_PREFIXES.some(
+      (prefix) => lower === prefix || lower.startsWith(prefix.endsWith("/") ? prefix : `${prefix}/`),
+    )
+  ) {
+    return true;
+  }
+  return SENSITIVE_OFFLINE_PAYMENT_RE.test(lower);
+}
+
+export function stripCostFieldsForCache<T>(value: T, depth = 0): T {
+  if (depth > 8 || value === null || value === undefined || typeof value !== "object") return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => stripCostFieldsForCache(item, depth + 1)) as unknown as T;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (CACHE_COST_REDACTED_KEYS.has(k)) continue;
+    out[k] = stripCostFieldsForCache(v, depth + 1);
+  }
+  return out as T;
+}
+
+export function getOfflineStorageOverride(
+  storage?: Pick<Storage, "getItem"> | null,
+): OfflineStorageOverrideMode {
+  try {
+    const target = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
+    const raw = target?.getItem(OFFLINE_DEVICE_OVERRIDE_KEY);
+    if (raw === "on" || raw === "off" || raw === "auto") return raw;
+  } catch {
+    // ignore storage read errors
+  }
+  return "auto";
+}
+
+export function setOfflineStorageOverride(
+  mode: OfflineStorageOverrideMode,
+  storage?: Pick<Storage, "setItem" | "removeItem"> | null,
+): OfflineStorageOverrideMode {
+  try {
+    const target = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
+    if (mode === "auto") {
+      target?.removeItem(OFFLINE_DEVICE_OVERRIDE_KEY);
+    } else {
+      target?.setItem(OFFLINE_DEVICE_OVERRIDE_KEY, mode);
+    }
+  } catch {
+    // ignore storage write errors
+  }
+  return mode;
+}
+
+export function resetOfflineStorageOverride(
+  storage?: Pick<Storage, "removeItem"> | null,
+): void {
+  try {
+    const target = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
+    target?.removeItem(OFFLINE_DEVICE_OVERRIDE_KEY);
+  } catch {
+    // ignore storage write errors
+  }
+}
+
+export function resolveEffectiveOfflineStorage(
+  roleDefault: boolean,
+  overrideMode: OfflineStorageOverrideMode,
+): boolean {
+  if (overrideMode === "on") return true;
+  if (overrideMode === "off") return false;
+  return Boolean(roleDefault);
+}
+
+export function shouldShowOfflineDisabledBanner(params: {
+  roleDefault: boolean;
+  offlineStorageEnabled: boolean;
+  isFieldRoute: boolean;
+}): boolean {
+  if (params.offlineStorageEnabled) return false;
+  return Boolean(params.roleDefault || params.isFieldRoute);
+}
+
+export function isNonStandaloneIosSafari(
+  userAgent?: string,
+  isStandalone?: boolean,
+): boolean {
+  const ua =
+    userAgent !== undefined
+      ? userAgent
+      : typeof navigator !== "undefined"
+        ? navigator.userAgent || ""
+        : "";
+  if (!ua) return false;
+  const isIos = /iPhone|iPad|iPod/i.test(ua);
+  const isSafari = /Safari/i.test(ua) && !/CriOS|FxiOS|EdgiOS|OPiOS|DuckDuckGo/i.test(ua);
+  if (!isIos || !isSafari) return false;
+  if (isStandalone !== undefined) return !isStandalone;
+  if (typeof window === "undefined") return true;
+  const mediaStandalone =
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(display-mode: standalone)").matches;
+  const navStandalone = (window.navigator as unknown as { standalone?: boolean }).standalone === true;
+  return !mediaStandalone && !navStandalone;
+}
+
+export async function queryPersistentStorage(): Promise<PersistenceStatus> {
+  if (typeof navigator === "undefined" || !navigator.storage || typeof navigator.storage.persisted !== "function") {
+    return "unsupported";
+  }
+  try {
+    const granted = await navigator.storage.persisted();
+    return granted ? "granted" : "standard";
+  } catch {
+    return "standard";
+  }
+}
+
+export async function requestPersistentStorage(): Promise<PersistenceStatus> {
+  if (typeof navigator === "undefined" || !navigator.storage || typeof navigator.storage.persist !== "function") {
+    return "unsupported";
+  }
+  try {
+    const granted = await navigator.storage.persist();
+    return granted ? "granted" : "standard";
+  } catch {
+    return "standard";
+  }
+}
+
+export function evaluateLogoutQueueAction(pendingCount: number): "proceed" | "confirm_modal" {
+  return pendingCount > 0 ? "confirm_modal" : "proceed";
+}
+
+export function canCompleteSyncFirstLogout(result: {
+  isOnline: boolean;
+  authFailed?: boolean;
+  remainingPending: number;
+  failedCount: number;
+  conflictCount: number;
+}): boolean {
+  return (
+    Boolean(result.isOnline) &&
+    !result.authFailed &&
+    result.remainingPending === 0 &&
+    result.failedCount === 0 &&
+    result.conflictCount === 0
+  );
+}
+
 export function isOfflineDataRequest(method: string, path: string): boolean {
   if (method.toUpperCase() !== "GET") return false;
   const pathname = new URL(path, "https://rikin.local").pathname;
+  if (isSensitiveOfflineBlockedPath(pathname)) return false;
   return (
     pathname === "/api/schedule" ||
     pathname === "/api/dispatch" ||
@@ -739,9 +937,30 @@ function requestFor(path: string): Request {
 
 export async function cacheOfflineResponse(path: string, response: Response): Promise<void> {
   if (!("caches" in window) || !(await isOfflineStorageEnabled())) return;
+  const pathname = new URL(path, window.location.origin).pathname;
+  if (isSensitiveOfflineBlockedPath(pathname)) return;
+  let resToStore = response;
+  try {
+    const ct = (response.headers.get("Content-Type") || "").toLowerCase();
+    if (ct.includes("application/json")) {
+      const json = await response.clone().json();
+      const scrubbed = stripCostFieldsForCache(json);
+      const headers = new Headers(response.headers);
+      headers.delete("Content-Length");
+      headers.delete("Cache-Control");
+      resToStore = new Response(JSON.stringify(scrubbed), {
+        status: response.status,
+        statusText: response.statusText,
+        headers,
+      });
+    }
+  } catch {
+    // Fall back to skipping unreadable response
+    return;
+  }
   const cache = await caches.open(DATA_CACHE);
   if (!(await isOfflineStorageEnabled())) return;
-  await cache.put(requestFor(path), response);
+  await cache.put(requestFor(path), resToStore);
   if (!(await isOfflineStorageEnabled())) {
     await caches.delete(DATA_CACHE);
     return;
@@ -840,9 +1059,81 @@ export async function clearSavedFieldData(): Promise<void> {
   window.dispatchEvent(new Event(OFFLINE_STORAGE_CHANGE_EVENT));
 }
 
-export async function enableOfflineStorage(): Promise<void> {
+export async function enableOfflineStorage(): Promise<PersistenceStatus> {
   if ("caches" in window) await caches.delete(DISABLED_CACHE);
+  const persistence = await requestPersistentStorage();
   window.dispatchEvent(new Event(OFFLINE_STORAGE_CHANGE_EVENT));
+  return persistence;
+}
+
+export async function disableOfflineStorageCacheSentinel(options?: { purgeReadCaches?: boolean }): Promise<void> {
+  if (typeof window !== "undefined" && "caches" in window) {
+    await caches.open(DISABLED_CACHE);
+    if (options?.purgeReadCaches) {
+      await caches.delete(DATA_CACHE).catch(() => undefined);
+      const swCaches = (await caches.keys()).filter(
+        (n) => n.startsWith("rikin-offline-data-") || n === "rikin-offline-owner-v1",
+      );
+      await Promise.allSettled(swCaches.map((n) => caches.delete(n)));
+    }
+  }
+  if (options?.purgeReadCaches && typeof navigator !== "undefined" && navigator.serviceWorker?.controller) {
+    navigator.serviceWorker.controller.postMessage({ type: "CLEAR_OFFLINE_DATA" });
+  }
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event(OFFLINE_STORAGE_CHANGE_EVENT));
+  }
+}
+
+export async function syncOfflineStoragePolicy(roleDefault: boolean): Promise<{
+  enabled: boolean;
+  overrideMode: OfflineStorageOverrideMode;
+  persistenceStatus: PersistenceStatus;
+}> {
+  const overrideMode = getOfflineStorageOverride();
+  const enabled = resolveEffectiveOfflineStorage(roleDefault, overrideMode);
+  let persistenceStatus: PersistenceStatus = "unsupported";
+  if (enabled) {
+    if (typeof window !== "undefined" && "caches" in window) {
+      await caches.delete(DISABLED_CACHE).catch(() => undefined);
+    }
+    persistenceStatus = await requestPersistentStorage();
+  } else {
+    if (typeof window !== "undefined" && "caches" in window) {
+      await caches.open(DISABLED_CACHE).catch(() => undefined);
+    }
+    persistenceStatus = await queryPersistentStorage();
+  }
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event(OFFLINE_STORAGE_CHANGE_EVENT));
+  }
+  return { enabled, overrideMode, persistenceStatus };
+}
+
+/**
+ * Full Sign Out cleanup: clears workspace Cache Storage entries, IndexedDB offline outbox,
+ * and resets the per-device Offline Storage override back to "Follow role default".
+ */
+export async function wipeOfflineWorkspaceOnSignOut(): Promise<void> {
+  if (typeof window !== "undefined" && "caches" in window) {
+    const names = await caches.keys().catch(() => [] as string[]);
+    const toDelete = names.filter(
+      (n) =>
+        n === DATA_CACHE ||
+        n === DISABLED_CACHE ||
+        n.startsWith("rikin-offline-data-") ||
+        n === "rikin-offline-owner-v1",
+    );
+    await Promise.allSettled(toDelete.map((n) => caches.delete(n)));
+  }
+  if (typeof navigator !== "undefined" && navigator.serviceWorker?.controller) {
+    navigator.serviceWorker.controller.postMessage({ type: "CLEAR_OFFLINE_DATA" });
+  }
+  await clearOfflineOutbox().catch(() => undefined);
+  resetOfflineStorageOverride();
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event(OFFLINE_STORAGE_CHANGE_EVENT));
+  }
 }
 
 let controllerListenerBound = false;

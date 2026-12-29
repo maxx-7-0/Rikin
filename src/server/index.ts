@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { createApp, createRoute, z } from "./app-factory.js";
 import type { DBEnv } from "./db.js";
 import { query, get, getRawDatabase, run, runInTransactionSync } from "./db.js";
@@ -64,6 +65,7 @@ import {
   globalApiAuthMiddleware,
   idempotentMutationMiddleware,
   redactWholesaleFields,
+  sensitiveNoStoreCacheMiddleware,
 } from "./middleware/permissions.js";
 import { fsmAdminUsersApp } from "./fsm-admin-users.js";
 import {
@@ -80,6 +82,7 @@ import { parseCustomFieldsJson } from "../shared/field-rules.js";
 import { isFieldScopedSession } from "../shared/permissions.js";
 import { ensureCommsSchema, fsmCommsApp, triggerCustomerNotification } from "./fsm-comms.js";
 import { dispatchLifecycleNotification } from "./lib/notifications.js";
+import { isTimestampNewer, mergeStaleOfflineNote } from "./lib/offline-conflict.js";
 import {
   ensureJobTemplatesSchema,
   enrichJobsWithOperationalSignals,
@@ -203,6 +206,7 @@ app.use("*", async (c, next) => {
       c.header("Access-Control-Allow-Credentials", "true");
       c.header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
       c.header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Idempotency-Key");
+      c.header("Access-Control-Expose-Headers", "X-Admin-Unlocked-Until");
       if (c.req.method.toUpperCase() === "OPTIONS") {
         return c.body(null, 204);
       }
@@ -238,6 +242,7 @@ app.get("/api/health", async (c) => {
   }
 });
 
+app.use("/api/*", sensitiveNoStoreCacheMiddleware);
 app.use("/api/*", globalApiAuthMiddleware);
 app.use("/api/*", idempotentMutationMiddleware);
 
@@ -1066,6 +1071,11 @@ const updateJob = createRoute({
         is_recurring: z.number().int().optional(),
         recurrence_interval: z.string().optional(),
         custom_fields: z.record(z.string(), z.any()).optional(),
+        base_updated_at: z.string().nullable().optional(),
+        base_notes: z.string().nullable().optional(),
+        base_completion_notes: z.string().nullable().optional(),
+        client_mutation_id: z.string().nullable().optional(),
+        offline_edited_at: z.string().nullable().optional(),
       }) } },
     },
   },
@@ -1140,8 +1150,116 @@ app.openapi(updateJob, async (c) => {
   }
 
   // Automatic Drive vs. Wrench time tracking on status transitions (preserves explicit offline timestamps)
-  const { helper_technician_ids: incomingHelpers, ...dbUpdateRaw } = data;
+  const {
+    helper_technician_ids: incomingHelpers,
+    base_updated_at: baseUpdatedAt,
+    base_notes: baseNotes,
+    base_completion_notes: baseCompletionNotes,
+    client_mutation_id: bodyMutationId,
+    offline_edited_at: offlineEditedAt,
+    ...dbUpdateRaw
+  } = data;
   const payload: Record<string, unknown> = { ...dbUpdateRaw };
+  const clientMutationId = String(
+    bodyMutationId || c.req.header("X-Mutation-Id") || c.req.header("X-Idempotency-Key") || "",
+  ).trim();
+  const isStaleOfflineEdit = isTimestampNewer(
+    typeof existing.updated_at === "string" ? existing.updated_at : null,
+    baseUpdatedAt,
+  );
+  const mergedNoteFields: string[] = [];
+  const conflictRecords: Array<{
+    field: string;
+    reason: string;
+    history_id?: string;
+    base_updated_at: string | null;
+    server_updated_at: string | null;
+    server_value: unknown;
+    client_value: unknown;
+  }> = [];
+
+  if (isStaleOfflineEdit) {
+    const actor = await resolveActorFromContext(c);
+    const conflictTs = offlineEditedAt || new Date().toISOString();
+
+    if (typeof payload.notes === "string" && payload.notes !== String(existing.notes ?? "")) {
+      const merged = mergeStaleOfflineNote({
+        serverNote: typeof existing.notes === "string" ? existing.notes : "",
+        clientNote: payload.notes,
+        baseNote: baseNotes,
+        authorName: actor.actorName || "Offline user",
+        timestampIso: conflictTs,
+        mutationId: clientMutationId || null,
+      });
+      payload.notes = merged.merged;
+      if (merged.appended) mergedNoteFields.push("notes");
+    }
+
+    if (
+      typeof payload.completion_notes === "string" &&
+      payload.completion_notes !== String(existing.completion_notes ?? "")
+    ) {
+      const merged = mergeStaleOfflineNote({
+        serverNote: typeof existing.completion_notes === "string" ? existing.completion_notes : "",
+        clientNote: payload.completion_notes,
+        baseNote: baseCompletionNotes,
+        authorName: actor.actorName || "Offline user",
+        timestampIso: conflictTs,
+        mutationId: clientMutationId || null,
+      });
+      payload.completion_notes = merged.merged;
+      if (merged.appended) mergedNoteFields.push("completion_notes");
+    }
+
+    if (
+      typeof payload.status === "string" &&
+      payload.status !== String(existing.status ?? "")
+    ) {
+      const attemptedStatus = payload.status;
+      const serverStatus = String(existing.status ?? "");
+      const targetStatusRow = await resolveStatusByIdOrKey(mapLegacyStatusToDefaultKey(attemptedStatus));
+      const existingConflictRow = clientMutationId
+        ? await get<{ id: string }>(
+            "SELECT id FROM ticket_status_history WHERE client_mutation_id = ?",
+            [clientMutationId],
+          )
+        : null;
+      const historyId = existingConflictRow?.id || randomUUID();
+      if (targetStatusRow && !existingConflictRow) {
+        await run(
+          `INSERT INTO ticket_status_history
+            (id, ticket_id, status_id, from_status_id, note, changed_by, client_mutation_id, occurred_at, synced_at, sync_conflict)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), 1)`,
+          [
+            historyId,
+            id,
+            targetStatusRow.id,
+            existing.status_id ? String(existing.status_id) : null,
+            `Offline status change (${attemptedStatus}) conflicted with newer online status (${serverStatus}).`,
+            actor.actorName || "Offline user",
+            clientMutationId || null,
+            conflictTs,
+          ],
+        );
+      }
+      await run("UPDATE jobs SET has_sync_conflict = 1 WHERE id = ?", [id]);
+      conflictRecords.push({
+        field: "status",
+        reason: "Offline status change conflicted with a newer online update; server status preserved.",
+        history_id: targetStatusRow ? historyId : undefined,
+        base_updated_at: baseUpdatedAt ?? null,
+        server_updated_at: typeof existing.updated_at === "string" ? existing.updated_at : null,
+        server_value: serverStatus,
+        client_value: attemptedStatus,
+      });
+      // Preserve newer online status and lifecycle timestamps
+      delete payload.status;
+      delete payload.en_route_at;
+      delete payload.started_at;
+      delete payload.completed_at;
+    }
+  }
+
   if (data.custom_fields !== undefined) {
     const cfCheck = await validateAndPrepareEntityCustomFields("job", data.custom_fields, {
       coreValues: { ...existing, ...data },
@@ -1348,6 +1466,19 @@ app.openapi(updateJob, async (c) => {
         origin: resolveRequestPublicOrigin(c),
       });
     }
+  }
+  if (conflictRecords.length > 0 || mergedNoteFields.length > 0) {
+    return c.json(
+      {
+        ok: true,
+        sync_conflict: conflictRecords.length > 0,
+        conflicts: conflictRecords,
+        merged_note_fields: mergedNoteFields,
+        ...(payload.notes !== undefined ? { notes: payload.notes } : {}),
+        ...(payload.completion_notes !== undefined ? { completion_notes: payload.completion_notes } : {}),
+      },
+      200,
+    );
   }
   return c.json({ ok: true }, 200);
 });
@@ -2989,8 +3120,15 @@ app.openapi(invoiceFromJob, async (c) => {
   );
   if (!job) return c.json({ error: "Job not found" }, 404);
 
-  const identifier = await nextInvoiceIdentifier();
-  const price = Number(job.price || 0);
+  // Check if an open unquoted Draft invoice already exists on this job
+  // (e.g. auto-spawned by syncUsedPartToDraftInvoice when parts were logged).
+  const openDraft = await get<{ id: string; identifier: string }>(
+    `SELECT id, identifier FROM invoices
+     WHERE job_id = ? AND status = 'draft' AND (source_quote_id IS NULL OR source_quote_id = '')
+     ORDER BY created_at DESC, rowid DESC
+     LIMIT 1`,
+    [id],
+  );
 
   // Gather materials used (bill customer using retail_price_snapshot / material retail_price)
   const mats = await query<Record<string, unknown>>(
@@ -3000,8 +3138,10 @@ app.openapi(invoiceFromJob, async (c) => {
      LEFT JOIN materials m ON jm.material_id = m.id WHERE jm.job_id = ?`, [id]
   );
 
-  let subtotal = 0;
-  const lines: Array<{
+  const alreadyBilled = runInTransactionSync((db) => getAlreadyBilledPartRefsSync(db, id));
+  const price = Number(job.price || 0);
+
+  const unbilledMatLines: Array<{
     description: string;
     quantity: number;
     unit_price: number;
@@ -3012,29 +3152,12 @@ app.openapi(invoiceFromJob, async (c) => {
     is_locked_used_part: number;
   }> = [];
 
-  if (price > 0 || mats.length === 0) {
-    const svcPrice = Math.round(price * 100) / 100;
-    lines.push({
-      description: (job.service_type_name as string) || "Service",
-      quantity: 1,
-      unit_price: svcPrice,
-      total: svcPrice,
-      source_type: "labor",
-      source_part_id: null,
-      source_part_log_id: null,
-      is_locked_used_part: 0,
-    });
-    subtotal += svcPrice;
-  }
-
-  const alreadyBilled = runInTransactionSync((db) => getAlreadyBilledPartRefsSync(db, id));
-
   for (const m of mats) {
     const qty = Number(m.quantity || 0);
     if (qty <= 0) continue;
     const matId = m.material_id ? String(m.material_id) : null;
     const logId = m.id ? String(m.id) : null;
-    // Part 2: Skip parts already locked/billed on any other non-cancelled invoice on this ticket
+    // Skip parts already locked/billed on any non-cancelled invoice on this ticket
     if (logId && alreadyBilled.byLogId.has(logId)) continue;
     if (matId && alreadyBilled.byPartId.has(matId)) {
       const billedQty = alreadyBilled.byPartId.get(matId)!.total_qty;
@@ -3051,17 +3174,81 @@ app.openapi(invoiceFromJob, async (c) => {
             ? Number(m.unit_cost)
             : Number(m.material_unit_cost || 0);
     const lineTotal = Math.round(qty * unitPrice * 100) / 100;
-    lines.push({
+    unbilledMatLines.push({
       description: String(m.material_name || "Part"),
       quantity: qty,
       unit_price: unitPrice,
       total: lineTotal,
       source_type: "used_part",
       source_part_id: matId,
-      source_part_log_id: m.id ? String(m.id) : null,
+      source_part_log_id: logId,
       is_locked_used_part: 1,
     });
-    subtotal += lineTotal;
+  }
+
+  if (openDraft) {
+    const hasServiceLine = await get<{ id: string }>(
+      `SELECT id FROM invoice_lines
+       WHERE invoice_id = ? AND source_type IN ('labor', 'flat_rate', 'quote_line')
+       LIMIT 1`,
+      [openDraft.id],
+    );
+    if (!hasServiceLine && price > 0) {
+      const svcPrice = Math.round(price * 100) / 100;
+      await run(
+        `INSERT INTO invoice_lines
+           (invoice_id, description, quantity, unit_price, total, source_type, source_part_id, source_part_log_id, is_locked_used_part, is_taxable)
+         VALUES (?, ?, 1, ?, ?, 'labor', NULL, NULL, 0, 1)`,
+        [openDraft.id, (job.service_type_name as string) || "Service", svcPrice, svcPrice],
+      );
+    }
+    for (const line of unbilledMatLines) {
+      await run(
+        `INSERT INTO invoice_lines
+           (invoice_id, description, quantity, unit_price, total, source_type, source_part_id, source_part_log_id, is_locked_used_part, is_taxable)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+        [
+          openDraft.id,
+          line.description,
+          line.quantity,
+          line.unit_price,
+          line.total,
+          line.source_type,
+          line.source_part_id,
+          line.source_part_log_id,
+          line.is_locked_used_part,
+        ],
+      );
+    }
+    await recalculateInvoiceTotals(openDraft.id);
+    return c.json(
+      { ok: true, id: openDraft.id, invoice_id: openDraft.id, identifier: openDraft.identifier, status: "draft" },
+      201,
+    );
+  }
+
+  const identifier = await nextInvoiceIdentifier();
+  let subtotal = 0;
+  const lines: typeof unbilledMatLines = [];
+
+  if (price > 0 || mats.length === 0) {
+    const svcPrice = Math.round(price * 100) / 100;
+    lines.push({
+      description: (job.service_type_name as string) || "Service",
+      quantity: 1,
+      unit_price: svcPrice,
+      total: svcPrice,
+      source_type: "labor",
+      source_part_id: null,
+      source_part_log_id: null,
+      is_locked_used_part: 0,
+    });
+    subtotal += svcPrice;
+  }
+
+  for (const line of unbilledMatLines) {
+    lines.push(line);
+    subtotal += line.total;
   }
 
   const ws = await getWorkspaceSettings();

@@ -5,6 +5,7 @@ import { isOfflineReadUnavailable } from "../offline";
 import { CreateServiceType } from "./create-service-type";
 import { OfflineUnavailable } from "./offline-unavailable";
 import { ConfirmDeleteModal } from "./confirm-delete-modal";
+import { formatCurrency } from "../utils/billing-format";
 import {
   CheckSquare,
   ChevronDown,
@@ -362,8 +363,7 @@ export function ServiceTypeList({ embedded = false }: { embedded?: boolean }) {
                             <td class="text-muted">{s.description || "—"}</td>
                             <td class="mono-num">{s.default_duration} min</td>
                             <td class="mono-num">
-                              {workspace.currency_symbol}
-                              {s.default_price.toFixed(2)}
+                              {formatCurrency(s.default_price, workspace.currency_symbol)}
                             </td>
                             <td>
                               <button
@@ -471,7 +471,7 @@ export function ServiceTypeList({ embedded = false }: { embedded?: boolean }) {
                           <strong>{s.name}</strong>
                         </div>
                         <span class="mono-num text-bold">
-                          {workspace.currency_symbol}{s.default_price.toFixed(2)}
+                          {formatCurrency(s.default_price, workspace.currency_symbol)}
                         </span>
                       </div>
                       {s.description && <p class="mobile-card-sub text-muted">{s.description}</p>}

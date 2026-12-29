@@ -5,13 +5,14 @@ import {
   deleteAppSetting,
   emitWebhookEvent,
   getEncryptedAppSetting,
+  getEncryptedSettingStatus,
   getInvoicePaymentSummary,
   getWorkspaceSettings,
-  hasEncryptedAppSetting,
   resolveAndValidateWebhookUrl,
   setEncryptedAppSetting,
   validateWebhookUrl,
 } from "./fsm-auth-webhooks.js";
+import { isObviousPlaceholder } from "./lib/first-boot-provision.js";
 import { getOrCreatePortalToken } from "./fsm-suite.js";
 import {
   checkPermission,
@@ -1688,18 +1689,36 @@ fsmCommsApp.get("/api/settings/comms", async (c) => {
   });
   if (errorResponse) return errorResponse as never;
 
-  const [hasSavedSmsUrl, hasSavedSmsToken, hasSavedEmailUrl, hasSavedEmailToken] = await Promise.all([
-    hasEncryptedAppSetting("sms_webhook_url"),
-    hasEncryptedAppSetting("sms_webhook_token"),
-    hasEncryptedAppSetting("email_webhook_url"),
-    hasEncryptedAppSetting("email_webhook_token"),
+  const envSmsUrl = (process.env.SMS_WEBHOOK_URL || "").trim();
+  const envEmailUrl = (process.env.EMAIL_WEBHOOK_URL || "").trim();
+
+  const [smsUrlStatus, smsTokenStatus, emailUrlStatus, emailTokenStatus] = await Promise.all([
+    getEncryptedSettingStatus("sms_webhook_url", {
+      validator: (v) => validateWebhookUrl(v).valid,
+      envValue: envSmsUrl,
+    }),
+    getEncryptedSettingStatus("sms_webhook_token", {
+      validator: (v) => v.length > 0 && !isObviousPlaceholder(v),
+    }),
+    getEncryptedSettingStatus("email_webhook_url", {
+      validator: (v) => validateWebhookUrl(v).valid,
+      envValue: envEmailUrl,
+    }),
+    getEncryptedSettingStatus("email_webhook_token", {
+      validator: (v) => v.length > 0 && !isObviousPlaceholder(v),
+    }),
   ]);
 
   const smsFromRow = await get<{ value: string }>("SELECT value FROM app_settings WHERE key = 'sms_from_number'");
   const emailFromRow = await get<{ value: string }>("SELECT value FROM app_settings WHERE key = 'email_from_address'");
 
-  const hasEnvSms = Boolean((process.env.SMS_WEBHOOK_URL || "").trim());
-  const hasEnvEmail = Boolean((process.env.EMAIL_WEBHOOK_URL || "").trim());
+  const hasSavedSmsUrl = smsUrlStatus.isValid;
+  const hasSavedSmsToken = smsTokenStatus.isValid;
+  const hasSavedEmailUrl = emailUrlStatus.isValid;
+  const hasSavedEmailToken = emailTokenStatus.isValid;
+
+  const hasEnvSms = envSmsUrl.length > 0;
+  const hasEnvEmail = envEmailUrl.length > 0;
 
   const [smtp, delivery_modes] = await Promise.all([
     getSafeSmtpSettingsForUi(),
@@ -1708,21 +1727,36 @@ fsmCommsApp.get("/api/settings/comms", async (c) => {
 
   return c.json({
     sms: {
-      configured: hasSavedSmsUrl || hasEnvSms,
+      configured: hasSavedSmsUrl || smsUrlStatus.envValid,
       hasSavedUrl: hasSavedSmsUrl,
       hasSavedToken: hasSavedSmsToken,
       hasEnvUrl: hasEnvSms,
+      hasEnvFallback: smsUrlStatus.hasEnvFallback && smsUrlStatus.envValid,
+      vaultStatus: smsUrlStatus.vaultStatus,
+      urlVaultStatus: smsUrlStatus.vaultStatus,
+      tokenVaultStatus: smsTokenStatus.vaultStatus,
       fromNumber: (smsFromRow?.value || process.env.SMS_FROM_NUMBER || "").trim(),
     },
     email: {
-      configured: hasSavedEmailUrl || hasEnvEmail,
+      configured: hasSavedEmailUrl || emailUrlStatus.envValid,
       hasSavedUrl: hasSavedEmailUrl,
       hasSavedToken: hasSavedEmailToken,
       hasEnvUrl: hasEnvEmail,
+      hasEnvFallback: emailUrlStatus.hasEnvFallback && emailUrlStatus.envValid,
+      vaultStatus: emailUrlStatus.vaultStatus,
+      urlVaultStatus: emailUrlStatus.vaultStatus,
+      tokenVaultStatus: emailTokenStatus.vaultStatus,
       fromAddress: (emailFromRow?.value || process.env.EMAIL_FROM_ADDRESS || "").trim(),
     },
     smtp,
     delivery_modes,
+    vault_status: {
+      sms_webhook_url: smsUrlStatus.vaultStatus,
+      sms_webhook_token: smsTokenStatus.vaultStatus,
+      email_webhook_url: emailUrlStatus.vaultStatus,
+      email_webhook_token: emailTokenStatus.vaultStatus,
+      smtp_pass_encrypted: smtp.smtp_pass_vault_status,
+    },
   });
 });
 

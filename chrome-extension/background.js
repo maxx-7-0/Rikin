@@ -1,4 +1,4 @@
-const RAW_DEFAULT_SERVER_URL = "https://ais-dev-jbwhlzjof4mvheam3q4len-583194878609.us-west1.run.app";
+const RAW_DEFAULT_SERVER_URL = "__RIKIN_DEFAULT_SERVER_URL__";
 const DEFAULT_SERVER_URL = RAW_DEFAULT_SERVER_URL.startsWith("http")
   ? RAW_DEFAULT_SERVER_URL.replace(/\/+$/, "")
   : "";

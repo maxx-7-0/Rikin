@@ -39,6 +39,19 @@ export interface PaymentSettingsResponse {
   webhookSecretConfigured: boolean;
   hasSavedWebhookSecret: boolean;
   hasEnvWebhookSecret: boolean;
+  stripe_secret_key_vault_status?: "valid" | "unreadable_or_invalid" | "env_fallback" | "unset";
+  stripe_publishable_key_vault_status?: "valid" | "unreadable_or_invalid" | "env_fallback" | "unset";
+  stripe_webhook_secret_vault_status?: "valid" | "unreadable_or_invalid" | "env_fallback" | "unset";
+  vault_status?: {
+    stripe_secret_key: "valid" | "unreadable_or_invalid" | "env_fallback" | "unset";
+    stripe_publishable_key: "valid" | "unreadable_or_invalid" | "env_fallback" | "unset";
+    stripe_webhook_secret: "valid" | "unreadable_or_invalid" | "env_fallback" | "unset";
+  };
+  vault_env_fallback?: {
+    stripe_secret_key: boolean;
+    stripe_publishable_key: boolean;
+    stripe_webhook_secret: boolean;
+  };
 }
 
 interface StripeTerminalLocationItem {
@@ -103,6 +116,13 @@ export function StripePaymentsSection({
       const payRes = await api<PaymentSettingsResponse>("GET", "/api/settings/payments");
       setStripeStatus(payRes);
       setTerminalLocationInput(payRes.stripe_terminal_location_id || "");
+      if (
+        payRes.stripe_secret_key_vault_status === "unreadable_or_invalid" ||
+        payRes.stripe_publishable_key_vault_status === "unreadable_or_invalid" ||
+        payRes.stripe_webhook_secret_vault_status === "unreadable_or_invalid"
+      ) {
+        setShowManualStripeKeys(true);
+      }
       setEditingStripeKey(false);
       setEditingStripePubKey(false);
       setEditingStripeWebhook(false);
@@ -903,6 +923,48 @@ export function StripePaymentsSection({
 
               {showManualStripeKeys && (
                 <div style={{ display: "flex", flexDirection: "column", gap: "12px", marginTop: "12px" }}>
+                  {stripeStatus.stripe_secret_key_vault_status === "unreadable_or_invalid" && !editingStripeKey && (
+                    <div
+                      class="vault-status-box"
+                      role="alert"
+                      style={{ borderColor: "var(--warning)", background: "var(--warning-tint)" }}
+                    >
+                      <div class="vault-status-info">
+                        <AlertTriangle size={16} style={{ color: "var(--warning)", flexShrink: 0, marginTop: 2 }} />
+                        <div>
+                          <strong>Stripe Secret Key</strong>
+                          <span style={{ fontSize: "12.5px", color: "var(--warning)", fontWeight: 500 }}>
+                            Stored value could not be decrypted or failed validation. Replace or clear it.
+                          </span>
+                          {stripeStatus.vault_env_fallback?.stripe_secret_key && (
+                            <span class="text-muted" style={{ fontSize: "12px", display: "block", marginTop: 2 }}>
+                              Server environment <code>STRIPE_SECRET_KEY</code> fallback is currently active.
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <div class="vault-status-actions">
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          onClick={() => {
+                            setEditingStripeKey(true);
+                            setStripeKeyInput("");
+                          }}
+                        >
+                          Replace Key
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          disabled={savingStripe}
+                          onClick={() => void handleClearStripeField("key")}
+                        >
+                          <Trash2 size={14} /> Clear Stored Value
+                        </button>
+                      </div>
+                    </div>
+                  )}
                   {stripeStatus.hasSavedStripeKey && !editingStripeKey ? (
                     <div class="vault-status-box">
                       <div class="vault-status-info">
@@ -995,6 +1057,48 @@ export function StripePaymentsSection({
                     </div>
                   )}
 
+                  {stripeStatus.stripe_publishable_key_vault_status === "unreadable_or_invalid" && !editingStripePubKey && (
+                    <div
+                      class="vault-status-box"
+                      role="alert"
+                      style={{ borderColor: "var(--warning)", background: "var(--warning-tint)" }}
+                    >
+                      <div class="vault-status-info">
+                        <AlertTriangle size={16} style={{ color: "var(--warning)", flexShrink: 0, marginTop: 2 }} />
+                        <div>
+                          <strong>Stripe Publishable Key</strong>
+                          <span style={{ fontSize: "12.5px", color: "var(--warning)", fontWeight: 500 }}>
+                            Stored value could not be decrypted or failed validation. Replace or clear it.
+                          </span>
+                          {stripeStatus.vault_env_fallback?.stripe_publishable_key && (
+                            <span class="text-muted" style={{ fontSize: "12px", display: "block", marginTop: 2 }}>
+                              Server environment <code>STRIPE_PUBLISHABLE_KEY</code> fallback is currently active.
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <div class="vault-status-actions">
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          onClick={() => {
+                            setEditingStripePubKey(true);
+                            setStripePubKeyInput("");
+                          }}
+                        >
+                          Replace Key
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          disabled={savingStripe}
+                          onClick={() => void handleClearStripeField("publishable")}
+                        >
+                          <Trash2 size={14} /> Clear Stored Value
+                        </button>
+                      </div>
+                    </div>
+                  )}
                   {stripeStatus.hasSavedPublishableKey && !editingStripePubKey ? (
                     <div class="vault-status-box">
                       <div class="vault-status-info">
@@ -1079,6 +1183,48 @@ export function StripePaymentsSection({
                     </div>
                   )}
 
+                  {stripeStatus.stripe_webhook_secret_vault_status === "unreadable_or_invalid" && !editingStripeWebhook && (
+                    <div
+                      class="vault-status-box"
+                      role="alert"
+                      style={{ borderColor: "var(--warning)", background: "var(--warning-tint)" }}
+                    >
+                      <div class="vault-status-info">
+                        <AlertTriangle size={16} style={{ color: "var(--warning)", flexShrink: 0, marginTop: 2 }} />
+                        <div>
+                          <strong>Stripe Webhook Signing Secret</strong>
+                          <span style={{ fontSize: "12.5px", color: "var(--warning)", fontWeight: 500 }}>
+                            Stored value could not be decrypted or failed validation. Replace or clear it.
+                          </span>
+                          {stripeStatus.vault_env_fallback?.stripe_webhook_secret && (
+                            <span class="text-muted" style={{ fontSize: "12px", display: "block", marginTop: 2 }}>
+                              Server environment <code>STRIPE_WEBHOOK_SECRET</code> fallback is currently active.
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <div class="vault-status-actions">
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          onClick={() => {
+                            setEditingStripeWebhook(true);
+                            setStripeWebhookInput("");
+                          }}
+                        >
+                          Replace Secret
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          disabled={savingStripe}
+                          onClick={() => void handleClearStripeField("webhook")}
+                        >
+                          <Trash2 size={14} /> Clear Stored Value
+                        </button>
+                      </div>
+                    </div>
+                  )}
                   {stripeStatus.hasSavedWebhookSecret && !editingStripeWebhook ? (
                     <div class="vault-status-box">
                       <div class="vault-status-info">

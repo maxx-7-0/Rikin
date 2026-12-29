@@ -7,10 +7,13 @@ import { query, get, run } from "./db.js";
 import {
   deleteAppSetting,
   getEncryptedAppSetting,
+  getEncryptedSettingStatus,
   hasEncryptedAppSetting,
   resolveAuthSession,
   setEncryptedAppSetting,
+  type EncryptedSettingVaultStatus,
 } from "./fsm-auth-webhooks.js";
+import { isValidFirstBootApiKey } from "./lib/first-boot-provision.js";
 import {
   canViewWholesaleCosts,
   checkPermission,
@@ -174,6 +177,8 @@ interface MapSettingsState {
   envGoogleKey: string;
   activeProvider: "osm" | "google";
   effectiveGoogleKey: string;
+  vaultStatus: EncryptedSettingVaultStatus;
+  hasEnvFallback: boolean;
 }
 
 function getEnvGoogleMapsKey(): string {
@@ -183,20 +188,25 @@ function getEnvGoogleMapsKey(): string {
 async function getMapSettings(): Promise<MapSettingsState> {
   const prefRow = await get<{ value: string }>("SELECT value FROM app_settings WHERE key = 'map_provider'");
   const preferredProvider: "osm" | "google" = prefRow?.value === "google" ? "google" : "osm";
-  const hasSavedKey = await hasEncryptedAppSetting("google_maps_api_key");
-  const savedGoogleKey = hasSavedKey ? await getEncryptedAppSetting("google_maps_api_key") : "";
   const envGoogleKey = getEnvGoogleMapsKey();
-  const candidateKey = savedGoogleKey || envGoogleKey;
+  const keyStatus = await getEncryptedSettingStatus("google_maps_api_key", {
+    validator: isValidFirstBootApiKey,
+    envValue: envGoogleKey,
+  });
+  const savedGoogleKey = keyStatus.isValid ? await getEncryptedAppSetting("google_maps_api_key") : "";
+  const candidateKey = savedGoogleKey || (keyStatus.envValid ? envGoogleKey : "");
   const activeProvider: "osm" | "google" = preferredProvider === "google" && candidateKey.length > 0 ? "google" : "osm";
   const effectiveGoogleKey = activeProvider === "google" ? candidateKey : "";
 
   return {
     preferredProvider,
-    hasSavedKey: savedGoogleKey.length > 0,
+    hasSavedKey: keyStatus.isValid,
     savedGoogleKey,
     envGoogleKey,
     activeProvider,
     effectiveGoogleKey,
+    vaultStatus: keyStatus.vaultStatus,
+    hasEnvFallback: keyStatus.hasEnvFallback && keyStatus.envValid,
   };
 }
 
@@ -606,6 +616,9 @@ fsmExtensionsApp.openapi(
             activeProvider: z.enum(["osm", "google"]),
             hasSavedKey: z.boolean(),
             hasEnvKey: z.boolean(),
+            vaultStatus: z.enum(["valid", "unreadable_or_invalid", "env_fallback", "unset"]),
+            google_maps_api_key_vault_status: z.enum(["valid", "unreadable_or_invalid", "env_fallback", "unset"]),
+            hasEnvFallback: z.boolean(),
           }),
         ),
       },
@@ -626,6 +639,9 @@ fsmExtensionsApp.openapi(
         activeProvider: settings.activeProvider,
         hasSavedKey: settings.hasSavedKey,
         hasEnvKey: settings.envGoogleKey.length > 0,
+        vaultStatus: settings.vaultStatus,
+        google_maps_api_key_vault_status: settings.vaultStatus,
+        hasEnvFallback: settings.hasEnvFallback,
       },
       200,
     );
@@ -679,6 +695,9 @@ fsmExtensionsApp.openapi(
         activeProvider: settings.activeProvider,
         hasSavedKey: settings.hasSavedKey,
         hasEnvKey: settings.envGoogleKey.length > 0,
+        vaultStatus: settings.vaultStatus,
+        google_maps_api_key_vault_status: settings.vaultStatus,
+        hasEnvFallback: settings.hasEnvFallback,
       },
       200,
     );

@@ -793,7 +793,7 @@ code {
 .modal-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.4);
+  background: rgba(15, 23, 42, 0.6);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -804,6 +804,7 @@ code {
 
 .modal {
   background: var(--card-bg);
+  border: 1px solid var(--border-strong);
   border-radius: var(--radius);
   box-shadow: var(--shadow-lg);
   width: 100%;
@@ -6670,8 +6671,10 @@ button.stat-card:hover { background: var(--surface-sunken); box-shadow: var(--sh
   cursor: pointer;
   white-space: nowrap;
 }
+.sidebar-sudo-btn.unlocked,
 .sidebar-sudo-btn.is-unlocked {
-  border-color: rgba(22, 163, 74, 0.4);
+  border-color: color-mix(in srgb, var(--success) 42%, var(--border));
+  background: var(--success-tint);
   color: var(--success);
 }
 .sidebar-signout-btn {
@@ -7090,8 +7093,8 @@ button.stat-card:hover { background: var(--surface-sunken); box-shadow: var(--sh
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(15, 23, 42, 0.55);
-  z-index: 90;
+  background: rgba(15, 23, 42, 0.6);
+  z-index: 100;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -16970,9 +16973,152 @@ body.rikin-scroll-locked {
   color: var(--text-secondary);
 }
 
+/* ── Pass C: Swiss-Slate Consistency Sweep (Settings & Admin Pages) ───── */
 
+.admin-pin-status-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
 
+.sudo-active-pill {
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: var(--success-tint);
+  border: 1px solid color-mix(in srgb, var(--success) 32%, var(--border));
+  white-space: nowrap;
+}
 
+/* Overflow-safe flex/grid children across Settings, Users & Roles, and Audit Log */
+.settings-page,
+.settings-page .settings-card,
+.settings-page .settings-grid > *,
+.settings-page .form-grid > *,
+.settings-page .form-row > *,
+.settings-page .settings-content-pane > *,
+.users-roles-page,
+.users-roles-page .users-roles-grid > *,
+.users-roles-page .perm-groups-grid > *,
+.audit-log-standalone-page,
+.audit-log-standalone-page .audit-unified-toolbar > * {
+  min-width: 0;
+}
 
+/* Consistent rounded Swiss-slate form controls & focus rings */
+:is(.settings-page, .users-roles-page, .audit-log-standalone-page, .modal)
+  :is(input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]):not([type="file"]), select, textarea) {
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: var(--radius-sm);
+  background: var(--card-bg);
+  color: var(--text);
+  font-family: var(--font);
+  transition: border-color 0.14s ease, box-shadow 0.14s ease, background 0.14s ease;
+}
 
+:is(.settings-page, .users-roles-page, .audit-log-standalone-page, .modal)
+  :is(input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]):not([type="file"]), select, textarea):focus-visible {
+  outline: none;
+  border-color: var(--ring);
+  box-shadow: 0 0 0 3px var(--accent-tint);
+}
 
+/* Standardized rounded pill inner sub-tab bars matching Job Workflow & Integrations */
+.audit-category-pills,
+.accounting-seg-tabs,
+.segmented-tabs,
+.entity-switcher-bar,
+.role-selector-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.audit-category-btn,
+.accounting-seg-btn,
+.segmented-tab,
+.entity-switcher-btn,
+.role-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--card-bg);
+  color: var(--text-secondary);
+  font-family: var(--font);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.25;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.audit-category-btn:hover,
+.accounting-seg-btn:hover,
+.segmented-tab:hover,
+.entity-switcher-btn:hover,
+.role-pill:hover {
+  color: var(--text);
+  background: var(--surface-sunken);
+  border-color: var(--border-strong, var(--border));
+}
+
+.audit-category-btn.is-active,
+.accounting-seg-btn.active,
+.segmented-tab.active,
+.entity-switcher-btn.active,
+.role-pill.active {
+  color: var(--accent);
+  background: var(--accent-tint);
+  border-color: var(--accent);
+  font-weight: 600;
+}
+
+:is(.audit-category-btn, .accounting-seg-btn, .segmented-tab, .entity-switcher-btn, .role-pill):focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+/* Guaranteed horizontal scroll wrappers & sensible column widths on narrow viewports */
+:is(.settings-page, .users-roles-page, .audit-log-standalone-page)
+  :is(.table-wrap, .table-scroll, .review-audit-table-wrap, .bridge-tokens-table-wrap) {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  border-radius: var(--radius-sm);
+}
+
+:is(.settings-page, .users-roles-page, .audit-log-standalone-page) .data-table,
+:is(.settings-page, .users-roles-page, .audit-log-standalone-page) .bridge-tokens-table,
+:is(.settings-page, .users-roles-page, .audit-log-standalone-page) .review-audit-table,
+:is(.settings-page, .users-roles-page, .audit-log-standalone-page) .table {
+  min-width: 620px;
+}
+
+/* Ensure modals stay crisp and opaque in both Light & Dark themes */
+.modal,
+.preset-pack-modal {
+  background: var(--card-bg);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-lg);
+}
+
+.modal-header,
+.modal-footer {
+  background: var(--card-bg);
+}
+
+.modal-close,
+.btn-icon {
+  border-radius: var(--radius-sm);
+}

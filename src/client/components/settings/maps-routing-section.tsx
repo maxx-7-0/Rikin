@@ -1,14 +1,19 @@
 import { useEffect, useState } from "preact/hooks";
-import { Eye, EyeOff, KeyRound, Lock, Map as MapIcon, Save, Trash2 } from "lucide-preact";
+import { AlertTriangle, Eye, EyeOff, KeyRound, Lock, Map as MapIcon, Save, Trash2 } from "lucide-preact";
 import { api } from "../../api";
 import { refreshMapConfig } from "../../maps/google-loader";
 import { ConfirmDeleteModal } from "../confirm-delete-modal";
+
+type VaultStatus = "valid" | "unreadable_or_invalid" | "env_fallback" | "unset";
 
 interface MapSettingsResponse {
   preferredProvider: "osm" | "google";
   activeProvider: "osm" | "google";
   hasSavedKey: boolean;
   hasEnvKey: boolean;
+  vaultStatus?: VaultStatus;
+  google_maps_api_key_vault_status?: VaultStatus;
+  hasEnvFallback?: boolean;
 }
 
 export function MapsRoutingSettingsSection({
@@ -24,6 +29,8 @@ export function MapsRoutingSettingsSection({
   const [activeProvider, setActiveProvider] = useState<"osm" | "google">("osm");
   const [hasSavedKey, setHasSavedKey] = useState(false);
   const [hasEnvKey, setHasEnvKey] = useState(false);
+  const [vaultStatus, setVaultStatus] = useState<VaultStatus>("unset");
+  const [hasEnvFallback, setHasEnvFallback] = useState(false);
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [showKey, setShowKey] = useState(false);
   const [editingMapsKey, setEditingMapsKey] = useState(false);
@@ -39,6 +46,8 @@ export function MapsRoutingSettingsSection({
         setActiveProvider(res.activeProvider);
         setHasSavedKey(res.hasSavedKey);
         setHasEnvKey(res.hasEnvKey);
+        setVaultStatus(res.vaultStatus || res.google_maps_api_key_vault_status || (res.hasSavedKey ? "valid" : res.hasEnvKey ? "env_fallback" : "unset"));
+        setHasEnvFallback(Boolean(res.hasEnvFallback));
         setEditingMapsKey(false);
         setApiKeyInput("");
       })
@@ -67,6 +76,8 @@ export function MapsRoutingSettingsSection({
       setActiveProvider(res.activeProvider);
       setHasSavedKey(res.hasSavedKey);
       setHasEnvKey(res.hasEnvKey);
+      setVaultStatus(res.vaultStatus || res.google_maps_api_key_vault_status || (res.hasSavedKey ? "valid" : res.hasEnvKey ? "env_fallback" : "unset"));
+      setHasEnvFallback(Boolean(res.hasEnvFallback));
       setApiKeyInput("");
       setShowKey(false);
       setEditingMapsKey(false);
@@ -97,6 +108,8 @@ export function MapsRoutingSettingsSection({
       setActiveProvider(res.activeProvider);
       setHasSavedKey(res.hasSavedKey);
       setHasEnvKey(res.hasEnvKey);
+      setVaultStatus(res.vaultStatus || res.google_maps_api_key_vault_status || (res.hasSavedKey ? "valid" : res.hasEnvKey ? "env_fallback" : "unset"));
+      setHasEnvFallback(Boolean(res.hasEnvFallback));
       setApiKeyInput("");
       setShowKey(false);
       setEditingMapsKey(false);
@@ -165,7 +178,49 @@ export function MapsRoutingSettingsSection({
             </label>
           </div>
 
-          {hasSavedKey && !editingMapsKey ? (
+          {vaultStatus === "unreadable_or_invalid" && !editingMapsKey ? (
+            <div
+              class="vault-status-box"
+              role="alert"
+              style={{ borderColor: "var(--warning)", background: "var(--warning-tint)" }}
+            >
+              <div class="vault-status-info">
+                <AlertTriangle size={16} style={{ color: "var(--warning)", flexShrink: 0, marginTop: 2 }} />
+                <div>
+                  <strong>Google Maps API Key</strong>
+                  <span style={{ fontSize: "12.5px", color: "var(--warning)", fontWeight: 500 }}>
+                    Stored value could not be decrypted or failed validation. Replace or clear it.
+                  </span>
+                  {hasEnvFallback && (
+                    <span class="text-muted" style={{ fontSize: "12px", display: "block", marginTop: 2 }}>
+                      Server environment Google Maps API key fallback is currently active.
+                    </span>
+                  )}
+                </div>
+              </div>
+              <div class="vault-status-actions">
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  onClick={() => {
+                    setEditingMapsKey(true);
+                    setApiKeyInput("");
+                    setShowKey(false);
+                  }}
+                >
+                  Replace Key
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  disabled={saving}
+                  onClick={() => void handleClearSavedKey()}
+                >
+                  <Trash2 size={14} /> Clear Stored Value
+                </button>
+              </div>
+            </div>
+          ) : hasSavedKey && !editingMapsKey ? (
             <div class="vault-status-box">
               <div class="vault-status-info">
                 <Lock size={15} class="vault-lock-icon" />

@@ -27,7 +27,7 @@ const UUID_DEFAULT_EXPR =
 
 export const SESSION_COOKIE_NAME = "rikin_session";
 export const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days (2592000)
-export const ADMIN_STEP_UP_MINUTES = 15;
+export const ADMIN_STEP_UP_MINUTES = 20;
 export const BRUTE_FORCE_MAX_FAILURES = 5;
 export const BRUTE_FORCE_WINDOW_MINUTES = 15;
 
@@ -55,6 +55,7 @@ export interface AuthenticatedSession {
   adminUnlockedUntil: string | null;
   sessionExpiresAt: string;
   authSource: "cookie" | "bearer";
+  defaultOfflineStorage: boolean;
 }
 
 export interface RoleRecord {
@@ -62,6 +63,7 @@ export interface RoleRecord {
   name: string;
   description: string;
   is_system: number;
+  default_offline_storage: number;
   created_at: string;
   permissions: EffectivePermissionsMap;
   user_count?: number;
@@ -129,6 +131,14 @@ export function mapRoleNameToLegacyRole(roleName: string): LegacyStaffRole {
   return "dispatcher";
 }
 
+export function getSeedDefaultOfflineStorageForRole(roleName: string): boolean {
+  const lower = (roleName || "").trim().toLowerCase();
+  if (lower === "technician" || lower === "field" || lower === "field tech" || lower === "field technician") {
+    return true;
+  }
+  return false;
+}
+
 export async function ensureAuthRbacSchema(): Promise<void> {
   const currentDb = getRawDatabase();
   if (authSchemaDbRef === currentDb) return;
@@ -141,6 +151,7 @@ export async function ensureAuthRbacSchema(): Promise<void> {
         name TEXT NOT NULL UNIQUE COLLATE NOCASE,
         description TEXT NOT NULL DEFAULT '',
         is_system INTEGER NOT NULL DEFAULT 0,
+        default_offline_storage INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL DEFAULT (datetime('now'))
       )
     `);
@@ -294,6 +305,7 @@ export async function ensureAuthRbacSchema(): Promise<void> {
     );
 
     // Additive columns if tables already existed from earlier builds
+    await ensureColumn("roles", "default_offline_storage", "INTEGER NOT NULL DEFAULT 0");
     await ensureColumn("users", "email", "TEXT");
     await ensureColumn("users", "technician_id", "TEXT");
     await ensureColumn("users", "assigned_box_id", "TEXT");
@@ -318,9 +330,10 @@ export async function ensureAuthRbacSchema(): Promise<void> {
     for (const seed of SYSTEM_ROLE_SEEDS) {
       let existing = await get<{ id: string }>("SELECT id FROM roles WHERE lower(name) = lower(?)", [seed.name]);
       if (!existing) {
+        const defaultOffline = getSeedDefaultOfflineStorageForRole(seed.name) ? 1 : 0;
         existing = await get<{ id: string }>(
-          "INSERT INTO roles (name, description, is_system) VALUES (?, ?, 1) RETURNING id",
-          [seed.name, seed.description],
+          "INSERT INTO roles (name, description, is_system, default_offline_storage) VALUES (?, ?, 1, ?) RETURNING id",
+          [seed.name, seed.description, defaultOffline],
         );
       } else {
         await run("UPDATE roles SET is_system = 1 WHERE id = ?", [existing.id]);
@@ -333,6 +346,33 @@ export async function ensureAuthRbacSchema(): Promise<void> {
         await run(
           "INSERT OR IGNORE INTO role_permissions (role_id, permission_key, enabled) VALUES (?, ?, ?)",
           [roleId, permKey, enabledVal],
+        );
+      }
+    }
+
+    // One-time backfill for existing databases: Technician/Field built-in roles ON, Owner/Admin/Dispatcher/custom OFF
+    const hasAppSettings = await get<{ name: string }>(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'app_settings'",
+    );
+    const backfillKey = "roles_default_offline_storage_backfilled_v1";
+    const alreadyBackfilled = hasAppSettings
+      ? await get<{ value: string }>("SELECT value FROM app_settings WHERE key = ?", [backfillKey])
+      : null;
+    if (!alreadyBackfilled) {
+      await run(
+        `UPDATE roles
+         SET default_offline_storage = 1
+         WHERE is_system = 1 AND lower(name) IN ('technician', 'field', 'field tech', 'field technician')`,
+      );
+      await run(
+        `UPDATE roles
+         SET default_offline_storage = 0
+         WHERE lower(name) IN ('owner', 'admin', 'administrator', 'dispatcher') OR is_system = 0`,
+      );
+      if (hasAppSettings) {
+        await run(
+          "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, '1', datetime('now'))",
+          [backfillKey],
         );
       }
     }
@@ -669,6 +709,7 @@ export async function resolveUserSessionByRawToken(
     role_id: string;
     role_name: string;
     role_is_system: number;
+    role_default_offline_storage: number;
     technician_id: string | null;
     assigned_box_id: string | null;
     is_active: number;
@@ -686,6 +727,7 @@ export async function resolveUserSessionByRawToken(
        u.role_id,
        r.name AS role_name,
        r.is_system AS role_is_system,
+       r.default_offline_storage AS role_default_offline_storage,
        u.technician_id,
        u.assigned_box_id,
        u.is_active,
@@ -735,6 +777,7 @@ export async function resolveUserSessionByRawToken(
     adminUnlockedUntil: adminUnlocked ? row.admin_unlocked_until : null,
     sessionExpiresAt: row.expires_at,
     authSource,
+    defaultOfflineStorage: Number(row.role_default_offline_storage) === 1,
   };
 }
 

@@ -20,6 +20,12 @@ import { dispatchLifecycleNotification } from "../lib/notifications.js";
 import { resolveRequestPublicOrigin, scheduleReviewRequestForWorkOrder } from "./reviews.js";
 import { emitRealtimeEvent } from "../lib/realtime-bus.js";
 import { isTimestampNewer, mergeStaleOfflineNote } from "../lib/offline-conflict.js";
+import {
+  getLiveStockAvailabilityByMpn,
+  getReadyUnscheduledJobIds,
+  isOverdueInTransitOrder,
+  normalizeMpn,
+} from "../lib/parts-automation.js";
 
 const rootDir = fileURLToPath(new URL("../../..", import.meta.url));
 const uploadsDir = (process.env.UPLOADS_DIR || "").trim()
@@ -136,6 +142,17 @@ const DEFAULT_TICKET_STATUSES: ReadonlyArray<{
     tech_selectable: 1,
   },
   {
+    key: "parts_received",
+    label: "Parts Received",
+    color_hex: "#059669",
+    sort_order: 35,
+    system_effect: "open",
+    triggers_review: 0,
+    requires_note: 0,
+    prompts_invoice: 0,
+    tech_selectable: 1,
+  },
+  {
     key: "reschedule",
     label: "Reschedule",
     color_hex: "#7c3aed",
@@ -203,6 +220,7 @@ export function mapTicketStatusToLegacyJobStatus(statusKey: string, effect: Syst
   const key = (statusKey || "").trim().toLowerCase();
   if (key === "confirmed" || key === "booking_confirmed") return "confirmed";
   if (key === "en_route" || key === "tech_en_route" || key === "on_my_way") return "en_route";
+  if (key === "parts_received") return "parts_received";
   return mapSystemEffectToLegacyStatus(effect);
 }
 
@@ -210,6 +228,7 @@ export function mapLegacyStatusToDefaultKey(legacyStatus: string): string {
   const s = (legacyStatus || "").trim().toLowerCase();
   if (s === "confirmed" || s === "booking_confirmed") return "confirmed";
   if (s === "en_route" || s === "tech_en_route" || s === "on_my_way") return "en_route";
+  if (s === "parts_received") return "parts_received";
   if (s === "completed" || s === "complete") return "complete";
   if (s === "cancelled" || s === "canceled" || s === "cancel") return "cancel";
   if (s === "parts_pending" || s === "parts_ordered" || s === "waiting_parts") return "parts_ordered";
@@ -387,7 +406,89 @@ export async function ensureTicketWorkflowSchema(): Promise<void> {
     );
   }
 
+  // 5b. Additive catalog alternate MPNs
+  await ensureColumn("materials", "alternate_mpns", "TEXT NOT NULL DEFAULT ''");
+
   // 8. Canonical parts_orders procurement/receiving columns (Refinement #1: single canonical table)
+  // Safeguard 2: Rebuild legacy parts_orders table if CHECK constraint lacks 'partially_received' or 'fulfilled_from_stock'.
+  const partsOrdersDdl = await get<{ sql: string }>(
+    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'parts_orders'",
+  );
+  if (
+    partsOrdersDdl?.sql &&
+    (!partsOrdersDdl.sql.includes("'partially_received'") || !partsOrdersDdl.sql.includes("'fulfilled_from_stock'"))
+  ) {
+    const existingCols = (
+      await query<{ name: string }>("PRAGMA table_info(parts_orders)")
+    ).map((col) => col.name);
+
+    db.exec("PRAGMA foreign_keys = OFF");
+    try {
+      runInTransactionSync((tx) => {
+        tx.exec("DROP TABLE IF EXISTS parts_orders__rebuild");
+        tx.exec(`
+          CREATE TABLE parts_orders__rebuild (
+            id TEXT PRIMARY KEY NOT NULL DEFAULT ${UUID_DEFAULT_EXPR},
+            job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+            material_id TEXT REFERENCES materials(id) ON DELETE SET NULL,
+            part_name TEXT NOT NULL,
+            part_number TEXT NOT NULL DEFAULT '',
+            superseded_part_number TEXT NOT NULL DEFAULT '',
+            quantity REAL NOT NULL DEFAULT 1,
+            requested_by_technician_id TEXT REFERENCES technicians(id) ON DELETE SET NULL,
+            destination_location_id TEXT REFERENCES locations(id) ON DELETE SET NULL,
+            status TEXT NOT NULL DEFAULT 'requested' CHECK(status IN ('requested','ordered','partially_received','received','fulfilled_from_stock','cancelled')),
+            supplier TEXT NOT NULL DEFAULT '',
+            notes TEXT NOT NULL DEFAULT '',
+            dispatch_notified INTEGER NOT NULL DEFAULT 0,
+            requested_at TEXT NOT NULL DEFAULT (datetime('now')),
+            ordered_at TEXT NOT NULL DEFAULT '',
+            received_at TEXT NOT NULL DEFAULT '',
+            urgency TEXT NOT NULL DEFAULT 'normal',
+            equipment_model TEXT NOT NULL DEFAULT '',
+            equipment_serial TEXT NOT NULL DEFAULT '',
+            invoice_pending INTEGER NOT NULL DEFAULT 0,
+            vendor_name TEXT NOT NULL DEFAULT '',
+            po_invoice_number TEXT NOT NULL DEFAULT '',
+            order_confirmation_number TEXT NOT NULL DEFAULT '',
+            carrier TEXT NOT NULL DEFAULT '',
+            tracking_number TEXT NOT NULL DEFAULT '',
+            eta_date TEXT NOT NULL DEFAULT '',
+            unit_cost REAL NOT NULL DEFAULT 0,
+            retail_price_override REAL,
+            received_qty REAL NOT NULL DEFAULT 0,
+            destination_type TEXT NOT NULL DEFAULT '',
+            external_accounting_id TEXT NOT NULL DEFAULT '',
+            attachment_id TEXT,
+            client_mutation_id TEXT,
+            occurred_at TEXT NOT NULL DEFAULT '',
+            synced_at TEXT NOT NULL DEFAULT '',
+            parent_order_id TEXT
+          )
+        `);
+        const targetColInfo = tx.prepare("PRAGMA table_info(parts_orders__rebuild)").all() as Array<{
+          name: string;
+          notnull: number;
+          dflt_value: string | null;
+        }>;
+        const sharedCols = targetColInfo.filter((col) => existingCols.includes(col.name));
+        if (sharedCols.length > 0) {
+          const insertCols = sharedCols.map((c) => `"${c.name}"`).join(", ");
+          const selectExprs = sharedCols
+            .map((c) => (c.notnull && c.dflt_value !== null ? `COALESCE("${c.name}", ${c.dflt_value})` : `"${c.name}"`))
+            .join(", ");
+          tx.exec(`INSERT INTO parts_orders__rebuild (${insertCols}) SELECT ${selectExprs} FROM parts_orders`);
+        }
+        tx.exec("DROP TABLE parts_orders");
+        tx.exec("ALTER TABLE parts_orders__rebuild RENAME TO parts_orders");
+        tx.exec("CREATE INDEX IF NOT EXISTS idx_parts_orders_status_job ON parts_orders(status, job_id, requested_at DESC)");
+      });
+    } finally {
+      db.exec("PRAGMA foreign_keys = ON");
+    }
+  }
+
+  await ensureColumn("parts_orders", "superseded_part_number", "TEXT NOT NULL DEFAULT ''");
   await ensureColumn("parts_orders", "urgency", "TEXT NOT NULL DEFAULT 'normal'");
   await ensureColumn("parts_orders", "equipment_model", "TEXT NOT NULL DEFAULT ''");
   await ensureColumn("parts_orders", "equipment_serial", "TEXT NOT NULL DEFAULT ''");
@@ -408,6 +509,7 @@ export async function ensureTicketWorkflowSchema(): Promise<void> {
   await ensureColumn("parts_orders", "occurred_at", "TEXT NOT NULL DEFAULT ''");
   await ensureColumn("parts_orders", "synced_at", "TEXT NOT NULL DEFAULT ''");
   await ensureColumn("parts_orders", "parent_order_id", "TEXT");
+  await run("CREATE INDEX IF NOT EXISTS idx_parts_orders_status_job ON parts_orders(status, job_id, requested_at DESC)");
   await run(
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_parts_orders_mutation ON parts_orders(client_mutation_id) WHERE client_mutation_id IS NOT NULL AND client_mutation_id != ''",
   );
@@ -2682,28 +2784,105 @@ ticketWorkflowsApp.post("/api/part-requests", (c) => handleCreatePartRequest(c))
 ticketWorkflowsApp.get("/api/part-requests", async (c) => {
   await ensureTicketWorkflowSchema();
   const status = c.req.query("status");
+  const watchdog = c.req.query("watchdog");
+  const overdueParam = c.req.query("overdue_in_transit");
+  const readyParam = c.req.query("ready_unscheduled");
   const allowCosts = await canViewPartCost(c);
   let where = "WHERE 1=1";
   const params: unknown[] = [];
-  if (status) {
+  if (status && status !== "all" && status !== "overdue_in_transit" && status !== "ready_unscheduled") {
     where += " AND po.status = ?";
     params.push(status);
   }
-  const orders = await query<Record<string, unknown>>(
-    `SELECT po.*, j.identifier AS job_identifier, j.status AS job_status, j.scheduled_date AS job_date,
-       j.technician_id AS job_technician_id,
-       c.name AS customer_name, t.name AS technician_name, l.name AS destination_location_name,
-       m.sku AS material_sku, m.retail_price AS material_retail_price
-     FROM parts_orders po
-     JOIN jobs j ON j.id = po.job_id
-     LEFT JOIN customers c ON c.id = j.customer_id
-     LEFT JOIN technicians t ON t.id = COALESCE(po.requested_by_technician_id, j.technician_id)
-     LEFT JOIN locations l ON l.id = po.destination_location_id
-     LEFT JOIN materials m ON m.id = po.material_id
-     ${where}
-     ORDER BY CASE po.status WHEN 'requested' THEN 0 WHEN 'ordered' THEN 1 WHEN 'received' THEN 2 ELSE 3 END, po.requested_at DESC`,
-    params,
+  const [orders, liveStockMaps, readyUnscheduledJobs] = await Promise.all([
+    query<Record<string, unknown>>(
+      `SELECT po.*, j.identifier AS job_identifier, j.status AS job_status, j.scheduled_date AS job_date,
+         j.technician_id AS job_technician_id,
+         COALESCE(ts.system_effect, 'open') AS job_system_effect,
+         c.name AS customer_name, t.name AS technician_name, l.name AS destination_location_name,
+         m.sku AS material_sku, m.retail_price AS material_retail_price
+       FROM parts_orders po
+       JOIN jobs j ON j.id = po.job_id
+       LEFT JOIN ticket_statuses ts ON ts.id = j.status_id
+       LEFT JOIN customers c ON c.id = j.customer_id
+       LEFT JOIN technicians t ON t.id = COALESCE(po.requested_by_technician_id, j.technician_id)
+       LEFT JOIN locations l ON l.id = po.destination_location_id
+       LEFT JOIN materials m ON m.id = po.material_id
+       ${where}
+       ORDER BY CASE po.status WHEN 'requested' THEN 0 WHEN 'partially_received' THEN 1 WHEN 'ordered' THEN 2 WHEN 'received' THEN 3 WHEN 'fulfilled_from_stock' THEN 4 ELSE 5 END, po.requested_at DESC`,
+      params,
+    ),
+    getLiveStockAvailabilityByMpn(),
+    getReadyUnscheduledJobIds(),
+  ]);
+
+  const now = new Date();
+  const enriched = orders.map((o) => {
+    const isOverdue = isOverdueInTransitOrder(
+      {
+        status: String(o.status || ""),
+        job_status: String(o.job_status || ""),
+        job_system_effect: String(o.job_system_effect || ""),
+        eta_date: String(o.eta_date || ""),
+        ordered_at: String(o.ordered_at || ""),
+        requested_at: String(o.requested_at || ""),
+      },
+      now,
+    );
+    const isReadyUnscheduled = readyUnscheduledJobs.has(String(o.job_id));
+    let liveStock = null;
+    if (o.status === "requested") {
+      const normMpn = normalizeMpn(String(o.part_number || ""));
+      const normSuperseded = normalizeMpn(String(o.superseded_part_number || ""));
+      const matched =
+        (normMpn ? liveStockMaps.byNormMpn.get(normMpn) : undefined) ||
+        (normSuperseded ? liveStockMaps.byNormMpn.get(normSuperseded) : undefined) ||
+        (o.material_id ? liveStockMaps.byMaterialId.get(String(o.material_id)) : undefined);
+      liveStock = matched || {
+        main_warehouse_qty: 0,
+        vans_qty: 0,
+        total_available_qty: 0,
+        by_location: [],
+        matched_material_ids: [],
+        available_units: [],
+      };
+    }
+    return {
+      ...o,
+      overdue_in_transit: isOverdue,
+      ready_unscheduled: isReadyUnscheduled,
+      live_stock: liveStock,
+    };
+  });
+
+  const filterOverdue =
+    watchdog === "overdue_in_transit" ||
+    status === "overdue_in_transit" ||
+    overdueParam === "1" ||
+    overdueParam === "true";
+  const filterReady =
+    watchdog === "ready_unscheduled" ||
+    status === "ready_unscheduled" ||
+    readyParam === "1" ||
+    readyParam === "true";
+
+  const filtered = filterOverdue
+    ? enriched.filter((o) => o.overdue_in_transit)
+    : filterReady
+      ? enriched.filter((o) => o.ready_unscheduled && String((o as Record<string, unknown>).status || "") !== "cancelled")
+      : enriched;
+
+  const redacted = redactWholesaleFields(filtered, allowCosts);
+  return c.json(
+    {
+      orders: redacted,
+      part_requests: redacted,
+      watchdogs: {
+        overdue_in_transit_count: enriched.filter((o) => o.overdue_in_transit).length,
+        ready_unscheduled_count: readyUnscheduledJobs.size,
+        ready_unscheduled_job_ids: Array.from(readyUnscheduledJobs),
+      },
+    },
+    200,
   );
-  const redacted = redactWholesaleFields(orders, allowCosts);
-  return c.json({ orders: redacted, part_requests: redacted }, 200);
 });

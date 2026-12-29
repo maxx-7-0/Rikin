@@ -6,6 +6,11 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import Stripe from "stripe";
 
+function futureIsoDate(daysAhead) {
+  const d = new Date(Date.now() + daysAhead * 86_400_000);
+  return d.toISOString().slice(0, 10);
+}
+
 test("Multi-Invoice Ticket Payments: per-invoice ledger, ticket rollups, draft exclusion, targeted collection, Stripe webhooks, and conservative backfill", async () => {
   const dir = mkdtempSync(join(tmpdir(), "rikin-multi-invoice-"));
   const prevDbPath = process.env.DATABASE_PATH;
@@ -104,6 +109,10 @@ test("Multi-Invoice Ticket Payments: per-invoice ledger, ticket rollups, draft e
     assert.equal(custRes.status, 201);
     const customerId = custRes.data.id;
 
+    const dueSoon = futureIsoDate(25);
+    const dueLater = futureIsoDate(30);
+    const dueDraft = futureIsoDate(35);
+
     const jobRes = await reqJson(
       "POST",
       "/api/jobs",
@@ -111,7 +120,7 @@ test("Multi-Invoice Ticket Payments: per-invoice ledger, ticket rollups, draft e
         customer_id: customerId,
         title: "Multi-invoice HVAC service",
         price: 4.21,
-        scheduled_date: "2026-12-24",
+        scheduled_date: dueSoon,
         scheduled_time: "09:00",
         status: "in_progress",
       },
@@ -125,13 +134,13 @@ test("Multi-Invoice Ticket Payments: per-invoice ledger, ticket rollups, draft e
     const inv11Id = randomUUID();
     await run(
       `INSERT INTO invoices (id, identifier, job_id, customer_id, status, subtotal, tax_rate, tax_amount, total, notes, due_date, created_at, updated_at)
-       VALUES (?, 'INV-0007', ?, ?, 'sent', 3.21, 0, 0, 3.21, 'First invoice', '2026-12-24', '2026-12-20 10:00:00', '2026-12-20 10:00:00')`,
-      [inv7Id, ticketId, customerId],
+       VALUES (?, 'INV-0007', ?, ?, 'sent', 3.21, 0, 0, 3.21, 'First invoice', ?, '2026-12-20 10:00:00', '2026-12-20 10:00:00')`,
+      [inv7Id, ticketId, customerId, dueSoon],
     );
     await run(
       `INSERT INTO invoices (id, identifier, job_id, customer_id, status, subtotal, tax_rate, tax_amount, total, notes, due_date, created_at, updated_at)
-       VALUES (?, 'INV-0011', ?, ?, 'sent', 1.00, 0, 0, 1.00, 'Follow-up invoice', '2026-12-28', '2026-12-24 10:00:00', '2026-12-24 10:00:00')`,
-      [inv11Id, ticketId, customerId],
+       VALUES (?, 'INV-0011', ?, ?, 'sent', 1.00, 0, 0, 1.00, 'Follow-up invoice', ?, '2026-12-24 10:00:00', '2026-12-24 10:00:00')`,
+      [inv11Id, ticketId, customerId, dueLater],
     );
 
     // Pay INV-0007 ($3.21) cleanly via offline cash payment targeting INV-0007
@@ -196,8 +205,8 @@ test("Multi-Invoice Ticket Payments: per-invoice ledger, ticket rollups, draft e
     const invDraftId = randomUUID();
     await run(
       `INSERT INTO invoices (id, identifier, job_id, customer_id, status, subtotal, tax_rate, tax_amount, total, notes, due_date, created_at, updated_at)
-       VALUES (?, 'INV-0012', ?, ?, 'draft', 50.00, 0, 0, 50.00, 'Draft not yet sent', '2026-12-30', '2026-12-24 12:00:00', '2026-12-24 12:00:00')`,
-      [invDraftId, ticketId, customerId],
+       VALUES (?, 'INV-0012', ?, ?, 'draft', 50.00, 0, 0, 50.00, 'Draft not yet sent', ?, '2026-12-24 12:00:00', '2026-12-24 12:00:00')`,
+      [invDraftId, ticketId, customerId, dueDraft],
     );
 
     const ledgerWithDraft = await reqJson("GET", `/api/tickets/${ticketId}/payments`, undefined, adminToken);
@@ -286,7 +295,7 @@ test("Multi-Invoice Ticket Payments: per-invoice ledger, ticket rollups, draft e
         customer_id: customerId,
         title: "Two unpaid invoices job",
         price: 30,
-        scheduled_date: "2026-12-24",
+        scheduled_date: dueSoon,
         scheduled_time: "13:00",
         status: "in_progress",
       },
@@ -297,13 +306,13 @@ test("Multi-Invoice Ticket Payments: per-invoice ledger, ticket rollups, draft e
     const invBId = randomUUID();
     await run(
       `INSERT INTO invoices (id, identifier, job_id, customer_id, status, subtotal, tax_rate, tax_amount, total, notes, due_date, created_at, updated_at)
-       VALUES (?, 'INV-A', ?, ?, 'sent', 10.00, 0, 0, 10.00, 'Older unpaid', '2026-12-25', '2026-12-21 10:00:00', '2026-12-21 10:00:00')`,
-      [invAId, ticket2Id, customerId],
+       VALUES (?, 'INV-A', ?, ?, 'sent', 10.00, 0, 0, 10.00, 'Older unpaid', ?, '2026-12-21 10:00:00', '2026-12-21 10:00:00')`,
+      [invAId, ticket2Id, customerId, dueSoon],
     );
     await run(
       `INSERT INTO invoices (id, identifier, job_id, customer_id, status, subtotal, tax_rate, tax_amount, total, notes, due_date, created_at, updated_at)
-       VALUES (?, 'INV-B', ?, ?, 'sent', 20.00, 0, 0, 20.00, 'Newer unpaid', '2026-12-29', '2026-12-24 10:00:00', '2026-12-24 10:00:00')`,
-      [invBId, ticket2Id, customerId],
+       VALUES (?, 'INV-B', ?, ?, 'sent', 20.00, 0, 0, 20.00, 'Newer unpaid', ?, '2026-12-24 10:00:00', '2026-12-24 10:00:00')`,
+      [invBId, ticket2Id, customerId, dueLater],
     );
 
     // Explicit partial payment ($5.00) on INV-B
@@ -392,7 +401,7 @@ test("Multi-Invoice Ticket Payments: per-invoice ledger, ticket rollups, draft e
         customer_id: customerId,
         title: "Backfill repair ticket",
         price: 4.21,
-        scheduled_date: "2026-12-24",
+        scheduled_date: dueSoon,
         scheduled_time: "15:00",
         status: "in_progress",
       },
@@ -403,13 +412,13 @@ test("Multi-Invoice Ticket Payments: per-invoice ledger, ticket rollups, draft e
     const repairInv2 = randomUUID();
     await run(
       `INSERT INTO invoices (id, identifier, job_id, customer_id, status, subtotal, tax_rate, tax_amount, total, notes, due_date, created_at, updated_at)
-       VALUES (?, 'INV-R1', ?, ?, 'sent', 3.21, 0, 0, 3.21, '', '2026-12-24', '2026-12-20 09:00:00', '2026-12-20 09:00:00')`,
-      [repairInv1, ticket3Id, customerId],
+       VALUES (?, 'INV-R1', ?, ?, 'sent', 3.21, 0, 0, 3.21, '', ?, '2026-12-20 09:00:00', '2026-12-20 09:00:00')`,
+      [repairInv1, ticket3Id, customerId, dueSoon],
     );
     await run(
       `INSERT INTO invoices (id, identifier, job_id, customer_id, status, subtotal, tax_rate, tax_amount, total, notes, due_date, created_at, updated_at)
-       VALUES (?, 'INV-R2', ?, ?, 'sent', 1.00, 0, 0, 1.00, '', '2026-12-24', '2026-12-24 09:00:00', '2026-12-24 09:00:00')`,
-      [repairInv2, ticket3Id, customerId],
+       VALUES (?, 'INV-R2', ?, ?, 'sent', 1.00, 0, 0, 1.00, '', ?, '2026-12-24 09:00:00', '2026-12-24 09:00:00')`,
+      [repairInv2, ticket3Id, customerId, dueLater],
     );
     // Simulate a legacy misbound payment ($3.21 attached to $1.00 INV-R2)
     const misboundId = `tp-${randomUUID()}`;
@@ -427,7 +436,7 @@ test("Multi-Invoice Ticket Payments: per-invoice ledger, ticket rollups, draft e
         customer_id: customerId,
         title: "Ambiguous amounts ticket",
         price: 20,
-        scheduled_date: "2026-12-24",
+        scheduled_date: dueSoon,
         scheduled_time: "16:00",
         status: "in_progress",
       },
@@ -436,13 +445,13 @@ test("Multi-Invoice Ticket Payments: per-invoice ledger, ticket rollups, draft e
     const ticket4Id = job4Res.data.id;
     await run(
       `INSERT INTO invoices (id, identifier, job_id, customer_id, status, subtotal, tax_rate, tax_amount, total, notes, due_date, created_at, updated_at)
-       VALUES (?, 'INV-DUP1', ?, ?, 'sent', 10.00, 0, 0, 10.00, '', '2026-12-24', '2026-12-20 09:00:00', '2026-12-20 09:00:00')`,
-      [randomUUID(), ticket4Id, customerId],
+       VALUES (?, 'INV-DUP1', ?, ?, 'sent', 10.00, 0, 0, 10.00, '', ?, '2026-12-20 09:00:00', '2026-12-20 09:00:00')`,
+      [randomUUID(), ticket4Id, customerId, dueSoon],
     );
     await run(
       `INSERT INTO invoices (id, identifier, job_id, customer_id, status, subtotal, tax_rate, tax_amount, total, notes, due_date, created_at, updated_at)
-       VALUES (?, 'INV-DUP2', ?, ?, 'sent', 10.00, 0, 0, 10.00, '', '2026-12-24', '2026-12-24 09:00:00', '2026-12-24 09:00:00')`,
-      [randomUUID(), ticket4Id, customerId],
+       VALUES (?, 'INV-DUP2', ?, ?, 'sent', 10.00, 0, 0, 10.00, '', ?, '2026-12-24 09:00:00', '2026-12-24 09:00:00')`,
+      [randomUUID(), ticket4Id, customerId, dueLater],
     );
     const ambigPayId = `tp-${randomUUID()}`;
     await run(

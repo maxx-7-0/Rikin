@@ -443,6 +443,7 @@ const SENSITIVE_NO_STORE_EXACT_OR_PREFIXES = [
   "/api/webhooks",
   "/api/terminal",
   "/api/audit-log",
+  "/api/notifications",
   "/api/auth/",
 ];
 
@@ -450,7 +451,7 @@ const SENSITIVE_TICKET_PAYMENT_RE =
   /^\/api\/(?:tickets|jobs|invoices)\/[^/]+\/(?:payments|payment-attempts|terminal|checkout|refund|void|pay)(?:\/|$)/i;
 
 const WHOLESALE_CACHEABLE_GET_RE =
-  /^\/api\/(?:materials|pricebook|inventory\/stock|parts-boxes|part-units|parts-orders|jobs\/[^/]+|tickets\/[^/]+|quotes(?:\/[^/]+)?)$/i;
+  /^\/api\/(?:materials|pricebook|inventory\/stock|parts-boxes|part-units|parts-orders|part-requests|jobs\/[^/]+|tickets\/[^/]+|quotes(?:\/[^/]+)?)$/i;
 
 /**
  * Returns true for admin, vault, settings, Stripe, payment, invoice, billing,

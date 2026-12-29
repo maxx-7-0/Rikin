@@ -16,7 +16,8 @@ export type RealtimeEventType =
   | "inventory.updated"
   | "ticket_statuses.updated"
   | "technician.updated"
-  | "user.updated";
+  | "user.updated"
+  | "notification.created";
 
 export interface RealtimeInvalidationEvent {
   type: RealtimeEventType;
@@ -27,8 +28,12 @@ export interface RealtimeInvalidationEvent {
 }
 
 type Subscriber = (event: RealtimeInvalidationEvent) => void;
+interface SubscriberEntry {
+  listener: Subscriber;
+  userId: string | null;
+}
 
-const subscribers = new Set<Subscriber>();
+const subscribers = new Set<SubscriberEntry>();
 let realtimeSchemaDbRef: unknown = null;
 let writesSincePrune = 0;
 
@@ -166,7 +171,13 @@ export async function emitRealtimeEvent(params: {
 
   for (const sub of subscribers) {
     try {
-      sub(event);
+      // Guardrail #2: user-scoped SSE notification invalidation — never leak another user's notification ping
+      if (event.type === "notification.created") {
+        if (!sub.userId || sub.userId !== event.id) continue;
+        sub.listener({ ...event, id: "inbox" });
+      } else {
+        sub.listener(event);
+      }
     } catch {
       // Never let a disconnected listener break broadcasting
     }
@@ -181,7 +192,11 @@ export async function emitRealtimeEvent(params: {
   return event;
 }
 
-export async function fetchEventsSince(updatedSinceSeq: number, limit = 500): Promise<{
+export async function fetchEventsSince(
+  updatedSinceSeq: number,
+  limit = 500,
+  viewerUserId: string | null = null,
+): Promise<{
   full_resync_required: boolean;
   latest_seq: number;
   min_retained_seq: number;
@@ -212,9 +227,10 @@ export async function fetchEventsSince(updatedSinceSeq: number, limit = 500): Pr
     `SELECT seq, event_type, entity_id, version, actor_mutation_id
      FROM realtime_events
      WHERE seq > ?
+       AND (event_type != 'notification.created' OR (? IS NOT NULL AND entity_id = ?))
      ORDER BY seq ASC
      LIMIT ?`,
-    [since, safeLimit],
+    [since, viewerUserId, viewerUserId, safeLimit],
   );
 
   return {
@@ -223,7 +239,7 @@ export async function fetchEventsSince(updatedSinceSeq: number, limit = 500): Pr
     min_retained_seq: minRetainedSeq,
     events: rows.map((r) => ({
       type: r.event_type as RealtimeEventType,
-      id: r.entity_id,
+      id: r.event_type === "notification.created" ? "inbox" : r.entity_id,
       version: r.version != null ? Number(r.version) : null,
       seq: Number(r.seq),
       actor_mutation_id: r.actor_mutation_id || null,
@@ -231,10 +247,11 @@ export async function fetchEventsSince(updatedSinceSeq: number, limit = 500): Pr
   };
 }
 
-export function subscribeRealtimeEvents(listener: Subscriber): () => void {
-  subscribers.add(listener);
+export function subscribeRealtimeEvents(listener: Subscriber, userId: string | null = null): () => void {
+  const entry: SubscriberEntry = { listener, userId };
+  subscribers.add(entry);
   return () => {
-    subscribers.delete(listener);
+    subscribers.delete(entry);
   };
 }
 
@@ -244,15 +261,13 @@ export const realtimeEventsApp = new OpenAPIHono();
  * Catch-up cursor endpoint: GET /api/events/catch-up?updated_since=<seq>
  */
 realtimeEventsApp.get("/api/events/catch-up", async (c) => {
-  if (!isAgentBypassRequest(c)) {
-    const session = await getSessionFromContext(c);
-    if (!session) {
-      return c.json({ error: "Authentication required", code: "AUTH_REQUIRED" }, 401);
-    }
+  const session = await getSessionFromContext(c);
+  if (!isAgentBypassRequest(c) && !session) {
+    return c.json({ error: "Authentication required", code: "AUTH_REQUIRED" }, 401);
   }
   const rawSince = c.req.query("updated_since") || "0";
   const parsed = Number.parseInt(rawSince, 10);
-  const result = await fetchEventsSince(Number.isFinite(parsed) ? parsed : 0);
+  const result = await fetchEventsSince(Number.isFinite(parsed) ? parsed : 0, 500, session?.userId ?? null);
   return c.json(result, 200);
 });
 
@@ -262,12 +277,11 @@ realtimeEventsApp.get("/api/events/catch-up", async (c) => {
  * with ~25s heartbeat pings and zero PII or cost fields.
  */
 realtimeEventsApp.get("/api/events", async (c) => {
-  if (!isAgentBypassRequest(c)) {
-    const session = await getSessionFromContext(c);
-    if (!session) {
-      return c.json({ error: "Authentication required", code: "AUTH_REQUIRED" }, 401);
-    }
+  const session = await getSessionFromContext(c);
+  if (!isAgentBypassRequest(c) && !session) {
+    return c.json({ error: "Authentication required", code: "AUTH_REQUIRED" }, 401);
   }
+  const viewerUserId = session?.userId ?? null;
 
   await ensureRealtimeSchema();
   const rawSince = c.req.query("updated_since") || c.req.header("Last-Event-ID") || "";
@@ -302,7 +316,7 @@ realtimeEventsApp.get("/api/events", async (c) => {
       enqueue(`retry: 3000\nevent: connected\ndata: ${JSON.stringify({ seq: latestSeq })}\n\n`);
 
       if (Number.isFinite(parsedSince) && parsedSince > 0) {
-        const catchUp = await fetchEventsSince(parsedSince);
+        const catchUp = await fetchEventsSince(parsedSince, 500, viewerUserId);
         if (catchUp.full_resync_required) {
           enqueue(
             `event: full_resync\ndata: ${JSON.stringify({
@@ -317,7 +331,7 @@ realtimeEventsApp.get("/api/events", async (c) => {
         }
       }
 
-      const unsubscribe = subscribeRealtimeEvents(sendEvent);
+      const unsubscribe = subscribeRealtimeEvents(sendEvent, viewerUserId);
       const heartbeat = setInterval(() => {
         enqueue(`: ping ${Date.now()}\n\n`);
       }, 25_000);

@@ -124,6 +124,8 @@ import {
   ticketWorkflowsApp,
 } from "./routes/ticket-workflows.js";
 import { partsQueueUpgradeApp } from "./routes/parts-queue-upgrade.js";
+import { partsAutomationApp } from "./routes/parts-automation.js";
+import { ensureInAppNotificationsSchema, inAppNotificationsApp } from "./routes/in-app-notifications.js";
 import { canViewPartCost, findUnauthorizedCostWriteFields } from "./middleware/permissions.js";
 
 type Env = { Bindings: DBEnv };
@@ -195,6 +197,7 @@ app.use("*", async (c, next) => {
     await ensureTicketWorkflowSchema();
     await ensureBillingPipelineSchema();
     await ensureTicketPaymentsSchema();
+    await ensureInAppNotificationsSchema();
     startupSchemaDbRef = currentDb;
   }
 
@@ -259,6 +262,8 @@ app.route("/", stripeConnectTerminalApp);
 app.route("/", billingPipelineApp);
 app.route("/", serviceReportsApp);
 app.route("/", partsQueueUpgradeApp);
+app.route("/", partsAutomationApp);
+app.route("/", inAppNotificationsApp);
 app.route("/", fsmAdminUsersApp);
 app.route("/", fsmCustomizationApp);
 app.route("/", fsmCommsApp);

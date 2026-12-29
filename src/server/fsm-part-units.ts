@@ -1,5 +1,5 @@
 import { OpenAPIHono, createRoute, z } from "./app-factory.js";
-import { get, query, run } from "./db.js";
+import { get, getRawDatabase, query, run, runInTransactionSync } from "./db.js";
 import { syncUsedPartToDraftInvoice } from "./lib/billing-pipeline.js";
 import { recordJobAudit, resolveActorFromContext } from "./fsm-intake-audit.js";
 import { ensureAiSchema } from "./lib/ai-provider.js";
@@ -20,7 +20,7 @@ const ErrorSchema = z.object({ error: z.string() });
 const IdParam = z.object({ id: z.string().uuid() });
 const json = <T extends z.ZodTypeAny>(schema: T) => ({ "application/json": { schema } });
 
-let partUnitsMigrated = false;
+let partUnitsSchemaDbRef: unknown = null;
 
 async function ensureColumn(table: string, column: string, definition: string): Promise<void> {
   const cols = await query<{ name: string }>(`PRAGMA table_info(${table})`);
@@ -112,8 +112,8 @@ export async function syncLocationAndMaterialStock(
 }
 
 export async function ensurePartUnitsSchema(): Promise<void> {
-  if (partUnitsMigrated) return;
-  partUnitsMigrated = true;
+  const db = getRawDatabase();
+  if (partUnitsSchemaDbRef === db) return;
   try {
     await run(`
       CREATE TABLE IF NOT EXISTS part_units (
@@ -124,11 +124,15 @@ export async function ensurePartUnitsSchema(): Promise<void> {
         distributor_name TEXT NOT NULL DEFAULT '',
         distributor_invoice_number TEXT NOT NULL DEFAULT '',
         purchase_order_id TEXT REFERENCES purchase_orders(id) ON DELETE SET NULL,
+        part_request_id TEXT REFERENCES parts_orders(id) ON DELETE SET NULL,
+        attachment_id TEXT,
+        expected_eta TEXT NOT NULL DEFAULT '',
+        tracking_number TEXT NOT NULL DEFAULT '',
         unit_cost REAL NOT NULL DEFAULT 0,
         quantity REAL NOT NULL DEFAULT 1,
         location_id TEXT REFERENCES locations(id) ON DELETE SET NULL,
         status TEXT NOT NULL DEFAULT 'in_stock' CHECK(status IN (
-          'in_stock', 'with_tech', 'awaiting_return', 'used', 'rma_pending', 'rma_returned', 'rma_credited'
+          'in_transit', 'in_stock', 'with_tech', 'awaiting_return', 'used', 'rma_pending', 'rma_returned', 'rma_credited'
         )),
         current_box_id TEXT REFERENCES parts_boxes(id) ON DELETE SET NULL,
         job_id TEXT REFERENCES jobs(id) ON DELETE SET NULL,
@@ -140,18 +144,109 @@ export async function ensurePartUnitsSchema(): Promise<void> {
         rma_credit_amount REAL NOT NULL DEFAULT 0,
         rma_credit_memo TEXT NOT NULL DEFAULT '',
         rma_requested_at TEXT NOT NULL DEFAULT '',
+        rma_shipped_at TEXT NOT NULL DEFAULT '',
+        rma_credited_at TEXT NOT NULL DEFAULT '',
         rma_closed_at TEXT NOT NULL DEFAULT '',
         notes TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL DEFAULT (datetime('now')),
         updated_at TEXT NOT NULL DEFAULT (datetime('now'))
       )
     `);
+
+    // Safeguard 2: Rebuild legacy part_units table if its CHECK constraint does not allow 'in_transit'.
+    // PRAGMA foreign_keys MUST be toggled strictly OUTSIDE the transaction and restored in finally.
+    const existingDdl = await get<{ sql: string }>(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'part_units'",
+    );
+    if (existingDdl?.sql && !existingDdl.sql.includes("'in_transit'")) {
+      const existingCols = (
+        await query<{ name: string }>("PRAGMA table_info(part_units)")
+      ).map((col) => col.name);
+
+      db.exec("PRAGMA foreign_keys = OFF");
+      try {
+        runInTransactionSync((tx) => {
+          tx.exec("DROP TABLE IF EXISTS part_units__rebuild");
+          tx.exec(`
+            CREATE TABLE part_units__rebuild (
+              id TEXT PRIMARY KEY NOT NULL DEFAULT ${UUID_DEFAULT_EXPR},
+              unit_code TEXT NOT NULL UNIQUE,
+              material_id TEXT NOT NULL REFERENCES materials(id) ON DELETE CASCADE,
+              part_number TEXT NOT NULL DEFAULT '',
+              distributor_name TEXT NOT NULL DEFAULT '',
+              distributor_invoice_number TEXT NOT NULL DEFAULT '',
+              purchase_order_id TEXT REFERENCES purchase_orders(id) ON DELETE SET NULL,
+              part_request_id TEXT REFERENCES parts_orders(id) ON DELETE SET NULL,
+              attachment_id TEXT,
+              expected_eta TEXT NOT NULL DEFAULT '',
+              tracking_number TEXT NOT NULL DEFAULT '',
+              unit_cost REAL NOT NULL DEFAULT 0,
+              quantity REAL NOT NULL DEFAULT 1,
+              location_id TEXT REFERENCES locations(id) ON DELETE SET NULL,
+              status TEXT NOT NULL DEFAULT 'in_stock' CHECK(status IN (
+                'in_transit', 'in_stock', 'with_tech', 'awaiting_return', 'used', 'rma_pending', 'rma_returned', 'rma_credited'
+              )),
+              current_box_id TEXT REFERENCES parts_boxes(id) ON DELETE SET NULL,
+              job_id TEXT REFERENCES jobs(id) ON DELETE SET NULL,
+              asset_id TEXT REFERENCES assets(id) ON DELETE SET NULL,
+              received_at TEXT NOT NULL DEFAULT (datetime('now')),
+              used_at TEXT NOT NULL DEFAULT '',
+              rma_number TEXT NOT NULL DEFAULT '',
+              rma_reason TEXT NOT NULL DEFAULT '',
+              rma_credit_amount REAL NOT NULL DEFAULT 0,
+              rma_credit_memo TEXT NOT NULL DEFAULT '',
+              rma_requested_at TEXT NOT NULL DEFAULT '',
+              rma_shipped_at TEXT NOT NULL DEFAULT '',
+              rma_credited_at TEXT NOT NULL DEFAULT '',
+              rma_closed_at TEXT NOT NULL DEFAULT '',
+              notes TEXT NOT NULL DEFAULT '',
+              created_at TEXT NOT NULL DEFAULT (datetime('now')),
+              updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+          `);
+          const targetColInfo = tx.prepare("PRAGMA table_info(part_units__rebuild)").all() as Array<{
+            name: string;
+            notnull: number;
+            dflt_value: string | null;
+          }>;
+          const sharedCols = targetColInfo.filter((col) => existingCols.includes(col.name));
+          if (sharedCols.length > 0) {
+            const insertCols = sharedCols.map((c) => `"${c.name}"`).join(", ");
+            const selectExprs = sharedCols
+              .map((c) => (c.notnull && c.dflt_value !== null ? `COALESCE("${c.name}", ${c.dflt_value})` : `"${c.name}"`))
+              .join(", ");
+            tx.exec(`INSERT INTO part_units__rebuild (${insertCols}) SELECT ${selectExprs} FROM part_units`);
+          }
+          tx.exec("DROP TABLE part_units");
+          tx.exec("ALTER TABLE part_units__rebuild RENAME TO part_units");
+        });
+      } finally {
+        db.exec("PRAGMA foreign_keys = ON");
+      }
+    }
+
+    await ensureColumn("part_units", "part_request_id", "TEXT REFERENCES parts_orders(id) ON DELETE SET NULL");
+    await ensureColumn("part_units", "attachment_id", "TEXT");
+    await ensureColumn("part_units", "expected_eta", "TEXT NOT NULL DEFAULT ''");
+    await ensureColumn("part_units", "tracking_number", "TEXT NOT NULL DEFAULT ''");
+    await ensureColumn("part_units", "rma_shipped_at", "TEXT NOT NULL DEFAULT ''");
+    await ensureColumn("part_units", "rma_credited_at", "TEXT NOT NULL DEFAULT ''");
+    await ensureColumn("part_units", "rma_closed_at", "TEXT NOT NULL DEFAULT ''");
+    await ensureColumn("materials", "alternate_mpns", "TEXT NOT NULL DEFAULT ''");
+    await ensureColumn("purchase_orders", "vendor_invoice_number", "TEXT NOT NULL DEFAULT ''");
+    await ensureColumn("parts_box_items", "part_unit_id", "TEXT");
+    await ensureColumn("parts_box_items", "unit_code", "TEXT NOT NULL DEFAULT ''");
+    await ensureColumn("parts_box_items", "distributor_invoice_number", "TEXT NOT NULL DEFAULT ''");
+    await ensureColumn("job_materials", "part_unit_id", "TEXT");
+    await ensureColumn("job_materials", "unit_code", "TEXT NOT NULL DEFAULT ''");
+
     await run("CREATE INDEX IF NOT EXISTS idx_part_units_material ON part_units(material_id, status)");
     await run("CREATE INDEX IF NOT EXISTS idx_part_units_code ON part_units(unit_code)");
     await run("CREATE INDEX IF NOT EXISTS idx_part_units_mpn ON part_units(part_number)");
     await run("CREATE INDEX IF NOT EXISTS idx_part_units_invoice ON part_units(distributor_invoice_number)");
     await run("CREATE INDEX IF NOT EXISTS idx_part_units_box ON part_units(current_box_id)");
     await run("CREATE INDEX IF NOT EXISTS idx_part_units_job ON part_units(job_id)");
+    await run("CREATE INDEX IF NOT EXISTS idx_part_units_request ON part_units(part_request_id, status)");
 
     await run(`
       CREATE TABLE IF NOT EXISTS part_unit_events (
@@ -169,16 +264,6 @@ export async function ensurePartUnitsSchema(): Promise<void> {
       )
     `);
     await run("CREATE INDEX IF NOT EXISTS idx_part_unit_events_unit ON part_unit_events(part_unit_id, created_at DESC)");
-
-    await ensureColumn("part_units", "rma_shipped_at", "TEXT NOT NULL DEFAULT ''");
-    await ensureColumn("part_units", "rma_credited_at", "TEXT NOT NULL DEFAULT ''");
-    await ensureColumn("part_units", "rma_closed_at", "TEXT NOT NULL DEFAULT ''");
-    await ensureColumn("purchase_orders", "vendor_invoice_number", "TEXT NOT NULL DEFAULT ''");
-    await ensureColumn("parts_box_items", "part_unit_id", "TEXT");
-    await ensureColumn("parts_box_items", "unit_code", "TEXT NOT NULL DEFAULT ''");
-    await ensureColumn("parts_box_items", "distributor_invoice_number", "TEXT NOT NULL DEFAULT ''");
-    await ensureColumn("job_materials", "part_unit_id", "TEXT");
-    await ensureColumn("job_materials", "unit_code", "TEXT NOT NULL DEFAULT ''");
 
     await run("INSERT OR IGNORE INTO _meta (key, value) VALUES ('part_unit_counter', '0')");
     await run("INSERT OR IGNORE INTO _meta (key, value) VALUES ('part_unit_prefix', 'P')");
@@ -278,9 +363,10 @@ export async function ensurePartUnitsSchema(): Promise<void> {
         }
       }
     }
+    partUnitsSchemaDbRef = db;
   } catch (err) {
     console.error("Part units migration error:", err);
-    partUnitsMigrated = false;
+    partUnitsSchemaDbRef = null;
   }
 }
 
@@ -473,6 +559,7 @@ export async function mintPartUnits(params: {
 
 export interface PartUnitMaterialSummary {
   total_units: number;
+  in_transit_units: number;
   in_stock_units: number;
   with_tech_units: number;
   awaiting_return_units: number;
@@ -483,20 +570,33 @@ export interface PartUnitMaterialSummary {
 
 export async function getPartUnitSummaryMap(): Promise<Map<string, PartUnitMaterialSummary>> {
   await ensurePartUnitsSchema();
+  // Guardrail #1: Exclude any unit packed inside an active BO-xxxx Parts Box from in_stock_units availability.
   const rows = await query<{
     material_id: string;
     status: string;
+    is_boxed_active: number;
     cnt: number;
     qty_sum: number;
   }>(
-    `SELECT material_id, status, COUNT(*) AS cnt, COALESCE(SUM(quantity), 0) AS qty_sum
-     FROM part_units
-     GROUP BY material_id, status`,
+    `SELECT pu.material_id,
+            pu.status,
+            CASE
+              WHEN pu.current_box_id IS NOT NULL
+                   AND pu.current_box_id != ''
+                   AND COALESCE(pb.status, 'packed') NOT IN ('returned', 'closed')
+              THEN 1 ELSE 0
+            END AS is_boxed_active,
+            COUNT(*) AS cnt,
+            COALESCE(SUM(pu.quantity), 0) AS qty_sum
+     FROM part_units pu
+     LEFT JOIN parts_boxes pb ON pb.id = pu.current_box_id
+     GROUP BY pu.material_id, pu.status, is_boxed_active`,
   );
   const map = new Map<string, PartUnitMaterialSummary>();
   for (const r of rows) {
     const entry = map.get(r.material_id) || {
       total_units: 0,
+      in_transit_units: 0,
       in_stock_units: 0,
       with_tech_units: 0,
       awaiting_return_units: 0,
@@ -506,7 +606,9 @@ export async function getPartUnitSummaryMap(): Promise<Map<string, PartUnitMater
     };
     const q = Number(r.qty_sum || 0);
     entry.total_units += Number(r.cnt || 0);
-    if (r.status === "in_stock") entry.in_stock_units += q;
+    if (r.status === "in_transit") entry.in_transit_units += q;
+    else if (r.status === "in_stock" && Number(r.is_boxed_active) === 0) entry.in_stock_units += q;
+    else if (r.status === "in_stock" && Number(r.is_boxed_active) === 1) entry.with_tech_units += q;
     else if (r.status === "with_tech") entry.with_tech_units += q;
     else if (r.status === "awaiting_return") entry.awaiting_return_units += q;
     else if (r.status === "used") entry.used_units += q;
@@ -554,7 +656,12 @@ fsmPartUnitsApp.openapi(
     }
     if (q.status && q.status !== "all") {
       if (q.status === "on_hand") {
-        clauses.push("pu.status IN ('in_stock', 'with_tech', 'awaiting_return')");
+        // Guardrail #1: exclude in_transit and exclude units locked in active BO-xxxx boxes from available shelf stock
+        clauses.push(
+          "pu.status = 'in_stock' AND (pu.current_box_id IS NULL OR pu.current_box_id = '' OR COALESCE(pb.status, '') IN ('returned', 'closed'))",
+        );
+      } else if (q.status === "in_transit") {
+        clauses.push("pu.status = 'in_transit'");
       } else if (q.status === "out_with_tech") {
         clauses.push("pu.status IN ('with_tech', 'awaiting_return')");
       } else if (q.status === "rma") {
@@ -614,13 +721,14 @@ fsmPartUnitsApp.openapi(
        ${where}
        ORDER BY
          CASE pu.status
-           WHEN 'awaiting_return' THEN 0
-           WHEN 'with_tech' THEN 1
-           WHEN 'rma_pending' THEN 2
-           WHEN 'rma_returned' THEN 3
-           WHEN 'in_stock' THEN 4
-           WHEN 'used' THEN 5
-           ELSE 6
+           WHEN 'in_transit' THEN 0
+           WHEN 'awaiting_return' THEN 1
+           WHEN 'with_tech' THEN 2
+           WHEN 'rma_pending' THEN 3
+           WHEN 'rma_returned' THEN 4
+           WHEN 'in_stock' THEN 5
+           WHEN 'used' THEN 6
+           ELSE 7
          END,
          pu.created_at DESC,
          pu.unit_code DESC

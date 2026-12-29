@@ -41,6 +41,13 @@ import {
   recalculateInvoiceTotals,
 } from "./lib/billing-pipeline.js";
 import {
+  getLiveStockAvailabilityByMpn,
+  getReadyUnscheduledJobIds,
+  isOverdueInTransitOrder,
+  normalizeMpn,
+  voidInTransitUnitsForOrderSync,
+} from "./lib/parts-automation.js";
+import {
   getPaymentSettingsSummary,
   getPlatformStripeSecretKey,
   getPlatformStripeWebhookSecret,
@@ -3043,6 +3050,7 @@ fsmSuiteApp.openapi(
         awaiting_return_qty: Math.max(boxSummary?.awaiting_return_qty ?? 0, unitSummary?.awaiting_return_units ?? 0),
         active_box_refs: boxSummary?.active_boxes ?? [],
         total_units: unitSummary?.total_units ?? 0,
+        in_transit_units: unitSummary?.in_transit_units ?? 0,
         in_stock_units: unitSummary?.in_stock_units ?? 0,
         rma_open_units: unitSummary?.rma_open_units ?? 0,
         used_units: unitSummary?.used_units ?? 0,
@@ -3144,7 +3152,12 @@ fsmSuiteApp.openapi(
     method: "get",
     path: "/api/parts-orders",
     request: {
-      query: z.object({ status: z.string().optional() }),
+      query: z.object({
+        status: z.string().optional(),
+        watchdog: z.string().optional(),
+        overdue_in_transit: z.string().optional(),
+        ready_unscheduled: z.string().optional(),
+      }),
     },
     responses: { 200: { description: "Parts order queue", content: json(z.any()) } },
   }),
@@ -3152,27 +3165,106 @@ fsmSuiteApp.openapi(
     const q = c.req.valid("query");
     let where = "WHERE 1=1";
     const params: unknown[] = [];
-    if (q.status) {
+    if (q.status && q.status !== "all" && q.status !== "overdue_in_transit" && q.status !== "ready_unscheduled") {
       where += " AND po.status = ?";
       params.push(q.status);
     }
     const allowCosts = await canViewWholesaleCosts(c);
-    const orders = await query<Record<string, unknown>>(
-      `SELECT po.*, j.identifier AS job_identifier, j.status AS job_status, j.scheduled_date AS job_date,
-         j.technician_id AS job_technician_id,
-         c.name AS customer_name, t.name AS technician_name, l.name AS destination_location_name,
-         m.sku AS material_sku, COALESCE(m.retail_price, 0) AS material_retail_price
-       FROM parts_orders po
-       JOIN jobs j ON j.id = po.job_id
-       LEFT JOIN customers c ON c.id = j.customer_id
-       LEFT JOIN technicians t ON t.id = COALESCE(po.requested_by_technician_id, j.technician_id)
-       LEFT JOIN locations l ON l.id = po.destination_location_id
-       LEFT JOIN materials m ON m.id = po.material_id
-       ${where}
-       ORDER BY CASE po.status WHEN 'requested' THEN 0 WHEN 'ordered' THEN 1 WHEN 'received' THEN 2 ELSE 3 END, po.requested_at DESC`,
-      params,
+    const [allRows, liveStockMaps, readyUnscheduledJobs] = await Promise.all([
+      query<Record<string, unknown>>(
+        `SELECT po.*, j.identifier AS job_identifier, j.status AS job_status, j.scheduled_date AS job_date,
+           j.technician_id AS job_technician_id,
+           COALESCE(ts.system_effect, 'open') AS job_system_effect,
+           c.name AS customer_name, t.name AS technician_name, l.name AS destination_location_name,
+           m.sku AS material_sku, COALESCE(m.retail_price, 0) AS material_retail_price
+         FROM parts_orders po
+         JOIN jobs j ON j.id = po.job_id
+         LEFT JOIN ticket_statuses ts ON ts.id = j.status_id
+         LEFT JOIN customers c ON c.id = j.customer_id
+         LEFT JOIN technicians t ON t.id = COALESCE(po.requested_by_technician_id, j.technician_id)
+         LEFT JOIN locations l ON l.id = po.destination_location_id
+         LEFT JOIN materials m ON m.id = po.material_id
+         ${where}
+         ORDER BY CASE po.status WHEN 'requested' THEN 0 WHEN 'partially_received' THEN 1 WHEN 'ordered' THEN 2 WHEN 'received' THEN 3 WHEN 'fulfilled_from_stock' THEN 4 ELSE 5 END, po.requested_at DESC`,
+        params,
+      ),
+      getLiveStockAvailabilityByMpn(),
+      getReadyUnscheduledJobIds(),
+    ]);
+
+    const now = new Date();
+    const enriched = allRows.map((o) => {
+      const isOverdue = isOverdueInTransitOrder(
+        {
+          status: String(o.status || ""),
+          job_status: String(o.job_status || ""),
+          job_system_effect: String(o.job_system_effect || ""),
+          eta_date: String(o.eta_date || ""),
+          ordered_at: String(o.ordered_at || ""),
+          requested_at: String(o.requested_at || ""),
+        },
+        now,
+      );
+      const isReadyUnscheduled = readyUnscheduledJobs.has(String(o.job_id));
+
+      let liveStock = null;
+      if (o.status === "requested") {
+        const normMpn = normalizeMpn(String(o.part_number || ""));
+        const normSuperseded = normalizeMpn(String(o.superseded_part_number || ""));
+        const matched =
+          (normMpn ? liveStockMaps.byNormMpn.get(normMpn) : undefined) ||
+          (normSuperseded ? liveStockMaps.byNormMpn.get(normSuperseded) : undefined) ||
+          (o.material_id ? liveStockMaps.byMaterialId.get(String(o.material_id)) : undefined);
+        liveStock = matched || {
+          main_warehouse_qty: 0,
+          vans_qty: 0,
+          total_available_qty: 0,
+          by_location: [],
+          matched_material_ids: [],
+          available_units: [],
+        };
+      }
+
+      return {
+        ...o,
+        overdue_in_transit: isOverdue,
+        ready_unscheduled: isReadyUnscheduled,
+        live_stock: liveStock,
+      };
+    });
+
+    const overdueCount = enriched.filter((o) => o.overdue_in_transit).length;
+    const readyUnscheduledJobCount = readyUnscheduledJobs.size;
+
+    const filterOverdue =
+      q.watchdog === "overdue_in_transit" ||
+      q.status === "overdue_in_transit" ||
+      q.overdue_in_transit === "1" ||
+      q.overdue_in_transit === "true";
+    const filterReady =
+      q.watchdog === "ready_unscheduled" ||
+      q.status === "ready_unscheduled" ||
+      q.ready_unscheduled === "1" ||
+      q.ready_unscheduled === "true";
+
+    let filtered = enriched;
+    if (filterOverdue) {
+      filtered = enriched.filter((o) => o.overdue_in_transit);
+    } else if (filterReady) {
+      filtered = enriched.filter((o) => o.ready_unscheduled && String((o as Record<string, unknown>).status || "") !== "cancelled");
+    }
+
+    return c.json(
+      {
+        orders: redactWholesaleFields(filtered, allowCosts),
+        watchdogs: {
+          overdue_in_transit_count: overdueCount,
+          ready_unscheduled_count: readyUnscheduledJobCount,
+          ready_unscheduled_job_ids: Array.from(readyUnscheduledJobs),
+        },
+      },
+      200,
     );
-    return c.json({ orders: redactWholesaleFields(orders, allowCosts) }, 200);
   },
 );
 
@@ -3252,7 +3344,7 @@ fsmSuiteApp.openapi(
       body: {
         content: json(
           z.object({
-            status: z.enum(["requested", "ordered", "received", "cancelled"]).optional(),
+            status: z.enum(["requested", "ordered", "partially_received", "received", "fulfilled_from_stock", "cancelled"]).optional(),
             supplier: z.string().trim().max(120).optional(),
             notes: z.string().trim().max(500).optional(),
             acknowledge_dispatch: z.boolean().optional(),
@@ -3285,6 +3377,14 @@ fsmSuiteApp.openapi(
        WHERE id = ?`,
       [nextStatus, b.supplier ?? existing.supplier, b.notes ?? existing.notes, orderedAt, receivedAt, dispatchNotified, id],
     );
+
+    // Cancellation hygiene: void any unreceived In Transit unit slots tied to this request
+    let voidedInTransitUnits = 0;
+    if (nextStatus === "cancelled" && existing.status !== "cancelled") {
+      await ensurePartUnitsSchema();
+      const { getRawDatabase } = await import("./db.js");
+      voidedInTransitUnits = voidInTransitUnitsForOrderSync(getRawDatabase(), id);
+    }
 
     // On transition to received: restock destination (or warehouse), log job note, notify dispatch
     if (nextStatus === "received" && existing.status !== "received") {
@@ -3326,7 +3426,7 @@ fsmSuiteApp.openapi(
       });
     }
 
-    return c.json({ ok: true, status: nextStatus, dispatch_notified: dispatchNotified }, 200);
+    return c.json({ ok: true, status: nextStatus, dispatch_notified: dispatchNotified, voided_in_transit_units: voidedInTransitUnits }, 200);
   },
 );
 

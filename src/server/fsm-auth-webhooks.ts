@@ -37,7 +37,7 @@ const DEFAULT_PRICEBOOK: Array<[string, string, string, string, number, number, 
   ["ELEC-PNL", "Electrical Safety & Surge Upgrade", "Whole-home surge protector install plus full breaker torque and thermal inspection.", "Upgrade", 90, 75, 110, 485, 1],
 ];
 
-let suiteMigrated = false;
+let suiteMigratedDbRef: unknown = null;
 
 async function ensureColumn(table: string, column: string, definition: string): Promise<void> {
   const cols = await query<{ name: string }>(`PRAGMA table_info(${table})`);
@@ -47,8 +47,9 @@ async function ensureColumn(table: string, column: string, definition: string): 
 }
 
 export async function ensureSuiteMigrations(): Promise<void> {
-  if (suiteMigrated) return;
-  suiteMigrated = true;
+  const db = getRawDatabase();
+  if (suiteMigratedDbRef === db) return;
+  suiteMigratedDbRef = db;
   try {
     // ── Composite Performance Indexes on Core Tables ─────────────────
     await run("CREATE INDEX IF NOT EXISTS idx_jobs_date_tech_status ON jobs(scheduled_date, technician_id, status)");
@@ -248,7 +249,7 @@ export async function ensureSuiteMigrations(): Promise<void> {
         quantity REAL NOT NULL DEFAULT 1,
         requested_by_technician_id TEXT REFERENCES technicians(id) ON DELETE SET NULL,
         destination_location_id TEXT REFERENCES locations(id) ON DELETE SET NULL,
-        status TEXT NOT NULL DEFAULT 'requested' CHECK(status IN ('requested','ordered','received','cancelled')),
+        status TEXT NOT NULL DEFAULT 'requested' CHECK(status IN ('requested','ordered','partially_received','received','fulfilled_from_stock','cancelled')),
         supplier TEXT NOT NULL DEFAULT '',
         notes TEXT NOT NULL DEFAULT '',
         dispatch_notified INTEGER NOT NULL DEFAULT 0,
@@ -522,7 +523,7 @@ export async function ensureSuiteMigrations(): Promise<void> {
     }
   } catch (err) {
     console.error("FSM Suite migration error:", err);
-    suiteMigrated = false;
+    suiteMigratedDbRef = null;
   }
 }
 

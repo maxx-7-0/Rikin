@@ -3,7 +3,7 @@ import { basename, join, resolve, sep } from "node:path";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { OpenAPIHono, createRoute, z } from "./app-factory.js";
-import { query, get, run } from "./db.js";
+import { query, get, getRawDatabase, run } from "./db.js";
 import {
   deleteAppSetting,
   getEncryptedAppSetting,
@@ -63,7 +63,7 @@ const DEFAULT_QUICK_NOTES: Array<[string, string, string, number]> = [
   ["System verified", "Tested full operating cycle post-repair; unit running cleanly within spec.", "completion", 7],
 ];
 
-let fsmMigrated = false;
+let fsmMigratedDbRef: unknown = null;
 
 async function ensureColumn(table: string, column: string, definition: string): Promise<void> {
   const cols = await query<{ name: string }>(`PRAGMA table_info(${table})`);
@@ -73,8 +73,9 @@ async function ensureColumn(table: string, column: string, definition: string): 
 }
 
 export async function ensureFsmMigrations(): Promise<void> {
-  if (fsmMigrated) return;
-  fsmMigrated = true;
+  const db = getRawDatabase();
+  if (fsmMigratedDbRef === db) return;
+  fsmMigratedDbRef = db;
   try {
     // Additive geospatial columns on customers, sites, and jobs
     await ensureColumn("customers", "lat", "REAL");
@@ -166,7 +167,7 @@ export async function ensureFsmMigrations(): Promise<void> {
     }
   } catch (err) {
     console.error("FSM migration error:", err);
-    fsmMigrated = false;
+    fsmMigratedDbRef = null;
   }
 }
 

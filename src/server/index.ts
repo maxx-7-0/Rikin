@@ -157,44 +157,46 @@ const app = createApp<Env>({
   },
 });
 
-let uuidReady = false;
-let firstBootDbRef: unknown = null;
+let startupSchemaDbRef: unknown = null;
 app.use("*", async (c, next) => {
   const cfg = getRuntimeConfig();
-  if (!uuidReady) {
-    const column = await get<{ type: string }>("SELECT type FROM pragma_table_info('customers') WHERE name = 'id'");
-    if (column?.type !== "TEXT") return c.json({ error: "Database upgrade required: back up the database and apply the UUID migration before using this version." }, 503);
-    uuidReady = true;
-  }
-  await ensureFsmMigrations();
-  await ensureSeeded();
-  await ensureSuiteMigrations();
-  await ensureIntakeAuditSchema();
-  await ensurePartsBoxesSchema();
-  await ensurePartUnitsSchema();
-  await ensureAiSchema();
   const currentDb = getRawDatabase();
-  const shouldRunFirstBoot = firstBootDbRef !== currentDb;
-  const wasFreshBeforeAuthSeed = shouldRunFirstBoot
-    ? await detectFreshDatabaseForProvisioning()
-    : false;
-  await ensureAuthRbacSchema();
-  await ensureCustomizationSchema();
-  await ensureCommsSchema();
-  await ensureJobTemplatesSchema();
-  await ensureOpsUpgradeSchema();
-  await ensureLiveGpsSchema();
-  await ensureBridgeSchema();
-  await ensureReviewSchema();
-  if (shouldRunFirstBoot) {
+  if (startupSchemaDbRef !== currentDb) {
+    const column = await get<{ type: string }>("SELECT type FROM pragma_table_info('customers') WHERE name = 'id'");
+    if (column?.type !== "TEXT") {
+      return c.json(
+        {
+          error:
+            "Database upgrade required: back up the database and apply the UUID migration before using this version.",
+        },
+        503,
+      );
+    }
+    await ensureFsmMigrations();
+    await ensureSeeded();
+    await ensureSuiteMigrations();
+    await ensureIntakeAuditSchema();
+    await ensurePartsBoxesSchema();
+    await ensurePartUnitsSchema();
+    await ensureAiSchema();
+    const wasFreshBeforeAuthSeed = await detectFreshDatabaseForProvisioning();
+    await ensureAuthRbacSchema();
+    await ensureCustomizationSchema();
+    await ensureCommsSchema();
+    await ensureJobTemplatesSchema();
+    await ensureOpsUpgradeSchema();
+    await ensureLiveGpsSchema();
+    await ensureBridgeSchema();
+    await ensureReviewSchema();
     await ensureFirstBootProvisioning(wasFreshBeforeAuthSeed);
-    firstBootDbRef = currentDb;
+    await ensureAccountingSchema();
+    await ensureMobileSchema();
+    await ensureRealtimeSchema();
+    await ensureTicketWorkflowSchema();
+    await ensureBillingPipelineSchema();
+    await ensureTicketPaymentsSchema();
+    startupSchemaDbRef = currentDb;
   }
-  await ensureAccountingSchema();
-  await ensureMobileSchema();
-  await ensureRealtimeSchema();
-  await ensureTicketWorkflowSchema();
-  await ensureBillingPipelineSchema();
 
   // Opt-in CORS allow-list: stays completely inactive when CORS_ALLOWED_ORIGINS is unset
   // so existing Service Elite, Rikin Field WebView, and extension bridge requests are unchanged.

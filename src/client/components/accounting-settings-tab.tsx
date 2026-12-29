@@ -717,16 +717,23 @@ export function AccountingSettingsTab({
                           )}
                         </td>
                         <td style={{ whiteSpace: "nowrap" }}>{formatTimestamp(row.last_synced_at)}</td>
-                        <td class={cleanErr ? "text-danger accounting-details-cell" : "text-muted accounting-details-cell"}>
+                        <td class={cleanErr ? "text-danger accounting-details-cell whitespace-normal break-words" : "text-muted accounting-details-cell whitespace-normal"}>
                           {cleanErr ? (
                             <div class="accounting-error-cell-inner">
-                              <span class={isExpanded ? "accounting-error-full" : "accounting-error-preview"} title={cleanErr}>
+                              <span
+                                class={
+                                  isLongErr
+                                    ? "accounting-error-preview break-words whitespace-normal"
+                                    : "accounting-error-full break-words whitespace-normal"
+                                }
+                                title={cleanErr}
+                              >
                                 {cleanErr}
                               </span>
                               {isLongErr && (
                                 <button
                                   type="button"
-                                  class="accounting-error-expand-btn"
+                                  class={`accounting-error-expand-btn${isExpanded ? " is-expanded" : ""}`}
                                   aria-expanded={isExpanded}
                                   onClick={() =>
                                     setExpandedErrorIds((prev) => ({ ...prev, [row.id]: !prev[row.id] }))
@@ -744,9 +751,10 @@ export function AccountingSettingsTab({
                       </tr>
                       {isExpanded && cleanErr && (
                         <tr key={`${row.id}-detail`} class="accounting-error-detail-row">
-                          <td colSpan={6}>
+                          <td colSpan={6} class="whitespace-normal break-words">
                             <div class="accounting-error-detail-box">
-                              <strong>Full Error Message:</strong> {cleanErr}
+                              <strong class="accounting-error-detail-label">Full Error Message</strong>
+                              <p class="accounting-error-detail-text break-words whitespace-normal">{cleanErr}</p>
                             </div>
                           </td>
                         </tr>

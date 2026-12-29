@@ -41,42 +41,61 @@ test("Bigcapital sync: hyphenated endpoints, non-empty customer payload, and hum
   assert.equal(BIGCAPITAL_API_PATHS.paymentsReceived, "/api/payments-received");
   assert.equal(BIGCAPITAL_API_PATHS.saleEstimates, "/api/sale-estimates");
 
-  // 2. Verify single-word and blank customer names always populate non-empty display_name, first_name, last_name
-  const singleWord = buildBigcapitalCustomerPayload({
-    id: "12345678-1111-2222-3333-444444444444",
-    name: "Acme",
-    email: "  ",
-    phone: "",
-    address: "",
-  });
-  assert.equal(singleWord.display_name, "Acme");
-  assert.equal(singleWord.first_name, "Acme");
-  assert.equal(singleWord.last_name, "Acme");
+  // 2. Verify single-word and blank customer names always populate non-empty camelCase displayName, firstName, lastName, and ISO currencyCode
+  const singleWord = buildBigcapitalCustomerPayload(
+    {
+      id: "12345678-1111-2222-3333-444444444444",
+      name: "Acme",
+      email: "  ",
+      phone: "",
+      address: "",
+    },
+    "USD",
+  );
+  assert.equal(singleWord.displayName, "Acme");
+  assert.equal(singleWord.firstName, "Acme");
+  assert.equal(singleWord.lastName, "Acme");
+  assert.equal(singleWord.currencyCode, "USD");
+  assert.equal(singleWord.customerType, "individual");
   assert.equal(singleWord.email, undefined);
-  assert.equal("email" in JSON.parse(JSON.stringify(singleWord)), false);
+  const singleWordJson = JSON.parse(JSON.stringify(singleWord));
+  assert.equal("email" in singleWordJson, false);
+  assert.equal("display_name" in singleWordJson, false);
+  assert.equal("first_name" in singleWordJson, false);
+  assert.equal("last_name" in singleWordJson, false);
 
-  const blankCustomer = buildBigcapitalCustomerPayload({
-    id: "abcdef12-1111-2222-3333-444444444444",
-    name: "   ",
-    email: "user@example.com",
-    phone: "555-1234",
-    address: "123 Main St",
-  });
-  assert.ok(blankCustomer.display_name.length > 0);
-  assert.ok(blankCustomer.first_name.length > 0);
-  assert.ok(blankCustomer.last_name.length > 0);
+  const blankCustomer = buildBigcapitalCustomerPayload(
+    {
+      id: "abcdef12-1111-2222-3333-444444444444",
+      name: "   ",
+      email: "user@example.com",
+      phone: "555-1234",
+      address: "123 Main St",
+    },
+    "$",
+  );
+  assert.ok(blankCustomer.displayName.length > 0);
+  assert.ok(blankCustomer.firstName.length > 0);
+  assert.ok(blankCustomer.lastName.length > 0);
+  assert.equal(blankCustomer.currencyCode, "USD");
   assert.equal(blankCustomer.email, "user@example.com");
+  assert.equal(blankCustomer.workPhone, "555-1234");
+  assert.equal(blankCustomer.billingAddress1, "123 Main St");
 
-  const multiWord = buildBigcapitalCustomerPayload({
-    id: "99999999-1111-2222-3333-444444444444",
-    name: "Jane Marie Doe",
-    email: "",
-    phone: "",
-    address: "",
-  });
-  assert.equal(multiWord.display_name, "Jane Marie Doe");
-  assert.equal(multiWord.first_name, "Jane");
-  assert.equal(multiWord.last_name, "Marie Doe");
+  const multiWord = buildBigcapitalCustomerPayload(
+    {
+      id: "99999999-1111-2222-3333-444444444444",
+      name: "Jane Marie Doe",
+      email: "",
+      phone: "",
+      address: "",
+    },
+    "USD",
+  );
+  assert.equal(multiWord.displayName, "Jane Marie Doe");
+  assert.equal(multiWord.firstName, "Jane");
+  assert.equal(multiWord.lastName, "Marie Doe");
+  assert.equal(multiWord.currencyCode, "USD");
 
   // 3. Verify structured NestJS/class-validator JSON errors never produce [object Object]
   const parsed = formatBigcapitalErrorMessage(

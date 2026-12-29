@@ -260,9 +260,11 @@ export async function ensureTicketPaymentsSchema(): Promise<void> {
   await ensureSuiteMigrations();
   await ensureBillingPipelineSchema();
 
-  // Additive columns on jobs for demo isolation & fast ticket payment status display
+  // Additive columns on jobs & materials for demo isolation, retail fallback, and payment status display
   await ensureColumn("jobs", "is_demo", "INTEGER NOT NULL DEFAULT 0");
   await ensureColumn("jobs", "payment_status", "TEXT NOT NULL DEFAULT 'unpaid'");
+  await ensureColumn("materials", "retail_price", "REAL NOT NULL DEFAULT 0");
+  await ensureColumn("job_materials", "retail_price_snapshot", "REAL NOT NULL DEFAULT 0");
 
   // Unified cent-precision payment ledger (includes 'external' & 'customer_credit' methods + credit_id)
   await run(`
@@ -298,6 +300,7 @@ export async function ensureTicketPaymentsSchema(): Promise<void> {
 
   // Safe idempotent migration for pre-existing databases whose `ticket_payments` CHECK constraint
   // did not yet include 'stripe_terminal' / 'external' / 'customer_credit' / 'expired' or allocation columns.
+  // NOTE: SQLite ignores PRAGMA foreign_keys changes inside an active transaction, so toggle outside.
   const tableDdlRow = await get<{ sql: string }>(
     "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ticket_payments'",
   );
@@ -309,71 +312,111 @@ export async function ensureTicketPaymentsSchema(): Promise<void> {
       !existingDdl.includes("'customer_credit'") ||
       !existingDdl.includes("'expired'"))
   ) {
-    runInTransactionSync((rawDb) => {
-      const existingCols = (rawDb.prepare("PRAGMA table_info(ticket_payments)").all() as Array<{ name: string }>).map(
-        (c) => c.name,
-      );
-      const hasCreditId = existingCols.includes("credit_id");
-      const hasAllocMode = existingCols.includes("allocation_mode");
-      const hasExcessCents = existingCols.includes("unallocated_excess_cents");
-      const hasNeedsReview = existingCols.includes("needs_admin_review");
+    db.exec("PRAGMA foreign_keys = OFF");
+    try {
+      runInTransactionSync((rawDb) => {
+        const existingCols = new Set(
+          (rawDb.prepare("PRAGMA table_info(ticket_payments)").all() as Array<{ name: string }>).map(
+            (c) => c.name,
+          ),
+        );
+        const colOr = (name: string, fallbackSql: string): string =>
+          existingCols.has(name) ? name : fallbackSql;
+        const coalescedOr = (name: string, fallbackSql: string): string =>
+          existingCols.has(name) ? `COALESCE(${name}, ${fallbackSql})` : fallbackSql;
 
-      rawDb.exec("PRAGMA foreign_keys = OFF");
-      rawDb.exec("DROP TABLE IF EXISTS ticket_payments_v3_tmp");
-      rawDb.exec(`
-        CREATE TABLE ticket_payments_v3_tmp (
-          id TEXT PRIMARY KEY NOT NULL DEFAULT ${UUID_DEFAULT_EXPR},
-          ticket_id TEXT REFERENCES jobs(id) ON DELETE CASCADE,
-          invoice_id TEXT REFERENCES invoices(id) ON DELETE SET NULL,
-          credit_id TEXT REFERENCES customer_credits(id) ON DELETE SET NULL,
-          method TEXT NOT NULL CHECK(method IN ('cash', 'check', 'stripe_card', 'stripe_qr', 'stripe_terminal', 'customer_portal', 'external', 'customer_credit')),
-          amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
-          tendered_cents INTEGER,
-          change_due_cents INTEGER,
-          status TEXT NOT NULL DEFAULT 'succeeded' CHECK(status IN ('pending', 'succeeded', 'failed', 'voided', 'expired', 'refunded')),
-          check_number TEXT,
-          check_photo_url TEXT,
-          stripe_payment_intent_id TEXT,
-          stripe_checkout_session_id TEXT,
-          idempotency_key TEXT UNIQUE,
-          collected_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
-          collected_by_name TEXT NOT NULL DEFAULT '',
-          collected_at TEXT NOT NULL DEFAULT (datetime('now')),
-          voided_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
-          voided_at TEXT,
-          void_reason TEXT,
-          notes TEXT,
-          is_demo INTEGER NOT NULL DEFAULT 0,
-          legacy_invoice_payment_id TEXT UNIQUE,
-          allocation_mode TEXT NOT NULL DEFAULT 'single',
-          unallocated_excess_cents INTEGER NOT NULL DEFAULT 0,
-          needs_admin_review INTEGER NOT NULL DEFAULT 0
-        )
-      `);
-      rawDb.exec(`
-        INSERT INTO ticket_payments_v3_tmp (
-          id, ticket_id, invoice_id, credit_id, method, amount_cents, tendered_cents, change_due_cents,
-          status, check_number, check_photo_url, stripe_payment_intent_id, stripe_checkout_session_id,
-          idempotency_key, collected_by_user_id, collected_by_name, collected_at,
-          voided_by_user_id, voided_at, void_reason, notes, is_demo, legacy_invoice_payment_id,
-          allocation_mode, unallocated_excess_cents, needs_admin_review
-        )
-        SELECT
-          id, ticket_id, invoice_id, ${hasCreditId ? "credit_id" : "NULL"}, method, amount_cents, tendered_cents, change_due_cents,
-          status, check_number, check_photo_url, stripe_payment_intent_id, stripe_checkout_session_id,
-          idempotency_key, collected_by_user_id, collected_by_name, collected_at,
-          voided_by_user_id, voided_at, void_reason, notes, is_demo, legacy_invoice_payment_id,
-          ${hasAllocMode ? "COALESCE(allocation_mode, 'single')" : "'single'"},
-          ${hasExcessCents ? "COALESCE(unallocated_excess_cents, 0)" : "0"},
-          ${hasNeedsReview ? "COALESCE(needs_admin_review, 0)" : "0"}
-        FROM ticket_payments
-      `);
-      rawDb.exec("DROP TABLE ticket_payments");
-      rawDb.exec("ALTER TABLE ticket_payments_v3_tmp RENAME TO ticket_payments");
-      rawDb.exec("PRAGMA foreign_keys = ON");
-    });
+        rawDb.exec("DROP TABLE IF EXISTS ticket_payments_v3_tmp");
+        rawDb.exec(`
+          CREATE TABLE ticket_payments_v3_tmp (
+            id TEXT PRIMARY KEY NOT NULL DEFAULT ${UUID_DEFAULT_EXPR},
+            ticket_id TEXT REFERENCES jobs(id) ON DELETE CASCADE,
+            invoice_id TEXT REFERENCES invoices(id) ON DELETE SET NULL,
+            credit_id TEXT REFERENCES customer_credits(id) ON DELETE SET NULL,
+            method TEXT NOT NULL CHECK(method IN ('cash', 'check', 'stripe_card', 'stripe_qr', 'stripe_terminal', 'customer_portal', 'external', 'customer_credit')),
+            amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
+            tendered_cents INTEGER,
+            change_due_cents INTEGER,
+            status TEXT NOT NULL DEFAULT 'succeeded' CHECK(status IN ('pending', 'succeeded', 'failed', 'voided', 'expired', 'refunded')),
+            check_number TEXT,
+            check_photo_url TEXT,
+            stripe_payment_intent_id TEXT,
+            stripe_checkout_session_id TEXT,
+            idempotency_key TEXT UNIQUE,
+            collected_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+            collected_by_name TEXT NOT NULL DEFAULT '',
+            collected_at TEXT NOT NULL DEFAULT (datetime('now')),
+            voided_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+            voided_at TEXT,
+            void_reason TEXT,
+            notes TEXT,
+            is_demo INTEGER NOT NULL DEFAULT 0,
+            legacy_invoice_payment_id TEXT UNIQUE,
+            allocation_mode TEXT NOT NULL DEFAULT 'single',
+            unallocated_excess_cents INTEGER NOT NULL DEFAULT 0,
+            needs_admin_review INTEGER NOT NULL DEFAULT 0
+          )
+        `);
+        rawDb.exec(`
+          INSERT INTO ticket_payments_v3_tmp (
+            id, ticket_id, invoice_id, credit_id, method, amount_cents, tendered_cents, change_due_cents,
+            status, check_number, check_photo_url, stripe_payment_intent_id, stripe_checkout_session_id,
+            idempotency_key, collected_by_user_id, collected_by_name, collected_at,
+            voided_by_user_id, voided_at, void_reason, notes, is_demo, legacy_invoice_payment_id,
+            allocation_mode, unallocated_excess_cents, needs_admin_review
+          )
+          SELECT
+            id,
+            ${colOr("ticket_id", "NULL")},
+            ${colOr("invoice_id", "NULL")},
+            ${colOr("credit_id", "NULL")},
+            method,
+            amount_cents,
+            ${colOr("tendered_cents", "NULL")},
+            ${colOr("change_due_cents", "NULL")},
+            ${coalescedOr("status", "'succeeded'")},
+            ${colOr("check_number", "NULL")},
+            ${colOr("check_photo_url", "NULL")},
+            ${colOr("stripe_payment_intent_id", "NULL")},
+            ${colOr("stripe_checkout_session_id", "NULL")},
+            ${colOr("idempotency_key", "NULL")},
+            ${colOr("collected_by_user_id", "NULL")},
+            ${coalescedOr("collected_by_name", "''")},
+            ${coalescedOr("collected_at", "datetime('now')")},
+            ${colOr("voided_by_user_id", "NULL")},
+            ${colOr("voided_at", "NULL")},
+            ${colOr("void_reason", "NULL")},
+            ${colOr("notes", "NULL")},
+            ${coalescedOr("is_demo", "0")},
+            ${colOr("legacy_invoice_payment_id", "NULL")},
+            ${coalescedOr("allocation_mode", "'single'")},
+            ${coalescedOr("unallocated_excess_cents", "0")},
+            ${coalescedOr("needs_admin_review", "0")}
+          FROM ticket_payments
+        `);
+        rawDb.exec("DROP TABLE ticket_payments");
+        rawDb.exec("ALTER TABLE ticket_payments_v3_tmp RENAME TO ticket_payments");
+      });
+    } finally {
+      db.exec("PRAGMA foreign_keys = ON");
+    }
   } else {
     await ensureColumn("ticket_payments", "credit_id", "TEXT REFERENCES customer_credits(id) ON DELETE SET NULL");
+    await ensureColumn("ticket_payments", "tendered_cents", "INTEGER");
+    await ensureColumn("ticket_payments", "change_due_cents", "INTEGER");
+    await ensureColumn("ticket_payments", "check_number", "TEXT");
+    await ensureColumn("ticket_payments", "check_photo_url", "TEXT");
+    await ensureColumn("ticket_payments", "stripe_payment_intent_id", "TEXT");
+    await ensureColumn("ticket_payments", "stripe_checkout_session_id", "TEXT");
+    await ensureColumn("ticket_payments", "idempotency_key", "TEXT");
+    await ensureColumn("ticket_payments", "collected_by_user_id", "TEXT REFERENCES users(id) ON DELETE SET NULL");
+    await ensureColumn("ticket_payments", "collected_by_name", "TEXT NOT NULL DEFAULT ''");
+    await ensureColumn("ticket_payments", "collected_at", "TEXT NOT NULL DEFAULT (datetime('now'))");
+    await ensureColumn("ticket_payments", "voided_by_user_id", "TEXT REFERENCES users(id) ON DELETE SET NULL");
+    await ensureColumn("ticket_payments", "voided_at", "TEXT");
+    await ensureColumn("ticket_payments", "void_reason", "TEXT");
+    await ensureColumn("ticket_payments", "notes", "TEXT");
+    await ensureColumn("ticket_payments", "is_demo", "INTEGER NOT NULL DEFAULT 0");
+    await ensureColumn("ticket_payments", "legacy_invoice_payment_id", "TEXT");
     await ensureColumn("ticket_payments", "allocation_mode", "TEXT NOT NULL DEFAULT 'single'");
     await ensureColumn("ticket_payments", "unallocated_excess_cents", "INTEGER NOT NULL DEFAULT 0");
     await ensureColumn("ticket_payments", "needs_admin_review", "INTEGER NOT NULL DEFAULT 0");
@@ -1037,8 +1080,14 @@ export async function ensureTicketInvoice(ticketId: string): Promise<{
   } else {
     const mats = await query<{ name: string; quantity: number; unit_price: number; unit_cost: number }>(
       `SELECT COALESCE(m.name, 'Part') AS name, jm.quantity,
-         COALESCE(m.unit_price, jm.unit_cost, 0) AS unit_price,
-         COALESCE(jm.unit_cost, 0) AS unit_cost
+         COALESCE(
+           NULLIF(jm.retail_price_snapshot, 0),
+           NULLIF(m.retail_price, 0),
+           NULLIF(jm.unit_cost, 0),
+           NULLIF(m.unit_cost, 0),
+           0
+         ) AS unit_price,
+         COALESCE(jm.unit_cost, m.unit_cost, 0) AS unit_cost
        FROM job_materials jm
        LEFT JOIN materials m ON m.id = jm.material_id
        WHERE jm.job_id = ?`,
@@ -1369,18 +1418,8 @@ export async function computeTicketPaymentState(ticketId: string): Promise<Ticke
     };
   }
 
-  // Zero non-cancelled invoices fallback: use job price (or materials sum) and unassigned ticket payments
-  let ticketTotalCents = Math.max(0, Math.round(Number(job.price || 0) * 100));
-  if (ticketTotalCents === 0) {
-    const matRow = await get<{ sum_amt: number }>(
-      `SELECT COALESCE(SUM(jm.quantity * COALESCE(m.unit_price, jm.unit_cost, 0)), 0) AS sum_amt
-       FROM job_materials jm
-       LEFT JOIN materials m ON m.id = jm.material_id
-       WHERE jm.job_id = ?`,
-      [ticketId],
-    );
-    ticketTotalCents = Math.max(0, Math.round(Number(matRow?.sum_amt || 0) * 100));
-  }
+  // Zero non-cancelled invoices fallback: use job price (or $0.00 until an invoice is issued) and unassigned ticket payments
+  const ticketTotalCents = Math.max(0, Math.round(Number(job.price || 0) * 100));
 
   const paidRow = await get<{ paid_cents: number }>(
     `SELECT COALESCE(SUM(amount_cents), 0) AS paid_cents

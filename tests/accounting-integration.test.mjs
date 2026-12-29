@@ -125,7 +125,7 @@ function startMockBigcapitalServer() {
           }
           state.customersPosted += 1;
           res.writeHead(201, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ id: `bc-cust-${state.customersPosted}` }));
+          res.end(JSON.stringify({ id: 100 + state.customersPosted }));
           return;
         }
 
@@ -137,7 +137,7 @@ function startMockBigcapitalServer() {
           }
           state.invoicesPosted += 1;
           res.writeHead(201, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ id: `bc-inv-${state.invoicesPosted}` }));
+          res.end(JSON.stringify({ id: 200 + state.invoicesPosted }));
           return;
         }
 
@@ -149,7 +149,7 @@ function startMockBigcapitalServer() {
           }
           state.paymentsPosted += 1;
           res.writeHead(201, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ id: `bc-pay-${state.paymentsPosted}` }));
+          res.end(JSON.stringify({ id: 300 + state.paymentsPosted }));
           return;
         }
 
@@ -161,7 +161,7 @@ function startMockBigcapitalServer() {
           }
           state.billsPosted += 1;
           res.writeHead(201, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ id: `bc-bill-${state.billsPosted}` }));
+          res.end(JSON.stringify({ id: 400 + state.billsPosted }));
           return;
         }
 
@@ -664,7 +664,11 @@ test("Bigcapital Accounting Integration: gating, settings & masking, reverse pro
       get("SELECT * FROM accounting_sync_map WHERE entity_type = 'customer' AND local_id = ?", [createdCustomer.id]),
     );
     assert.equal(custMap.sync_status, "synced");
-    assert.equal(custMap.external_id, "bc-cust-1");
+    assert.equal(custMap.external_id, "101");
+    const custReq = mockBigcapital.state.requests.find((r) => r.method === "POST" && r.url === "/api/customers");
+    assert.ok(custReq && custReq.body);
+    assert.equal(custReq.body.displayName, "Northwind Logistics");
+    assert.equal(custReq.body.currencyCode, "USD");
 
     // Create invoice and record full payment (triggers paid invoice + payment sync)
     const invRow = await get(
@@ -701,6 +705,14 @@ test("Bigcapital Accounting Integration: gating, settings & masking, reverse pro
     assert.equal(mockBigcapital.state.customersPosted, 1);
     assert.equal(mockBigcapital.state.invoicesPosted, 1);
     assert.equal(mockBigcapital.state.paymentsPosted, 1);
+    const invReq = mockBigcapital.state.requests.find((r) => r.method === "POST" && r.url === "/api/sale-invoices");
+    assert.ok(invReq && invReq.body);
+    assert.equal(invReq.body.customerId, 101);
+    assert.equal(typeof invReq.body.customerId, "number");
+    const payReq = mockBigcapital.state.requests.find((r) => r.method === "POST" && r.url === "/api/payments-received");
+    assert.ok(payReq && payReq.body);
+    assert.equal(payReq.body.customerId, 101);
+    assert.equal(payReq.body.entries[0].invoiceId, 201);
 
     // Re-marking paid via PUT must NOT duplicate invoice/customer/payment posts
     const putAgainRes = await fetch(`${baseUrl}/api/invoices/${invRow.id}`, {
@@ -761,7 +773,7 @@ test("Bigcapital Accounting Integration: gating, settings & masking, reverse pro
       poRow.id,
     ]);
     assert.equal(recoveredBill.sync_status, "synced");
-    assert.equal(recoveredBill.external_id, "bc-bill-1");
+    assert.equal(recoveredBill.external_id, "401");
     assert.equal(recoveredBill.error_message, null);
 
     // Verify structured Bigcapital HTTP 400 validation errors serialize into clean human-readable text (never [object Object])

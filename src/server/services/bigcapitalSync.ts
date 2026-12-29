@@ -4,7 +4,7 @@ import { get, getRawDatabase, query, run } from "../db.js";
 const UUID_DEFAULT_EXPR =
   "(lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-' || substr('89ab', abs(random() % 4) + 1, 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6))))";
 
-export type AccountingEntityType = "customer" | "invoice" | "payment" | "bill";
+export type AccountingEntityType = "customer" | "invoice" | "estimate" | "payment" | "bill";
 
 export const BIGCAPITAL_API_PATHS = {
   customers: "/api/customers",
@@ -13,6 +13,7 @@ export const BIGCAPITAL_API_PATHS = {
   saleEstimates: "/api/sale-estimates",
   bills: "/api/bills",
   accounts: "/api/accounts",
+  organizationCurrent: "/api/organization/current",
 } as const;
 
 export interface AccountingAccountMappingSlot {
@@ -103,7 +104,7 @@ export async function ensureAccountingSchema(): Promise<void> {
   await run(`
     CREATE TABLE IF NOT EXISTS accounting_sync_map (
       id TEXT PRIMARY KEY NOT NULL DEFAULT ${UUID_DEFAULT_EXPR},
-      entity_type TEXT NOT NULL CHECK(entity_type IN ('customer','invoice','payment','bill')),
+      entity_type TEXT NOT NULL CHECK(entity_type IN ('customer','invoice','estimate','payment','bill')),
       local_id TEXT NOT NULL,
       external_id TEXT NOT NULL DEFAULT '',
       sync_status TEXT NOT NULL DEFAULT 'synced' CHECK(sync_status IN ('synced','failed')),
@@ -112,6 +113,45 @@ export async function ensureAccountingSchema(): Promise<void> {
       UNIQUE(entity_type, local_id)
     )
   `);
+  const syncMapDdl = await get<{ sql: string }>(
+    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'accounting_sync_map'",
+  );
+  if (syncMapDdl?.sql && !syncMapDdl.sql.includes("'estimate'")) {
+    db.exec("PRAGMA foreign_keys = OFF");
+    try {
+      db.exec("BEGIN IMMEDIATE");
+      db.exec("DROP TABLE IF EXISTS accounting_sync_map_v2_tmp");
+      db.exec(`
+        CREATE TABLE accounting_sync_map_v2_tmp (
+          id TEXT PRIMARY KEY NOT NULL DEFAULT ${UUID_DEFAULT_EXPR},
+          entity_type TEXT NOT NULL CHECK(entity_type IN ('customer','invoice','estimate','payment','bill')),
+          local_id TEXT NOT NULL,
+          external_id TEXT NOT NULL DEFAULT '',
+          sync_status TEXT NOT NULL DEFAULT 'synced' CHECK(sync_status IN ('synced','failed')),
+          last_synced_at TEXT NOT NULL,
+          error_message TEXT,
+          UNIQUE(entity_type, local_id)
+        )
+      `);
+      db.exec(`
+        INSERT INTO accounting_sync_map_v2_tmp (id, entity_type, local_id, external_id, sync_status, last_synced_at, error_message)
+        SELECT id, entity_type, local_id, external_id, sync_status, last_synced_at, error_message
+        FROM accounting_sync_map
+      `);
+      db.exec("DROP TABLE accounting_sync_map");
+      db.exec("ALTER TABLE accounting_sync_map_v2_tmp RENAME TO accounting_sync_map");
+      db.exec("COMMIT");
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback failure
+      }
+      throw err;
+    } finally {
+      db.exec("PRAGMA foreign_keys = ON");
+    }
+  }
   await run(
     "CREATE INDEX IF NOT EXISTS idx_accounting_sync_map_status ON accounting_sync_map(sync_status, last_synced_at DESC)",
   );
@@ -392,19 +432,164 @@ async function recordSyncMap(params: {
   }
 }
 
-function extractExternalId(payload: unknown): string {
-  if (!payload || typeof payload !== "object") return "";
+export function parsePositiveIntId(value: unknown): number | null {
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) && value > 0 ? value : null;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const n = Number(trimmed);
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+  }
+  return null;
+}
+
+export function extractExternalIntegerId(payload: unknown): number | null {
+  if (!payload || typeof payload !== "object") return null;
   const obj = payload as Record<string, unknown>;
-  const direct = obj.id;
-  if (typeof direct === "string" || typeof direct === "number") return String(direct);
-  for (const key of ["data", "customer", "invoice", "payment", "bill"]) {
+  const direct = parsePositiveIntId(obj.id);
+  if (direct !== null) return direct;
+  const nestedKeys = [
+    "data",
+    "customer",
+    "contact",
+    "saleInvoice",
+    "sale_invoice",
+    "invoice",
+    "saleEstimate",
+    "sale_estimate",
+    "estimate",
+    "paymentReceive",
+    "payment_receive",
+    "payment",
+    "bill",
+  ];
+  for (const key of nestedKeys) {
     const nested = obj[key];
-    if (nested && typeof nested === "object" && "id" in nested) {
-      const nid = (nested as Record<string, unknown>).id;
-      if (typeof nid === "string" || typeof nid === "number") return String(nid);
+    if (nested && typeof nested === "object") {
+      const rec = nested as Record<string, unknown>;
+      const nid = parsePositiveIntId(rec.id);
+      if (nid !== null) return nid;
+      if (rec.data && typeof rec.data === "object") {
+        const deepId = parsePositiveIntId((rec.data as Record<string, unknown>).id);
+        if (deepId !== null) return deepId;
+      }
     }
   }
-  return "";
+  return null;
+}
+
+const CURRENCY_SYMBOL_TO_ISO: Record<string, string> = {
+  $: "USD",
+  "US$": "USD",
+  "€": "EUR",
+  "£": "GBP",
+  "¥": "JPY",
+  "CA$": "CAD",
+  "C$": "CAD",
+  "A$": "AUD",
+  "AU$": "AUD",
+  "NZ$": "NZD",
+  "₹": "INR",
+  "R$": "BRL",
+  "MX$": "MXN",
+};
+
+export function normalizeIsoCurrencyCode(raw: string | null | undefined, fallback = "USD"): string {
+  const cleaned = String(raw || "").trim();
+  if (!cleaned) return fallback;
+  const upper = cleaned.toUpperCase();
+  if (/^[A-Z]{3}$/.test(upper)) return upper;
+  const mapped = CURRENCY_SYMBOL_TO_ISO[cleaned] ?? CURRENCY_SYMBOL_TO_ISO[upper];
+  if (mapped) return mapped;
+  return fallback;
+}
+
+const orgCurrencyCache = new Map<string, { code: string; expiresAt: number }>();
+const ORG_CURRENCY_CACHE_TTL_MS = 10 * 60 * 1000;
+
+export function clearBigcapitalCurrencyCache(): void {
+  orgCurrencyCache.clear();
+}
+
+async function resolveWorkspaceFallbackCurrencyCode(): Promise<string> {
+  try {
+    const metaRow = await get<{ value: string }>(
+      "SELECT value FROM _meta WHERE key = 'currency_symbol'",
+    );
+    if (metaRow?.value) {
+      return normalizeIsoCurrencyCode(metaRow.value, "USD");
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    const settingRow = await get<{ value: string }>(
+      "SELECT value FROM app_settings WHERE key = 'currency_symbol'",
+    );
+    if (settingRow?.value) {
+      return normalizeIsoCurrencyCode(settingRow.value, "USD");
+    }
+  } catch {
+    // ignore
+  }
+  return "USD";
+}
+
+export async function resolveBigcapitalCurrencyCode(baseUrl: string, apiKey: string): Promise<string> {
+  const cacheKey = baseUrl.trim().replace(/\/+$/, "").toLowerCase();
+  const cached = orgCurrencyCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.code;
+  }
+
+  try {
+    const res = await bigcapitalRequest({
+      baseUrl,
+      apiKey,
+      method: "GET",
+      path: BIGCAPITAL_API_PATHS.organizationCurrent,
+      timeoutMs: 4_000,
+    });
+    if (res.ok && res.data && typeof res.data === "object") {
+      const root = res.data as Record<string, unknown>;
+      const org =
+        root.organization && typeof root.organization === "object"
+          ? (root.organization as Record<string, unknown>)
+          : root.data && typeof root.data === "object"
+            ? (root.data as Record<string, unknown>)
+            : root;
+      const candidates = [
+        org.baseCurrency,
+        org.currencyCode,
+        org.base_currency,
+        org.currency_code,
+        root.baseCurrency,
+        root.currencyCode,
+        root.base_currency,
+        root.currency_code,
+      ];
+      for (const candidate of candidates) {
+        if (typeof candidate === "string" && /^[A-Za-z]{3}$/.test(candidate.trim())) {
+          const iso = candidate.trim().toUpperCase();
+          orgCurrencyCache.set(cacheKey, { code: iso, expiresAt: Date.now() + ORG_CURRENCY_CACHE_TTL_MS });
+          return iso;
+        }
+      }
+    }
+  } catch {
+    // Fall back to workspace currency symbol
+  }
+
+  const fallback = await resolveWorkspaceFallbackCurrencyCode();
+  orgCurrencyCache.set(cacheKey, { code: fallback, expiresAt: Date.now() + 60_000 });
+  return fallback;
+}
+
+export function toPositiveIntAccountId(slot?: AccountingAccountMappingSlot): number | undefined {
+  const parsed = parsePositiveIntId(slot?.id);
+  return parsed !== null ? parsed : undefined;
 }
 
 function extractReadableErrorFragments(value: unknown, depth = 0): string[] {
@@ -686,49 +871,267 @@ function splitName(
   };
 }
 
-export function buildBigcapitalCustomerPayload(customer: {
-  id: string;
-  name?: string | null;
-  phone?: string | null;
-  email?: string | null;
-  address?: string | null;
-  city?: string | null;
-  state?: string | null;
-  zip?: string | null;
-  notes?: string | null;
-}) {
+export function buildBigcapitalCustomerPayload(
+  customer: {
+    id: string;
+    name?: string | null;
+    phone?: string | null;
+    email?: string | null;
+    address?: string | null;
+    city?: string | null;
+    state?: string | null;
+    zip?: string | null;
+    notes?: string | null;
+  },
+  currencyCode = "USD",
+) {
   const trimOpt = (v: string | null | undefined): string | undefined => {
     const cleaned = (v || "").trim();
     return cleaned.length > 0 ? cleaned : undefined;
   };
   const email = trimOpt(customer.email);
   const phone = trimOpt(customer.phone);
+  const billingAddress1 = trimOpt(customer.address);
+  const billingAddressCity = trimOpt(customer.city);
+  const billingAddressState = trimOpt(customer.state);
+  const billingAddressPostcode = trimOpt(customer.zip);
+  const note = trimOpt(customer.notes);
   const fallbackName = email?.split("@")[0]?.trim() || phone || "Customer";
   const { displayName, firstName, lastName } = splitName(customer.name || "", fallbackName);
 
   return {
-    customer_type: "individual",
-    display_name: displayName,
-    first_name: firstName,
-    last_name: lastName,
-    email,
-    work_phone: phone,
-    billing_address_1: trimOpt(customer.address),
-    billing_address_city: trimOpt(customer.city),
-    billing_address_state: trimOpt(customer.state),
-    billing_address_zip: trimOpt(customer.zip),
-    note: trimOpt(customer.notes),
-    reference_id: customer.id,
+    customerType: "individual" as const,
+    displayName,
+    firstName,
+    lastName,
+    currencyCode: normalizeIsoCurrencyCode(currencyCode, "USD"),
+    ...(email ? { email } : {}),
+    ...(phone ? { workPhone: phone, personalPhone: phone } : {}),
+    ...(billingAddress1 ? { billingAddress1 } : {}),
+    ...(billingAddressCity ? { billingAddressCity } : {}),
+    ...(billingAddressState ? { billingAddressState } : {}),
+    ...(billingAddressPostcode ? { billingAddressPostcode } : {}),
+    ...(note ? { note } : {}),
+  };
+}
+
+function resolveIncomeAccountIdFromMappings(
+  line: { description: string; source_type?: string | null },
+  mappings: AccountingAccountMappings,
+): number | undefined {
+  const desc = (line.description || "").toLowerCase();
+  const src = (line.source_type || "").toLowerCase();
+  if (/diag|trip|dispatch|service call|inspection/.test(desc)) {
+    return toPositiveIntAccountId(mappings.diagnostic_fees) ?? toPositiveIntAccountId(mappings.labor_revenue);
+  }
+  if (src === "used_part" || src === "part" || /part|oem|capacitor|motor|compressor|filter|valve|board/.test(desc)) {
+    return toPositiveIntAccountId(mappings.parts_revenue) ?? toPositiveIntAccountId(mappings.labor_revenue);
+  }
+  return toPositiveIntAccountId(mappings.labor_revenue) ?? toPositiveIntAccountId(mappings.parts_revenue);
+}
+
+function resolveClearingAccountIdFromMappings(
+  method: string,
+  mappings: AccountingAccountMappings,
+): number | undefined {
+  const m = (method || "").toLowerCase();
+  if (m === "cash") return toPositiveIntAccountId(mappings.clearing_cash);
+  if (m === "check") return toPositiveIntAccountId(mappings.clearing_check);
+  if (m.includes("stripe") || m === "card" || m === "customer_portal") {
+    return toPositiveIntAccountId(mappings.clearing_stripe);
+  }
+  return undefined;
+}
+
+export function buildBigcapitalSaleInvoicePayload(params: {
+  customerId: number;
+  invoice: {
+    id: string;
+    identifier: string;
+    notes?: string | null;
+    tax_amount?: number | null;
+    total?: number | null;
+    due_date?: string | null;
+    paid_date?: string | null;
+    created_at?: string | null;
+  };
+  lines: Array<{
+    description: string;
+    quantity: number;
+    unit_price: number;
+    total: number;
+    source_type?: string | null;
+  }>;
+  mappings?: AccountingAccountMappings;
+  currencyCode?: string;
+}) {
+  if (!Number.isInteger(params.customerId) || params.customerId <= 0) {
+    throw new Error("Bigcapital sale invoice requires a valid positive integer customerId.");
+  }
+  const mappings = params.mappings ?? {};
+  const invoiceDate = (params.invoice.paid_date || params.invoice.created_at || new Date().toISOString()).slice(0, 10);
+  const dueDate = (params.invoice.due_date || invoiceDate).slice(0, 10);
+  const laborAccId = toPositiveIntAccountId(mappings.labor_revenue);
+  const taxAccId = toPositiveIntAccountId(mappings.sales_tax_liability);
+
+  const entries =
+    params.lines.length > 0
+      ? params.lines.map((line, idx) => {
+          const incomeAccountId = resolveIncomeAccountIdFromMappings(line, mappings);
+          return {
+            index: idx + 1,
+            name: line.description || "Service Item",
+            description: line.description || "",
+            quantity: Number(line.quantity || 1),
+            rate: Number(line.unit_price || 0),
+            amount: Number(line.total || 0),
+            ...(incomeAccountId !== undefined ? { incomeAccountId } : {}),
+          };
+        })
+      : [
+          {
+            index: 1,
+            name: `Invoice ${params.invoice.identifier}`,
+            description: params.invoice.notes || "Field service invoice",
+            quantity: 1,
+            rate: Number(params.invoice.total || 0),
+            amount: Number(params.invoice.total || 0),
+            ...(laborAccId !== undefined ? { incomeAccountId: laborAccId } : {}),
+          },
+        ];
+
+  const note = (params.invoice.notes || "").trim();
+  return {
+    customerId: params.customerId,
+    invoiceNo: params.invoice.identifier,
+    referenceNo: params.invoice.id,
+    invoiceDate,
+    dueDate,
+    delivered: true,
+    currencyCode: normalizeIsoCurrencyCode(params.currencyCode, "USD"),
+    ...(note ? { note } : {}),
+    ...(taxAccId !== undefined ? { taxAccountId: taxAccId } : {}),
+    entries,
+  };
+}
+
+export function buildBigcapitalSaleEstimatePayload(params: {
+  customerId: number;
+  estimate: {
+    id: string;
+    identifier: string;
+    notes?: string | null;
+    total?: number | null;
+    estimate_date?: string | null;
+    expiration_date?: string | null;
+    created_at?: string | null;
+  };
+  lines: Array<{
+    description: string;
+    quantity: number;
+    unit_price: number;
+    total: number;
+    source_type?: string | null;
+  }>;
+  mappings?: AccountingAccountMappings;
+  currencyCode?: string;
+}) {
+  if (!Number.isInteger(params.customerId) || params.customerId <= 0) {
+    throw new Error("Bigcapital sale estimate requires a valid positive integer customerId.");
+  }
+  const mappings = params.mappings ?? {};
+  const estimateDate = (params.estimate.estimate_date || params.estimate.created_at || new Date().toISOString()).slice(0, 10);
+  const expirationDate = (params.estimate.expiration_date || estimateDate).slice(0, 10);
+  const laborAccId = toPositiveIntAccountId(mappings.labor_revenue);
+
+  const entries =
+    params.lines.length > 0
+      ? params.lines.map((line, idx) => {
+          const incomeAccountId = resolveIncomeAccountIdFromMappings(line, mappings);
+          return {
+            index: idx + 1,
+            name: line.description || "Estimate Item",
+            description: line.description || "",
+            quantity: Number(line.quantity || 1),
+            rate: Number(line.unit_price || 0),
+            amount: Number(line.total || 0),
+            ...(incomeAccountId !== undefined ? { incomeAccountId } : {}),
+          };
+        })
+      : [
+          {
+            index: 1,
+            name: `Estimate ${params.estimate.identifier}`,
+            description: params.estimate.notes || "Field service estimate",
+            quantity: 1,
+            rate: Number(params.estimate.total || 0),
+            amount: Number(params.estimate.total || 0),
+            ...(laborAccId !== undefined ? { incomeAccountId: laborAccId } : {}),
+          },
+        ];
+
+  const note = (params.estimate.notes || "").trim();
+  return {
+    customerId: params.customerId,
+    estimateNumber: params.estimate.identifier,
+    reference: params.estimate.id,
+    estimateDate,
+    expirationDate,
+    currencyCode: normalizeIsoCurrencyCode(params.currencyCode, "USD"),
+    ...(note ? { note } : {}),
+    entries,
+  };
+}
+
+export function buildBigcapitalPaymentReceivedPayload(params: {
+  customerId: number;
+  invoiceId: number;
+  payment: {
+    localId: string;
+    amount: number;
+    method?: string;
+    reference?: string;
+    notes?: string;
+    paidDate: string;
+    invoiceIdentifier: string;
+  };
+  mappings?: AccountingAccountMappings;
+  currencyCode?: string;
+}) {
+  if (!Number.isInteger(params.customerId) || params.customerId <= 0) {
+    throw new Error("Bigcapital payment received requires a valid positive integer customerId.");
+  }
+  if (!Number.isInteger(params.invoiceId) || params.invoiceId <= 0) {
+    throw new Error("Bigcapital payment received requires a valid positive integer invoiceId.");
+  }
+  const mappings = params.mappings ?? {};
+  const depositAccountId = resolveClearingAccountIdFromMappings(params.payment.method || "", mappings);
+
+  return {
+    customerId: params.customerId,
+    amount: Number(params.payment.amount || 0),
+    paymentDate: params.payment.paidDate,
+    paymentReceiveNo: params.payment.reference || params.payment.invoiceIdentifier,
+    referenceNo: params.payment.localId,
+    statement: params.payment.notes || `Payment for ${params.payment.invoiceIdentifier}`,
+    currencyCode: normalizeIsoCurrencyCode(params.currencyCode, "USD"),
+    ...(depositAccountId !== undefined ? { depositAccountId } : {}),
+    entries: [
+      {
+        invoiceId: params.invoiceId,
+        paymentAmount: Number(params.payment.amount || 0),
+      },
+    ],
   };
 }
 
 /**
- * Syncs a customer contact to Bigcapital if not already synced.
- * Returns the external Bigcapital customer ID on success, or null on skip/failure.
+ * Syncs a customer contact to Bigcapital if not already synced with a valid integer ID.
+ * Returns the external Bigcapital integer customer ID (as string) on success, or null on skip/failure.
  */
 export async function syncCustomerToBigcapital(
   customerId: string,
-  options?: { forceSettingOverride?: boolean },
+  options?: { forceSettingOverride?: boolean; forceResync?: boolean },
 ): Promise<string | null> {
   const settings = await getAccountingSettingsRow();
   if (Number(settings.enabled) !== 1 || !settings.bigcapital_url.trim()) return null;
@@ -738,8 +1141,9 @@ export async function syncCustomerToBigcapital(
     "SELECT * FROM accounting_sync_map WHERE entity_type = 'customer' AND local_id = ?",
     [customerId],
   );
-  if (existingMap && existingMap.sync_status === "synced" && existingMap.external_id) {
-    return existingMap.external_id;
+  const existingIntId = parsePositiveIntId(existingMap?.external_id);
+  if (!options?.forceResync && existingMap && existingMap.sync_status === "synced" && existingIntId !== null) {
+    return String(existingIntId);
   }
 
   const customer = await get<{
@@ -756,7 +1160,8 @@ export async function syncCustomerToBigcapital(
 
   if (!customer) return null;
 
-  const payload = buildBigcapitalCustomerPayload(customer);
+  const currencyCode = await resolveBigcapitalCurrencyCode(settings.bigcapital_url, settings.api_key);
+  const payload = buildBigcapitalCustomerPayload(customer, currencyCode);
 
   try {
     const res = await bigcapitalRequest({
@@ -771,14 +1176,26 @@ export async function syncCustomerToBigcapital(
       await recordSyncMap({
         entityType: "customer",
         localId: customerId,
-        externalId: existingMap?.external_id || "",
+        externalId: existingIntId !== null ? String(existingIntId) : "",
         status: "failed",
         errorMessage: res.errorText,
       });
       return null;
     }
 
-    const externalId = extractExternalId(res.data) || `bc-cust-${customerId.slice(0, 8)}`;
+    const externalIntId = extractExternalIntegerId(res.data);
+    if (externalIntId === null) {
+      await recordSyncMap({
+        entityType: "customer",
+        localId: customerId,
+        externalId: "",
+        status: "failed",
+        errorMessage: "Bigcapital customer response did not include a valid integer id.",
+      });
+      return null;
+    }
+
+    const externalId = String(externalIntId);
     await recordSyncMap({
       entityType: "customer",
       localId: customerId,
@@ -790,12 +1207,35 @@ export async function syncCustomerToBigcapital(
     await recordSyncMap({
       entityType: "customer",
       localId: customerId,
-      externalId: existingMap?.external_id || "",
+      externalId: existingIntId !== null ? String(existingIntId) : "",
       status: "failed",
       errorMessage: err instanceof Error ? err.message : "Failed to reach Bigcapital",
     });
     return null;
   }
+}
+
+/**
+ * Ensures the parent customer exists in Bigcapital with a valid positive integer customerId.
+ * If unmapped, previously failed, or carrying a legacy non-integer placeholder ID, automatically
+ * syncs/re-syncs the customer first so dependent invoices, estimates, and payments always send an integer customerId.
+ */
+async function ensureSyncedCustomerIntegerId(customerId: string): Promise<number | null> {
+  const existingCustomerMap = await get<AccountingSyncMapRow>(
+    "SELECT * FROM accounting_sync_map WHERE entity_type = 'customer' AND local_id = ?",
+    [customerId],
+  );
+  const existingInt =
+    existingCustomerMap?.sync_status === "synced"
+      ? parsePositiveIntId(existingCustomerMap.external_id)
+      : null;
+  if (existingInt !== null) return existingInt;
+
+  const syncedIdStr = await syncCustomerToBigcapital(customerId, {
+    forceSettingOverride: true,
+    forceResync: true,
+  });
+  return parsePositiveIntId(syncedIdStr);
 }
 
 /**
@@ -826,108 +1266,49 @@ export async function syncPaidInvoiceToBigcapital(
 
   if (!invoice || invoice.status !== "paid") return false;
 
-  // Ensure customer is synced first (if auto_sync_customers enabled, or use existing mapped customer)
-  let externalCustomerId: string | null = null;
-  const existingCustomerMap = await get<AccountingSyncMapRow>(
-    "SELECT * FROM accounting_sync_map WHERE entity_type = 'customer' AND local_id = ?",
-    [invoice.customer_id],
-  );
-  if (existingCustomerMap?.sync_status === "synced" && existingCustomerMap.external_id) {
-    externalCustomerId = existingCustomerMap.external_id;
-  } else if (Number(settings.auto_sync_customers) === 1) {
-    externalCustomerId = await syncCustomerToBigcapital(invoice.customer_id);
-  }
-
-  let externalInvoiceId = "";
   const existingInvMap = await get<AccountingSyncMapRow>(
     "SELECT * FROM accounting_sync_map WHERE entity_type = 'invoice' AND local_id = ?",
     [invoiceId],
   );
 
-  const mappings = parseAccountMappings(settings.account_mappings_json);
-  const toAccountIdValue = (slot?: AccountingAccountMappingSlot): number | string | undefined => {
-    const raw = (slot?.id || "").trim();
-    if (!raw) return undefined;
-    return /^\d+$/.test(raw) ? parseInt(raw, 10) : raw;
-  };
-  const resolveIncomeAccountId = (line: { description: string; source_type?: string | null }): number | string | undefined => {
-    const desc = (line.description || "").toLowerCase();
-    const src = (line.source_type || "").toLowerCase();
-    if (/diag|trip|dispatch|service call|inspection/.test(desc)) {
-      return toAccountIdValue(mappings.diagnostic_fees) ?? toAccountIdValue(mappings.labor_revenue);
-    }
-    if (src === "used_part" || src === "part" || /part|oem|capacitor|motor|compressor|filter|valve|board/.test(desc)) {
-      return toAccountIdValue(mappings.parts_revenue) ?? toAccountIdValue(mappings.labor_revenue);
-    }
-    return toAccountIdValue(mappings.labor_revenue) ?? toAccountIdValue(mappings.parts_revenue);
-  };
-  const resolveClearingAccountId = (method: string): number | string | undefined => {
-    const m = (method || "").toLowerCase();
-    if (m === "cash") return toAccountIdValue(mappings.clearing_cash);
-    if (m === "check") return toAccountIdValue(mappings.clearing_check);
-    if (m.includes("stripe") || m === "card" || m === "customer_portal") {
-      return toAccountIdValue(mappings.clearing_stripe);
-    }
-    return undefined;
-  };
+  // Strict parent-first dependency sync: always ensure parent customer has a real integer ID first
+  const externalCustomerIntId = await ensureSyncedCustomerIntegerId(invoice.customer_id);
+  if (externalCustomerIntId === null) {
+    await recordSyncMap({
+      entityType: "invoice",
+      localId: invoiceId,
+      externalId: parsePositiveIntId(existingInvMap?.external_id) !== null ? existingInvMap!.external_id : "",
+      status: "failed",
+      errorMessage: "Parent customer could not be synced to Bigcapital (missing integer customerId).",
+    });
+    return false;
+  }
 
-  if (existingInvMap && existingInvMap.sync_status === "synced" && existingInvMap.external_id) {
-    externalInvoiceId = existingInvMap.external_id;
-  } else {
+  const currencyCode = await resolveBigcapitalCurrencyCode(settings.bigcapital_url, settings.api_key);
+  const mappings = parseAccountMappings(settings.account_mappings_json);
+
+  let externalInvoiceIntId: number | null =
+    existingInvMap?.sync_status === "synced" ? parsePositiveIntId(existingInvMap.external_id) : null;
+
+  if (externalInvoiceIntId === null) {
     const lines = await query<{
       description: string;
       quantity: number;
       unit_price: number;
       total: number;
       source_type?: string;
-    }>("SELECT description, quantity, unit_price, total, COALESCE(source_type, '') AS source_type FROM invoice_lines WHERE invoice_id = ?", [invoiceId]);
+    }>(
+      "SELECT description, quantity, unit_price, total, COALESCE(source_type, '') AS source_type FROM invoice_lines WHERE invoice_id = ?",
+      [invoiceId],
+    );
 
-    const invoiceDate = (invoice.paid_date || invoice.created_at || new Date().toISOString()).slice(0, 10);
-    const dueDate = (invoice.due_date || invoiceDate).slice(0, 10);
-
-    const entries =
-      lines.length > 0
-        ? lines.map((line, idx) => {
-            const incomeAccountId = resolveIncomeAccountId(line);
-            return {
-              index: idx + 1,
-              name: line.description || "Service Item",
-              description: line.description || "",
-              quantity: Number(line.quantity || 1),
-              rate: Number(line.unit_price || 0),
-              amount: Number(line.total || 0),
-              ...(incomeAccountId !== undefined ? { income_account_id: incomeAccountId } : {}),
-            };
-          })
-        : [
-            {
-              index: 1,
-              name: `Invoice ${invoice.identifier}`,
-              description: invoice.notes || "Field service invoice",
-              quantity: 1,
-              rate: Number(invoice.total || 0),
-              amount: Number(invoice.total || 0),
-              ...(toAccountIdValue(mappings.labor_revenue) !== undefined
-                ? { income_account_id: toAccountIdValue(mappings.labor_revenue) }
-                : {}),
-            },
-          ];
-
-    const salesTaxAccountId = toAccountIdValue(mappings.sales_tax_liability);
-    const invoicePayload = {
-      customer_id: externalCustomerId ?? undefined,
-      local_customer_id: invoice.customer_id,
-      invoice_no: invoice.identifier,
-      reference_no: invoice.id,
-      invoice_date: invoiceDate,
-      due_date: dueDate,
-      delivered: true,
-      note: invoice.notes || undefined,
-      tax_amount: Number(invoice.tax_amount || 0),
-      ...(salesTaxAccountId !== undefined ? { tax_account_id: salesTaxAccountId } : {}),
-      total: Number(invoice.total || 0),
-      entries,
-    };
+    const invoicePayload = buildBigcapitalSaleInvoicePayload({
+      customerId: externalCustomerIntId,
+      invoice,
+      lines,
+      mappings,
+      currencyCode,
+    });
 
     try {
       const invRes = await bigcapitalRequest({
@@ -943,25 +1324,36 @@ export async function syncPaidInvoiceToBigcapital(
         await recordSyncMap({
           entityType: "invoice",
           localId: invoiceId,
-          externalId: existingInvMap?.external_id || "",
+          externalId: "",
           status: "failed",
           errorMessage: invRes.errorText,
         });
         return false;
       }
 
-      externalInvoiceId = extractExternalId(invRes.data) || `bc-inv-${invoiceId.slice(0, 8)}`;
+      externalInvoiceIntId = extractExternalIntegerId(invRes.data);
+      if (externalInvoiceIntId === null) {
+        await recordSyncMap({
+          entityType: "invoice",
+          localId: invoiceId,
+          externalId: "",
+          status: "failed",
+          errorMessage: "Bigcapital sale invoice response did not include a valid integer id.",
+        });
+        return false;
+      }
+
       await recordSyncMap({
         entityType: "invoice",
         localId: invoiceId,
-        externalId: externalInvoiceId,
+        externalId: String(externalInvoiceIntId),
         status: "synced",
       });
     } catch (err) {
       await recordSyncMap({
         entityType: "invoice",
         localId: invoiceId,
-        externalId: existingInvMap?.external_id || "",
+        externalId: "",
         status: "failed",
         errorMessage: err instanceof Error ? err.message : "Failed to reach Bigcapital",
       });
@@ -1007,26 +1399,20 @@ export async function syncPaidInvoiceToBigcapital(
       "SELECT * FROM accounting_sync_map WHERE entity_type = 'payment' AND local_id = ?",
       [pay.localId],
     );
-    if (existingPayMap && existingPayMap.sync_status === "synced" && existingPayMap.external_id) {
+    if (existingPayMap && existingPayMap.sync_status === "synced" && parsePositiveIntId(existingPayMap.external_id) !== null) {
       continue;
     }
 
-    const depositAccountId = resolveClearingAccountId(pay.method);
-    const paymentPayload = {
-      customer_id: externalCustomerId ?? undefined,
-      amount: pay.amount,
-      payment_date: pay.paidDate,
-      payment_receive_no: pay.reference || invoice.identifier,
-      reference_no: pay.localId,
-      statement: pay.notes || `Payment for ${invoice.identifier}`,
-      ...(depositAccountId !== undefined ? { deposit_account_id: depositAccountId } : {}),
-      entries: [
-        {
-          invoice_id: externalInvoiceId,
-          payment_amount: pay.amount,
-        },
-      ],
-    };
+    const paymentPayload = buildBigcapitalPaymentReceivedPayload({
+      customerId: externalCustomerIntId,
+      invoiceId: externalInvoiceIntId,
+      payment: {
+        ...pay,
+        invoiceIdentifier: invoice.identifier,
+      },
+      mappings,
+      currencyCode,
+    });
 
     try {
       const payRes = await bigcapitalRequest({
@@ -1043,25 +1429,36 @@ export async function syncPaidInvoiceToBigcapital(
         await recordSyncMap({
           entityType: "payment",
           localId: pay.localId,
-          externalId: existingPayMap?.external_id || "",
+          externalId: "",
           status: "failed",
           errorMessage: payRes.errorText,
         });
       } else {
-        const extPayId = extractExternalId(payRes.data) || `bc-pay-${pay.localId.slice(0, 8)}`;
-        await recordSyncMap({
-          entityType: "payment",
-          localId: pay.localId,
-          externalId: extPayId,
-          status: "synced",
-        });
+        const extPayIntId = extractExternalIntegerId(payRes.data);
+        if (extPayIntId === null) {
+          allPaymentsOk = false;
+          await recordSyncMap({
+            entityType: "payment",
+            localId: pay.localId,
+            externalId: "",
+            status: "failed",
+            errorMessage: "Bigcapital payment response did not include a valid integer id.",
+          });
+        } else {
+          await recordSyncMap({
+            entityType: "payment",
+            localId: pay.localId,
+            externalId: String(extPayIntId),
+            status: "synced",
+          });
+        }
       }
     } catch (err) {
       allPaymentsOk = false;
       await recordSyncMap({
         entityType: "payment",
         localId: pay.localId,
-        externalId: existingPayMap?.external_id || "",
+        externalId: "",
         status: "failed",
         errorMessage: err instanceof Error ? err.message : "Failed to reach Bigcapital",
       });
@@ -1069,6 +1466,149 @@ export async function syncPaidInvoiceToBigcapital(
   }
 
   return allPaymentsOk;
+}
+
+/**
+ * Syncs a quote/estimate to Bigcapital `/api/sale-estimates` with strict parent-first customer sync.
+ */
+export async function syncEstimateToBigcapital(
+  quoteId: string,
+  options?: { forceSettingOverride?: boolean },
+): Promise<boolean> {
+  const settings = await getAccountingSettingsRow();
+  if (Number(settings.enabled) !== 1 || !settings.bigcapital_url.trim()) return false;
+  if (!options?.forceSettingOverride && Number(settings.auto_sync_invoices) !== 1) return false;
+
+  const quote = await get<{
+    id: string;
+    identifier: string;
+    customer_id: string;
+    title: string;
+    approved_option_id: string | null;
+    notes: string;
+    created_at: string;
+  }>(
+    `SELECT id, identifier, customer_id, COALESCE(title, '') AS title, approved_option_id,
+            COALESCE(notes, '') AS notes, COALESCE(created_at, '') AS created_at
+     FROM quotes WHERE id = ?`,
+    [quoteId],
+  );
+
+  if (!quote) return false;
+
+  const existingMap = await get<AccountingSyncMapRow>(
+    "SELECT * FROM accounting_sync_map WHERE entity_type = 'estimate' AND local_id = ?",
+    [quoteId],
+  );
+  if (existingMap && existingMap.sync_status === "synced" && parsePositiveIntId(existingMap.external_id) !== null) {
+    return true;
+  }
+
+  const externalCustomerIntId = await ensureSyncedCustomerIntegerId(quote.customer_id);
+  if (externalCustomerIntId === null) {
+    await recordSyncMap({
+      entityType: "estimate",
+      localId: quoteId,
+      externalId: "",
+      status: "failed",
+      errorMessage: "Parent customer could not be synced to Bigcapital (missing integer customerId).",
+    });
+    return false;
+  }
+
+  const currencyCode = await resolveBigcapitalCurrencyCode(settings.bigcapital_url, settings.api_key);
+  const mappings = parseAccountMappings(settings.account_mappings_json);
+  const selectedOption = quote.approved_option_id
+    ? await get<{ id: string; total: number }>(
+        "SELECT id, COALESCE(total, 0) AS total FROM quote_options WHERE id = ? AND quote_id = ?",
+        [quote.approved_option_id, quoteId],
+      )
+    : await get<{ id: string; total: number }>(
+        "SELECT id, COALESCE(total, 0) AS total FROM quote_options WHERE quote_id = ? ORDER BY recommended DESC, sort_order ASC LIMIT 1",
+        [quoteId],
+      );
+
+  const lines = selectedOption
+    ? await query<{
+        description: string;
+        quantity: number;
+        unit_price: number;
+        total: number;
+      }>(
+        `SELECT description, quantity, unit_price, total
+         FROM quote_option_items
+         WHERE option_id = ?
+         ORDER BY rowid ASC`,
+        [selectedOption.id],
+      )
+    : [];
+
+  const computedTotal =
+    Number(selectedOption?.total || 0) || lines.reduce((sum, l) => sum + Number(l.total || 0), 0);
+
+  const payload = buildBigcapitalSaleEstimatePayload({
+    customerId: externalCustomerIntId,
+    estimate: {
+      id: quote.id,
+      identifier: quote.identifier,
+      notes: quote.notes || quote.title,
+      total: computedTotal,
+      created_at: quote.created_at,
+    },
+    lines,
+    mappings,
+    currencyCode,
+  });
+
+  try {
+    const res = await bigcapitalRequest({
+      baseUrl: settings.bigcapital_url,
+      apiKey: settings.api_key,
+      method: "POST",
+      path: BIGCAPITAL_API_PATHS.saleEstimates,
+      body: payload,
+      timeoutMs: 10_000,
+    });
+    if (!res.ok) {
+      await recordSyncMap({
+        entityType: "estimate",
+        localId: quoteId,
+        externalId: "",
+        status: "failed",
+        errorMessage: res.errorText,
+      });
+      return false;
+    }
+
+    const extIntId = extractExternalIntegerId(res.data);
+    if (extIntId === null) {
+      await recordSyncMap({
+        entityType: "estimate",
+        localId: quoteId,
+        externalId: "",
+        status: "failed",
+        errorMessage: "Bigcapital sale estimate response did not include a valid integer id.",
+      });
+      return false;
+    }
+
+    await recordSyncMap({
+      entityType: "estimate",
+      localId: quoteId,
+      externalId: String(extIntId),
+      status: "synced",
+    });
+    return true;
+  } catch (err) {
+    await recordSyncMap({
+      entityType: "estimate",
+      localId: quoteId,
+      externalId: "",
+      status: "failed",
+      errorMessage: err instanceof Error ? err.message : "Failed to reach Bigcapital",
+    });
+    return false;
+  }
 }
 
 /**
@@ -1107,7 +1647,7 @@ export async function syncVendorBillToBigcapital(
     "SELECT * FROM accounting_sync_map WHERE entity_type = 'bill' AND local_id = ?",
     [purchaseOrderId],
   );
-  if (existingBillMap && existingBillMap.sync_status === "synced" && existingBillMap.external_id) {
+  if (existingBillMap && existingBillMap.sync_status === "synced" && parsePositiveIntId(existingBillMap.external_id) !== null) {
     return true;
   }
 
@@ -1123,6 +1663,7 @@ export async function syncVendorBillToBigcapital(
     [purchaseOrderId],
   );
 
+  const currencyCode = await resolveBigcapitalCurrencyCode(settings.bigcapital_url, settings.api_key);
   const billDate = (po.received_at || po.ordered_at || po.created_at || new Date().toISOString()).slice(0, 10);
   const dueDate = (po.expected_date || billDate).slice(0, 10);
   const entries =
@@ -1150,15 +1691,17 @@ export async function syncVendorBillToBigcapital(
           },
         ];
 
+  const note = (po.notes || "").trim();
   const billPayload = {
-    vendor_name: po.vendor_name || "Vendor",
-    bill_number: po.vendor_invoice_number || po.identifier,
-    reference_no: po.identifier,
-    bill_date: billDate,
-    due_date: dueDate,
-    note: po.notes || undefined,
+    vendorName: po.vendor_name || "Vendor",
+    billNumber: po.vendor_invoice_number || po.identifier,
+    referenceNo: po.identifier,
+    billDate,
+    dueDate,
+    currencyCode,
+    ...(note ? { note } : {}),
     subtotal: Number(po.subtotal || 0),
-    tax_amount: Number(po.tax_amount || 0),
+    taxAmount: Number(po.tax_amount || 0),
     total: Number(po.total || 0),
     entries,
   };
@@ -1168,7 +1711,7 @@ export async function syncVendorBillToBigcapital(
       baseUrl: settings.bigcapital_url,
       apiKey: settings.api_key,
       method: "POST",
-      path: "/api/bills",
+      path: BIGCAPITAL_API_PATHS.bills,
       body: billPayload,
       timeoutMs: 10_000,
     });
@@ -1176,18 +1719,29 @@ export async function syncVendorBillToBigcapital(
       await recordSyncMap({
         entityType: "bill",
         localId: purchaseOrderId,
-        externalId: existingBillMap?.external_id || "",
+        externalId: "",
         status: "failed",
         errorMessage: res.errorText,
       });
       return false;
     }
 
-    const externalId = extractExternalId(res.data) || `bc-bill-${purchaseOrderId.slice(0, 8)}`;
+    const externalIntId = extractExternalIntegerId(res.data);
+    if (externalIntId === null) {
+      await recordSyncMap({
+        entityType: "bill",
+        localId: purchaseOrderId,
+        externalId: "",
+        status: "failed",
+        errorMessage: "Bigcapital bill response did not include a valid integer id.",
+      });
+      return false;
+    }
+
     await recordSyncMap({
       entityType: "bill",
       localId: purchaseOrderId,
-      externalId,
+      externalId: String(externalIntId),
       status: "synced",
     });
     return true;
@@ -1195,7 +1749,7 @@ export async function syncVendorBillToBigcapital(
     await recordSyncMap({
       entityType: "bill",
       localId: purchaseOrderId,
-      externalId: existingBillMap?.external_id || "",
+      externalId: "",
       status: "failed",
       errorMessage: err instanceof Error ? err.message : "Failed to reach Bigcapital",
     });
@@ -1251,7 +1805,7 @@ export async function syncPartsQueueVendorBillToBigcapital(params: {
     "SELECT * FROM accounting_sync_map WHERE entity_type = 'bill' AND local_id = ?",
     [billKey],
   );
-  if (existingMap && existingMap.sync_status === "synced" && existingMap.external_id) {
+  if (existingMap && existingMap.sync_status === "synced" && parsePositiveIntId(existingMap.external_id) !== null) {
     await run(
       `UPDATE parts_orders
        SET external_accounting_id = ?
@@ -1293,7 +1847,7 @@ export async function syncPartsQueueVendorBillToBigcapital(params: {
   }
 
   // Secondary idempotency guard via external_accounting_id on any matching row
-  const alreadyLinked = matchingOrders.find((o) => String(o.external_accounting_id || "").trim().length > 0);
+  const alreadyLinked = matchingOrders.find((o) => parsePositiveIntId(o.external_accounting_id) !== null);
   if (alreadyLinked) {
     await run(
       `UPDATE parts_orders
@@ -1310,6 +1864,7 @@ export async function syncPartsQueueVendorBillToBigcapital(params: {
     };
   }
 
+  const currencyCode = await resolveBigcapitalCurrencyCode(settings.bigcapital_url, settings.api_key);
   const displayVendor = matchingOrders[0].vendor_name || matchingOrders[0].supplier || params.vendorName || "Vendor";
   const displayInvoice = matchingOrders[0].po_invoice_number || params.poInvoiceNumber.trim();
   const billDate = (matchingOrders[0].received_at || matchingOrders[0].ordered_at || new Date().toISOString()).slice(0, 10);
@@ -1332,11 +1887,12 @@ export async function syncPartsQueueVendorBillToBigcapital(params: {
   subtotal = Math.round(subtotal * 100) / 100;
 
   const billPayload = {
-    vendor_name: displayVendor,
-    bill_number: displayInvoice,
-    reference_no: billKey,
-    bill_date: billDate,
-    due_date: billDate,
+    vendorName: displayVendor,
+    billNumber: displayInvoice,
+    referenceNo: billKey,
+    billDate,
+    dueDate: billDate,
+    currencyCode,
     subtotal,
     total: subtotal,
     entries,
@@ -1347,7 +1903,7 @@ export async function syncPartsQueueVendorBillToBigcapital(params: {
       baseUrl: settings.bigcapital_url,
       apiKey: settings.api_key,
       method: "POST",
-      path: "/api/bills",
+      path: BIGCAPITAL_API_PATHS.bills,
       body: billPayload,
       timeoutMs: 10_000,
     });
@@ -1356,14 +1912,27 @@ export async function syncPartsQueueVendorBillToBigcapital(params: {
       await recordSyncMap({
         entityType: "bill",
         localId: billKey,
-        externalId: existingMap?.external_id || "",
+        externalId: "",
         status: "failed",
         errorMessage: res.errorText,
       });
       return { ok: false, reason: res.errorText };
     }
 
-    const externalId = extractExternalId(res.data) || `bc-pqbill-${randomUUID().slice(0, 8)}`;
+    const externalIntId = extractExternalIntegerId(res.data);
+    if (externalIntId === null) {
+      const reason = "Bigcapital bill response did not include a valid integer id.";
+      await recordSyncMap({
+        entityType: "bill",
+        localId: billKey,
+        externalId: "",
+        status: "failed",
+        errorMessage: reason,
+      });
+      return { ok: false, reason };
+    }
+
+    const externalId = String(externalIntId);
     await recordSyncMap({
       entityType: "bill",
       localId: billKey,
@@ -1379,7 +1948,7 @@ export async function syncPartsQueueVendorBillToBigcapital(params: {
     await recordSyncMap({
       entityType: "bill",
       localId: billKey,
-      externalId: existingMap?.external_id || "",
+      externalId: "",
       status: "failed",
       errorMessage: msg,
     });
@@ -1397,8 +1966,19 @@ export async function retryFailedAccountingSyncs(): Promise<{
     throw new Error("Accounting integration must be enabled with a valid Bigcapital URL before retrying syncs.");
   }
 
+  // Strict parent-first dependency ordering:
+  // customer -> invoice -> estimate -> payment -> bill
   const failedRows = await query<AccountingSyncMapRow>(
-    "SELECT * FROM accounting_sync_map WHERE sync_status = 'failed' ORDER BY last_synced_at ASC",
+    `SELECT * FROM accounting_sync_map
+     WHERE sync_status = 'failed'
+     ORDER BY CASE entity_type
+       WHEN 'customer' THEN 0
+       WHEN 'invoice' THEN 1
+       WHEN 'estimate' THEN 2
+       WHEN 'payment' THEN 3
+       WHEN 'bill' THEN 4
+       ELSE 5
+     END ASC, last_synced_at ASC`,
   );
 
   let attempted = 0;
@@ -1408,12 +1988,22 @@ export async function retryFailedAccountingSyncs(): Promise<{
   for (const row of failedRows) {
     attempted += 1;
     let ok = false;
+
     if (row.entity_type === "customer") {
-      ok = Boolean(await syncCustomerToBigcapital(row.local_id, { forceSettingOverride: true }));
+      ok = Boolean(await syncCustomerToBigcapital(row.local_id, { forceSettingOverride: true, forceResync: true }));
     } else if (row.entity_type === "invoice") {
       ok = await syncPaidInvoiceToBigcapital(row.local_id, { forceSettingOverride: true });
+    } else if (row.entity_type === "estimate") {
+      ok = await syncEstimateToBigcapital(row.local_id, { forceSettingOverride: true });
     } else if (row.entity_type === "payment") {
-      if (row.local_id.startsWith("invoice:")) {
+      // If its parent invoice retry already synced this payment earlier in this run, skip re-posting
+      const refreshed = await get<AccountingSyncMapRow>(
+        "SELECT sync_status, external_id FROM accounting_sync_map WHERE entity_type = 'payment' AND local_id = ?",
+        [row.local_id],
+      );
+      if (refreshed?.sync_status === "synced" && parsePositiveIntId(refreshed.external_id) !== null) {
+        ok = true;
+      } else if (row.local_id.startsWith("invoice:")) {
         ok = await syncPaidInvoiceToBigcapital(row.local_id.slice("invoice:".length), {
           forceSettingOverride: true,
         });
@@ -1460,6 +2050,10 @@ export function triggerCustomerSync(customerId: string): void {
 
 export function triggerPaidInvoiceSync(invoiceId: string): void {
   void syncPaidInvoiceToBigcapital(invoiceId).catch(() => undefined);
+}
+
+export function triggerEstimateSync(quoteId: string): void {
+  void syncEstimateToBigcapital(quoteId).catch(() => undefined);
 }
 
 export function triggerVendorBillSync(purchaseOrderId: string): void {

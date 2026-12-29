@@ -445,5 +445,21 @@ export function createApp<E extends Env = AppEnv>(opts: CreateAppOptions = {}): 
     });
   }
 
+  app.onError((err, c) => {
+    const scrub = (text: string): string =>
+      text
+        .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
+        .replace(/\b(?:sk|pk|rk|whsec|bc|AIza)[_-]?[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_KEY]");
+    const rawMsg = err instanceof Error ? err.message : String(err ?? "Unknown error");
+    const rawStack = err instanceof Error && err.stack ? err.stack : "";
+    const safeMsg = scrub(rawMsg);
+    const safeStack = rawStack ? scrub(rawStack) : "";
+    console.error(`[HTTP 500] ${c.req.method} ${c.req.path}: ${safeMsg}${safeStack ? `\n${safeStack}` : ""}`);
+    if (c.req.path.startsWith("/api/")) {
+      return c.json({ error: "Internal server error." }, 500);
+    }
+    return c.text("Internal server error.", 500);
+  });
+
   return app;
 }

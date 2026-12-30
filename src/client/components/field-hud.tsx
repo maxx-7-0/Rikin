@@ -155,11 +155,15 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
     customization,
     hasPermission,
     canEditCoreField,
+    getCoreFieldMeta,
     setError,
   } = useApp();
   const { isOffline, readOnly, canEditOffline } = useConnectivity();
   const editDisabled = readOnly && !canEditOffline;
   const canEditCompletionNotes = canEditCoreField("job", "completion_notes");
+  const warrantyBillingEnabled = Boolean(workspace?.warranty_billing_enabled);
+  const warrantyMeta = getCoreFieldMeta("job", "warranty_claim_number");
+  const approvalMeta = getCoreFieldMeta("job", "approval_number");
 
   const canViewPartCost = hasPermission("action.view_part_cost");
   const canCreateInvoice = hasPermission("tab.jobs") || hasPermission("action.quotes.create_send");
@@ -274,6 +278,10 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
   const [fieldCustomDraft, setFieldCustomDraft] = useState<Record<string, unknown>>({});
   const [fieldCustomDirty, setFieldCustomDirty] = useState(false);
   const [savingFieldCustom, setSavingFieldCustom] = useState(false);
+  const [warrantyClaimDraft, setWarrantyClaimDraft] = useState("");
+  const [approvalNumberDraft, setApprovalNumberDraft] = useState("");
+  const [savingWarrantyFields, setSavingWarrantyFields] = useState(false);
+  const [savedWarrantyFields, setSavedWarrantyFields] = useState(false);
 
   // Unified billing pipeline state (in-place Draft editor + adaptive CTA)
   const [billingSummary, setBillingSummary] = useState<TicketBillingSummary>({
@@ -437,6 +445,42 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
     setFieldCustomDirty(false);
     setIssueNotesExpanded(false);
   }, [activeJob?.id, activeJob?.updated_at]);
+
+  useEffect(() => {
+    setWarrantyClaimDraft(activeJob?.warranty_claim_number || "");
+    setApprovalNumberDraft(activeJob?.approval_number || "");
+    setSavedWarrantyFields(false);
+  }, [activeJob?.id, activeJob?.warranty_claim_number, activeJob?.approval_number]);
+
+  const warrantyClaimBaseline = activeJob?.warranty_claim_number || "";
+  const approvalNumberBaseline = activeJob?.approval_number || "";
+  const canEditWarrantyField = !editDisabled && warrantyMeta.can_edit && !warrantyMeta.is_hidden;
+  const canEditApprovalField = !editDisabled && approvalMeta.can_edit && !approvalMeta.is_hidden;
+  const warrantyFieldsDirty =
+    (canEditWarrantyField && warrantyClaimDraft !== warrantyClaimBaseline) ||
+    (canEditApprovalField && approvalNumberDraft !== approvalNumberBaseline);
+
+  const handleSaveWarrantyFields = async () => {
+    if (!activeJob || editDisabled || savingWarrantyFields || !warrantyFieldsDirty) return;
+    setSavingWarrantyFields(true);
+    try {
+      const patch: Partial<Job> = {};
+      if (canEditWarrantyField && warrantyClaimDraft !== warrantyClaimBaseline) {
+        patch.warranty_claim_number = warrantyClaimDraft.trim();
+      }
+      if (canEditApprovalField && approvalNumberDraft !== approvalNumberBaseline) {
+        patch.approval_number = approvalNumberDraft.trim();
+      }
+      if (Object.keys(patch).length === 0) return;
+      await updateJob(activeJob.id, patch);
+      setSavedWarrantyFields(true);
+      window.setTimeout(() => setSavedWarrantyFields(false), 2000);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSavingWarrantyFields(false);
+    }
+  };
 
   const jobQuotes = useMemo(() => {
     if (!activeJob) return [];
@@ -1695,6 +1739,106 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
               />
 
               <div class="field-custom-fields-wrap">
+                {warrantyBillingEnabled && (!warrantyMeta.is_hidden || !approvalMeta.is_hidden) && (
+                  <div class="dynamic-fields-section" style={{ marginBottom: "14px" }} data-testid="field-hud-warranty-fields">
+                    <div class="dynamic-fields-heading">Warranty / Claim Info</div>
+                    <div
+                      style={{
+                        display: "grid",
+                        gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
+                        gap: "10px",
+                      }}
+                    >
+                      {!warrantyMeta.is_hidden && (() => {
+                        const locked = !canEditWarrantyField;
+                        return (
+                          <div class={`form-group${locked ? " is-field-locked" : ""}`} style={{ marginBottom: 0 }}>
+                            <label htmlFor="hud-warranty-claim-number" class="field-label-with-lock">
+                              <span>
+                                {warrantyMeta.label}
+                                {warrantyMeta.is_required ? " *" : ""}
+                              </span>
+                              {locked && (
+                                <span class="field-lock-hint" title="Read-only for your role">
+                                  <Lock size={11} /> Read-only
+                                </span>
+                              )}
+                            </label>
+                            <input
+                              id="hud-warranty-claim-number"
+                              type="text"
+                              class="mono-num"
+                              disabled={locked}
+                              placeholder={warrantyMeta.placeholder || "Claim / Dispatch #"}
+                              value={warrantyClaimDraft}
+                              onInput={(e) => {
+                                if (!locked) setWarrantyClaimDraft((e.target as HTMLInputElement).value);
+                              }}
+                              onBlur={() => {
+                                if (canEditWarrantyField && warrantyClaimDraft !== warrantyClaimBaseline) {
+                                  void handleSaveWarrantyFields();
+                                }
+                              }}
+                            />
+                          </div>
+                        );
+                      })()}
+                      {!approvalMeta.is_hidden && (() => {
+                        const locked = !canEditApprovalField;
+                        return (
+                          <div class={`form-group${locked ? " is-field-locked" : ""}`} style={{ marginBottom: 0 }}>
+                            <label htmlFor="hud-approval-number" class="field-label-with-lock">
+                              <span>
+                                {approvalMeta.label}
+                                {approvalMeta.is_required ? " *" : (
+                                  <> <span class="text-muted" style={{ fontWeight: 400 }}>(optional)</span></>
+                                )}
+                              </span>
+                              {locked && (
+                                <span class="field-lock-hint" title="Read-only for your role">
+                                  <Lock size={11} /> Read-only
+                                </span>
+                              )}
+                            </label>
+                            <input
+                              id="hud-approval-number"
+                              type="text"
+                              class="mono-num"
+                              disabled={locked}
+                              placeholder={approvalMeta.placeholder || "Authorization #"}
+                              value={approvalNumberDraft}
+                              onInput={(e) => {
+                                if (!locked) setApprovalNumberDraft((e.target as HTMLInputElement).value);
+                              }}
+                              onBlur={() => {
+                                if (canEditApprovalField && approvalNumberDraft !== approvalNumberBaseline) {
+                                  void handleSaveWarrantyFields();
+                                }
+                              }}
+                            />
+                          </div>
+                        );
+                      })()}
+                    </div>
+                    {(warrantyFieldsDirty || savedWarrantyFields) && (canEditWarrantyField || canEditApprovalField) && (
+                      <div style={{ marginTop: "8px", display: "flex", alignItems: "center", gap: "8px" }}>
+                        {savedWarrantyFields && !warrantyFieldsDirty && (
+                          <span style={{ fontSize: "12px", fontWeight: 600, color: "#059669" }}>Saved</span>
+                        )}
+                        {warrantyFieldsDirty && (
+                          <button
+                            type="button"
+                            class="btn btn-primary btn-sm"
+                            disabled={savingWarrantyFields}
+                            onClick={() => void handleSaveWarrantyFields()}
+                          >
+                            {savingWarrantyFields ? "Saving..." : "Save Warranty Fields"}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
                 <DynamicCustomFields
                   entityType="job"
                   values={fieldCustomDraft}
@@ -1713,7 +1857,11 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                     price: activeJob.price,
                     notes: activeJob.notes,
                     completion_notes: activeJob.completion_notes,
+                    warranty_claim_number: warrantyClaimDraft.trim(),
+                    approval_number: approvalNumberDraft.trim(),
                   }}
+                  hasNativeWarrantyNumber={warrantyBillingEnabled && !warrantyMeta.is_hidden}
+                  hasNativeApprovalNumber={warrantyBillingEnabled && !approvalMeta.is_hidden}
                   assignedTags={activeJob.tags || []}
                   readOnly={editDisabled}
                   title="Job Custom Fields"

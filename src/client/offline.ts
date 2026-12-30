@@ -664,6 +664,8 @@ export function applyOutboxToJob(
       if (typeof body.started_at === "string") next.started_at = body.started_at;
       if (typeof body.completed_at === "string") next.completed_at = body.completed_at;
       if (typeof body.completion_notes === "string") next.completion_notes = body.completion_notes;
+      if (typeof body.warranty_claim_number === "string") next.warranty_claim_number = body.warranty_claim_number;
+      if (typeof body.approval_number === "string") next.approval_number = body.approval_number;
       if (body.custom_fields && typeof body.custom_fields === "object" && !Array.isArray(body.custom_fields)) {
         next.custom_fields = {
           ...(next.custom_fields || {}),

@@ -687,9 +687,9 @@ export function JobDetail() {
                       : "RECALL / NO-CHARGE: $0.00 Collect from Customer"}
                 </span>
               </div>
-              {job.warranty_claim_number && (
+              {!warrantyMeta.is_hidden && job.warranty_claim_number && (
                 <span class="rounded-md border border-current/20 bg-white/70 px-2 py-0.5 font-mono text-xs dark:bg-slate-900/60">
-                  Warranty #{job.warranty_claim_number}
+                  {warrantyMeta.label}: {job.warranty_claim_number}
                 </span>
               )}
             </div>
@@ -748,20 +748,29 @@ export function JobDetail() {
                 </span>
               )}
             </div>
-            {warrantyBillingEnabled && (job.warranty_claim_number || job.approval_number) && (
-              <div class="detail-meta-item">
-                <ShieldCheck size={14} />
-                <span class="detail-meta-label">Warranty</span>
-                <span class="mono-num">
-                  {job.warranty_claim_number ? `#${job.warranty_claim_number}` : "—"}
-                </span>
-                {job.approval_number && (
-                  <span class="text-muted mono-num" style={{ fontSize: "12px" }}>
-                    Approval #{job.approval_number}
+            {warrantyBillingEnabled &&
+              ((!warrantyMeta.is_hidden && job.warranty_claim_number) ||
+                (!approvalMeta.is_hidden && job.approval_number)) && (
+                <div class="detail-meta-item">
+                  <ShieldCheck size={14} />
+                  <span class="detail-meta-label">
+                    {!warrantyMeta.is_hidden ? warrantyMeta.label : approvalMeta.label}
                   </span>
-                )}
-              </div>
-            )}
+                  {!warrantyMeta.is_hidden && job.warranty_claim_number && (
+                    <span class="mono-num">{job.warranty_claim_number}</span>
+                  )}
+                  {!approvalMeta.is_hidden && job.approval_number && (
+                    <span
+                      class={!warrantyMeta.is_hidden && job.warranty_claim_number ? "text-muted mono-num" : "mono-num"}
+                      style={{ fontSize: !warrantyMeta.is_hidden && job.warranty_claim_number ? "12px" : undefined }}
+                    >
+                      {!warrantyMeta.is_hidden && job.warranty_claim_number
+                        ? `${approvalMeta.label}: ${job.approval_number}`
+                        : job.approval_number}
+                    </span>
+                  )}
+                </div>
+              )}
           </div>
 
           <section class="customer-context" aria-labelledby="customer-context-heading">

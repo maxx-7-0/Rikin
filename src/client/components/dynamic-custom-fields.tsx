@@ -22,6 +22,10 @@ export interface DynamicCustomFieldsProps {
   readOnly?: boolean;
   /** Optional section title; pass null to omit heading. */
   title?: string | null;
+  /** Only suppress legacy Warranty # custom fields when the native input is rendered on this form. */
+  hasNativeWarrantyNumber?: boolean;
+  /** Only suppress legacy Approval # custom fields when the native input is rendered on this form. */
+  hasNativeApprovalNumber?: boolean;
 }
 
 function formatReadOnlyValue(field: CustomFieldDefinition, raw: unknown): string {
@@ -55,44 +59,68 @@ export function DynamicCustomFields({
   errors = {},
   readOnly = false,
   title = "Additional Fields",
+  hasNativeWarrantyNumber = false,
+  hasNativeApprovalNumber = false,
 }: DynamicCustomFieldsProps) {
   const { getCustomFields, getArchivedCustomFields, canEditCustomField, workspace } = useApp();
   const filterLegacyWarrantyFields = (list: CustomFieldDefinition[]) => {
-    if (entityType !== "job" || !workspace.warranty_billing_enabled) return list;
+    if (
+      entityType !== "job" ||
+      !workspace.warranty_billing_enabled ||
+      (!hasNativeWarrantyNumber && !hasNativeApprovalNumber)
+    ) {
+      return list;
+    }
     return list.filter((field) => {
       const normKey = String(field.field_key || "").trim().toLowerCase().replace(/[^a-z0-9]/g, "");
       const normLabel = String(field.display_label || "").trim().toLowerCase().replace(/[^a-z0-9]/g, "");
       const isLegacyWarranty =
-        normKey === "warranty" ||
-        normKey === "warrantynumber" ||
-        normKey === "warrantyclaimnumber" ||
-        normKey === "cfwarranty" ||
-        normKey === "cfwarrantynumber" ||
-        normLabel === "warranty" ||
-        normLabel === "warrantynumber" ||
-        normLabel === "warrantyclaimnumber";
+        hasNativeWarrantyNumber &&
+        (normKey === "warranty" ||
+          normKey === "warrantynumber" ||
+          normKey === "warrantyclaimnumber" ||
+          normKey === "cfwarranty" ||
+          normKey === "cfwarrantynumber" ||
+          normLabel === "warranty" ||
+          normLabel === "warrantynumber" ||
+          normLabel === "warrantyclaimnumber");
       const isLegacyApproval =
-        normKey === "approval" ||
-        normKey === "approvalnumber" ||
-        normKey === "authnumber" ||
-        normKey === "cfapproval" ||
-        normKey === "cfapprovalnumber" ||
-        normLabel === "approval" ||
-        normLabel === "approvalnumber";
+        hasNativeApprovalNumber &&
+        (normKey === "approval" ||
+          normKey === "approvalnumber" ||
+          normKey === "authnumber" ||
+          normKey === "cfapproval" ||
+          normKey === "cfapprovalnumber" ||
+          normLabel === "approval" ||
+          normLabel === "approvalnumber");
       return !isLegacyWarranty && !isLegacyApproval;
     });
   };
 
   const definitions = useMemo(
     () => filterLegacyWarrantyFields(getCustomFields(entityType).filter((f) => f.is_active)),
-    [getCustomFields, entityType, workspace.warranty_billing_enabled],
+    [
+      getCustomFields,
+      entityType,
+      workspace.warranty_billing_enabled,
+      hasNativeWarrantyNumber,
+      hasNativeApprovalNumber,
+    ],
   );
 
   const archivedLegacyFields = useMemo(() => {
     if (!readOnly) return [];
     const archivedDefs = filterLegacyWarrantyFields(getArchivedCustomFields(entityType));
     return archivedDefs.filter((field) => hasLegacyCustomFieldValue(field, values[field.field_key]));
-  }, [readOnly, getArchivedCustomFields, entityType, workspace.warranty_billing_enabled, values]);
+  }, [
+    readOnly,
+    getArchivedCustomFields,
+    entityType,
+    workspace.warranty_billing_enabled,
+    hasNativeWarrantyNumber,
+    hasNativeApprovalNumber,
+    values,
+  ]);
 
   const tagTokens = useMemo(() => {
     const out: string[] = [];

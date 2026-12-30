@@ -65,6 +65,7 @@ import { computeWrenchTimeMetrics, formatWrenchDuration } from "../utils/wrench-
 import { applyOutboxToQuotes } from "../offline";
 import type {
   BillingPayer,
+  Job,
   JobBillingMode,
   JobStatus,
   PartBillingMode,
@@ -186,6 +187,10 @@ export function JobDetail() {
   const [dispatchNotesBaseline, setDispatchNotesBaseline] = useState("");
   const [savingDispatchNotes, setSavingDispatchNotes] = useState(false);
   const [savedDispatchNotes, setSavedDispatchNotes] = useState(false);
+  const [warrantyClaimDraft, setWarrantyClaimDraft] = useState("");
+  const [approvalNumberDraft, setApprovalNumberDraft] = useState("");
+  const [savingWarrantyFields, setSavingWarrantyFields] = useState(false);
+  const [savedWarrantyFields, setSavedWarrantyFields] = useState(false);
 
   const handleBillingSummaryLoaded = useCallback((summary: TicketBillingSummary) => {
     setBillingSummary(summary);
@@ -226,6 +231,40 @@ export function JobDetail() {
     authStatus.user?.role === "dispatcher" ||
     canAssignDispatch;
   const warrantyBillingEnabled = Boolean(workspace.warranty_billing_enabled);
+  const warrantyMeta = getCoreFieldMeta("job", "warranty_claim_number");
+  const approvalMeta = getCoreFieldMeta("job", "approval_number");
+  const warrantyClaimBaseline = job?.warranty_claim_number || "";
+  const approvalNumberBaseline = job?.approval_number || "";
+  const warrantyFieldsDirty =
+    (warrantyMeta.can_edit && !warrantyMeta.is_hidden && warrantyClaimDraft !== warrantyClaimBaseline) ||
+    (approvalMeta.can_edit && !approvalMeta.is_hidden && approvalNumberDraft !== approvalNumberBaseline);
+
+  useEffect(() => {
+    setWarrantyClaimDraft(job?.warranty_claim_number || "");
+    setApprovalNumberDraft(job?.approval_number || "");
+    setSavedWarrantyFields(false);
+  }, [job?.id, job?.warranty_claim_number, job?.approval_number]);
+
+  const handleSaveWarrantyFields = async () => {
+    if (!job || editDisabled || savingWarrantyFields || !warrantyFieldsDirty) return;
+    setSavingWarrantyFields(true);
+    try {
+      const patch: Partial<Job> = {};
+      if (warrantyMeta.can_edit && !warrantyMeta.is_hidden) {
+        patch.warranty_claim_number = warrantyClaimDraft.trim();
+      }
+      if (approvalMeta.can_edit && !approvalMeta.is_hidden) {
+        patch.approval_number = approvalNumberDraft.trim();
+      }
+      await updateJob(job.id, patch);
+      setSavedWarrantyFields(true);
+      window.setTimeout(() => setSavedWarrantyFields(false), 2000);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSavingWarrantyFields(false);
+    }
+  };
   const canEditWrenchTime =
     !authStatus.rbacEnabled ||
     Boolean(authStatus.user?.isSystemAdmin) ||
@@ -851,6 +890,87 @@ export function JobDetail() {
                 </div>
               );
             })()}
+            {warrantyBillingEnabled && (!warrantyMeta.is_hidden || !approvalMeta.is_hidden) && (
+              <div style={{ marginBottom: "14px" }}>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: "12px", maxWidth: "620px" }}>
+                  {!warrantyMeta.is_hidden && (() => {
+                    const locked = editDisabled || !warrantyMeta.can_edit;
+                    return (
+                      <div class={`form-group${locked ? " is-field-locked" : ""}`} style={{ marginBottom: 0 }}>
+                        <label htmlFor="detail-warranty-claim-number" class="field-label-with-lock">
+                          <span>
+                            {warrantyMeta.label}
+                            {warrantyMeta.is_required ? " *" : ""}
+                          </span>
+                          {locked && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+                        </label>
+                        <input
+                          id="detail-warranty-claim-number"
+                          type="text"
+                          class="mono-num"
+                          disabled={locked}
+                          placeholder={warrantyMeta.placeholder || "Claim / Dispatch #"}
+                          value={warrantyClaimDraft}
+                          onInput={(e) => setWarrantyClaimDraft((e.target as HTMLInputElement).value)}
+                          onBlur={() => {
+                            if (!locked && warrantyClaimDraft !== warrantyClaimBaseline) {
+                              void handleSaveWarrantyFields();
+                            }
+                          }}
+                        />
+                      </div>
+                    );
+                  })()}
+                  {!approvalMeta.is_hidden && (() => {
+                    const locked = editDisabled || !approvalMeta.can_edit;
+                    return (
+                      <div class={`form-group${locked ? " is-field-locked" : ""}`} style={{ marginBottom: 0 }}>
+                        <label htmlFor="detail-approval-number" class="field-label-with-lock">
+                          <span>
+                            {approvalMeta.label}
+                            {approvalMeta.is_required ? " *" : (
+                              <> <span class="text-muted" style={{ fontWeight: 400 }}>(optional)</span></>
+                            )}
+                          </span>
+                          {locked && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+                        </label>
+                        <input
+                          id="detail-approval-number"
+                          type="text"
+                          class="mono-num"
+                          disabled={locked}
+                          placeholder={approvalMeta.placeholder || "Authorization #"}
+                          value={approvalNumberDraft}
+                          onInput={(e) => setApprovalNumberDraft((e.target as HTMLInputElement).value)}
+                          onBlur={() => {
+                            if (!locked && approvalNumberDraft !== approvalNumberBaseline) {
+                              void handleSaveWarrantyFields();
+                            }
+                          }}
+                        />
+                      </div>
+                    );
+                  })()}
+                </div>
+                {(warrantyFieldsDirty || savedWarrantyFields) && !editDisabled && (
+                  <div style={{ marginTop: "6px", display: "flex", alignItems: "center", gap: "8px" }}>
+                    {savedWarrantyFields && !warrantyFieldsDirty && (
+                      <span style={{ fontSize: "12px", fontWeight: 600, color: "#059669" }}>Saved</span>
+                    )}
+                    {warrantyFieldsDirty && (
+                      <button
+                        type="button"
+                        class="btn btn-primary btn-sm"
+                        disabled={savingWarrantyFields}
+                        onClick={() => void handleSaveWarrantyFields()}
+                      >
+                        {savingWarrantyFields ? "Saving..." : "Save Warranty Fields"}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
             <DynamicCustomFields
               entityType="job"
               values={customFieldsDraft}
@@ -872,7 +992,11 @@ export function JobDetail() {
                 dispatch_source: String(
                   customFieldsDraft.dispatch_source ?? customFieldsDraft.cf_dispatch_source ?? "",
                 ).trim(),
+                warranty_claim_number: warrantyClaimDraft.trim(),
+                approval_number: approvalNumberDraft.trim(),
               }}
+              hasNativeWarrantyNumber={warrantyBillingEnabled && !warrantyMeta.is_hidden}
+              hasNativeApprovalNumber={warrantyBillingEnabled && !approvalMeta.is_hidden}
               assignedTags={job.tags || []}
               readOnly={editDisabled}
               title="Custom Fields"

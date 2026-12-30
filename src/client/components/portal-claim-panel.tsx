@@ -821,12 +821,12 @@ export function PortalClaimPanel({
           <label class="flex items-start gap-2.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
             <input
               type="checkbox"
+              class="shrink-0 mt-0.5"
               checked={partialBillOvercap}
               onChange={(e) => setPartialBillOvercap((e.target as HTMLInputElement).checked)}
-              style={{ width: "auto", marginTop: "2px" }}
             />
-            <span>
-              <strong>Create Visit 2 Customer Invoice for Over-Cap Balance</strong>
+            <span class="min-w-0">
+              <strong class="block">Create Visit 2 Customer Invoice for Over-Cap Balance</strong>
               <span class="block text-slate-500 dark:text-slate-400">
                 Leaves any paid Visit 1 copay invoice untouched and creates a separate customer invoice for the customer-paid difference.
               </span>
@@ -905,12 +905,12 @@ export function PortalClaimPanel({
             <label class="flex items-start gap-2.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
               <input
                 type="checkbox"
+                class="shrink-0 mt-0.5"
                 checked={denyApplyCopayCredit}
                 onChange={(e) => setDenyApplyCopayCredit((e.target as HTMLInputElement).checked)}
-                style={{ width: "auto", marginTop: "2px" }}
               />
-              <span>
-                <strong>Apply Paid Copay Credit ({fmtUsd(summary?.customer_copay_amount)})</strong>
+              <span class="min-w-0">
+                <strong class="block">Apply Paid Copay Credit ({fmtUsd(summary?.customer_copay_amount)})</strong>
                 <span class="block text-slate-500 dark:text-slate-400">
                   Adds a credit line on the Visit 2 customer invoice for the diagnostic copay already collected on Visit 1.
                 </span>

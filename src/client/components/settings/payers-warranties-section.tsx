@@ -462,22 +462,9 @@ export function PayersWarrantiesSection({
               <p class="m-0 text-sm font-medium text-slate-800 dark:text-slate-200">
                 No payer profiles configured yet
               </p>
-              <p class="mt-1 mb-4 text-xs text-slate-500 dark:text-slate-400">
-                Load the starter templates (Home Warranty, ServicePower, Recall) or create a custom payer profile.
+              <p class="mt-1 mb-0 text-xs text-slate-500 dark:text-slate-400">
+                Use the header buttons above to load starter templates (Home Warranty, ServicePower, Recall) or create a custom payer profile.
               </p>
-              <div class="flex flex-wrap justify-center gap-2">
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  disabled={loadingPresets}
-                  onClick={() => void handleLoadStarterPresets()}
-                >
-                  <Sparkles size={14} /> Load Starter Payer Templates
-                </button>
-                <button type="button" class="btn btn-primary btn-sm" onClick={openCreateModal}>
-                  <Plus size={14} /> Add Payer Profile
-                </button>
-              </div>
             </div>
           ) : (
             <div class="table-scroll">
@@ -783,10 +770,11 @@ export function PayersWarrantiesSection({
             </div>
           </div>
 
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-slate-200 dark:border-slate-800 text-sm">
-            <label class="flex items-start gap-2 cursor-pointer">
+          <div class="flex flex-col gap-3 pt-3 border-t border-slate-200 dark:border-slate-800 text-sm">
+            <label class="flex items-start gap-2.5 cursor-pointer">
               <input
                 type="checkbox"
+                class="shrink-0 mt-0.5"
                 checked={draft.allow_variable_copay_split}
                 onChange={(e) =>
                   setDraft((d) => ({ ...d, allow_variable_copay_split: (e.target as HTMLInputElement).checked }))
@@ -796,15 +784,16 @@ export function PayersWarrantiesSection({
                 <strong class="block text-xs font-medium text-slate-900 dark:text-slate-100">
                   Allow Variable Copay Split
                 </strong>
-                <span class="text-xs text-slate-500 dark:text-slate-400">
+                <span class="block text-xs text-slate-500 dark:text-slate-400">
                   Split Diagnostic Total into Customer Copay + Payer Share
                 </span>
               </span>
             </label>
 
-            <label class="flex items-start gap-2 cursor-pointer">
+            <label class="flex items-start gap-2.5 cursor-pointer">
               <input
                 type="checkbox"
+                class="shrink-0 mt-0.5"
                 checked={draft.diagnostic_credits_toward_repair}
                 onChange={(e) =>
                   setDraft((d) => ({ ...d, diagnostic_credits_toward_repair: (e.target as HTMLInputElement).checked }))
@@ -814,15 +803,16 @@ export function PayersWarrantiesSection({
                 <strong class="block text-xs font-medium text-slate-900 dark:text-slate-100">
                   Diagnostic Credits Toward Repair
                 </strong>
-                <span class="text-xs text-slate-500 dark:text-slate-400">
+                <span class="block text-xs text-slate-500 dark:text-slate-400">
                   Credit paid customer copay when calculating caps or COD conversions
                 </span>
               </span>
             </label>
 
-            <label class="flex items-start gap-2 cursor-pointer">
+            <label class="flex items-start gap-2.5 cursor-pointer">
               <input
                 type="checkbox"
+                class="shrink-0 mt-0.5"
                 checked={draft.requires_pre_authorization}
                 onChange={(e) =>
                   setDraft((d) => ({ ...d, requires_pre_authorization: (e.target as HTMLInputElement).checked }))
@@ -832,15 +822,16 @@ export function PayersWarrantiesSection({
                 <strong class="block text-xs font-medium text-slate-900 dark:text-slate-100">
                   Requires Pre-Authorization
                 </strong>
-                <span class="text-xs text-slate-500 dark:text-slate-400">
+                <span class="block text-xs text-slate-500 dark:text-slate-400">
                   Show Estimate Submitted, Approve Full, Partial Cap, and Convert to COD controls
                 </span>
               </span>
             </label>
 
-            <label class="flex items-start gap-2 cursor-pointer">
+            <label class="flex items-start gap-2.5 cursor-pointer">
               <input
                 type="checkbox"
+                class="shrink-0 mt-0.5"
                 checked={draft.suppress_auto_customer_invoice}
                 onChange={(e) =>
                   setDraft((d) => ({ ...d, suppress_auto_customer_invoice: (e.target as HTMLInputElement).checked }))
@@ -850,15 +841,16 @@ export function PayersWarrantiesSection({
                 <strong class="block text-xs font-medium text-slate-900 dark:text-slate-100">
                   Suppress Auto Customer Invoice
                 </strong>
-                <span class="text-xs text-slate-500 dark:text-slate-400">
+                <span class="block text-xs text-slate-500 dark:text-slate-400">
                   Prevent automated $0 homeowner invoices on covered warranty/recall tickets
                 </span>
               </span>
             </label>
 
-            <label class="flex items-start gap-2 cursor-pointer">
+            <label class="flex items-start gap-2.5 cursor-pointer">
               <input
                 type="checkbox"
+                class="shrink-0 mt-0.5"
                 checked={draft.match_when_warranty_number_present}
                 onChange={(e) =>
                   setDraft((d) => ({
@@ -871,15 +863,16 @@ export function PayersWarrantiesSection({
                 <strong class="block text-xs font-medium text-slate-900 dark:text-slate-100">
                   Warranty # Fallback Trigger
                 </strong>
-                <span class="text-xs text-slate-500 dark:text-slate-400">
+                <span class="block text-xs text-slate-500 dark:text-slate-400">
                   Match if a ticket has a Warranty # and no Dispatch Source matched first
                 </span>
               </span>
             </label>
 
-            <label class="flex items-start gap-2 cursor-pointer">
+            <label class="flex items-start gap-2.5 cursor-pointer">
               <input
                 type="checkbox"
+                class="shrink-0 mt-0.5"
                 checked={draft.active}
                 onChange={(e) =>
                   setDraft((d) => ({ ...d, active: (e.target as HTMLInputElement).checked }))
@@ -889,7 +882,7 @@ export function PayersWarrantiesSection({
                 <strong class="block text-xs font-medium text-slate-900 dark:text-slate-100">
                   Profile Active
                 </strong>
-                <span class="text-xs text-slate-500 dark:text-slate-400">
+                <span class="block text-xs text-slate-500 dark:text-slate-400">
                   Available for auto-triggering and ticket payer selection
                 </span>
               </span>

@@ -656,6 +656,44 @@ export function DispatchBoard() {
     setDispatchNotesDraft(next);
   }, [selectedJob?.id, saveDispatchNotesForJob]);
 
+  const flushDispatchNotesDraft = useCallback(() => {
+    const snap = dispatchDraftRef.current;
+    if (snap.jobId && snap.value !== snap.baseline) {
+      void saveDispatchNotesForJob(snap.jobId, snap.value, snap.baseline);
+    }
+  }, [saveDispatchNotesForJob]);
+
+  const closeMapPopovers = useCallback(() => {
+    flushDispatchNotesDraft();
+    setSelectedJobId(null);
+    setSelectedTechId(null);
+    setTechTrailPoints([]);
+  }, [flushDispatchNotesDraft]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (commsDrawerJob || sequencingTech || showCreateJob || importDispatchFile || showFeedbackDrawer) {
+        return;
+      }
+      if (selectedJobId || selectedTechId) {
+        e.preventDefault();
+        closeMapPopovers();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    commsDrawerJob,
+    sequencingTech,
+    showCreateJob,
+    importDispatchFile,
+    showFeedbackDrawer,
+    selectedJobId,
+    selectedTechId,
+    closeMapPopovers,
+  ]);
+
   useEffect(() => {
     return () => {
       if (savedNoticeTimerRef.current) window.clearTimeout(savedNoticeTimerRef.current);
@@ -1402,15 +1440,24 @@ export function DispatchBoard() {
               jobs={mapFilteredJobs}
               selectedJobId={selectedJobId}
               routeOverlays={mapScope === "day" ? routeOverlays : []}
-              onSelectJob={(job) => setSelectedJobId(job.id)}
+              onSelectJob={(job) => {
+                if (job.id !== selectedJobId) flushDispatchNotesDraft();
+                setSelectedTechId(null);
+                setTechTrailPoints([]);
+                setCommsDrawerJob(null);
+                setSelectedJobId(job.id);
+              }}
               technicians={technicians}
               canViewLiveLocation={canViewLiveLocation}
               selectedTechId={selectedTechId}
               techTrailPoints={techTrailPoints}
               onSelectTechnician={(tech) => {
+                flushDispatchNotesDraft();
                 setSelectedJobId(null);
+                setCommsDrawerJob(null);
                 void loadTechTrail(tech);
               }}
+              onMapBackgroundClick={closeMapPopovers}
             />
 
             {canViewLiveLocation && selectedTechId && !selectedJob && (() => {
@@ -1447,10 +1494,7 @@ export function DispatchBoard() {
                       type="button"
                       class="btn-icon"
                       aria-label="Close trail"
-                      onClick={() => {
-                        setSelectedTechId(null);
-                        setTechTrailPoints([]);
-                      }}
+                      onClick={closeMapPopovers}
                     >
                       <X size={16} />
                     </button>
@@ -1474,7 +1518,7 @@ export function DispatchBoard() {
                   type="button"
                   class="btn-icon"
                   aria-label="Close popover"
-                  onClick={() => setSelectedJobId(null)}
+                  onClick={closeMapPopovers}
                 >
                   <X size={16} />
                 </button>
@@ -1795,7 +1839,13 @@ export function DispatchBoard() {
                 <button
                   type="button"
                   class="btn btn-sm"
-                  onClick={() => setCommsDrawerJob(selectedJob)}
+                  onClick={() => {
+                    flushDispatchNotesDraft();
+                    setCommsDrawerJob(selectedJob);
+                    setSelectedJobId(null);
+                    setSelectedTechId(null);
+                    setTechTrailPoints([]);
+                  }}
                 >
                   <MessageSquare size={13} /> Messages
                   {(unreadByJob[selectedJob.id]?.total ?? 0) > 0 ? ` (${unreadByJob[selectedJob.id].total})` : ""}

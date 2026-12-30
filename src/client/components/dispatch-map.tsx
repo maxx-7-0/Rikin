@@ -106,6 +106,7 @@ export function DispatchMap({
   selectedTechId = null,
   techTrailPoints = [],
   onSelectTechnician,
+  onMapBackgroundClick,
 }: {
   jobs: Job[];
   selectedJobId: string | null;
@@ -116,6 +117,7 @@ export function DispatchMap({
   selectedTechId?: string | null;
   techTrailPoints?: TechnicianLocationPoint[];
   onSelectTechnician?: (tech: Technician) => void;
+  onMapBackgroundClick?: () => void;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [engine, setEngine] = useState<"google" | "osm">(() => (canUseGoogleMapsJs() ? "google" : "osm"));
@@ -123,6 +125,10 @@ export function DispatchMap({
   onSelectRef.current = onSelectJob;
   const onSelectTechRef = useRef(onSelectTechnician);
   onSelectTechRef.current = onSelectTechnician;
+  const onMapBackgroundClickRef = useRef(onMapBackgroundClick);
+  onMapBackgroundClickRef.current = onMapBackgroundClick;
+  // Guardrail #1: belt-and-suspenders guard so marker clicks never immediately trigger map background dismiss
+  const lastMarkerClickAtRef = useRef(0);
 
   // Imperative refs for Google Maps
   const gMapRef = useRef<google.maps.Map | null>(null);
@@ -212,7 +218,12 @@ export function DispatchMap({
           fullscreenControl: true,
           internalUsageAttributionIds: [GMP_ATTRIBUTION_ID],
         };
-        gMapRef.current = new libs.mapsLib.Map(el, mapOptions);
+        const gMap = new libs.mapsLib.Map(el, mapOptions);
+        gMap.addListener("click", () => {
+          if (Date.now() - lastMarkerClickAtRef.current < 150) return;
+          onMapBackgroundClickRef.current?.();
+        });
+        gMapRef.current = gMap;
         syncGoogleMap();
       })();
     } else {
@@ -221,6 +232,10 @@ export function DispatchMap({
         maxZoom: 19,
         attribution: "&copy; OpenStreetMap contributors",
       }).addTo(map);
+      map.on("click", () => {
+        if (Date.now() - lastMarkerClickAtRef.current < 150) return;
+        onMapBackgroundClickRef.current?.();
+      });
       lMapRef.current = map;
       lLayerRef.current = L.layerGroup().addTo(map);
       syncLeafletMap();
@@ -312,7 +327,11 @@ export function DispatchMap({
         gmpClickable: true,
         zIndex: job.id === selectedJobId ? 20 : 10,
       });
-      marker.addListener("gmp-click", () => onSelectRef.current(job));
+      marker.addListener("gmp-click", (e: { domEvent?: Event }) => {
+        lastMarkerClickAtRef.current = Date.now();
+        e?.domEvent?.stopPropagation?.();
+        onSelectRef.current(job);
+      });
       gMarkersRef.current.push(marker);
     }
 
@@ -329,7 +348,11 @@ export function DispatchMap({
         gmpClickable: true,
         zIndex: tech.id === selectedTechId ? 40 : 30,
       });
-      marker.addListener("gmp-click", () => onSelectTechRef.current?.(tech));
+      marker.addListener("gmp-click", (e: { domEvent?: Event }) => {
+        lastMarkerClickAtRef.current = Date.now();
+        e?.domEvent?.stopPropagation?.();
+        onSelectTechRef.current?.(tech);
+      });
       gMarkersRef.current.push(marker);
     }
 
@@ -391,7 +414,11 @@ export function DispatchMap({
         iconAnchor: [17, 34],
       });
       const marker = L.marker(pos, { icon }).addTo(layer);
-      marker.on("click", () => onSelectRef.current(job));
+      marker.on("click", (e: L.LeafletMouseEvent) => {
+        lastMarkerClickAtRef.current = Date.now();
+        L.DomEvent.stopPropagation(e);
+        onSelectRef.current(job);
+      });
     }
 
     const techLatLngs: L.LatLngExpression[] = [];
@@ -415,7 +442,11 @@ export function DispatchMap({
       });
       const marker = L.marker(pos, { icon, zIndexOffset: isSelected ? 600 : 400 }).addTo(layer);
       marker.bindTooltip(`${tech.name} · Live GPS (${freshness.ageLabel})${accSuffix}`, { direction: "top" });
-      marker.on("click", () => onSelectTechRef.current?.(tech));
+      marker.on("click", (e: L.LeafletMouseEvent) => {
+        lastMarkerClickAtRef.current = Date.now();
+        L.DomEvent.stopPropagation(e);
+        onSelectTechRef.current?.(tech);
+      });
     }
 
     const viewportKey = `osm|${coordsKey}|${routesKey}|${latLngs.length === 0 ? liveTechsKey : ""}`;

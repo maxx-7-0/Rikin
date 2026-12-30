@@ -65,6 +65,8 @@ export function CreateJob({
   const addressMeta = getCoreFieldMeta("job", "address");
   const notesMeta = getCoreFieldMeta("job", "notes");
   const dispatchSourceMeta = getCoreFieldMeta("job", "dispatch_source");
+  const warrantyMeta = getCoreFieldMeta("job", "warranty_claim_number");
+  const approvalMeta = getCoreFieldMeta("job", "approval_number");
   const canAssignDispatch = hasPermission("action.jobs.assign_dispatch");
   const canManageDispatchNotes = hasPermission("action.jobs.dispatch_notes");
   const isAdminOrDispatcher =
@@ -147,8 +149,12 @@ export function CreateJob({
         tag_ids: selectedTagIds,
         ...(warrantyBillingEnabled
           ? {
-              warranty_claim_number: warrantyClaimNumber.trim() || undefined,
-              approval_number: approvalNumber.trim() || undefined,
+              ...(warrantyMeta.can_edit && !warrantyMeta.is_hidden
+                ? { warranty_claim_number: warrantyClaimNumber.trim() || undefined }
+                : {}),
+              ...(approvalMeta.can_edit && !approvalMeta.is_hidden
+                ? { approval_number: approvalNumber.trim() || undefined }
+                : {}),
               ...(isAdminOrDispatcher
                 ? {
                     billing_mode: billingMode,
@@ -363,28 +369,52 @@ export function CreateJob({
               )}
               {warrantyBillingEnabled && (
                 <>
-                  <div class="form-group">
-                    <label htmlFor="job-warranty-claim-number">Warranty #</label>
-                    <input
-                      id="job-warranty-claim-number"
-                      type="text"
-                      placeholder="Claim / Dispatch #"
-                      value={warrantyClaimNumber}
-                      onInput={(e) => setWarrantyClaimNumber((e.target as HTMLInputElement).value)}
-                    />
-                  </div>
-                  <div class="form-group">
-                    <label htmlFor="job-approval-number">
-                      Approval # <span class="text-muted" style={{ fontWeight: 400 }}>(optional)</span>
-                    </label>
-                    <input
-                      id="job-approval-number"
-                      type="text"
-                      placeholder="Authorization #"
-                      value={approvalNumber}
-                      onInput={(e) => setApprovalNumber((e.target as HTMLInputElement).value)}
-                    />
-                  </div>
+                  {!warrantyMeta.is_hidden && (
+                    <div class={`form-group${!warrantyMeta.can_edit ? " is-field-locked" : ""}`}>
+                      <label htmlFor="job-warranty-claim-number" class="field-label-with-lock">
+                        <span>
+                          {warrantyMeta.label}
+                          {warrantyMeta.is_required ? " *" : ""}
+                        </span>
+                        {!warrantyMeta.can_edit && (
+                          <span class="field-lock-hint"><Lock size={11} /> Read-only</span>
+                        )}
+                      </label>
+                      <input
+                        id="job-warranty-claim-number"
+                        type="text"
+                        disabled={!warrantyMeta.can_edit}
+                        required={warrantyMeta.is_required && warrantyMeta.can_edit}
+                        placeholder={warrantyMeta.placeholder || "Claim / Dispatch #"}
+                        value={warrantyClaimNumber}
+                        onInput={(e) => setWarrantyClaimNumber((e.target as HTMLInputElement).value)}
+                      />
+                    </div>
+                  )}
+                  {!approvalMeta.is_hidden && (
+                    <div class={`form-group${!approvalMeta.can_edit ? " is-field-locked" : ""}`}>
+                      <label htmlFor="job-approval-number" class="field-label-with-lock">
+                        <span>
+                          {approvalMeta.label}
+                          {approvalMeta.is_required ? " *" : (
+                            <> <span class="text-muted" style={{ fontWeight: 400 }}>(optional)</span></>
+                          )}
+                        </span>
+                        {!approvalMeta.can_edit && (
+                          <span class="field-lock-hint"><Lock size={11} /> Read-only</span>
+                        )}
+                      </label>
+                      <input
+                        id="job-approval-number"
+                        type="text"
+                        disabled={!approvalMeta.can_edit}
+                        required={approvalMeta.is_required && approvalMeta.can_edit}
+                        placeholder={approvalMeta.placeholder || "Authorization #"}
+                        value={approvalNumber}
+                        onInput={(e) => setApprovalNumber((e.target as HTMLInputElement).value)}
+                      />
+                    </div>
+                  )}
                   {isAdminOrDispatcher && (
                     <>
                       <div class="form-group">
@@ -529,7 +559,11 @@ export function CreateJob({
                 address,
                 notes,
                 dispatch_source: dispatchSourceValue,
+                warranty_claim_number: warrantyClaimNumber.trim(),
+                approval_number: approvalNumber.trim(),
               }}
+              hasNativeWarrantyNumber={warrantyBillingEnabled && !warrantyMeta.is_hidden}
+              hasNativeApprovalNumber={warrantyBillingEnabled && !approvalMeta.is_hidden}
               assignedTags={getAllowedTags("job").filter((t) => selectedTagIds.includes(t.id))}
             />
           </div>

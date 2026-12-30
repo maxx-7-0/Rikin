@@ -38,6 +38,7 @@ import { MapsRoutingSettingsSection } from "./settings/maps-routing-section";
 import { WebhooksApiSettingsSection } from "./settings/webhooks-api-section";
 import { IndustryPresetLoaderCard } from "./settings/industry-preset-card";
 import { QuickNotePresetsCard } from "./settings/quick-note-presets-card";
+import { PayersWarrantiesSection } from "./settings/payers-warranties-section";
 
 export type SettingsTab = SettingsTopTabId;
 
@@ -262,6 +263,18 @@ export function SettingsView({
             <AccountingSettingsTab
               onSaved={() => refreshWorkspace()}
               onBanner={setSavedBanner}
+              onError={setError}
+            />
+          );
+        }
+        if (activeSubTabId === "payers") {
+          return requiresPinUnlock ? (
+            renderSudoGate("Payers & Warranties")
+          ) : (
+            <PayersWarrantiesSection
+              workspace={workspace}
+              onWorkspaceUpdated={() => refreshWorkspace()}
+              onSavedBanner={setSavedBanner}
               onError={setError}
             />
           );

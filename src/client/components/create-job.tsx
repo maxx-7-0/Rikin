@@ -9,7 +9,7 @@ import { EquipmentDialog } from "./equipment-forms";
 import { AddressAutocomplete } from "./address-autocomplete";
 import { EntityTagsPicker } from "./entity-tags-picker";
 import { DynamicCustomFields } from "./dynamic-custom-fields";
-import type { Asset, Job, JobTemplate } from "../types";
+import type { Asset, BillingPayer, Job, JobBillingMode, JobTemplate } from "../types";
 
 export function CreateJob({
   onClose,
@@ -22,7 +22,7 @@ export function CreateJob({
   initialDate?: string;
   onCreated?: (job: Job) => void;
 }) {
-  const { addJob, customerLookup, technicianLookup, serviceTypes, getCoreFieldMeta, getAllowedTags, hasPermission } = useApp();
+  const { addJob, customerLookup, technicianLookup, serviceTypes, getCoreFieldMeta, getAllowedTags, hasPermission, workspace, authStatus } = useApp();
 
   useBackLayer({
     open: true,
@@ -49,6 +49,11 @@ export function CreateJob({
   const [templateId, setTemplateId] = useState("");
   const [customFields, setCustomFields] = useState<Record<string, unknown>>({});
   const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
+  const [warrantyClaimNumber, setWarrantyClaimNumber] = useState("");
+  const [approvalNumber, setApprovalNumber] = useState("");
+  const [billingMode, setBillingMode] = useState<JobBillingMode>("cod");
+  const [payerId, setPayerId] = useState("");
+  const [payers, setPayers] = useState<BillingPayer[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
 
@@ -60,6 +65,13 @@ export function CreateJob({
   const notesMeta = getCoreFieldMeta("job", "notes");
   const dispatchSourceMeta = getCoreFieldMeta("job", "dispatch_source");
   const canAssignDispatch = hasPermission("action.jobs.assign_dispatch");
+  const isAdminOrDispatcher =
+    !authStatus.rbacEnabled ||
+    Boolean(authStatus.user?.isSystemAdmin) ||
+    authStatus.user?.role === "admin" ||
+    authStatus.user?.role === "dispatcher" ||
+    canAssignDispatch;
+  const warrantyBillingEnabled = Boolean(workspace.warranty_billing_enabled);
   const dispatchSourceValue = String(
     customFields.dispatch_source ?? customFields.cf_dispatch_source ?? "",
   ).trim();
@@ -71,8 +83,15 @@ export function CreateJob({
         if (active) setTemplates(res.templates || []);
       })
       .catch(() => undefined);
+    if (warrantyBillingEnabled && isAdminOrDispatcher) {
+      void api<{ payers: BillingPayer[] }>("GET", "/api/settings/billing/payers?include_inactive=false")
+        .then((res) => {
+          if (active) setPayers(res.payers || []);
+        })
+        .catch(() => undefined);
+    }
     return () => { active = false; };
-  }, []);
+  }, [warrantyBillingEnabled, isAdminOrDispatcher]);
 
   const applyTemplate = (id: string) => {
     setTemplateId(id);
@@ -123,6 +142,18 @@ export function CreateJob({
         notes: notesMeta.can_edit ? notes : "",
         custom_fields: customFields,
         tag_ids: selectedTagIds,
+        ...(warrantyBillingEnabled
+          ? {
+              warranty_claim_number: warrantyClaimNumber.trim() || undefined,
+              approval_number: approvalNumber.trim() || undefined,
+              ...(isAdminOrDispatcher
+                ? {
+                    billing_mode: billingMode,
+                    payer_id: billingMode === "cod" ? null : payerId || null,
+                  }
+                : {}),
+            }
+          : {}),
       });
       onClose();
       onCreated?.(job);
@@ -326,6 +357,82 @@ export function CreateJob({
                     ))}
                   </select>
                 </div>
+              )}
+              {warrantyBillingEnabled && (
+                <>
+                  <div class="form-group">
+                    <label htmlFor="job-warranty-claim-number">Warranty #</label>
+                    <input
+                      id="job-warranty-claim-number"
+                      type="text"
+                      placeholder="Claim / Dispatch #"
+                      value={warrantyClaimNumber}
+                      onInput={(e) => setWarrantyClaimNumber((e.target as HTMLInputElement).value)}
+                    />
+                  </div>
+                  <div class="form-group">
+                    <label htmlFor="job-approval-number">
+                      Approval # <span class="text-muted" style={{ fontWeight: 400 }}>(optional)</span>
+                    </label>
+                    <input
+                      id="job-approval-number"
+                      type="text"
+                      placeholder="Authorization #"
+                      value={approvalNumber}
+                      onInput={(e) => setApprovalNumber((e.target as HTMLInputElement).value)}
+                    />
+                  </div>
+                  {isAdminOrDispatcher && (
+                    <>
+                      <div class="form-group">
+                        <label htmlFor="job-billing-mode">Billing Mode</label>
+                        <select
+                          id="job-billing-mode"
+                          value={billingMode}
+                          onChange={(e) => {
+                            const nextMode = (e.target as HTMLSelectElement).value as JobBillingMode;
+                            setBillingMode(nextMode);
+                            if (nextMode === "cod") setPayerId("");
+                          }}
+                        >
+                          <option value="cod">COD (Customer Direct)</option>
+                          <option value="home_warranty">Home Warranty</option>
+                          <option value="oem_warranty">OEM Warranty</option>
+                          <option value="recall">Recall / No-Charge</option>
+                        </select>
+                      </div>
+                      <div class="form-group">
+                        <label htmlFor="job-payer-profile">Payer Profile</label>
+                        <select
+                          id="job-payer-profile"
+                          value={payerId}
+                          disabled={billingMode === "cod"}
+                          onChange={(e) => {
+                            const nextId = (e.target as HTMLSelectElement).value;
+                            setPayerId(nextId);
+                            const matched = payers.find((p) => p.id === nextId);
+                            if (matched && billingMode === "cod") {
+                              setBillingMode(
+                                matched.payer_type === "oem_warranty"
+                                  ? "oem_warranty"
+                                  : matched.payer_type === "recall"
+                                    ? "recall"
+                                    : "home_warranty",
+                              );
+                            }
+                          }}
+                        >
+                          <option value="">Auto-match / None</option>
+                          {payers.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </>
+                  )}
+                </>
               )}
               <div class="form-group full-width">
                 <AssetPicker key={customerId} customerId={customerId} value={assetId} onChange={setAssetId} initialAsset={initialAsset} />

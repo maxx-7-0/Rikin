@@ -15,6 +15,10 @@ import { buildZipArchive } from "../lib/zip-packager.js";
 import { ensureCustomizationSchema, getActiveCustomFieldDefinitions } from "../fsm-customization.js";
 import { geocodeAndPersistJobAddress } from "../fsm-extensions.js";
 import { parseCustomFieldsJson, type CustomFieldDefinition } from "../../shared/field-rules.js";
+import {
+  applyAutoTriggerPayerForJob,
+  ensureMultiPayerSchema,
+} from "../lib/multi-payer-billing.js";
 
 const ErrorSchema = z.object({ error: z.string(), code: z.string().optional() });
 const IdParam = z.object({ id: z.string().uuid() });
@@ -1023,6 +1027,11 @@ bridgeApp.openapi(
         content: json(
           z.object({
             dispatchNumber: z.string().trim().min(1, "dispatchNumber is required").max(120),
+            warrantyClaimNumber: z.string().trim().max(120).optional(),
+            warrantyNumber: z.string().trim().max(120).optional(),
+            approvalNumber: z.string().trim().max(120).optional(),
+            authNumber: z.string().trim().max(120).optional(),
+            dispatchSource: z.string().trim().max(120).optional(),
             profileId: z.string().uuid().optional(),
             profileName: z.string().trim().max(120).optional(),
             defaultTag: z.string().trim().max(48).optional(),
@@ -1257,11 +1266,25 @@ bridgeApp.openapi(
       noteLines.push(`Arrival window: ${arrivalWindow}`);
     }
 
+    await ensureMultiPayerSchema();
+    const nativeWarrantyClaimNumber = (
+      body.warrantyClaimNumber ||
+      body.warrantyNumber ||
+      dispatchNumber ||
+      ""
+    ).trim();
+    const nativeApprovalNumber = (body.approvalNumber || body.authNumber || "").trim();
+    const effectiveDispatchSource = (body.dispatchSource || effectiveProfileName || "").trim();
+    if (effectiveDispatchSource && !mappedCustomFields.values.dispatch_source) {
+      mappedCustomFields.values.dispatch_source = effectiveDispatchSource;
+    }
+
     const createdJob = await get<{ id: string }>(
       `INSERT INTO jobs (
          identifier, customer_id, asset_id, status, priority,
-         scheduled_date, scheduled_time, duration, price, address, notes, custom_fields
-       ) VALUES (?, ?, ?, 'scheduled', 'normal', ?, ?, 60, 0, ?, ?, ?)
+         scheduled_date, scheduled_time, duration, price, address, notes, custom_fields,
+         warranty_claim_number, approval_number
+       ) VALUES (?, ?, ?, 'scheduled', 'normal', ?, ?, 60, 0, ?, ?, ?, ?, ?)
        RETURNING id`,
       [
         identifier,
@@ -1272,6 +1295,8 @@ bridgeApp.openapi(
         fullAddress,
         noteLines.join("\n"),
         JSON.stringify(mappedCustomFields.values),
+        nativeWarrantyClaimNumber,
+        nativeApprovalNumber,
       ],
     );
     const jobId = createdJob!.id;
@@ -1295,6 +1320,15 @@ bridgeApp.openapi(
     const tagToApply = (body.defaultTag || profile?.default_tag || "").trim();
     const tagApplied = tagToApply ? await ensureAndAttachDefaultTag(jobId, tagToApply) : null;
 
+    // 5b. Auto-trigger matching Payer Profile (dispatch_source first, then warranty #) when enabled
+    const payerAutoMatch = await applyAutoTriggerPayerForJob({
+      jobId,
+      dispatchSource: effectiveDispatchSource,
+      warrantyClaimNumber: nativeWarrantyClaimNumber,
+      approvalNumber: nativeApprovalNumber,
+      actorName: "Browser Bridge",
+    });
+
     // 6. Auto-geocode the newly imported job address in the background so imports stay instant
     if (fullAddress) {
       void geocodeAndPersistJobAddress({
@@ -1312,6 +1346,11 @@ bridgeApp.openapi(
         identifier,
         deduplicated: false,
         tagApplied,
+        warranty_claim_number: nativeWarrantyClaimNumber,
+        approval_number: nativeApprovalNumber,
+        billing_mode: payerAutoMatch.billing_mode,
+        payer_id: payerAutoMatch.payer?.id ?? null,
+        payer_tags_applied: payerAutoMatch.tags_applied,
       },
       200,
     );

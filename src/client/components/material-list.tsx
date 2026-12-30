@@ -11,11 +11,10 @@ import { QrLabelModal, type QrLabelTarget } from "./qr-label-modal";
 import {
   formatUnitStatusLabel,
   PartUnitDetailModal,
-  ReceiveUnitsModal,
   RmaWorkflowModal,
   unitStatusClass,
 } from "./part-unit-modals";
-import { AiInvoiceModal, type InvoiceManualFallback } from "./ai-invoice-modal";
+import { MatchConfirmSheet } from "./match-confirm-sheet";
 import { EntityTagBadges, EntityTagsPicker } from "./entity-tags-picker";
 import { DynamicCustomFields } from "./dynamic-custom-fields";
 import { TagFilterBar } from "./tag-filter-bar";
@@ -25,6 +24,7 @@ import {
   AlertTriangle,
   ArrowRightLeft,
   Box,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   ClipboardList,
@@ -62,13 +62,14 @@ interface StockMatrixItem {
   awaiting_return_qty: number;
   total_units: number;
   in_stock_units: number;
+  in_transit_units?: number;
   rma_open_units: number;
   used_units: number;
   custom_fields?: Record<string, unknown>;
   tags?: EntityTagBadge[];
 }
 
-type UnitFilterTab = "on_hand" | "with_tech" | "used" | "rma" | "all";
+type UnitFilterTab = "in_transit" | "on_hand" | "with_tech" | "used" | "rma" | "all";
 
 function formatShortDate(raw?: string): string {
   if (!raw) return "—";
@@ -107,18 +108,26 @@ export function MaterialList() {
   const canManageWarehouses = hasPermission("action.fleet.manage_warehouses");
   const canAddAnyLocation = canManageVans || canManageWarehouses;
 
-  const initialQueryLocationId =
-    typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("location") : null;
+  const initialSearchParams =
+    typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
+  const initialQueryLocationId = initialSearchParams?.get("location") || null;
+  const initialQueryTab = initialSearchParams?.get("tab") || null;
+  const initialQueryBox = initialSearchParams?.get("box") || null;
 
   const [activeView, setActiveView] = useState<"stock" | "boxes" | "rmas">(
-    initialQueryLocationId && hasPermission("tab.inventory")
-      ? "stock"
-      : hasPermission("tab.inventory")
-        ? "stock"
-        : canViewBoxes
-          ? "boxes"
-          : "rmas",
+    initialQueryTab === "boxes" && canViewBoxes
+      ? "boxes"
+      : initialQueryTab === "rmas" && canViewRmas
+        ? "rmas"
+        : initialQueryLocationId && hasPermission("tab.inventory")
+          ? "stock"
+          : hasPermission("tab.inventory")
+            ? "stock"
+            : canViewBoxes
+              ? "boxes"
+              : "rmas",
   );
+  const [focusedBoxCode, setFocusedBoxCode] = useState<string | null>(initialQueryBox);
   const [locations, setLocations] = useState<StockLocation[]>([]);
   const [stockItems, setStockItems] = useState<StockMatrixItem[]>([]);
   const [assignedLocId, setAssignedLocId] = useState<string | null>(null);
@@ -142,9 +151,11 @@ export function MaterialList() {
   const [showCreate, setShowCreate] = useState(false);
   const [showScanner, setShowScanner] = useState(false);
   const [showNewLoc, setShowNewLoc] = useState(false);
-  const [showAiInvoiceModal, setShowAiInvoiceModal] = useState(false);
-  const [manualFallback, setManualFallback] = useState<InvoiceManualFallback | null>(null);
-  const [receiveModalMat, setReceiveModalMat] = useState<StockMatrixItem | null | "any">(null);
+  const [matchConfirmState, setMatchConfirmState] = useState<{
+    mode: "invoice_upload" | "manual" | "scanned_unit";
+    presetMaterial?: Material | null;
+    scannedUnit?: PartUnit | null;
+  } | null>(null);
   const [transferModal, setTransferModal] = useState<{ item: StockMatrixItem } | null>(null);
   const [qrTarget, setQrTarget] = useState<QrLabelTarget | null>(null);
   const [scannedBox, setScannedBox] = useState<PartsBox | null>(null);
@@ -153,6 +164,28 @@ export function MaterialList() {
     unit: PartUnit;
     action?: "request" | "mark_shipped" | "mark_credited" | "cancel";
   } | null>(null);
+
+  // Sync deep-link query params (?tab=boxes&box=BO-xxxx or ?tab=rmas) on mount, hydration, and navigation
+  useEffect(() => {
+    const syncFromUrl = () => {
+      const params = new URLSearchParams(window.location.search);
+      const tab = params.get("tab");
+      const box = params.get("box");
+      if (tab === "boxes" && canViewBoxes) {
+        setActiveView("boxes");
+        setFocusedBoxCode(box || null);
+      } else if (tab === "rmas" && canViewRmas) {
+        setActiveView("rmas");
+      }
+    };
+    syncFromUrl();
+    window.addEventListener("popstate", syncFromUrl);
+    window.addEventListener("rikin:route-change", syncFromUrl);
+    return () => {
+      window.removeEventListener("popstate", syncFromUrl);
+      window.removeEventListener("rikin:route-change", syncFromUrl);
+    };
+  }, [canViewBoxes, canViewRmas]);
 
   useBackLayer({
     open: showNewLoc,
@@ -558,6 +591,8 @@ export function MaterialList() {
 
   const filterUnitsForTab = (units: PartUnit[], tab: UnitFilterTab): PartUnit[] => {
     switch (tab) {
+      case "in_transit":
+        return units.filter((u) => u.status === "in_transit");
       case "on_hand":
         return units.filter((u) => u.status === "in_stock");
       case "with_tech":
@@ -582,14 +617,14 @@ export function MaterialList() {
 
   return (
     <div class="page">
-      <div class="page-header">
-        <div>
+      <div class="page-header flex-col items-stretch lg:flex-row lg:items-center gap-3">
+        <div class="min-w-0 flex-1">
           <h1>Materials &amp; Serialized Part Inventory</h1>
           <p class="text-muted">
             Cataloged by actual Manufacturer Part Number (MPN) with expandable <span class="mono-num">P-xxxx</span> physical units, distributor invoice provenance, job Parts Boxes (<span class="mono-num">BO-xxxx</span>), and vendor RMAs.
           </p>
         </div>
-        <div class="page-header-right">
+        <div class="page-header-right flex-wrap">
           <button type="button" class="btn" onClick={() => navigate("/parts-queue")}>
             <ClipboardList size={15} /> POs &amp; Parts Queue
           </button>
@@ -623,7 +658,7 @@ export function MaterialList() {
               data-tour="ai-invoice-importer-btn"
               class="btn"
               disabled={readOnly}
-              onClick={() => setShowAiInvoiceModal(true)}
+              onClick={() => setMatchConfirmState({ mode: "invoice_upload" })}
             >
               <FileUp size={15} /> Upload Invoice PDF / Image
             </button>
@@ -633,10 +668,7 @@ export function MaterialList() {
               type="button"
               class="btn btn-primary"
               disabled={readOnly}
-              onClick={() => {
-                setManualFallback(null);
-                setReceiveModalMat("any");
-              }}
+              onClick={() => setMatchConfirmState({ mode: "manual", presetMaterial: null })}
             >
               <PackagePlus size={15} /> Receive Units
             </button>
@@ -701,6 +733,7 @@ export function MaterialList() {
 
       {activeView === "boxes" ? (
         <PartsBoxesPanel
+          initialBoxCode={focusedBoxCode}
           onChanged={async () => {
             await Promise.all([loadStockMatrix(), refresh(), refreshExpandedUnits()]);
           }}
@@ -968,7 +1001,10 @@ export function MaterialList() {
             {displayItems.length === 0 && !showCreate ? (
               <div class="empty-state">
                 <p>{normalizedQuery ? `No parts matching "${searchQuery}"` : "No catalog parts yet"}</p>
-                <button class="btn btn-primary" onClick={() => setReceiveModalMat("any")}>
+                <button
+                  class="btn btn-primary"
+                  onClick={() => setMatchConfirmState({ mode: "manual", presetMaterial: null })}
+                >
                   Receive your first parts
                 </button>
               </div>
@@ -1386,6 +1422,11 @@ export function MaterialList() {
                                     {m.awaiting_return_qty} awaiting re-shelf
                                   </div>
                                 )}
+                                {m.in_transit_units != null && m.in_transit_units > 0 && (
+                                  <div class="unit-status-warn mono-num" style={{ fontSize: "11px" }}>
+                                    {m.in_transit_units} in transit
+                                  </div>
+                                )}
                                 {m.rma_open_units > 0 && (
                                   <div class="unit-status-warn mono-num" style={{ fontSize: "11px" }}>
                                     {m.rma_open_units} open RMA
@@ -1397,9 +1438,11 @@ export function MaterialList() {
                                   <button
                                     type="button"
                                     class="btn-icon"
-                                    title="Receive Units & Generate P-xxxx IDs"
+                                    title="Receive Units & Match Incoming"
                                     disabled={readOnly}
-                                    onClick={() => setReceiveModalMat(m)}
+                                    onClick={() =>
+                                      setMatchConfirmState({ mode: "manual", presetMaterial: m as unknown as Material })
+                                    }
                                   >
                                     <PackagePlus size={14} />
                                   </button>
@@ -1511,10 +1554,11 @@ export function MaterialList() {
                                     />
                                   </div>
                                 )}
-                                <div class="unit-ledger-toolbar">
-                                  <div class="unit-ledger-tabs">
+                                <div class="unit-ledger-toolbar flex-wrap gap-2">
+                                  <div class="unit-ledger-tabs flex-wrap">
                                     {(
                                       [
+                                        ["in_transit", `In Transit (${unitList.filter((u) => u.status === "in_transit").length})`],
                                         ["on_hand", `On Hand (${unitList.filter((u) => u.status === "in_stock").length})`],
                                         [
                                           "with_tech",
@@ -1538,7 +1582,7 @@ export function MaterialList() {
                                     ))}
                                   </div>
 
-                                  <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+                                  <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
                                     {filteredUnits.length > 0 && (
                                       <button
                                         type="button"
@@ -1558,7 +1602,9 @@ export function MaterialList() {
                                       type="button"
                                       class="btn btn-sm btn-primary"
                                       disabled={readOnly}
-                                      onClick={() => setReceiveModalMat(m)}
+                                      onClick={() =>
+                                        setMatchConfirmState({ mode: "manual", presetMaterial: m as unknown as Material })
+                                      }
                                     >
                                       <PackagePlus size={13} /> + Receive Units
                                     </button>
@@ -1580,8 +1626,8 @@ export function MaterialList() {
                                         <th>Unit ID</th>
                                         <th>Source Distributor &amp; Invoice #</th>
                                         <th>Status &amp; Custody</th>
-                                        <th>Location / Job</th>
-                                        <th class="text-right">{canViewCosts ? "Cost & Received" : "Received"}</th>
+                                        <th>Location / Waiting Job</th>
+                                        <th class="text-right">{canViewCosts ? "Cost & Date / ETA" : "Date / ETA"}</th>
                                         <th class="text-right">Actions</th>
                                       </tr>
                                     </thead>
@@ -1610,6 +1656,7 @@ export function MaterialList() {
                                                   ? `Inv #${u.distributor_invoice_number}`
                                                   : "No invoice #",
                                                 u.purchase_order_identifier || "",
+                                                u.tracking_number ? `Trk ${u.tracking_number}` : "",
                                               ]
                                                 .filter(Boolean)
                                                 .join(" · ")}
@@ -1619,6 +1666,11 @@ export function MaterialList() {
                                             <span class={unitStatusClass(u.status)}>
                                               {formatUnitStatusLabel(u.status)}
                                             </span>
+                                            {u.status === "in_transit" && u.expected_eta && (
+                                              <div class="mono-num text-amber-700 dark:text-amber-300" style={{ fontSize: "11px" }}>
+                                                ETA {u.expected_eta}
+                                              </div>
+                                            )}
                                             {u.rma_number && (
                                               <div class="mono-num text-muted" style={{ fontSize: "11px" }}>
                                                 RMA {u.rma_number}
@@ -1647,10 +1699,28 @@ export function MaterialList() {
                                                 {u.unit_cost != null ? `$${Number(u.unit_cost).toFixed(2)}` : "—"}
                                               </div>
                                             )}
-                                            <div class="text-muted">{formatShortDate(u.received_at)}</div>
+                                            <div class="text-muted">
+                                              {u.status === "in_transit"
+                                                ? u.expected_eta
+                                                  ? `ETA ${u.expected_eta}`
+                                                  : "In Transit"
+                                                : formatShortDate(u.received_at)}
+                                            </div>
                                           </td>
                                           <td class="text-right">
                                             <div class="action-btns" style={{ justifyContent: "flex-end" }}>
+                                              {u.status === "in_transit" && canReceiveMint && (
+                                                <button
+                                                  type="button"
+                                                  class="btn btn-sm btn-primary"
+                                                  disabled={readOnly}
+                                                  onClick={() =>
+                                                    setMatchConfirmState({ mode: "scanned_unit", scannedUnit: u })
+                                                  }
+                                                >
+                                                  <CheckCircle2 size={12} /> Match &amp; Confirm
+                                                </button>
+                                              )}
                                               <button
                                                 type="button"
                                                 class="btn-icon"
@@ -1739,7 +1809,9 @@ export function MaterialList() {
                       type="button"
                       class="btn btn-sm btn-primary"
                       disabled={readOnly}
-                      onClick={() => setReceiveModalMat(m)}
+                      onClick={() =>
+                        setMatchConfirmState({ mode: "manual", presetMaterial: m as unknown as Material })
+                      }
                     >
                       <PackagePlus size={13} /> Receive Units
                     </button>
@@ -1766,11 +1838,13 @@ export function MaterialList() {
                               display: "flex",
                               justifyContent: "space-between",
                               alignItems: "center",
+                              gap: "8px",
+                              flexWrap: "wrap",
                               padding: "6px 0",
                               borderBottom: "1px solid var(--border)",
                             }}
                           >
-                            <div>
+                            <div class="min-w-0">
                               <button
                                 type="button"
                                 class="link-btn mono-num text-bold"
@@ -1781,12 +1855,23 @@ export function MaterialList() {
                               <div class="text-muted" style={{ fontSize: "11.5px" }}>
                                 {u.distributor_name || "—"}
                                 {u.distributor_invoice_number ? ` · Inv #${u.distributor_invoice_number}` : ""}
+                                {u.status === "in_transit" && u.expected_eta ? ` · ETA ${u.expected_eta}` : ""}
+                                {u.job_identifier ? ` · ${u.job_identifier}` : ""}
                               </div>
                               <div class={unitStatusClass(u.status)} style={{ fontSize: "11.5px" }}>
                                 {formatUnitStatusLabel(u.status)}
                               </div>
                             </div>
-                            <div style={{ display: "flex", gap: "6px" }}>
+                            <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+                              {u.status === "in_transit" && canReceiveMint && (
+                                <button
+                                  type="button"
+                                  class="btn btn-sm btn-primary"
+                                  onClick={() => setMatchConfirmState({ mode: "scanned_unit", scannedUnit: u })}
+                                >
+                                  <CheckCircle2 size={12} /> Match
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 class="btn-icon"
@@ -1794,13 +1879,15 @@ export function MaterialList() {
                               >
                                 <QrCode size={14} />
                               </button>
-                              <button
-                                type="button"
-                                class="btn btn-sm"
-                                onClick={() => setRmaModalState({ unit: u })}
-                              >
-                                RMA
-                              </button>
+                              {u.status !== "in_transit" && (
+                                <button
+                                  type="button"
+                                  class="btn btn-sm"
+                                  onClick={() => setRmaModalState({ unit: u })}
+                                >
+                                  RMA
+                                </button>
+                              )}
                             </div>
                           </div>
                         ))
@@ -1814,53 +1901,17 @@ export function MaterialList() {
         </>
       )}
 
-      {/* Receive Units Modal */}
-      {receiveModalMat && (
-        <ReceiveUnitsModal
+      {/* Unified Match & Confirm Receiving Sheet */}
+      {matchConfirmState && (
+        <MatchConfirmSheet
+          mode={matchConfirmState.mode}
           materials={allItems}
           locations={locations}
-          presetMaterial={receiveModalMat === "any" ? null : receiveModalMat}
-          initialAttachment={manualFallback?.attachment || null}
-          initialPrefill={manualFallback?.prefill}
-          onClose={() => {
-            setReceiveModalMat(null);
-            setManualFallback(null);
-          }}
-          onReceived={async (minted) => {
-            await Promise.all([loadStockMatrix(), refresh()]);
-            const targetMatId = minted[0]?.material_id;
-            if (targetMatId) {
-              setExpandedIds((prev) => ({ ...prev, [targetMatId]: true }));
-              await loadUnitsForMaterial(targetMatId);
-            }
-          }}
-          onPrintBatch={(units, title) => setQrTarget({ kind: "unit_batch", units, title })}
-        />
-      )}
-
-      {/* AI Distributor Invoice Upload & Verification Drawer */}
-      {showAiInvoiceModal && (
-        <AiInvoiceModal
-          materials={allItems}
-          locations={locations}
-          onClose={() => setShowAiInvoiceModal(false)}
-          onApproved={async ({ units }) => {
-            await Promise.all([loadStockMatrix(), refresh()]);
-            const matIds = Array.from(new Set(units.map((u) => u.material_id).filter(Boolean)));
-            if (matIds.length > 0) {
-              setExpandedIds((prev) => {
-                const next = { ...prev };
-                for (const id of matIds) next[id] = true;
-                return next;
-              });
-              await Promise.all(matIds.map((id) => loadUnitsForMaterial(id)));
-            }
-          }}
-          onPrintBatch={(units, title) => setQrTarget({ kind: "unit_batch", units, title })}
-          onSwitchToManual={(fallback) => {
-            setShowAiInvoiceModal(false);
-            setManualFallback(fallback);
-            setReceiveModalMat("any");
+          prefillMaterial={matchConfirmState.presetMaterial || null}
+          scannedUnit={matchConfirmState.scannedUnit || null}
+          onClose={() => setMatchConfirmState(null)}
+          onCompleted={async () => {
+            await Promise.all([loadStockMatrix(), refresh(), refreshExpandedUnits()]);
           }}
         />
       )}
@@ -2063,6 +2114,9 @@ export function MaterialList() {
           }}
           onSelectBox={(box) => setScannedBox(box)}
           onInspectUnit={(unit) => setDetailUnit(unit)}
+          onReceiveInTransitUnit={(unit) =>
+            setMatchConfirmState({ mode: "scanned_unit", scannedUnit: unit })
+          }
         />
       )}
 

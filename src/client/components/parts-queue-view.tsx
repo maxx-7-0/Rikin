@@ -3,8 +3,11 @@ import {
   AlertTriangle,
   ArrowRightLeft,
   BellRing,
+  Box,
+  CalendarClock,
   CheckCircle2,
   ClipboardList,
+  Clock,
   Edit3,
   ExternalLink,
   FileSpreadsheet,
@@ -12,15 +15,25 @@ import {
   Loader2,
   Package,
   Plus,
+  Printer,
+  RefreshCw,
   ShoppingCart,
   Truck,
   Warehouse,
 } from "lucide-preact";
-import { api, getAuthToken } from "../api";
+import { ApiError, api, getAuthToken } from "../api";
 import { useApp } from "../context";
 import { useConnectivity } from "../hooks/use-connectivity";
-import type { PartsOrder, StockLocation, TicketStatus } from "../types";
+import type {
+  PartUnit,
+  PartsOrder,
+  PartsOrderLiveStockUnit,
+  PartsQueueWatchdogs,
+  StockLocation,
+  TicketStatus,
+} from "../types";
 import { PortalModal } from "./portal-modal";
+import { QrLabelModal } from "./qr-label-modal";
 import { StatusBadge } from "./status-badge";
 import { PurchaseOrdersPanel, type PoPrefillPayload } from "./purchase-orders-panel";
 
@@ -30,8 +43,42 @@ const STATUS_FILTERS: Array<{ value: string; label: string }> = [
   { value: "", label: "All Requests" },
   { value: "requested", label: "Requested" },
   { value: "ordered", label: "Ordered" },
+  { value: "partially_received", label: "Part. Received" },
   { value: "received", label: "Received" },
 ];
+
+type WatchdogFilter = "" | "overdue_in_transit" | "ready_unscheduled";
+
+function formatOrderStatusLabel(order: PartsOrder): string {
+  switch (order.status) {
+    case "requested":
+      return "Requested";
+    case "ordered":
+      return "Ordered";
+    case "partially_received":
+      return `Part. Received (${order.received_qty ?? 0}/${order.quantity})`;
+    case "fulfilled_from_stock":
+      return "From Stock";
+    case "received":
+      return "Received";
+    case "cancelled":
+      return "Cancelled";
+    default:
+      return order.status;
+  }
+}
+
+function formatLiveStockLabel(order: PartsOrder): string | null {
+  const ls = order.live_stock;
+  if (!ls || ls.total_available_qty <= 0) return null;
+  if (ls.main_warehouse_qty > 0 && ls.vans_qty > 0) {
+    return `${ls.main_warehouse_qty} On Hand in Main Warehouse · ${ls.vans_qty} in Vans`;
+  }
+  if (ls.main_warehouse_qty > 0) {
+    return `${ls.main_warehouse_qty} On Hand in Main Warehouse`;
+  }
+  return `${ls.vans_qty} On Hand in Vans`;
+}
 
 interface StockMatrixItem {
   id: string;
@@ -74,15 +121,24 @@ export function PartsQueueView() {
 
   const [activeTab, setActiveTab] = useState<"requests" | "purchase-orders">("requests");
   const [orders, setOrders] = useState<PartsOrder[]>([]);
+  const [watchdogs, setWatchdogs] = useState<PartsQueueWatchdogs>({
+    overdue_in_transit_count: 0,
+    ready_unscheduled_count: 0,
+    ready_unscheduled_job_ids: [],
+  });
   const [locations, setLocations] = useState<StockLocation[]>([]);
   const [stockMatrix, setStockMatrix] = useState<StockMatrixItem[]>([]);
   const [ticketStatuses, setTicketStatuses] = useState<TicketStatus[]>([]);
   const [loading, setLoading] = useState(true);
   const [statusFilter, setStatusFilter] = useState("");
+  const [watchdogFilter, setWatchdogFilter] = useState<WatchdogFilter>("");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [banner, setBanner] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [poPrefill, setPoPrefill] = useState<PoPrefillPayload | null>(null);
+  const [qrModalTarget, setQrModalTarget] = useState<
+    { kind: "unit"; unit: PartUnit } | { kind: "unit_batch"; units: PartUnit[]; title?: string } | null
+  >(null);
 
   // New Part Request portal modal
   const [showNew, setShowNew] = useState(false);
@@ -109,6 +165,19 @@ export function PartsQueueView() {
   const [pullTargetVanId, setPullTargetVanId] = useState("");
   const [pullQty, setPullQty] = useState("1");
   const [pullUpdateTicketStatus, setPullUpdateTicketStatus] = useState("");
+  const [pullAvailableUnits, setPullAvailableUnits] = useState<PartsOrderLiveStockUnit[]>([]);
+  const [pullUnitsLoading, setPullUnitsLoading] = useState(false);
+  const [pullManualPickerOpen, setPullManualPickerOpen] = useState(false);
+  const [pullSelectedUnitIds, setPullSelectedUnitIds] = useState<string[]>([]);
+  const [pullConflictStale, setPullConflictStale] = useState(false);
+  const [pullResult, setPullResult] = useState<{
+    box: { id: string; identifier: string; title?: string } | null;
+    packedUnits: PartUnit[];
+    qty: number;
+    partName: string;
+    jobIdentifier: string;
+    mode: "reserve_for_ticket" | "transfer_to_van";
+  } | null>(null);
   const [pullBusy, setPullBusy] = useState(false);
   const [pullError, setPullError] = useState<string | null>(null);
 
@@ -116,6 +185,10 @@ export function PartsQueueView() {
   const [orderedTarget, setOrderedTarget] = useState<PartsOrder | null>(null);
   const [orderedMode, setOrderedMode] = useState<"upload" | "manual" | "skip">("manual");
   const [orderedMaterialId, setOrderedMaterialId] = useState("");
+  const [orderedMpn, setOrderedMpn] = useState("");
+  const [orderedSupersededMpn, setOrderedSupersededMpn] = useState("");
+  const [orderedEta, setOrderedEta] = useState("");
+  const [orderedTracking, setOrderedTracking] = useState("");
   const [orderedVendor, setOrderedVendor] = useState("");
   const [orderedInvoiceNo, setOrderedInvoiceNo] = useState("");
   const [orderedUnitCost, setOrderedUnitCost] = useState("");
@@ -156,12 +229,16 @@ export function PartsQueueView() {
   const [receiveError, setReceiveError] = useState<string | null>(null);
 
   const loadOrders = useCallback(
-    async (status = statusFilter) => {
+    async (status = statusFilter, watchdog: WatchdogFilter = watchdogFilter) => {
       setLoading(true);
       try {
-        const qs = status ? `?status=${encodeURIComponent(status)}` : "";
+        const qs = watchdog
+          ? `?watchdog=${encodeURIComponent(watchdog)}`
+          : status
+            ? `?status=${encodeURIComponent(status)}`
+            : "";
         const [ordersRes, stockRes, statusRes] = await Promise.all([
-          api<{ orders: PartsOrder[] }>("GET", `/api/parts-orders${qs}`),
+          api<{ orders: PartsOrder[]; watchdogs?: PartsQueueWatchdogs }>("GET", `/api/parts-orders${qs}`),
           api<{ locations: StockLocation[]; items: StockMatrixItem[] }>("GET", "/api/inventory/stock").catch(() => ({
             locations: [] as StockLocation[],
             items: [] as StockMatrixItem[],
@@ -171,6 +248,9 @@ export function PartsQueueView() {
           })),
         ]);
         setOrders(ordersRes.orders || []);
+        if (ordersRes.watchdogs) {
+          setWatchdogs(ordersRes.watchdogs);
+        }
         setLocations(stockRes.locations || []);
         setStockMatrix(stockRes.items || []);
         setTicketStatuses(statusRes.statuses || []);
@@ -180,20 +260,20 @@ export function PartsQueueView() {
         setLoading(false);
       }
     },
-    [statusFilter, setError],
+    [statusFilter, watchdogFilter, setError],
   );
 
   useEffect(() => {
-    void loadOrders(statusFilter);
-  }, [statusFilter, loadOrders]);
+    void loadOrders(statusFilter, watchdogFilter);
+  }, [statusFilter, watchdogFilter, loadOrders]);
 
   useEffect(() => {
     const onRefresh = () => {
-      void loadOrders(statusFilter);
+      void loadOrders(statusFilter, watchdogFilter);
     };
     window.addEventListener(PARTS_QUEUE_REFRESH_EVENT, onRefresh);
     return () => window.removeEventListener(PARTS_QUEUE_REFRESH_EVENT, onRefresh);
-  }, [loadOrders, statusFilter]);
+  }, [loadOrders, statusFilter, watchdogFilter]);
 
   const vans = useMemo(() => locations.filter((l) => l.type === "van"), [locations]);
   const warehouse = useMemo(() => locations.find((l) => l.type === "warehouse") || locations[0] || null, [locations]);
@@ -258,9 +338,45 @@ export function PartsQueueView() {
   };
 
   // ── Pull from Stock modal handlers ──
+  const loadLiveUnboxedUnits = useCallback(async (materialId: string) => {
+    if (!materialId) {
+      setPullAvailableUnits([]);
+      return;
+    }
+    setPullUnitsLoading(true);
+    try {
+      const res = await api<{ units: PartUnit[] }>(
+        "GET",
+        `/api/part-units?material_id=${encodeURIComponent(materialId)}&status=on_hand`,
+      );
+      const unboxed: PartsOrderLiveStockUnit[] = (res.units || [])
+        .filter((u) => u.status === "in_stock" && !u.box_identifier)
+        .sort((a, b) => String(a.received_at || a.created_at || "").localeCompare(String(b.received_at || b.created_at || "")))
+        .map((u) => ({
+          id: u.id,
+          unit_code: u.unit_code,
+          material_id: u.material_id,
+          location_id: u.location_id,
+          location_name: u.location_name || "",
+          quantity: Number(u.quantity || 1),
+          received_at: u.received_at || u.created_at || "",
+        }));
+      setPullAvailableUnits(unboxed);
+      setPullSelectedUnitIds((prev) => prev.filter((id) => unboxed.some((u) => u.id === id)));
+    } catch {
+      setPullAvailableUnits([]);
+    } finally {
+      setPullUnitsLoading(false);
+    }
+  }, []);
+
   const openPullModal = (order: PartsOrder) => {
     setPullOrder(order);
     setPullError(null);
+    setPullConflictStale(false);
+    setPullResult(null);
+    setPullManualPickerOpen(false);
+    setPullSelectedUnitIds([]);
     setPullSearch(order.part_number || order.part_name || "");
     const matched =
       stockMatrix.find((it) => it.id === order.material_id) ||
@@ -269,14 +385,27 @@ export function PartsQueueView() {
           (order.part_number && it.part_number.toLowerCase() === order.part_number.toLowerCase()) ||
           it.name.toLowerCase() === order.part_name.toLowerCase(),
       );
-    setPullMaterialId(matched?.id || order.material_id || "");
+    const resolvedMatId =
+      matched?.id ||
+      order.material_id ||
+      order.live_stock?.available_units?.[0]?.material_id ||
+      "";
+    setPullMaterialId(resolvedMatId);
+    const liveUnits = order.live_stock?.available_units || [];
+    setPullAvailableUnits(liveUnits);
+    const firstWarehouseUnitLoc = liveUnits.find(
+      (u) => u.location_id && locations.find((l) => l.id === u.location_id)?.type === "warehouse",
+    )?.location_id;
+    const firstAnyUnitLoc = liveUnits[0]?.location_id;
     const bestLoc =
-      matched && locations.length > 0
+      firstWarehouseUnitLoc ||
+      firstAnyUnitLoc ||
+      (matched && locations.length > 0
         ? locations.find((l) => Number(matched.by_location?.[l.id] || 0) >= order.quantity)?.id ||
           locations.find((l) => Number(matched.by_location?.[l.id] || 0) > 0)?.id ||
           warehouse?.id ||
           ""
-        : warehouse?.id || "";
+        : warehouse?.id || "");
     setPullFromLocationId(bestLoc);
     const assignedVan =
       vans.find((v) => v.technician_id && order.technician_id && v.technician_id === order.technician_id)?.id ||
@@ -286,12 +415,15 @@ export function PartsQueueView() {
     setPullMode("reserve_for_ticket");
     setPullQty(String(order.quantity || 1));
     setPullUpdateTicketStatus("");
+    if (resolvedMatId) {
+      void loadLiveUnboxedUnits(resolvedMatId);
+    }
   };
 
   const pullStockCandidates = useMemo(() => {
     const q = pullSearch.trim().toLowerCase();
     return stockMatrix.filter((it) => {
-      if (it.in_stock <= 0) return false;
+      if (it.in_stock <= 0 && it.id !== pullMaterialId) return false;
       if (!q) return true;
       return (
         it.name.toLowerCase().includes(q) ||
@@ -299,11 +431,24 @@ export function PartsQueueView() {
         it.sku.toLowerCase().includes(q)
       );
     });
-  }, [stockMatrix, pullSearch]);
+  }, [stockMatrix, pullSearch, pullMaterialId]);
 
   const selectedPullItem = useMemo(
     () => stockMatrix.find((it) => it.id === pullMaterialId) || null,
     [stockMatrix, pullMaterialId],
+  );
+
+  const unitsAtSelectedLocation = useMemo(() => {
+    if (!pullFromLocationId) return pullAvailableUnits;
+    const exact = pullAvailableUnits.filter((u) => u.location_id === pullFromLocationId);
+    return exact;
+  }, [pullAvailableUnits, pullFromLocationId]);
+
+  const pullQtyCeil = Math.max(1, Math.ceil(parseFloat(pullQty) || 1));
+
+  const autoFifoUnits = useMemo(
+    () => unitsAtSelectedLocation.slice(0, pullQtyCeil),
+    [unitsAtSelectedLocation, pullQtyCeil],
   );
 
   const handleConfirmPull = async (e: Event) => {
@@ -326,26 +471,65 @@ export function PartsQueueView() {
       setPullError("Quantity must be greater than 0.");
       return;
     }
+    if (pullManualPickerOpen && unitsAtSelectedLocation.length > 0 && pullSelectedUnitIds.length === 0) {
+      setPullError("Select at least one P-xxxx unit or switch back to FIFO auto-pick.");
+      return;
+    }
     setPullBusy(true);
     setPullError(null);
+    setPullConflictStale(false);
     try {
-      await api("POST", `/api/parts-orders/${pullOrder.id}/pull-from-stock`, {
+      const explicitIds =
+        pullManualPickerOpen && pullSelectedUnitIds.length > 0
+          ? pullSelectedUnitIds
+          : autoFifoUnits.length > 0
+            ? autoFifoUnits.map((u) => u.id)
+            : undefined;
+      const res = await api<{
+        ok: boolean;
+        box?: { id: string; identifier: string; title?: string } | null;
+        packed_units?: PartUnit[];
+      }>("POST", `/api/parts-orders/${pullOrder.id}/pull-from-stock`, {
         material_id: pullMaterialId,
         source_location_id: pullFromLocationId,
         mode: pullMode,
         target_location_id: pullMode === "transfer_to_van" ? pullTargetVanId : undefined,
-        quantity: qtyNum,
+        quantity: explicitIds && pullManualPickerOpen ? explicitIds.length : qtyNum,
+        unit_ids: explicitIds,
         update_ticket_status_id: pullUpdateTicketStatus || undefined,
       });
-      setPullOrder(null);
+
+      const normalizedPacked: PartUnit[] = (res.packed_units || []).map((u) => ({
+        ...u,
+        material_name: u.material_name || selectedPullItem?.name || pullOrder.part_name,
+        part_number: u.part_number || selectedPullItem?.part_number || pullOrder.part_number || "",
+        box_identifier: u.box_identifier || res.box?.identifier || "",
+        job_identifier: u.job_identifier || pullOrder.job_identifier || "",
+        customer_name: u.customer_name || pullOrder.customer_name || "",
+      }));
+
+      setPullResult({
+        box: res.box || null,
+        packedUnits: normalizedPacked,
+        qty: explicitIds && pullManualPickerOpen ? explicitIds.length : qtyNum,
+        partName: pullOrder.part_name,
+        jobIdentifier: pullOrder.job_identifier || "ticket",
+        mode: pullMode,
+      });
       setBanner(
         pullMode === "transfer_to_van"
-          ? `Transferred ${qtyNum}× ${pullOrder.part_name} to technician van.`
-          : `Reserved ${qtyNum}× ${pullOrder.part_name} from stock for ${pullOrder.job_identifier || "ticket"}.`,
+          ? `Transferred ${qtyNum}× ${pullOrder.part_name} to technician van${res.box?.identifier ? ` (${res.box.identifier})` : ""}.`
+          : `Reserved ${qtyNum}× ${pullOrder.part_name} from stock for ${pullOrder.job_identifier || "ticket"}${res.box?.identifier ? ` in ${res.box.identifier}` : ""}.`,
       );
-      await Promise.all([loadOrders(statusFilter), refresh()]);
+      await Promise.all([loadOrders(statusFilter, watchdogFilter), refresh()]);
     } catch (err) {
       const msg = (err as Error).message || "Could not pull part from stock";
+      const isConflict =
+        (err instanceof ApiError && (err.status === 409 || err.code === "UNIT_UNAVAILABLE")) ||
+        /no longer available|already packed|already fulfilled|conflict/i.test(msg);
+      if (isConflict) {
+        setPullConflictStale(true);
+      }
       setPullError(msg);
       setError(msg);
     } finally {
@@ -419,6 +603,10 @@ export function PartsQueueView() {
     setOrderedTarget(order);
     setOrderedMode("manual");
     setOrderedMaterialId(order.material_id || "");
+    setOrderedMpn(order.part_number || "");
+    setOrderedSupersededMpn(order.superseded_part_number || "");
+    setOrderedEta(order.eta_date || "");
+    setOrderedTracking(order.tracking_number || "");
     setOrderedVendor(order.vendor_name || order.supplier || "");
     setOrderedInvoiceNo(order.po_invoice_number || "");
     setOrderedUnitCost(canViewPartCost && order.unit_cost != null ? String(order.unit_cost) : "");
@@ -440,6 +628,10 @@ export function PartsQueueView() {
     try {
       const payload: Record<string, unknown> = {
         material_id: orderedMaterialId || undefined,
+        mpn: orderedMpn.trim() || undefined,
+        superseded_part_number: orderedSupersededMpn.trim() || undefined,
+        expected_eta: orderedEta.trim() || undefined,
+        tracking_number: orderedTracking.trim() || undefined,
         vendor_name: orderedVendor.trim() || undefined,
         supplier: orderedVendor.trim() || undefined,
         notes: orderedNotes.trim() || undefined,
@@ -447,19 +639,28 @@ export function PartsQueueView() {
       };
       if (orderedMode !== "skip") {
         payload.po_invoice_number = orderedInvoiceNo.trim() || undefined;
+        payload.attachment_id = orderedAttachmentId || undefined;
         payload.invoice_attachment_id = orderedAttachmentId || undefined;
+        // Safeguard 1: strictly omit unit_cost when user lacks wholesale cost permission
         if (canViewPartCost && orderedUnitCost.trim() !== "") {
-          payload.unit_cost = parseFloat(orderedUnitCost);
+          const parsedCost = parseFloat(orderedUnitCost);
+          if (Number.isFinite(parsedCost) && parsedCost >= 0) {
+            payload.unit_cost = parsedCost;
+          }
         }
       }
-      await api("POST", `/api/parts-orders/${orderedTarget.id}/mark-ordered`, payload);
+      const res = await api<{
+        ok?: boolean;
+        in_transit_units?: Array<{ unit_code?: string }>;
+      }>("POST", `/api/parts-orders/${orderedTarget.id}/mark-ordered`, payload);
+      const transitCount = res.in_transit_units?.length || 0;
       setOrderedTarget(null);
       setBanner(
         orderedMode === "skip"
-          ? `Marked ${orderedTarget.part_name} as Ordered (Invoice Pending).`
-          : `Marked ${orderedTarget.part_name} as Ordered.`,
+          ? `Marked ${orderedTarget.part_name} as Ordered (Invoice Pending)${transitCount > 0 ? ` · ${transitCount} In Transit unit${transitCount === 1 ? "" : "s"} created` : ""}.`
+          : `Marked ${orderedTarget.part_name} as Ordered${transitCount > 0 ? ` · ${transitCount} In Transit unit${transitCount === 1 ? "" : "s"} created` : ""}.`,
       );
-      await loadOrders(statusFilter);
+      await loadOrders(statusFilter, watchdogFilter);
     } catch (err) {
       const msg = (err as Error).message || "Could not mark part ordered";
       setOrderedError(msg);
@@ -620,8 +821,12 @@ export function PartsQueueView() {
     setActiveTab("purchase-orders");
   };
 
-  const pendingDispatchAlerts = orders.filter((o) => o.status === "received" && o.dispatch_notified === 1);
-  const openCount = orders.filter((o) => o.status === "requested" || o.status === "ordered").length;
+  const pendingDispatchAlerts = orders.filter(
+    (o) => (o.status === "received" || o.status === "fulfilled_from_stock") && o.dispatch_notified === 1,
+  );
+  const openCount = orders.filter(
+    (o) => o.status === "requested" || o.status === "ordered" || o.status === "partially_received",
+  ).length;
   const selectableSelectedCount = orders.filter((o) => selectedIds.includes(o.id) && o.status === "requested").length;
 
   return (
@@ -727,20 +932,59 @@ export function PartsQueueView() {
             </div>
           )}
 
-          <div class="suite-toolbar">
-            <div class="suite-filter-tabs" role="tablist">
+          <div class="suite-toolbar flex-wrap gap-2">
+            <div class="suite-filter-tabs flex-wrap" role="tablist">
               {STATUS_FILTERS.map((f) => (
                 <button
                   key={f.value || "all"}
                   type="button"
                   role="tab"
-                  aria-selected={statusFilter === f.value}
-                  class={`suite-tab${statusFilter === f.value ? " active" : ""}`}
-                  onClick={() => setStatusFilter(f.value)}
+                  aria-selected={watchdogFilter === "" && statusFilter === f.value}
+                  class={`suite-tab${watchdogFilter === "" && statusFilter === f.value ? " active" : ""}`}
+                  onClick={() => {
+                    setWatchdogFilter("");
+                    setStatusFilter(f.value);
+                  }}
                 >
                   {f.label}
                 </button>
               ))}
+              <button
+                type="button"
+                role="tab"
+                aria-selected={watchdogFilter === "overdue_in_transit"}
+                class={`suite-tab inline-flex items-center gap-1.5 tabular-nums${
+                  watchdogFilter === "overdue_in_transit"
+                    ? " active"
+                    : watchdogs.overdue_in_transit_count > 0
+                      ? " border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-200"
+                      : ""
+                }`}
+                onClick={() => {
+                  setWatchdogFilter((prev) => (prev === "overdue_in_transit" ? "" : "overdue_in_transit"));
+                }}
+              >
+                <Clock size={13} />
+                <span>Overdue In Transit ({watchdogs.overdue_in_transit_count})</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={watchdogFilter === "ready_unscheduled"}
+                class={`suite-tab inline-flex items-center gap-1.5 tabular-nums${
+                  watchdogFilter === "ready_unscheduled"
+                    ? " active"
+                    : watchdogs.ready_unscheduled_count > 0
+                      ? " border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-200"
+                      : ""
+                }`}
+                onClick={() => {
+                  setWatchdogFilter((prev) => (prev === "ready_unscheduled" ? "" : "ready_unscheduled"));
+                }}
+              >
+                <CalendarClock size={13} />
+                <span>Ready, Unscheduled ({watchdogs.ready_unscheduled_count})</span>
+              </button>
             </div>
             <div class="action-btns">
               {selectableSelectedCount > 0 && (
@@ -773,7 +1017,7 @@ export function PartsQueueView() {
                       <th>Part &amp; Equipment</th>
                       <th>Waiting Job</th>
                       <th>Destination</th>
-                      <th>Vendor &amp; Invoice</th>
+                      <th>Vendor, Invoice &amp; ETA</th>
                       <th>Status</th>
                       <th>Actions</th>
                     </tr>
@@ -781,6 +1025,7 @@ export function PartsQueueView() {
                   <tbody>
                     {orders.map((order) => {
                       const vendorLabel = order.vendor_name || order.supplier || "";
+                      const liveStockLabel = order.status === "requested" ? formatLiveStockLabel(order) : null;
                       return (
                         <tr key={order.id} class="table-row">
                           <td>
@@ -807,10 +1052,17 @@ export function PartsQueueView() {
                             </div>
                             <div class="text-muted tabular-nums" style={{ fontSize: "12px" }}>
                               {order.part_number ? `OEM ${order.part_number}` : "No OEM #"}
+                              {order.superseded_part_number ? ` · Alt ${order.superseded_part_number}` : ""}
                               {order.equipment_model ? ` · Model ${order.equipment_model}` : ""}
                               {order.equipment_serial ? ` · S/N ${order.equipment_serial}` : ""}
                               {order.notes ? ` · ${order.notes}` : ""}
                             </div>
+                            {liveStockLabel && (
+                              <div class="mt-1 inline-flex items-center gap-1 rounded border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 tabular-nums">
+                                <Warehouse size={11} />
+                                <span>{liveStockLabel}</span>
+                              </div>
+                            )}
                           </td>
                           <td>
                             <button
@@ -824,11 +1076,16 @@ export function PartsQueueView() {
                             <div class="text-muted" style={{ fontSize: "12px" }}>
                               {order.customer_name || "—"}
                             </div>
-                            {order.job_status && (
-                              <div style={{ marginTop: "4px" }}>
+                            <div class="flex flex-wrap items-center gap-1 mt-1">
+                              {order.job_status && (
                                 <StatusBadge status={order.job_status as "parts_pending"} />
-                              </div>
-                            )}
+                              )}
+                              {order.ready_unscheduled && (
+                                <span class="inline-flex items-center gap-1 rounded border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 px-1.5 py-0.5 text-[10.5px] font-semibold text-emerald-800 dark:text-emerald-200">
+                                  <CalendarClock size={10} /> Ready, Unscheduled
+                                </span>
+                              )}
+                            </div>
                           </td>
                           <td>
                             <div>{order.destination_location_name || "Main Warehouse"}</div>
@@ -849,10 +1106,25 @@ export function PartsQueueView() {
                                 <span>{order.po_invoice_number ? " · " : ""}${Number(order.unit_cost).toFixed(2)}/ea</span>
                               )}
                             </div>
+                            {(order.eta_date || order.tracking_number) && (
+                              <div
+                                class={`text-[11.5px] tabular-nums mt-0.5 ${
+                                  order.overdue_in_transit
+                                    ? "text-red-600 dark:text-red-400 font-semibold"
+                                    : "text-muted"
+                                }`}
+                              >
+                                {order.eta_date
+                                  ? `${order.overdue_in_transit ? "Overdue ETA " : "ETA "}${order.eta_date}`
+                                  : ""}
+                                {order.eta_date && order.tracking_number ? " · " : ""}
+                                {order.tracking_number ? `Trk ${order.tracking_number}` : ""}
+                              </div>
+                            )}
                           </td>
                           <td>
                             <span class={`parts-status-tag tone-${order.status}`}>
-                              {order.status}
+                              {formatOrderStatusLabel(order)}
                             </span>
                           </td>
                           <td>
@@ -860,7 +1132,7 @@ export function PartsQueueView() {
                               {order.status === "requested" && (
                                 <button
                                   type="button"
-                                  class="btn btn-sm"
+                                  class={`btn btn-sm${liveStockLabel ? " border-emerald-500 text-emerald-700 dark:text-emerald-300" : ""}`}
                                   disabled={busyId === order.id}
                                   onClick={() => openPullModal(order)}
                                 >
@@ -877,7 +1149,9 @@ export function PartsQueueView() {
                                   <ShoppingCart size={13} /> Mark Ordered
                                 </button>
                               )}
-                              {(order.status === "requested" || order.status === "ordered") && (
+                              {(order.status === "requested" ||
+                                order.status === "ordered" ||
+                                order.status === "partially_received") && (
                                 <button
                                   type="button"
                                   class="btn btn-sm btn-primary"
@@ -887,16 +1161,18 @@ export function PartsQueueView() {
                                   <Truck size={13} /> Mark Received
                                 </button>
                               )}
-                              {order.status !== "received" && order.status !== "cancelled" && (
-                                <button
-                                  type="button"
-                                  class="btn btn-sm"
-                                  disabled={busyId === order.id}
-                                  onClick={() => void handleUpdateOrder(order, { status: "cancelled" })}
-                                >
-                                  Cancel
-                                </button>
-                              )}
+                              {order.status !== "received" &&
+                                order.status !== "fulfilled_from_stock" &&
+                                order.status !== "cancelled" && (
+                                  <button
+                                    type="button"
+                                    class="btn btn-sm"
+                                    disabled={busyId === order.id}
+                                    onClick={() => void handleUpdateOrder(order, { status: "cancelled" })}
+                                  >
+                                    Cancel
+                                  </button>
+                                )}
                             </div>
                           </td>
                         </tr>
@@ -907,54 +1183,79 @@ export function PartsQueueView() {
               </div>
 
               <div class="mobile-card-list">
-                {orders.map((order) => (
-                  <div key={order.id} class="mobile-record-card">
-                    <div class="mobile-record-top">
-                      <span class="identifier">{order.job_identifier || "JOB"}</span>
-                      <span class={`parts-status-tag tone-${order.status}`}>{order.status}</span>
-                    </div>
-                    <div class="mobile-record-title">
-                      {order.quantity}× {order.part_name}
-                    </div>
-                    <div class="mobile-record-meta">
-                      {order.customer_name || "Customer"} · {order.destination_location_name || "Main Warehouse"}
-                      {order.part_number ? ` · OEM ${order.part_number}` : ""}
-                      {order.invoice_pending === 1 ? " · Invoice Pending" : ""}
-                    </div>
-                    <div class="mobile-record-actions" style={{ flexWrap: "wrap" }}>
-                      {order.status === "requested" && (
-                        <button
-                          type="button"
-                          class="btn btn-sm"
-                          disabled={busyId === order.id}
-                          onClick={() => openPullModal(order)}
-                        >
-                          <Warehouse size={13} /> Pull Stock
-                        </button>
+                {orders.map((order) => {
+                  const liveStockLabel = order.status === "requested" ? formatLiveStockLabel(order) : null;
+                  return (
+                    <div key={order.id} class="mobile-record-card">
+                      <div class="mobile-record-top">
+                        <span class="identifier">{order.job_identifier || "JOB"}</span>
+                        <span class={`parts-status-tag tone-${order.status}`}>
+                          {formatOrderStatusLabel(order)}
+                        </span>
+                      </div>
+                      <div class="mobile-record-title">
+                        {order.quantity}× {order.part_name}
+                      </div>
+                      <div class="mobile-record-meta">
+                        {order.customer_name || "Customer"} · {order.destination_location_name || "Main Warehouse"}
+                        {order.part_number ? ` · OEM ${order.part_number}` : ""}
+                        {order.superseded_part_number ? ` · Alt ${order.superseded_part_number}` : ""}
+                        {order.eta_date ? ` · ETA ${order.eta_date}` : ""}
+                        {order.invoice_pending === 1 ? " · Invoice Pending" : ""}
+                      </div>
+                      {liveStockLabel && (
+                        <div class="mt-1.5 inline-flex items-center gap-1 rounded border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 tabular-nums">
+                          <Warehouse size={11} />
+                          <span>{liveStockLabel}</span>
+                        </div>
                       )}
-                      {order.status === "requested" && (
-                        <button
-                          type="button"
-                          class="btn btn-sm"
-                          disabled={busyId === order.id}
-                          onClick={() => openOrderedModal(order)}
-                        >
-                          Mark Ordered
-                        </button>
+                      {order.overdue_in_transit && (
+                        <div class="mt-1 text-[11px] font-semibold text-red-600 dark:text-red-400">
+                          Overdue In Transit (ETA {order.eta_date})
+                        </div>
                       )}
-                      {(order.status === "requested" || order.status === "ordered") && (
-                        <button
-                          type="button"
-                          class="btn btn-sm btn-primary"
-                          disabled={busyId === order.id}
-                          onClick={() => openReceiveModal(order)}
-                        >
-                          <Truck size={13} /> Received
-                        </button>
+                      {order.ready_unscheduled && (
+                        <div class="mt-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                          Parts Ready — Needs Return Visit Scheduling
+                        </div>
                       )}
+                      <div class="mobile-record-actions" style={{ flexWrap: "wrap" }}>
+                        {order.status === "requested" && (
+                          <button
+                            type="button"
+                            class="btn btn-sm"
+                            disabled={busyId === order.id}
+                            onClick={() => openPullModal(order)}
+                          >
+                            <Warehouse size={13} /> Pull Stock
+                          </button>
+                        )}
+                        {order.status === "requested" && (
+                          <button
+                            type="button"
+                            class="btn btn-sm"
+                            disabled={busyId === order.id}
+                            onClick={() => openOrderedModal(order)}
+                          >
+                            Mark Ordered
+                          </button>
+                        )}
+                        {(order.status === "requested" ||
+                          order.status === "ordered" ||
+                          order.status === "partially_received") && (
+                          <button
+                            type="button"
+                            class="btn btn-sm btn-primary"
+                            disabled={busyId === order.id}
+                            onClick={() => openReceiveModal(order)}
+                          >
+                            <Truck size={13} /> Received
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </>
           )}
@@ -1099,17 +1400,134 @@ export function PartsQueueView() {
       {/* Pull from Stock Portal Modal */}
       <PortalModal
         open={Boolean(pullOrder)}
-        title="Pull from Stock"
+        title={pullResult ? "Pulled from Stock & Packed" : "Pull from Stock"}
         subtitle={
           pullOrder ? `${pullOrder.quantity}× ${pullOrder.part_name} for ${pullOrder.job_identifier || "ticket"}` : undefined
         }
-        onClose={() => setPullOrder(null)}
+        onClose={() => {
+          setPullOrder(null);
+          setPullResult(null);
+          setPullConflictStale(false);
+        }}
         busy={pullBusy}
-        error={pullError}
+        error={pullResult ? null : pullError}
         testId="parts-queue-pull-modal"
       >
-        {pullOrder && (
+        {pullOrder && pullResult ? (
+          <div class="space-y-4">
+            <div class="rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 p-3 text-sm text-emerald-900 dark:text-emerald-100">
+              <div class="flex items-center gap-2 font-semibold">
+                <CheckCircle2 size={16} />
+                <span>
+                  {pullResult.mode === "transfer_to_van"
+                    ? `Transferred ${pullResult.qty}× ${pullResult.partName} to technician van`
+                    : `Reserved ${pullResult.qty}× ${pullResult.partName} for ${pullResult.jobIdentifier}`}
+                </span>
+              </div>
+              {pullResult.box && (
+                <div class="mt-1.5 flex flex-wrap items-center gap-2 text-xs">
+                  <span>
+                    Packed into Parts Box <strong class="font-mono">{pullResult.box.identifier}</strong>
+                  </span>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    onClick={() => {
+                      const boxCode = pullResult.box?.identifier || "";
+                      setPullOrder(null);
+                      setPullResult(null);
+                      navigate(`/materials?tab=boxes&box=${encodeURIComponent(boxCode)}`);
+                    }}
+                  >
+                    <Box size={12} /> Open {pullResult.box.identifier}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {pullResult.packedUnits.length > 0 && (
+              <div class="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-3">
+                <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+                  <strong class="text-xs uppercase tracking-wider text-slate-600 dark:text-slate-300">
+                    Packed Serialized Unit{pullResult.packedUnits.length === 1 ? "" : "s"} ({pullResult.packedUnits.length})
+                  </strong>
+                  {pullResult.packedUnits.length > 1 && (
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-primary"
+                      onClick={() =>
+                        setQrModalTarget({
+                          kind: "unit_batch",
+                          units: pullResult.packedUnits,
+                          title: `Pulled Units for ${pullResult.jobIdentifier}`,
+                        })
+                      }
+                    >
+                      <Printer size={13} /> Print All QR Stickers ({pullResult.packedUnits.length})
+                    </button>
+                  )}
+                </div>
+                <div class="divide-y divide-slate-200 dark:divide-slate-800">
+                  {pullResult.packedUnits.map((u) => (
+                    <div key={u.id} class="py-2 flex flex-wrap items-center justify-between gap-2">
+                      <div class="min-w-0">
+                        <span class="font-mono font-semibold text-sm">{u.unit_code}</span>
+                        {u.part_number ? <span class="text-xs text-muted font-mono"> · {u.part_number}</span> : null}
+                        {u.box_identifier ? <span class="text-xs text-muted font-mono"> · {u.box_identifier}</span> : null}
+                      </div>
+                      <button
+                        type="button"
+                        class="btn btn-sm btn-primary"
+                        onClick={() => setQrModalTarget({ kind: "unit", unit: u })}
+                      >
+                        <Printer size={12} /> Print QR Sticker
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div class="modal-footer flex-wrap gap-2" style={{ padding: "10px 0 0" }}>
+              <button
+                type="button"
+                class="btn btn-primary"
+                onClick={() => {
+                  setPullOrder(null);
+                  setPullResult(null);
+                }}
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        ) : pullOrder ? (
           <form onSubmit={(e) => void handleConfirmPull(e)}>
+            {pullConflictStale && (
+              <div class="mb-3 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/50 p-3 text-xs text-amber-900 dark:text-amber-100 flex flex-wrap items-center justify-between gap-2">
+                <div class="flex items-center gap-2">
+                  <AlertTriangle size={15} />
+                  <span>
+                    One or more selected P-xxxx units were just packed or claimed by another user. Refresh available units to pick the next FIFO stock.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  disabled={pullUnitsLoading}
+                  onClick={() => {
+                    setPullError(null);
+                    setPullConflictStale(false);
+                    setPullSelectedUnitIds([]);
+                    void loadLiveUnboxedUnits(pullMaterialId);
+                    void loadOrders(statusFilter, watchdogFilter);
+                  }}
+                >
+                  <RefreshCw size={12} class={pullUnitsLoading ? "spin" : ""} /> Refresh Available Units
+                </button>
+              </div>
+            )}
+
             <div class="form-grid">
               <div class="form-group full-width">
                 <label>Search Warehouse &amp; Van Stock</label>
@@ -1129,11 +1547,14 @@ export function PartsQueueView() {
                   onChange={(e) => {
                     const mid = (e.target as HTMLSelectElement).value;
                     setPullMaterialId(mid);
+                    setPullSelectedUnitIds([]);
+                    setPullConflictStale(false);
                     const item = stockMatrix.find((it) => it.id === mid);
                     if (item) {
                       const availLoc = locations.find((l) => Number(item.by_location?.[l.id] || 0) > 0);
                       if (availLoc) setPullFromLocationId(availLoc.id);
                     }
+                    void loadLiveUnboxedUnits(mid);
                   }}
                 >
                   <option value="">Choose stocked item...</option>
@@ -1151,11 +1572,20 @@ export function PartsQueueView() {
                 <select
                   required
                   value={pullFromLocationId}
-                  onChange={(e) => setPullFromLocationId((e.target as HTMLSelectElement).value)}
+                  onChange={(e) => {
+                    setPullFromLocationId((e.target as HTMLSelectElement).value);
+                    setPullSelectedUnitIds([]);
+                  }}
                 >
                   <option value="">Select location...</option>
                   {locations.map((loc) => {
-                    const qtyHere = selectedPullItem ? Number(selectedPullItem.by_location?.[loc.id] || 0) : 0;
+                    const unboxedHere = pullAvailableUnits.filter((u) => u.location_id === loc.id).length;
+                    const qtyHere =
+                      unboxedHere > 0
+                        ? unboxedHere
+                        : selectedPullItem
+                          ? Number(selectedPullItem.by_location?.[loc.id] || 0)
+                          : 0;
                     return (
                       <option key={loc.id} value={loc.id}>
                         {loc.name} ({qtyHere} avail)
@@ -1177,6 +1607,97 @@ export function PartsQueueView() {
                 />
               </div>
 
+              {/* Serialized P-xxxx FIFO Auto-Pick + Optional Manual Picker */}
+              <div class="form-group full-width">
+                <div class="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 p-3">
+                  <div class="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                    <div class="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                      Serialized Unit Selection (FIFO Auto-Pick)
+                    </div>
+                    <div class="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        disabled={pullUnitsLoading || !pullMaterialId}
+                        onClick={() => void loadLiveUnboxedUnits(pullMaterialId)}
+                        title="Refresh available unboxed P-xxxx units"
+                      >
+                        <RefreshCw size={12} class={pullUnitsLoading ? "spin" : ""} /> Refresh
+                      </button>
+                      {unitsAtSelectedLocation.length > 0 && (
+                        <button
+                          type="button"
+                          class={`btn btn-sm${pullManualPickerOpen ? " btn-primary" : ""}`}
+                          onClick={() => {
+                            setPullManualPickerOpen((prev) => {
+                              const next = !prev;
+                              if (next && pullSelectedUnitIds.length === 0) {
+                                setPullSelectedUnitIds(autoFifoUnits.map((u) => u.id));
+                              }
+                              return next;
+                            });
+                          }}
+                        >
+                          {pullManualPickerOpen ? "Use FIFO Auto-Pick" : `Pick Specific Unit (${unitsAtSelectedLocation.length})`}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {pullUnitsLoading ? (
+                    <div class="text-xs text-muted flex items-center gap-1.5">
+                      <Loader2 size={12} class="spin" /> Loading available unboxed P-xxxx units...
+                    </div>
+                  ) : unitsAtSelectedLocation.length === 0 ? (
+                    <div class="text-xs text-muted">
+                      No unboxed serialized <span class="font-mono">P-xxxx</span> units at this location (bulk catalog quantity will be deducted if available).
+                    </div>
+                  ) : !pullManualPickerOpen ? (
+                    <div class="text-xs text-slate-700 dark:text-slate-200">
+                      Auto-selected oldest FIFO unit{autoFifoUnits.length === 1 ? "" : "s"}:{" "}
+                      <span class="font-mono font-semibold">
+                        {autoFifoUnits.map((u) => u.unit_code).join(", ")}
+                      </span>
+                      {autoFifoUnits[0]?.location_name ? (
+                        <span class="text-muted"> ({autoFifoUnits[0].location_name})</span>
+                      ) : null}
+                    </div>
+                  ) : (
+                    <div class="mt-2 max-h-40 overflow-y-auto space-y-1.5">
+                      {unitsAtSelectedLocation.map((u) => {
+                        const checked = pullSelectedUnitIds.includes(u.id);
+                        return (
+                          <label
+                            key={u.id}
+                            class="flex items-center justify-between gap-2 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs cursor-pointer"
+                          >
+                            <div class="flex items-center gap-2 min-w-0">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => {
+                                  setPullSelectedUnitIds((prev) =>
+                                    prev.includes(u.id) ? prev.filter((id) => id !== u.id) : [...prev, u.id],
+                                  );
+                                }}
+                              />
+                              <span class="font-mono font-semibold">{u.unit_code}</span>
+                              <span class="text-muted truncate">
+                                {u.location_name || "Main Warehouse"}
+                                {u.quantity !== 1 ? ` · Qty ${u.quantity}` : ""}
+                              </span>
+                            </div>
+                            <span class="text-[11px] text-muted tabular-nums shrink-0">
+                              {u.received_at ? u.received_at.slice(0, 10) : "FIFO"}
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+
               <div class="form-group full-width">
                 <label>Fulfillment Action</label>
                 <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
@@ -1185,7 +1706,7 @@ export function PartsQueueView() {
                     class={`btn btn-sm${pullMode === "reserve_for_ticket" ? " btn-primary" : ""}`}
                     onClick={() => setPullMode("reserve_for_ticket")}
                   >
-                    <CheckCircle2 size={14} /> Reserve for Ticket
+                    <CheckCircle2 size={14} /> Reserve in BO-xxxx Box
                   </button>
                   <button
                     type="button"
@@ -1221,7 +1742,7 @@ export function PartsQueueView() {
                   value={pullUpdateTicketStatus}
                   onChange={(e) => setPullUpdateTicketStatus((e.target as HTMLSelectElement).value)}
                 >
-                  <option value="">Keep current ticket status</option>
+                  <option value="">Auto-update when all requested parts arrive</option>
                   {ticketStatuses
                     .filter((s) => s.is_active)
                     .map((s) => (
@@ -1233,16 +1754,16 @@ export function PartsQueueView() {
               </div>
             </div>
 
-            <div class="modal-footer" style={{ padding: "14px 0 0", marginTop: "12px" }}>
+            <div class="modal-footer flex-wrap gap-2" style={{ padding: "14px 0 0", marginTop: "12px" }}>
               <button type="button" class="btn" disabled={pullBusy} onClick={() => setPullOrder(null)}>
                 Cancel
               </button>
               <button type="submit" class="btn btn-primary" disabled={pullBusy}>
-                {pullBusy ? "Updating Stock..." : "Confirm Pull from Stock"}
+                {pullBusy ? "Packing Stock..." : "Confirm Pull from Stock"}
               </button>
             </div>
           </form>
-        )}
+        ) : null}
       </PortalModal>
 
       {/* Mark Ordered Portal Modal */}
@@ -1329,13 +1850,40 @@ export function PartsQueueView() {
             )}
 
             <div class="form-grid">
+              <div class="form-group">
+                <label>OEM Part Number (MPN)</label>
+                <input
+                  type="text"
+                  placeholder="e.g. ADH73150210"
+                  value={orderedMpn}
+                  onInput={(e) => setOrderedMpn((e.target as HTMLInputElement).value)}
+                />
+              </div>
+
+              <div class="form-group">
+                <label>Superseded / Alternate MPN (Optional)</label>
+                <input
+                  type="text"
+                  placeholder="e.g. 5304521234"
+                  value={orderedSupersededMpn}
+                  onInput={(e) => setOrderedSupersededMpn((e.target as HTMLInputElement).value)}
+                />
+              </div>
+
               <div class="form-group full-width">
                 <label>Link Catalog SKU (Optional)</label>
                 <select
                   value={orderedMaterialId}
-                  onChange={(e) => setOrderedMaterialId((e.target as HTMLSelectElement).value)}
+                  onChange={(e) => {
+                    const mid = (e.target as HTMLSelectElement).value;
+                    setOrderedMaterialId(mid);
+                    const mat = materials.find((m) => m.id === mid);
+                    if (mat && !orderedMpn.trim() && (mat.part_number || mat.sku)) {
+                      setOrderedMpn(mat.part_number || mat.sku || "");
+                    }
+                  }}
                 >
-                  <option value="">Unlinked / match when received</option>
+                  <option value="">Auto-link or create from MPN</option>
                   {materials.map((m) => (
                     <option key={m.id} value={m.id}>
                       {m.part_number ? `[${m.part_number}] ` : ""}
@@ -1388,11 +1936,30 @@ export function PartsQueueView() {
                 </div>
               )}
 
+              <div class="form-group">
+                <label>Expected ETA</label>
+                <input
+                  type="date"
+                  value={orderedEta}
+                  onInput={(e) => setOrderedEta((e.target as HTMLInputElement).value)}
+                />
+              </div>
+
+              <div class="form-group">
+                <label>Tracking #</label>
+                <input
+                  type="text"
+                  placeholder="e.g. 1Z999AA10123456784"
+                  value={orderedTracking}
+                  onInput={(e) => setOrderedTracking((e.target as HTMLInputElement).value)}
+                />
+              </div>
+
               <div class="form-group full-width">
                 <label>Notes</label>
                 <input
                   type="text"
-                  placeholder="ETA, tracking #, special instructions..."
+                  placeholder="Special delivery instructions or vendor notes..."
                   value={orderedNotes}
                   onInput={(e) => setOrderedNotes((e.target as HTMLInputElement).value)}
                 />
@@ -1720,6 +2287,10 @@ export function PartsQueueView() {
           </form>
         )}
       </PortalModal>
+
+      {qrModalTarget && (
+        <QrLabelModal target={qrModalTarget} onClose={() => setQrModalTarget(null)} />
+      )}
     </div>
   );
 }

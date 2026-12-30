@@ -18,6 +18,8 @@ import {
 
 export function formatUnitStatusLabel(status: PartUnitStatus | string): string {
   switch (status) {
+    case "in_transit":
+      return "In Transit";
     case "in_stock":
       return "In Stock";
     case "with_tech":
@@ -39,6 +41,8 @@ export function formatUnitStatusLabel(status: PartUnitStatus | string): string {
 
 export function unitStatusClass(status: PartUnitStatus | string): string {
   switch (status) {
+    case "in_transit":
+      return "unit-status-warn";
     case "in_stock":
       return "unit-status-stock";
     case "with_tech":
@@ -928,10 +932,22 @@ export function PartUnitDetailModal({
                 )}
               </div>
 
-              <div class="modal-footer">
+              <div class="modal-footer flex-wrap gap-2">
                 {unit.attachment_id && (
-                  <button type="button" class="btn" onClick={() => setPreviewInvoice(true)}>
-                    <FileText size={14} /> View Invoice ({unit.attachment_filename || "PDF"})
+                  <button
+                    type="button"
+                    class="btn max-w-full"
+                    title={unit.attachment_filename || "PDF"}
+                    onClick={() => setPreviewInvoice(true)}
+                  >
+                    <FileText size={14} class="shrink-0" />
+                    <span class="inline-flex items-center gap-1 min-w-0">
+                      <span>View Invoice (</span>
+                      <span class="inline-block max-w-[180px] truncate align-bottom">
+                        {unit.attachment_filename || "PDF"}
+                      </span>
+                      <span>)</span>
+                    </span>
                   </button>
                 )}
                 <button type="button" class="btn" onClick={() => onPrintLabel(unit)}>

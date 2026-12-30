@@ -34,6 +34,8 @@ export function InvoiceList() {
     setInvoicesPage,
     invoicesStatusFilter,
     setInvoicesStatusFilter,
+    invoicesBillToFilter,
+    setInvoicesBillToFilter,
     workspace,
     navigate,
     addInvoice,
@@ -59,6 +61,12 @@ export function InvoiceList() {
   const cur = workspace.currency_symbol || "$";
   const perms = authStatus.user?.effectivePermissions;
   const isSystemAdmin = Boolean(authStatus.user?.isSystemAdmin || authStatus.user?.role === "admin");
+  const isAdminOrDispatcher =
+    !authStatus.rbacEnabled ||
+    isSystemAdmin ||
+    authStatus.user?.role === "dispatcher" ||
+    Boolean(perms?.["action.jobs.assign_dispatch"]);
+  const showPayerFilterTabs = Boolean(workspace.warranty_billing_enabled) && isAdminOrDispatcher;
   const canCreateInvoice =
     !readOnly &&
     (!authStatus.rbacEnabled || isSystemAdmin || Boolean(perms?.["action.quotes.create_send"]));
@@ -171,7 +179,29 @@ export function InvoiceList() {
         )}
       </div>
 
-      <div class="toolbar">
+      <div class="toolbar" style={{ flexWrap: "wrap", gap: "10px" }}>
+        {showPayerFilterTabs && (
+          <div class="filter-group" role="tablist" aria-label="Invoice billing target">
+            {(
+              [
+                ["customer", "Customer Invoices"],
+                ["payer", "Warranty Payers (A/R)"],
+                ["all", "All"],
+              ] as const
+            ).map(([val, label]) => (
+              <button
+                key={val}
+                type="button"
+                role="tab"
+                aria-selected={invoicesBillToFilter === val}
+                class={`filter-btn ${invoicesBillToFilter === val ? "active" : ""}`}
+                onClick={() => setInvoicesBillToFilter(val)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
         <div class="filter-group">
           {STATUSES.map((s) => (
             <button
@@ -179,7 +209,7 @@ export function InvoiceList() {
               class={`filter-btn ${invoicesStatusFilter === s.value ? "active" : ""}`}
               onClick={() => setInvoicesStatusFilter(s.value)}
             >
-              {s.label}
+              {s.value === "sent" && invoicesBillToFilter === "payer" ? "Claim Submitted" : s.label}
             </button>
           ))}
         </div>
@@ -220,13 +250,36 @@ export function InvoiceList() {
                     canDeleteDraft &&
                     isDraft &&
                     Math.round(Number(inv.amount_paid || 0) * 100) === 0;
+                  const isPayer = inv.bill_to_type === "payer";
                   return (
                     <tr key={inv.id} class="table-row clickable" onClick={() => navigate(`/invoices/${inv.id}`)}>
-                      <td><span class="identifier">{inv.identifier}</span></td>
+                      <td>
+                        <div class="flex flex-wrap items-center gap-1.5">
+                          <span class="identifier">{inv.identifier}</span>
+                          {isPayer && (
+                            <span class="inline-flex items-center rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 dark:border-indigo-800 dark:bg-indigo-950/40 dark:text-indigo-300">
+                              Payer A/R
+                            </span>
+                          )}
+                        </div>
+                        {isPayer && (inv.claim_number || inv.auth_number) && (
+                          <div class="mt-0.5 font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                            {inv.claim_number ? `Warranty #${inv.claim_number}` : ""}
+                            {inv.claim_number && inv.auth_number ? " · " : ""}
+                            {inv.auth_number ? `Approval #${inv.auth_number}` : ""}
+                          </div>
+                        )}
+                      </td>
                       <td>{inv.customer_name || "—"}</td>
                       <td class="text-muted">{inv.job_identifier || "—"}</td>
                       <td>
-                        <StatusBadge status={inv.status} />
+                        {isPayer && inv.status === "sent" ? (
+                          <span class="inline-flex items-center rounded-md border border-blue-200 bg-blue-50 px-2 py-0.5 text-xs font-medium text-blue-700 dark:border-blue-800 dark:bg-blue-950/40 dark:text-blue-300">
+                            Claim Submitted
+                          </span>
+                        ) : (
+                          <StatusBadge status={inv.status} />
+                        )}
                       </td>
                       <td class="text-muted">
                         {inv.due_date ? formatLocalDateTime(inv.due_date, { dateOnly: true }) : "—"}
@@ -305,13 +358,34 @@ export function InvoiceList() {
                 canDeleteDraft &&
                 isDraft &&
                 Math.round(Number(inv.amount_paid || 0) * 100) === 0;
+              const isPayer = inv.bill_to_type === "payer";
               return (
                 <div key={inv.id} class="mobile-record-card" onClick={() => navigate(`/invoices/${inv.id}`)}>
                   <div class="mobile-record-top">
-                    <span class="identifier">{inv.identifier}</span>
-                    <StatusBadge status={inv.status} />
+                    <div class="flex items-center gap-1.5">
+                      <span class="identifier">{inv.identifier}</span>
+                      {isPayer && (
+                        <span class="inline-flex items-center rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 dark:border-indigo-800 dark:bg-indigo-950/40 dark:text-indigo-300">
+                          Payer A/R
+                        </span>
+                      )}
+                    </div>
+                    {isPayer && inv.status === "sent" ? (
+                      <span class="inline-flex items-center rounded-md border border-blue-200 bg-blue-50 px-2 py-0.5 text-xs font-medium text-blue-700 dark:border-blue-800 dark:bg-blue-950/40 dark:text-blue-300">
+                        Claim Submitted
+                      </span>
+                    ) : (
+                      <StatusBadge status={inv.status} />
+                    )}
                   </div>
-                  <div class="mobile-record-title">{inv.customer_name || "Customer"}</div>
+                  <div class="mobile-record-title">{inv.customer_name || (isPayer ? "Billing Payer" : "Customer")}</div>
+                  {isPayer && (inv.claim_number || inv.auth_number) && (
+                    <div class="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                      {inv.claim_number ? `Warranty #${inv.claim_number}` : ""}
+                      {inv.claim_number && inv.auth_number ? " · " : ""}
+                      {inv.auth_number ? `Approval #${inv.auth_number}` : ""}
+                    </div>
+                  )}
                   <div class="mobile-record-meta">
                     <span>
                       {inv.due_date

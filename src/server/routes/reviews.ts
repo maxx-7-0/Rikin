@@ -367,12 +367,18 @@ export async function scheduleReviewRequestForWorkOrder(params: {
     }
   }
 
-  const job = await get<{ id: string; customer_id: string }>(
-    "SELECT id, customer_id FROM jobs WHERE id = ?",
+  const job = await get<{ id: string; customer_id: string; billing_mode?: string }>(
+    "SELECT id, customer_id, COALESCE(billing_mode, 'cod') AS billing_mode FROM jobs WHERE id = ?",
     [params.workOrderId],
   );
   if (!job || !job.customer_id) {
     return { queued: false, reason: "job_not_found" };
+  }
+
+  // Exclude Manufacturer Recall jobs from automated Google Review requests by default
+  // while keeping home_warranty and oem_warranty tickets eligible.
+  if (params.triggerEvent !== "manual" && String(job.billing_mode || "cod").toLowerCase() === "recall") {
+    return { queued: false, reason: "recall_excluded" };
   }
 
   const delayMinutes = params.immediate ? 0 : Math.max(0, Number(settings.send_delay_minutes || 0));
@@ -413,8 +419,14 @@ export async function scheduleReviewRequestForInvoice(params: {
   if (Number(settings.enabled) !== 1) return { queued: false, reason: "disabled" };
   if (settings.trigger_event !== params.triggerEvent) return { queued: false, reason: "trigger_mismatch" };
 
-  const inv = await get<{ job_id: string | null }>("SELECT job_id FROM invoices WHERE id = ?", [params.invoiceId]);
+  const inv = await get<{ job_id: string | null; bill_to_type?: string }>(
+    "SELECT job_id, COALESCE(bill_to_type, 'customer') AS bill_to_type FROM invoices WHERE id = ?",
+    [params.invoiceId],
+  );
   if (!inv?.job_id) return { queued: false, reason: "no_linked_work_order" };
+  if (String(inv.bill_to_type || "customer").toLowerCase() === "payer") {
+    return { queued: false, reason: "payer_invoice_excluded" };
+  }
 
   return scheduleReviewRequestForWorkOrder({
     workOrderId: inv.job_id,

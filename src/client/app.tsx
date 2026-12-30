@@ -70,11 +70,13 @@ import { GMP_QUOTA_EVENT } from "./maps/google-loader";
 import { BrandLogo } from "./components/brand-logo";
 import { AndroidAppModal } from "./components/android-app-modal";
 import { NativeUpdateBanner } from "./components/native-update-banner";
+import { NotificationBell } from "./components/notification-bell";
+import { MatchConfirmSheet } from "./components/match-confirm-sheet";
 import { MOBILE_APK_UPDATED_EVENT } from "./components/mobile-app-settings-tab";
 import { syncDocumentBranding } from "./branding";
 import { loadDisplayPreferences, subscribeDisplayPreferences } from "./preferences";
 import { Menu, Search, ShieldAlert, Zap } from "lucide-preact";
-import type { AuthStatusState, MobileAppVersionInfo, StaffSessionUser } from "./types";
+import type { AuthStatusState, MobileAppVersionInfo, PartUnit, StaffSessionUser, StockLocation } from "./types";
 
 const INITIAL_AUTH: AuthStatusState = {
   rbacEnabled: true,
@@ -108,6 +110,8 @@ export function App() {
   const { readOnly, isOffline, syncNow } = useConnectivity();
   const [detailError, setDetailError] = useState<string | null>(null);
   const [showGlobalScanner, setShowGlobalScanner] = useState(false);
+  const [scannedInTransitUnit, setScannedInTransitUnit] = useState<PartUnit | null>(null);
+  const [globalLocations, setGlobalLocations] = useState<StockLocation[]>([]);
   const [showGlobalSearch, setShowGlobalSearch] = useState(false);
   const [showRapidIntake, setShowRapidIntake] = useState(false);
   const [showAdminPinModal, setShowAdminPinModal] = useState(false);
@@ -134,6 +138,18 @@ export function App() {
       navigate("/login");
     }
   }, [authStatus.user?.isSystemAdmin, navigate]);
+
+  const openGlobalMatchConfirm = useCallback(async (unit: PartUnit) => {
+    if (globalLocations.length === 0) {
+      try {
+        const res = await api<{ locations: StockLocation[] }>("GET", "/api/inventory/locations");
+        setGlobalLocations(res.locations || []);
+      } catch {
+        setGlobalLocations([]);
+      }
+    }
+    setScannedInTransitUnit(unit);
+  }, [globalLocations.length]);
 
   const appState = useAppState(isAgent, navigate, authStatus, openAuthModal, openAdminPinModal);
 
@@ -985,6 +1001,11 @@ export function App() {
             </span>
           </button>
           <div class="mobile-topbar-actions">
+            <NotificationBell
+              authenticated={Boolean(isAgent || (authStatus.authenticated && !mustChangePassword))}
+              userId={authStatus.user?.userId || null}
+              variant="mobile"
+            />
             <button
               type="button"
               class="mobile-topbar-btn"
@@ -1119,6 +1140,19 @@ export function App() {
           onClose={() => setShowGlobalScanner(false)}
           onSelectAsset={(asset) => navigate(`/assets/${asset.id}`)}
           onSelectMaterial={() => navigate("/materials")}
+          onReceiveInTransitUnit={(u) => void openGlobalMatchConfirm(u)}
+        />
+      )}
+      {scannedInTransitUnit && (
+        <MatchConfirmSheet
+          mode="scanned_unit"
+          materials={appState.materials}
+          scannedUnit={scannedInTransitUnit}
+          locations={globalLocations}
+          onClose={() => setScannedInTransitUnit(null)}
+          onCompleted={async () => {
+            await appState.refreshMaterials();
+          }}
         />
       )}
       {showRapidIntake && canRapidIntake && (

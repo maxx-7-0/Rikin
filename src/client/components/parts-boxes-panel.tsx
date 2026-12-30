@@ -419,11 +419,13 @@ export function PartsBoxActionModal({
 export function PartsBoxesPanel({
   jobId,
   technicianId,
+  initialBoxCode,
   compact = false,
   onChanged,
 }: {
   jobId?: string;
   technicianId?: string;
+  initialBoxCode?: string | null;
   compact?: boolean;
   onChanged?: () => Promise<void> | void;
 }) {
@@ -433,9 +435,17 @@ export function PartsBoxesPanel({
   const [availableUnits, setAvailableUnits] = useState<PartUnit[]>([]);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<"all" | "open" | "awaiting_return" | "returned">("all");
+  const [boxFilterCode, setBoxFilterCode] = useState<string>(initialBoxCode?.trim() || "");
   const [showPackModal, setShowPackModal] = useState(false);
   const [labelBox, setLabelBox] = useState<PartsBox | null>(null);
   const [actionBox, setActionBox] = useState<{ box: PartsBox; mode: "tech" | "warehouse" } | null>(null);
+
+  useEffect(() => {
+    if (initialBoxCode !== undefined) {
+      setBoxFilterCode(initialBoxCode?.trim() || "");
+      if (initialBoxCode?.trim()) setFilter("all");
+    }
+  }, [initialBoxCode]);
 
   // Pack New Box form (exact P-xxxx units + optional fallback catalog rows)
   const [packJobId, setPackJobId] = useState(jobId || "");
@@ -577,7 +587,16 @@ export function PartsBoxesPanel({
     }
   };
 
+  const normalizedBoxFilter = boxFilterCode.trim().toLowerCase();
   const filteredBoxes = boxes.filter((b) => {
+    if (normalizedBoxFilter) {
+      const matchesBox =
+        b.identifier.toLowerCase().includes(normalizedBoxFilter) ||
+        (b.title || "").toLowerCase().includes(normalizedBoxFilter) ||
+        (b.job_identifier || "").toLowerCase().includes(normalizedBoxFilter) ||
+        (b.customer_name || "").toLowerCase().includes(normalizedBoxFilter);
+      if (!matchesBox) return false;
+    }
     if (filter === "open") return b.status === "packed" || b.status === "checked_out";
     if (filter === "awaiting_return") return (b.awaiting_return_total ?? 0) > 0;
     if (filter === "returned") return b.status === "returned" || b.status === "closed";
@@ -658,6 +677,21 @@ export function PartsBoxesPanel({
         </div>
       </div>
 
+      {boxFilterCode.trim() && (
+        <div class="mb-3 flex items-center justify-between gap-2 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 px-3 py-2 text-xs text-blue-900 dark:text-blue-100">
+          <span>
+            Showing Parts Box matching <strong class="font-mono">{boxFilterCode}</strong>
+          </span>
+          <button
+            type="button"
+            class="btn btn-sm"
+            onClick={() => setBoxFilterCode("")}
+          >
+            <X size={12} /> Show All Boxes
+          </button>
+        </div>
+      )}
+
       {loading ? (
         <p class="text-muted">Loading parts boxes…</p>
       ) : filteredBoxes.length === 0 ? (
@@ -669,8 +703,14 @@ export function PartsBoxesPanel({
           {filteredBoxes.map((box) => {
             const unconfirmed = Number(box.unconfirmed_total || 0);
             const awaitingReturn = Number(box.awaiting_return_total || 0);
+            const isHighlighted = Boolean(
+              normalizedBoxFilter && box.identifier.toLowerCase() === normalizedBoxFilter,
+            );
             return (
-              <div key={box.id} class="parts-box-card">
+              <div
+                key={box.id}
+                class={`parts-box-card${isHighlighted ? " ring-2 ring-blue-500 border-blue-400" : ""}`}
+              >
                 <div class="parts-box-card-head">
                   <div>
                     <div class="parts-box-title-line">

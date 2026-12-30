@@ -68,6 +68,11 @@ export interface AppContextValue {
     is_recurring?: number;
     recurrence_interval?: string;
     attachment_id?: string | null;
+    billing_mode?: string;
+    payer_id?: string | null;
+    warranty_claim_number?: string;
+    approval_number?: string;
+    dispatch_source?: string;
     custom_fields?: Record<string, unknown>;
     tag_ids?: string[];
   }) => Promise<Job>;
@@ -111,6 +116,8 @@ export interface AppContextValue {
   setCustomersPage: (page: number) => void;
   customersSearch: string;
   setCustomersSearch: (s: string) => void;
+  customersKindFilter: "customer" | "billing_payer";
+  setCustomersKindFilter: (k: "customer" | "billing_payer") => void;
   customersTagFilter: string[];
   setCustomersTagFilter: (ids: string[]) => void;
   customersTagMatch: TagMatchMode;
@@ -150,6 +157,8 @@ export interface AppContextValue {
   setInvoicesPage: (page: number) => void;
   invoicesStatusFilter: string;
   setInvoicesStatusFilter: (s: string) => void;
+  invoicesBillToFilter: "customer" | "payer" | "all";
+  setInvoicesBillToFilter: (v: "customer" | "payer" | "all") => void;
   selectedInvoice: Invoice | null;
   selectInvoice: (id: string | null) => Promise<void>;
   addInvoice: (data: { customer_id: string; job_id?: string | null; tax_rate?: number; notes?: string; due_date?: string; lines?: { description: string; quantity: number; unit_price: number }[] }) => Promise<Invoice | null>;

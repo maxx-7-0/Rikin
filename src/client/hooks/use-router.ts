@@ -85,6 +85,7 @@ export function useRouter() {
       window.history.pushState(plan.state, "", to);
     }
     setRoute(parseRoute(to));
+    window.dispatchEvent(new CustomEvent("rikin:route-change"));
   }, []);
 
   const replace = useCallback((to: string) => {
@@ -95,6 +96,7 @@ export function useRouter() {
     }
     window.history.replaceState(plan?.state ?? null, "", to);
     setRoute(parseRoute(to));
+    window.dispatchEvent(new CustomEvent("rikin:route-change"));
   }, []);
 
   useEffect(() => {

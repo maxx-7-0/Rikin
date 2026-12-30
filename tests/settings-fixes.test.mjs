@@ -372,7 +372,7 @@ test("Settings nav registry has 9 flat horizontal tabs, enforces RBAC visibility
     preferences: 0,
     account: 0,
     company: 0,
-    billing: 3,
+    billing: 4,
     workflow: 2,
     "fields-tags": 0, // FieldsTagsManager owns its native 2 sub-tabs
     communications: 3,
@@ -403,6 +403,9 @@ test("Settings nav registry has 9 flat horizontal tabs, enforces RBAC visibility
     ["", "?stripe_connect=return", "/settings/billing/payments", true],
     ["billing/payments", "?stripe_connect=return", "/settings/billing/payments", false],
     ["accounting", "", "/settings/billing/accounting", true],
+    ["billing/payers", "", "/settings/billing/payers", false],
+    ["payers", "", "/settings/billing/payers", true],
+    ["warranties", "", "/settings/billing/payers", true],
     ["service-types", "", "/settings/workflow/services", true],
     ["", "?tab=services", "/settings/workflow/services", true],
     ["ticket-statuses", "", "/settings/workflow/statuses", true],

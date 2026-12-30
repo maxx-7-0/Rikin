@@ -675,6 +675,8 @@ export interface UsedPartSyncInput {
   description: string;
   quantity: number;
   unitPrice: number;
+  unitCost?: number;
+  partBillingMode?: "customer_billable" | "payer_billable" | "distributor_rma" | "no_charge" | null;
   sourcePartLogId?: string | null;
   sourceBoxId?: string | null;
   taxable?: boolean;
@@ -682,11 +684,16 @@ export interface UsedPartSyncInput {
 
 /**
  * Part 3 — Parts Used -> Draft Invoice Bidirectional Sync:
- * - Finds the ticket's open `draft` invoice (if any).
+ * - Respects multi-payer `part_billing_mode`:
+ *   - `distributor_rma` / `no_charge` -> bills $0.00 to both Customer and Payer (returns null).
+ *   - `payer_billable` -> routes to the ticket's Draft Payer Invoice (`bill_to_type = 'payer'`) using
+ *     the Payer Profile's parts pricing rule (`retail_pricebook` / `exact_distributor_cost` / `cost_plus_percent`)
+ *     and tax treatment (`0%` for `tax_inclusive_payout` / `tax_exempt_resale`).
+ *   - `customer_billable` -> routes strictly to a Customer Draft invoice (`bill_to_type = 'customer'`),
+ *     never polluting a Draft Payer Invoice.
  * - If a matching `source_part_id` line already exists on that Draft (e.g., from Quote conversion),
  *   links and locks it (`source_type = 'used_part'`, `is_locked_used_part = 1`) WITHOUT duplicating it.
- * - If not found on that Draft, appends a locked `used_part` line.
- * - If the ticket has NO open Draft invoice (only issued/paid or none), spawns a NEW Draft invoice
+ * - If the ticket has NO open Draft invoice for the target `bill_to_type`, spawns a NEW Draft invoice
  *   (NEVER mutating any `sent`, `partial`, `overdue`, or `paid` invoice!).
  */
 export async function syncUsedPartToDraftInvoice(input: UsedPartSyncInput): Promise<{
@@ -696,14 +703,148 @@ export async function syncUsedPartToDraftInvoice(input: UsedPartSyncInput): Prom
 } | null> {
   await ensureBillingPipelineSchema();
   const qty = Math.max(0.01, Number(input.quantity || 1));
-  const unitPrice = Math.max(0, Math.round(Number(input.unitPrice || 0) * 100) / 100);
+  const retailUnitPrice = Math.max(0, Math.round(Number(input.unitPrice || 0) * 100) / 100);
+  const wholesaleUnitCost = Math.max(0, Math.round(Number(input.unitCost ?? 0) * 100) / 100);
   const ws = await getWorkspaceSettings();
 
   return runInTransactionSync((db) => {
-    const job = db
-      .prepare("SELECT id, identifier, customer_id FROM jobs WHERE id = ?")
-      .get(input.jobId) as { id: string; identifier: string; customer_id: string } | undefined;
+    const jobCols = (db.prepare("PRAGMA table_info(jobs)").all() as Array<{ name: string }>).map((c) => c.name);
+    const hasMultiPayerCols = jobCols.includes("billing_mode") && jobCols.includes("payer_id");
+
+    const job = hasMultiPayerCols
+      ? (db
+          .prepare(
+            `SELECT id, identifier, customer_id,
+                    COALESCE(billing_mode, 'cod') AS billing_mode,
+                    payer_id,
+                    COALESCE(warranty_claim_number, '') AS warranty_claim_number,
+                    COALESCE(approval_number, '') AS approval_number
+             FROM jobs WHERE id = ?`,
+          )
+          .get(input.jobId) as
+          | {
+              id: string;
+              identifier: string;
+              customer_id: string;
+              billing_mode: string;
+              payer_id: string | null;
+              warranty_claim_number: string;
+              approval_number: string;
+            }
+          | undefined)
+      : (db
+          .prepare("SELECT id, identifier, customer_id FROM jobs WHERE id = ?")
+          .get(input.jobId) as
+          | {
+              id: string;
+              identifier: string;
+              customer_id: string;
+              billing_mode?: string;
+              payer_id?: string | null;
+              warranty_claim_number?: string;
+              approval_number?: string;
+            }
+          | undefined);
     if (!job) return null;
+
+    const jobBillingMode = String(job.billing_mode || "cod");
+
+    // Resolve effective part_billing_mode from explicit input -> job_materials row -> job billing_mode default
+    let effectivePartBillingMode: "customer_billable" | "payer_billable" | "distributor_rma" | "no_charge" =
+      input.partBillingMode ||
+      (jobBillingMode === "oem_warranty"
+        ? "distributor_rma"
+        : jobBillingMode === "recall"
+          ? "no_charge"
+          : jobBillingMode === "home_warranty" || jobBillingMode === "third_party_commercial"
+            ? "payer_billable"
+            : "customer_billable");
+
+    if (!input.partBillingMode && input.sourcePartLogId) {
+      const jmCols = (db.prepare("PRAGMA table_info(job_materials)").all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      );
+      if (jmCols.includes("part_billing_mode")) {
+        const jmRow = db
+          .prepare("SELECT part_billing_mode FROM job_materials WHERE id = ?")
+          .get(input.sourcePartLogId) as { part_billing_mode?: string } | undefined;
+        if (
+          jmRow?.part_billing_mode === "customer_billable" ||
+          jmRow?.part_billing_mode === "payer_billable" ||
+          jmRow?.part_billing_mode === "distributor_rma" ||
+          jmRow?.part_billing_mode === "no_charge"
+        ) {
+          effectivePartBillingMode = jmRow.part_billing_mode;
+        }
+      }
+    }
+
+    // OEM Distributor RMA and Recall/No-Charge parts bill $0.00 to both Customer and Payer
+    if (effectivePartBillingMode === "distributor_rma" || effectivePartBillingMode === "no_charge") {
+      return null;
+    }
+
+    // Determine target invoice type (customer vs payer), target customer_id, pricing, and tax rate
+    let targetBillToType: "customer" | "payer" = "customer";
+    let targetCustomerId = job.customer_id;
+    let targetPayerId: string | null = null;
+    let targetTaxRate = ws.default_tax_rate;
+    let unitPrice = retailUnitPrice;
+    let lineTaxable = input.taxable === false ? 0 : 1;
+
+    const invCols = (db.prepare("PRAGMA table_info(invoices)").all() as Array<{ name: string }>).map((c) => c.name);
+    const hasInvoiceBillTo = invCols.includes("bill_to_type");
+    const invLineCols = (db.prepare("PRAGMA table_info(invoice_lines)").all() as Array<{ name: string }>).map(
+      (c) => c.name,
+    );
+    const hasLineBillTo = invLineCols.includes("bill_to");
+
+    if (effectivePartBillingMode === "payer_billable" && job.payer_id && hasInvoiceBillTo) {
+      const payer = db
+        .prepare(
+          `SELECT id, name, linked_customer_id, parts_pricing_mode, cost_markup_percent, tax_treatment
+           FROM billing_payers WHERE id = ?`,
+        )
+        .get(job.payer_id) as
+        | {
+            id: string;
+            name: string;
+            linked_customer_id: string | null;
+            parts_pricing_mode: string;
+            cost_markup_percent: number;
+            tax_treatment: string;
+          }
+        | undefined;
+
+      if (payer && payer.linked_customer_id) {
+        targetBillToType = "payer";
+        targetCustomerId = payer.linked_customer_id;
+        targetPayerId = payer.id;
+
+        // Resolve wholesale unit cost fallback from materials if not explicitly passed
+        let resolvedCost = wholesaleUnitCost;
+        if (resolvedCost <= 0) {
+          const matRow = db
+            .prepare("SELECT COALESCE(unit_cost, 0) AS unit_cost FROM materials WHERE id = ?")
+            .get(input.materialId) as { unit_cost: number } | undefined;
+          resolvedCost = Math.max(0, Math.round(Number(matRow?.unit_cost || 0) * 100) / 100);
+        }
+
+        if (payer.parts_pricing_mode === "exact_distributor_cost") {
+          unitPrice = resolvedCost;
+        } else if (payer.parts_pricing_mode === "cost_plus_percent") {
+          const markup = Math.max(0, Number(payer.cost_markup_percent || 0));
+          unitPrice = Math.round(resolvedCost * (1 + markup / 100) * 100) / 100;
+        } else {
+          unitPrice = retailUnitPrice > 0 ? retailUnitPrice : resolvedCost;
+        }
+
+        if (payer.tax_treatment === "tax_inclusive_payout" || payer.tax_treatment === "tax_exempt_resale") {
+          targetTaxRate = 0;
+          lineTaxable = 0;
+        }
+      }
+    }
 
     // Part 2: Check ALL non-cancelled invoices on this ticket (issued AND drafts)
     // before attaching or locking a used_part so the exact same part log / box is never double-billed!
@@ -738,10 +879,22 @@ export async function syncUsedPartToDraftInvoice(input: UsedPartSyncInput): Prom
         };
       }
     }
-    // Also check if total billed quantity across issued/active invoices for this material already covers total job_materials qty
-    const totalLoggedRow = db
-      .prepare("SELECT COALESCE(SUM(quantity), 0) AS logged_qty FROM job_materials WHERE job_id = ? AND material_id = ?")
-      .get(input.jobId, input.materialId) as { logged_qty: number } | undefined;
+    // Also check if total billed quantity across issued/active invoices for this material already covers billable job_materials qty
+    const jmColsCheck = (db.prepare("PRAGMA table_info(job_materials)").all() as Array<{ name: string }>).map(
+      (c) => c.name,
+    );
+    const totalLoggedRow = jmColsCheck.includes("part_billing_mode")
+      ? (db
+          .prepare(
+            `SELECT COALESCE(SUM(quantity), 0) AS logged_qty
+             FROM job_materials
+             WHERE job_id = ? AND material_id = ?
+               AND COALESCE(part_billing_mode, 'customer_billable') IN ('customer_billable', 'payer_billable')`,
+          )
+          .get(input.jobId, input.materialId) as { logged_qty: number } | undefined)
+      : (db
+          .prepare("SELECT COALESCE(SUM(quantity), 0) AS logged_qty FROM job_materials WHERE job_id = ? AND material_id = ?")
+          .get(input.jobId, input.materialId) as { logged_qty: number } | undefined);
     const billedForPart = allBilled.byPartId.get(input.materialId);
     if (
       billedForPart &&
@@ -755,15 +908,24 @@ export async function syncUsedPartToDraftInvoice(input: UsedPartSyncInput): Prom
       };
     }
 
-    // Look for an open Draft invoice on this ticket
-    const openDraft = db
-      .prepare(
-        `SELECT id, identifier, tax_rate FROM invoices
-         WHERE job_id = ? AND status = 'draft'
-         ORDER BY created_at DESC, rowid DESC
-         LIMIT 1`,
-      )
-      .get(input.jobId) as { id: string; identifier: string; tax_rate: number } | undefined;
+    // Look for an open Draft invoice matching targetBillToType on this ticket
+    const openDraft = hasInvoiceBillTo
+      ? (db
+          .prepare(
+            `SELECT id, identifier, tax_rate FROM invoices
+             WHERE job_id = ? AND status = 'draft' AND COALESCE(bill_to_type, 'customer') = ?
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT 1`,
+          )
+          .get(input.jobId, targetBillToType) as { id: string; identifier: string; tax_rate: number } | undefined)
+      : (db
+          .prepare(
+            `SELECT id, identifier, tax_rate FROM invoices
+             WHERE job_id = ? AND status = 'draft'
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT 1`,
+          )
+          .get(input.jobId) as { id: string; identifier: string; tax_rate: number } | undefined);
 
     if (openDraft) {
       // 1. Check if a quote_line or manual line with the same `source_part_id` exists (link & lock, no duplicate!)
@@ -843,13 +1005,103 @@ export async function syncUsedPartToDraftInvoice(input: UsedPartSyncInput): Prom
 
       // Append new locked used_part line to existing open Draft
       const lineTotal = Math.round(qty * unitPrice * 100) / 100;
+      if (hasLineBillTo) {
+        db.prepare(
+          `INSERT INTO invoice_lines
+             (invoice_id, description, quantity, unit_price, total,
+              source_type, source_part_id, source_part_log_id, source_box_id, is_locked_used_part, is_taxable, bill_to)
+           VALUES (?, ?, ?, ?, ?, 'used_part', ?, ?, ?, 1, ?, ?)`,
+        ).run(
+          openDraft.id,
+          input.description.trim() || "Used Part",
+          qty,
+          unitPrice,
+          lineTotal,
+          input.materialId,
+          input.sourcePartLogId ?? null,
+          input.sourceBoxId ?? null,
+          lineTaxable,
+          targetBillToType,
+        );
+      } else {
+        db.prepare(
+          `INSERT INTO invoice_lines
+             (invoice_id, description, quantity, unit_price, total,
+              source_type, source_part_id, source_part_log_id, source_box_id, is_locked_used_part, is_taxable)
+           VALUES (?, ?, ?, ?, ?, 'used_part', ?, ?, ?, 1, ?)`,
+        ).run(
+          openDraft.id,
+          input.description.trim() || "Used Part",
+          qty,
+          unitPrice,
+          lineTotal,
+          input.materialId,
+          input.sourcePartLogId ?? null,
+          input.sourceBoxId ?? null,
+          lineTaxable,
+        );
+      }
+      recalculateInvoiceTotalsSync(db, openDraft.id);
+      return { invoice_id: openDraft.id, invoice_identifier: openDraft.identifier, action: "added_to_draft" };
+    }
+
+    // No open Draft invoice exists for targetBillToType -> spawn a NEW Draft invoice (never mutate issued/paid invoices)
+    const identifier = nextPaddedInvoiceIdentifierSync(db);
+    const dueDate = new Date(Date.now() + ws.default_payment_terms_days * 86400000).toISOString().split("T")[0];
+    const lineTotal = Math.round(qty * unitPrice * 100) / 100;
+
+    const created = hasInvoiceBillTo
+      ? (db
+          .prepare(
+            `INSERT INTO invoices (
+               identifier, customer_id, job_id, status, subtotal, tax_rate, tax_amount, total, notes, due_date,
+               bill_to_type, payer_id, claim_number, auth_number, auth_status
+             )
+             VALUES (?, ?, ?, 'draft', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)
+             RETURNING id, identifier`,
+          )
+          .get(
+            identifier,
+            targetCustomerId,
+            job.id,
+            lineTotal,
+            targetTaxRate,
+            lineTotal,
+            targetBillToType === "payer"
+              ? `Payer parts claim for ${job.identifier}`
+              : `Parts used on ${job.identifier}`,
+            dueDate,
+            targetBillToType,
+            targetPayerId,
+            targetBillToType === "payer" ? String(job.warranty_claim_number || "") : "",
+            targetBillToType === "payer" ? String(job.approval_number || "") : "",
+            targetBillToType === "payer" ? "pending_estimate" : "none",
+          ) as { id: string; identifier: string })
+      : (db
+          .prepare(
+            `INSERT INTO invoices (identifier, customer_id, job_id, status, subtotal, tax_rate, tax_amount, total, notes, due_date)
+             VALUES (?, ?, ?, 'draft', ?, ?, 0, ?, ?, ?)
+             RETURNING id, identifier`,
+          )
+          .get(
+            identifier,
+            targetCustomerId,
+            job.id,
+            lineTotal,
+            targetTaxRate,
+            lineTotal,
+            `Parts used on ${job.identifier}`,
+            dueDate,
+          ) as { id: string; identifier: string });
+
+    if (hasLineBillTo) {
       db.prepare(
         `INSERT INTO invoice_lines
            (invoice_id, description, quantity, unit_price, total,
-            source_type, source_part_id, source_part_log_id, source_box_id, is_locked_used_part, is_taxable)
-         VALUES (?, ?, ?, ?, ?, 'used_part', ?, ?, ?, 1, ?)`,
+            source_type, source_part_id, source_part_log_id, source_box_id, is_locked_used_part, is_taxable, bill_to)
+         VALUES (?, ?, ?, ?, ?, 'used_part', ?, ?, ?, 1, ?, ?)`,
       ).run(
-        openDraft.id,
+        created.id,
         input.description.trim() || "Used Part",
         qty,
         unitPrice,
@@ -857,50 +1109,27 @@ export async function syncUsedPartToDraftInvoice(input: UsedPartSyncInput): Prom
         input.materialId,
         input.sourcePartLogId ?? null,
         input.sourceBoxId ?? null,
-        input.taxable === false ? 0 : 1,
+        lineTaxable,
+        targetBillToType,
       );
-      recalculateInvoiceTotalsSync(db, openDraft.id);
-      return { invoice_id: openDraft.id, invoice_identifier: openDraft.identifier, action: "added_to_draft" };
+    } else {
+      db.prepare(
+        `INSERT INTO invoice_lines
+           (invoice_id, description, quantity, unit_price, total,
+            source_type, source_part_id, source_part_log_id, source_box_id, is_locked_used_part, is_taxable)
+         VALUES (?, ?, ?, ?, ?, 'used_part', ?, ?, ?, 1, ?)`,
+      ).run(
+        created.id,
+        input.description.trim() || "Used Part",
+        qty,
+        unitPrice,
+        lineTotal,
+        input.materialId,
+        input.sourcePartLogId ?? null,
+        input.sourceBoxId ?? null,
+        lineTaxable,
+      );
     }
-
-    // No open Draft invoice exists -> spawn a NEW Draft invoice (never mutate issued/paid invoices)
-    const identifier = nextPaddedInvoiceIdentifierSync(db);
-    const dueDate = new Date(Date.now() + ws.default_payment_terms_days * 86400000).toISOString().split("T")[0];
-    const lineTotal = Math.round(qty * unitPrice * 100) / 100;
-
-    const created = db
-      .prepare(
-        `INSERT INTO invoices (identifier, customer_id, job_id, status, subtotal, tax_rate, tax_amount, total, notes, due_date)
-         VALUES (?, ?, ?, 'draft', ?, ?, 0, ?, ?, ?)
-         RETURNING id, identifier`,
-      )
-      .get(
-        identifier,
-        job.customer_id,
-        job.id,
-        lineTotal,
-        ws.default_tax_rate,
-        lineTotal,
-        `Parts used on ${job.identifier}`,
-        dueDate,
-      ) as { id: string; identifier: string };
-
-    db.prepare(
-      `INSERT INTO invoice_lines
-         (invoice_id, description, quantity, unit_price, total,
-          source_type, source_part_id, source_part_log_id, source_box_id, is_locked_used_part, is_taxable)
-       VALUES (?, ?, ?, ?, ?, 'used_part', ?, ?, ?, 1, ?)`,
-    ).run(
-      created.id,
-      input.description.trim() || "Used Part",
-      qty,
-      unitPrice,
-      lineTotal,
-      input.materialId,
-      input.sourcePartLogId ?? null,
-      input.sourceBoxId ?? null,
-      input.taxable === false ? 0 : 1,
-    );
 
     recalculateInvoiceTotalsSync(db, created.id);
     return { invoice_id: created.id, invoice_identifier: created.identifier, action: "created_draft" };

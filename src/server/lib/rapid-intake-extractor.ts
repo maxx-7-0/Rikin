@@ -31,7 +31,8 @@ export const RAPID_INTAKE_SYSTEM_INSTRUCTION = [
   "You are a field-service Rapid Call Intake document parser.",
   "Extract ONLY facts explicitly present in the uploaded PDF, work order, warranty dispatch sheet, or screenshot. Never invent phone numbers, serial numbers, addresses, or tags.",
   "Documents come from many different portals, warranties, and dispatch layouts. Map varied labels to the canonical schema fields:",
-  '- Warranty / Dispatch Number ("dispatch_warranty_number"): map labels such as "Order Num #", "Order #", "Dispatch #", "WO#", "Work Order #", "Claim #", "Auth #", "Authorization #", "Reference #", "Job Ref", or "Service Request #".',
+  '- Warranty / Dispatch Number ("dispatch_warranty_number"): map labels such as "Order Num #", "Order #", "Dispatch #", "WO#", "Work Order #", "Warranty #", "Claim #", "Reference #", "Job Ref", or "Service Request #".',
+  '- Approval / Authorization Number ("approval_number"): map labels such as "Approval #", "Auth #", "Authorization #", "Pre-Auth #", or "PO #".',
   '- Work Order Source ("work_order_source"): map the portal, warranty administrator, or dispatch company name (e.g., "ServicePower", "ServiceBench", "Assurant", "AHS", "Choice Home Warranty", "LG", "Samsung").',
   '- Serial Number ("serial_number"): map labels such as "Serial Number", "Serial #", "S/N", "SN", "Ser #", or "Unit Serial".',
   '- Model Number ("model_number"): map labels such as "Model Number", "Model #", "Mod #", "M/N", or "Model".',
@@ -88,6 +89,10 @@ export const RAPID_INTAKE_JSON_SCHEMA: Record<string, unknown> = {
           type: ["string", "null"],
           description: "Dispatch #, Order Num #, WO#, Warranty #, or Claim #.",
         },
+        approval_number: {
+          type: ["string", "null"],
+          description: "Approval #, Auth #, Authorization #, or Pre-Auth #.",
+        },
         work_order_source: {
           type: ["string", "null"],
           description: "Dispatch source / warranty portal name (e.g. ServicePower).",
@@ -106,6 +111,7 @@ export const RAPID_INTAKE_JSON_SCHEMA: Record<string, unknown> = {
       },
       required: [
         "dispatch_warranty_number",
+        "approval_number",
         "work_order_source",
         "scheduled_date",
         "scheduled_time_window",
@@ -145,6 +151,8 @@ export interface NormalizedRapidIntakeStructured {
   work_order_source: string;
   external_reference_id: string;
   dispatch_warranty_number: string;
+  warranty_claim_number: string;
+  approval_number: string;
   scheduled_date: string;
   arrival_window: string;
   scheduled_time_window: string;
@@ -197,6 +205,8 @@ export interface NormalizedRapidIntakeNested {
   };
   dispatch: {
     warranty_number: string;
+    warranty_claim_number: string;
+    approval_number: string;
     dispatch_source: string;
     service_type: string;
     complaint_or_notes: string;
@@ -380,6 +390,8 @@ export function normalizeRapidIntakeExtraction(raw: unknown): {
   const unitName = explicitUnitName || [brand, product].filter(Boolean).join(" ") || product || "";
 
   const dispatchWarrantyNumber = pickFirstStr(dispatchSources, [
+    "warranty_claim_number",
+    "warrantyClaimNumber",
     "dispatch_warranty_number",
     "dispatchWarrantyNumber",
     "external_reference_id",
@@ -393,6 +405,15 @@ export function normalizeRapidIntakeExtraction(raw: unknown): {
     "work_order_number",
     "claim_number",
     "reference_number",
+  ]);
+  const approvalNumber = pickFirstStr(dispatchSources, [
+    "approval_number",
+    "approvalNumber",
+    "auth_number",
+    "authNumber",
+    "authorization_number",
+    "authorizationNumber",
+    "pre_auth_number",
   ]);
   const workOrderSource = pickFirstStr(dispatchSources, [
     "work_order_source",
@@ -460,6 +481,8 @@ export function normalizeRapidIntakeExtraction(raw: unknown): {
     work_order_source: workOrderSource,
     external_reference_id: dispatchWarrantyNumber,
     dispatch_warranty_number: dispatchWarrantyNumber,
+    warranty_claim_number: dispatchWarrantyNumber,
+    approval_number: approvalNumber,
     scheduled_date: scheduledDate,
     arrival_window: scheduledTimeWindow,
     scheduled_time_window: scheduledTimeWindow,
@@ -512,6 +535,8 @@ export function normalizeRapidIntakeExtraction(raw: unknown): {
     },
     dispatch: {
       warranty_number: dispatchWarrantyNumber,
+      warranty_claim_number: dispatchWarrantyNumber,
+      approval_number: approvalNumber,
       dispatch_source: workOrderSource,
       service_type: serviceType,
       complaint_or_notes: cleanNotes,

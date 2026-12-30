@@ -1,12 +1,13 @@
-import { useState } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
 import { Lock, Users, X } from "lucide-preact";
+import { api } from "../api";
 import { useApp } from "../context";
 import { useBackLayer } from "../hooks/use-back-layer";
 import { AddressAutocomplete } from "./address-autocomplete";
 import { AssetPicker } from "./asset-picker";
 import { EntityTagsPicker } from "./entity-tags-picker";
 import { DynamicCustomFields } from "./dynamic-custom-fields";
-import type { EntityTagBadge, Job, JobStatus, Priority } from "../types";
+import type { BillingPayer, EntityTagBadge, Job, JobBillingMode, JobStatus, Priority } from "../types";
 
 const STATUS_OPTIONS: Array<{ value: JobStatus; label: string }> = [
   { value: "scheduled", label: "Scheduled" },
@@ -36,7 +37,7 @@ export function EditJobModal({
   onClose: () => void;
   onSaved?: () => void;
 }) {
-  const { updateJob, customerLookup, technicianLookup, serviceTypes, setError, getCoreFieldMeta, hasPermission } = useApp();
+  const { updateJob, customerLookup, technicianLookup, serviceTypes, setError, getCoreFieldMeta, hasPermission, workspace, authStatus } = useApp();
 
   useBackLayer({
     open: true,
@@ -67,6 +68,11 @@ export function EditJobModal({
   const [recurrenceInterval, setRecurrenceInterval] = useState(job.recurrence_interval || "quarterly");
   const [customFields, setCustomFields] = useState<Record<string, unknown>>(job.custom_fields || {});
   const [jobTags, setJobTags] = useState<EntityTagBadge[]>(job.tags || []);
+  const [warrantyClaimNumber, setWarrantyClaimNumber] = useState(job.warranty_claim_number || "");
+  const [approvalNumber, setApprovalNumber] = useState(job.approval_number || "");
+  const [billingMode, setBillingMode] = useState<JobBillingMode>(job.billing_mode || "cod");
+  const [payerId, setPayerId] = useState(job.payer_id || "");
+  const [payers, setPayers] = useState<BillingPayer[]>([]);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState("");
 
@@ -82,9 +88,27 @@ export function EditJobModal({
   const completionMeta = getCoreFieldMeta("job", "completion_notes");
   const dispatchSourceMeta = getCoreFieldMeta("job", "dispatch_source");
   const canAssignDispatch = hasPermission("action.jobs.assign_dispatch");
+  const isAdminOrDispatcher =
+    !authStatus.rbacEnabled ||
+    Boolean(authStatus.user?.isSystemAdmin) ||
+    authStatus.user?.role === "admin" ||
+    authStatus.user?.role === "dispatcher" ||
+    canAssignDispatch;
+  const warrantyBillingEnabled = Boolean(workspace.warranty_billing_enabled);
   const dispatchSourceValue = String(
     customFields.dispatch_source ?? customFields.cf_dispatch_source ?? "",
   ).trim();
+
+  useEffect(() => {
+    if (!warrantyBillingEnabled || !isAdminOrDispatcher) return;
+    let active = true;
+    void api<{ payers: BillingPayer[] }>("GET", "/api/settings/billing/payers?include_inactive=false")
+      .then((res) => {
+        if (active) setPayers(res.payers || []);
+      })
+      .catch(() => undefined);
+    return () => { active = false; };
+  }, [warrantyBillingEnabled, isAdminOrDispatcher]);
 
   const selectedServiceType = serviceTypes.find((st) => st.id === serviceTypeId);
 
@@ -135,7 +159,30 @@ export function EditJobModal({
         payload.helper_technician_ids = nextHelpers;
       }
 
+      if (warrantyBillingEnabled) {
+        payload.warranty_claim_number = warrantyClaimNumber.trim();
+        payload.approval_number = approvalNumber.trim();
+      }
+
       await updateJob(job.id, payload);
+
+      const billingChanged =
+        warrantyBillingEnabled &&
+        isAdminOrDispatcher &&
+        (billingMode !== (job.billing_mode || "cod") ||
+          (billingMode === "cod" ? "" : payerId) !== (job.payer_id || "") ||
+          warrantyClaimNumber.trim() !== (job.warranty_claim_number || "") ||
+          approvalNumber.trim() !== (job.approval_number || ""));
+
+      if (billingChanged) {
+        await api("PATCH", `/api/jobs/${encodeURIComponent(job.id)}/billing/config`, {
+          billing_mode: billingMode,
+          payer_id: billingMode === "cod" ? null : payerId || null,
+          warranty_claim_number: warrantyClaimNumber.trim(),
+          approval_number: approvalNumber.trim(),
+        });
+      }
+
       onSaved?.();
       onClose();
     } catch (err) {
@@ -397,6 +444,73 @@ export function EditJobModal({
                   ))}
                 </select>
               </div>
+            )}
+
+            {warrantyBillingEnabled && (
+              <>
+                <div class="form-group">
+                  <label htmlFor="edit-job-warranty-claim-number">Warranty #</label>
+                  <input
+                    id="edit-job-warranty-claim-number"
+                    type="text"
+                    placeholder="Claim / Dispatch #"
+                    value={warrantyClaimNumber}
+                    onInput={(e) => setWarrantyClaimNumber((e.target as HTMLInputElement).value)}
+                  />
+                </div>
+                <div class="form-group">
+                  <label htmlFor="edit-job-approval-number">
+                    Approval # <span class="text-muted" style={{ fontWeight: 400 }}>(optional)</span>
+                  </label>
+                  <input
+                    id="edit-job-approval-number"
+                    type="text"
+                    placeholder="Authorization #"
+                    value={approvalNumber}
+                    onInput={(e) => setApprovalNumber((e.target as HTMLInputElement).value)}
+                  />
+                </div>
+                {isAdminOrDispatcher && (
+                  <>
+                    <div class="form-group">
+                      <label htmlFor="edit-job-billing-mode">Billing Mode</label>
+                      <select
+                        id="edit-job-billing-mode"
+                        value={billingMode}
+                        onChange={(e) => {
+                          const nextMode = (e.target as HTMLSelectElement).value as JobBillingMode;
+                          setBillingMode(nextMode);
+                          if (nextMode === "cod") setPayerId("");
+                        }}
+                      >
+                        <option value="cod">COD (Customer Direct)</option>
+                        <option value="home_warranty">Home Warranty</option>
+                        <option value="oem_warranty">OEM Warranty</option>
+                        <option value="recall">Recall / No-Charge</option>
+                      </select>
+                    </div>
+                    <div class="form-group">
+                      <label htmlFor="edit-job-payer-profile">Payer Profile</label>
+                      <select
+                        id="edit-job-payer-profile"
+                        value={payerId}
+                        disabled={billingMode === "cod"}
+                        onChange={(e) => setPayerId((e.target as HTMLSelectElement).value)}
+                      >
+                        <option value="">None</option>
+                        {payerId && !payers.some((p) => p.id === payerId) && (
+                          <option value={payerId}>{job.payer_name || "Current payer"}</option>
+                        )}
+                        {payers.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </>
+                )}
+              </>
             )}
 
             {!addressMeta.is_hidden && (

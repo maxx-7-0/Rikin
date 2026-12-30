@@ -48,6 +48,7 @@ import type { PermissionKey } from "../../shared/permissions";
 import type { AuthStatusState, CommsUnreadSummary, MobileAppVersionInfo, View } from "../types";
 import { PWAInstallButton } from "./pwa-install-button";
 import { BrandLogo } from "./brand-logo";
+import { NotificationBell } from "./notification-bell";
 
 interface NavItem {
   view: View;
@@ -222,6 +223,13 @@ export function Sidebar({
                 {workspace.company_name || "Rikin"}
               </span>
             </div>
+            <NotificationBell
+              authenticated={authStatus.authenticated}
+              userId={authStatus.user?.userId}
+              variant="sidebar"
+              collapsed={collapsed}
+              onNavigateDone={onCloseMobile}
+            />
             <button
               type="button"
               class="btn-icon sidebar-collapse-btn"

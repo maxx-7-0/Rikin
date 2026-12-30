@@ -1,6 +1,6 @@
 import { OpenAPIHono, createRoute, z } from "./app-factory.js";
 import type { Context } from "hono";
-import { get, query, run } from "./db.js";
+import { get, getRawDatabase, query, run } from "./db.js";
 import {
   checkPermission,
   getActorAttribution,
@@ -122,6 +122,7 @@ const VisibilityRulesSchema = z
 const HEX_OR_TOKEN_COLOR_RE = /^(#[0-9a-fA-F]{3,8}|[a-zA-Z0-9_-]{2,24})$/;
 
 let customizationSchemaPromise: Promise<void> | null = null;
+let customizationSchemaDbRef: unknown = null;
 
 async function ensureColumn(table: string, column: string, definition: string): Promise<void> {
   const existing = await get<{ name: string }>(
@@ -134,7 +135,9 @@ async function ensureColumn(table: string, column: string, definition: string): 
 }
 
 export async function ensureCustomizationSchema(): Promise<void> {
-  if (customizationSchemaPromise) return customizationSchemaPromise;
+  const db = getRawDatabase();
+  if (customizationSchemaDbRef === db && customizationSchemaPromise) return customizationSchemaPromise;
+  customizationSchemaDbRef = db;
   customizationSchemaPromise = (async () => {
     // 1. Additive custom_fields JSON column on the four core operational tables (never dynamic per-field ALTER TABLE)
     await ensureColumn("jobs", "custom_fields", "TEXT NOT NULL DEFAULT '{}'");
@@ -965,8 +968,19 @@ fsmCustomizationApp.openapi(
     },
   }),
   async (c) => {
-    const data = await getCustomizationBootstrap(false);
-    return c.json(data, 200);
+    const [data, flagRow] = await Promise.all([
+      getCustomizationBootstrap(false),
+      get<{ value: string }>("SELECT value FROM app_settings WHERE key = 'warranty_billing_enabled'").catch(
+        () => undefined,
+      ),
+    ]);
+    return c.json(
+      {
+        ...data,
+        warranty_billing_enabled: flagRow?.value === "1" || flagRow?.value === "true",
+      },
+      200,
+    );
   },
 );
 

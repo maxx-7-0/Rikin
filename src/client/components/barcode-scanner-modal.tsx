@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "preact/hooks";
-import { Box, Camera, Clock, ImagePlus, Package, QrCode, Search, Tag, Wrench, X } from "lucide-preact";
+import { Box, Camera, CheckCircle2, Clock, ImagePlus, Package, QrCode, Search, Tag, Wrench, X } from "lucide-preact";
 import { api, OfflineError } from "../api";
 import { applyOutboxToBoxes, getOfflineResponse } from "../offline";
 import { useApp } from "../context";
@@ -30,6 +30,7 @@ export function BarcodeScannerModal({
   onSelectBox,
   onSelectUnit,
   onInspectUnit,
+  onReceiveInTransitUnit,
   onBoxUpdated,
 }: {
   onClose: () => void;
@@ -38,6 +39,7 @@ export function BarcodeScannerModal({
   onSelectBox?: (box: PartsBox) => void;
   onSelectUnit?: (unit: PartUnit) => Promise<void> | void;
   onInspectUnit?: (unit: PartUnit) => void;
+  onReceiveInTransitUnit?: (unit: PartUnit) => void;
   onBoxUpdated?: () => Promise<void> | void;
 }) {
   const { materials: appMaterials, outboxMutations } = useApp();
@@ -100,6 +102,17 @@ export function BarcodeScannerModal({
     const q = trimmed.toLowerCase();
     try {
       const data = await api<ScanResult>("GET", `/api/lookup/scan?code=${encodeURIComponent(trimmed)}`);
+      const exactInTransit =
+        onReceiveInTransitUnit &&
+        (data.part_units || []).find(
+          (u) => u.status === "in_transit" && u.unit_code.toLowerCase() === q,
+        );
+      if (exactInTransit && onReceiveInTransitUnit) {
+        void stopCamera();
+        onReceiveInTransitUnit(exactInTransit);
+        onClose();
+        return;
+      }
       setResult({
         ...data,
         parts_boxes: data.parts_boxes ? applyOutboxToBoxes(data.parts_boxes, outboxMutations) : [],
@@ -474,6 +487,19 @@ export function BarcodeScannerModal({
                               </div>
                             </div>
                             <div class="action-btns">
+                              {u.status === "in_transit" && onReceiveInTransitUnit && (
+                                <button
+                                  type="button"
+                                  class="btn btn-primary btn-sm"
+                                  onClick={() => {
+                                    void stopCamera();
+                                    onReceiveInTransitUnit(u);
+                                    onClose();
+                                  }}
+                                >
+                                  <CheckCircle2 size={12} /> Match &amp; Confirm
+                                </button>
+                              )}
                               {onSelectUnit && usable && (
                                 <button
                                   type="button"

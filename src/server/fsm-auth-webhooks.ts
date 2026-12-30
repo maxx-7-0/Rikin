@@ -691,6 +691,7 @@ export interface WorkspaceSettings {
   app_icon_192_url: string | null;
   app_icon_512_url: string | null;
   accounting_enabled: boolean;
+  warranty_billing_enabled: boolean;
 }
 
 export async function getWorkspaceSettings(): Promise<WorkspaceSettings> {
@@ -704,7 +705,7 @@ export async function getWorkspaceSettings(): Promise<WorkspaceSettings> {
          'default_tax_rate','credit_before_tax_default','tax_parts_default','tax_labor_default',
          'default_payment_terms_days','currency_symbol','brand_accent_color','browser_title_suffix',
          'terms_estimate_authorization','terms_diagnostic_fee','terms_invoice_warranty',
-         'field_photo_compression_enabled','field_gps_tracking_mode'
+         'field_photo_compression_enabled','field_gps_tracking_mode','warranty_billing_enabled'
        )`,
     ),
     query<{ key: string; value: string }>(
@@ -789,6 +790,8 @@ export async function getWorkspaceSettings(): Promise<WorkspaceSettings> {
     app_icon_512_url: assetUrl("app_icon_512"),
     accounting_enabled:
       getRuntimeConfig().bigcapitalEnabled === false ? false : accountingEnabled,
+    warranty_billing_enabled:
+      sMap.get("warranty_billing_enabled") === "1" || sMap.get("warranty_billing_enabled") === "true",
   };
 }
 

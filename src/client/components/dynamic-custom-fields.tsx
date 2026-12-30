@@ -45,8 +45,33 @@ export function DynamicCustomFields({
   readOnly = false,
   title = "Additional Fields",
 }: DynamicCustomFieldsProps) {
-  const { getCustomFields, canEditCustomField } = useApp();
-  const definitions = useMemo(() => getCustomFields(entityType), [getCustomFields, entityType]);
+  const { getCustomFields, canEditCustomField, workspace } = useApp();
+  const definitions = useMemo(() => {
+    const raw = getCustomFields(entityType);
+    if (entityType !== "job" || !workspace.warranty_billing_enabled) return raw;
+    return raw.filter((field) => {
+      const normKey = String(field.field_key || "").trim().toLowerCase().replace(/[^a-z0-9]/g, "");
+      const normLabel = String(field.display_label || "").trim().toLowerCase().replace(/[^a-z0-9]/g, "");
+      const isLegacyWarranty =
+        normKey === "warranty" ||
+        normKey === "warrantynumber" ||
+        normKey === "warrantyclaimnumber" ||
+        normKey === "cfwarranty" ||
+        normKey === "cfwarrantynumber" ||
+        normLabel === "warranty" ||
+        normLabel === "warrantynumber" ||
+        normLabel === "warrantyclaimnumber";
+      const isLegacyApproval =
+        normKey === "approval" ||
+        normKey === "approvalnumber" ||
+        normKey === "authnumber" ||
+        normKey === "cfapproval" ||
+        normKey === "cfapprovalnumber" ||
+        normLabel === "approval" ||
+        normLabel === "approvalnumber";
+      return !isLegacyWarranty && !isLegacyApproval;
+    });
+  }, [getCustomFields, entityType, workspace.warranty_billing_enabled]);
 
   const tagTokens = useMemo(() => {
     const out: string[] = [];

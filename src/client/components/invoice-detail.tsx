@@ -7,8 +7,10 @@ import {
   ChevronDown,
   ChevronUp,
   CreditCard,
+  ExternalLink,
   Printer,
   RefreshCw,
+  ShieldCheck,
   XCircle,
 } from "lucide-preact";
 import { api } from "../api";
@@ -41,6 +43,12 @@ const STANDALONE_PAYMENT_METHODS: { value: PaymentMethod; label: string }[] = [
   { value: "ach", label: "External / ACH" },
   { value: "card", label: "Card" },
   { value: "other", label: "Other" },
+];
+
+const PAYER_SETTLEMENT_METHODS: { value: PaymentMethod; label: string }[] = [
+  { value: "ach", label: "ACH / Direct Deposit" },
+  { value: "check", label: "Check" },
+  { value: "other", label: "Other Settlement" },
 ];
 
 interface TicketPaymentContextState {
@@ -162,12 +170,20 @@ export function InvoiceDetail() {
   }, [invoice?.customer_name, invoice?.total, invoice?.is_demo, computedPaid, computedBalance, setError]);
 
   const openUnifiedCollectModal = useCallback(async (targetInvoice: Invoice) => {
+    if (targetInvoice.bill_to_type === "payer") {
+      const bal = Number(targetInvoice.balance_due ?? targetInvoice.total ?? 0);
+      setPayAmount(bal > 0 ? bal.toFixed(2) : "");
+      setPayMethod("ach");
+      setShowStandalonePayModal(true);
+      return;
+    }
     if (targetInvoice.job_id) {
       await loadTicketPaymentContext(targetInvoice.job_id);
       setShowCollectModal(true);
     } else {
       const bal = Number(targetInvoice.balance_due ?? targetInvoice.total ?? 0);
       setPayAmount(bal > 0 ? bal.toFixed(2) : "");
+      setPayMethod("cash");
       setShowStandalonePayModal(true);
     }
   }, [loadTicketPaymentContext]);
@@ -245,6 +261,7 @@ export function InvoiceDetail() {
 
   const cur = workspace.currency_symbol || "$";
   const isDraft = invoice.status === "draft";
+  const isPayerInvoice = invoice.bill_to_type === "payer";
   const isSystemAdmin = Boolean(authStatus.user?.isSystemAdmin || authStatus.user?.role === "admin");
   const perms = authStatus.user?.effectivePermissions;
   const canManagePayments =
@@ -420,6 +437,15 @@ export function InvoiceDetail() {
           <ArrowLeft size={16} /> Back
         </button>
         <div class="page-header-right">
+          {isPayerInvoice && invoice.job_id && (
+            <button
+              type="button"
+              class="btn btn-primary"
+              onClick={() => navigate(`/jobs/${invoice.job_id}`)}
+            >
+              <ExternalLink size={14} /> Open Linked Job &amp; Claim Panel
+            </button>
+          )}
           <button type="button" class="btn" onClick={() => window.print()}>
             <Printer size={14} /> Print / Save PDF
           </button>
@@ -430,12 +456,23 @@ export function InvoiceDetail() {
         <div class="detail-main">
           <div class="detail-title-row">
             <span class="identifier-lg">{invoice.identifier}</span>
-            <StatusBadge status={invoice.status} />
+            {isPayerInvoice && (
+              <span class="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-xs font-semibold text-indigo-700 dark:border-indigo-800 dark:bg-indigo-950/40 dark:text-indigo-300">
+                <ShieldCheck size={12} /> Warranty Payer A/R
+              </span>
+            )}
+            {isPayerInvoice && invoice.status === "sent" ? (
+              <span class="inline-flex items-center rounded-md border border-blue-200 bg-blue-50 px-2 py-0.5 text-xs font-semibold text-blue-700 dark:border-blue-800 dark:bg-blue-950/40 dark:text-blue-300">
+                Claim Submitted
+              </span>
+            ) : (
+              <StatusBadge status={invoice.status} />
+            )}
           </div>
 
           <div class="detail-meta-grid">
             <div class="detail-meta-item">
-              <span class="detail-meta-label">Customer</span>
+              <span class="detail-meta-label">{isPayerInvoice ? "Billing Payer" : "Customer"}</span>
               <span
                 class="clickable-link"
                 onClick={() => navigate(`/customers/${invoice.customer_id}`)}
@@ -454,6 +491,18 @@ export function InvoiceDetail() {
                 >
                   {invoice.job_identifier}
                 </span>
+              </div>
+            )}
+            {isPayerInvoice && invoice.claim_number && (
+              <div class="detail-meta-item">
+                <span class="detail-meta-label">Warranty #</span>
+                <span class="mono-num">{invoice.claim_number}</span>
+              </div>
+            )}
+            {isPayerInvoice && invoice.auth_number && (
+              <div class="detail-meta-item">
+                <span class="detail-meta-label">Approval #</span>
+                <span class="mono-num">{invoice.auth_number}</span>
               </div>
             )}
             <div class="detail-meta-item">
@@ -1008,22 +1057,44 @@ export function InvoiceDetail() {
 
         <div class="detail-sidebar no-print">
           <div class="sidebar-section">
-            <h4>Ledger Status</h4>
+            <h4>{isPayerInvoice ? "Payer A/R Status" : "Ledger Status"}</h4>
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <div><StatusBadge status={invoice.status} /></div>
+              <div>
+                {isPayerInvoice && invoice.status === "sent" ? (
+                  <span class="inline-flex items-center rounded-md border border-blue-200 bg-blue-50 px-2 py-0.5 text-xs font-semibold text-blue-700 dark:border-blue-800 dark:bg-blue-950/40 dark:text-blue-300">
+                    Claim Submitted
+                  </span>
+                ) : (
+                  <StatusBadge status={invoice.status} />
+                )}
+              </div>
               <p class="text-muted" style={{ fontSize: 12, margin: 0, lineHeight: 1.5 }}>
-                Status is driven automatically by invoice issuance and recorded payments.
-                {isDraft
-                  ? " Issue this invoice to make it payable and visible in the Customer Portal."
-                  : " Collect a payment, apply a customer credit, or reopen ($0 paid) to adjust."}
+                {isPayerInvoice
+                  ? isDraft
+                    ? "Internal Warranty Payer A/R draft. Mark Claim Submitted to post to A/R aging and Bigcapital without emailing the payer or homeowner."
+                    : "Internal Warranty Payer A/R record. Never exposed in Customer Portal or Stripe checkout. Record ACH or Check settlement when paid."
+                  : `Status is driven automatically by invoice issuance and recorded payments.${
+                      isDraft
+                        ? " Issue this invoice to make it payable and visible in the Customer Portal."
+                        : " Collect a payment, apply a customer credit, or reopen ($0 paid) to adjust."
+                    }`}
               </p>
+              {isPayerInvoice && invoice.job_id && (
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  onClick={() => navigate(`/jobs/${invoice.job_id}`)}
+                >
+                  <ExternalLink size={13} /> Open Linked Job
+                </button>
+              )}
             </div>
           </div>
         </div>
       </div>
 
-      {/* Unified CollectPaymentModal (for Job-linked invoices) */}
-      {invoice.job_id && ticketPayCtx && (
+      {/* Unified CollectPaymentModal (for Job-linked customer invoices ONLY — never shown for Payer A/R) */}
+      {!isPayerInvoice && invoice.job_id && ticketPayCtx && (
         <CollectPaymentModal
           open={showCollectModal}
           ticketId={invoice.job_id}
@@ -1051,10 +1122,14 @@ export function InvoiceDetail() {
         />
       )}
 
-      {/* Standalone Invoice Collect Modal (only when invoice has no linked job) */}
+      {/* Standalone / Payer ACH & Check Settlement Modal */}
       <PortalModal
         open={showStandalonePayModal}
-        title={`Collect Payment — ${invoice.identifier}`}
+        title={
+          isPayerInvoice
+            ? `Record Payer Settlement — ${invoice.identifier}`
+            : `Collect Payment — ${invoice.identifier}`
+        }
         size="sm"
         onClose={() => setShowStandalonePayModal(false)}
       >
@@ -1078,7 +1153,7 @@ export function InvoiceDetail() {
               value={payMethod}
               onChange={(e) => setPayMethod((e.target as HTMLSelectElement).value as PaymentMethod)}
             >
-              {STANDALONE_PAYMENT_METHODS.map((m) => (
+              {(isPayerInvoice ? PAYER_SETTLEMENT_METHODS : STANDALONE_PAYMENT_METHODS).map((m) => (
                 <option key={m.value} value={m.value}>{m.label}</option>
               ))}
             </select>

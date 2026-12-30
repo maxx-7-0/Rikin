@@ -4,6 +4,7 @@ import { isRecentLocalMutationId } from "../offline";
 import { PARTS_QUEUE_REFRESH_EVENT } from "../components/parts-queue-view";
 
 export const TECHNICIANS_REFRESH_EVENT = "rikin:technicians-updated";
+export const NOTIFICATIONS_REFRESH_EVENT = "rikin:notifications-updated";
 
 export type RealtimeConnectionStatus = "connected" | "connecting" | "disconnected";
 
@@ -92,6 +93,12 @@ export function useRealtimeSync(options: {
         saveStoredSeq(ev.seq);
         setLastSeq(ev.seq);
       }
+      const type = ev.type || ev.event_type || "";
+      if (type === "notification.created") {
+        // Opaque SSE invalidation ping — trigger fresh authenticated GET /api/notifications without reading SSE payload
+        window.dispatchEvent(new Event(NOTIFICATIONS_REFRESH_EVENT));
+        return;
+      }
       if (ev.actor_mutation_id && isRecentLocalMutationId(ev.actor_mutation_id)) {
         return;
       }
@@ -100,7 +107,6 @@ export function useRealtimeSync(options: {
         return;
       }
 
-      const type = ev.type || ev.event_type || "";
       if (type.startsWith("ticket.")) {
         void callbacksRef.current.onRefreshTickets();
       } else if (type.startsWith("parts_queue.")) {
@@ -135,6 +141,7 @@ export function useRealtimeSync(options: {
             void callbacksRef.current.onFullResync();
             window.dispatchEvent(new Event(PARTS_QUEUE_REFRESH_EVENT));
             window.dispatchEvent(new Event(TECHNICIANS_REFRESH_EVENT));
+            window.dispatchEvent(new Event(NOTIFICATIONS_REFRESH_EVENT));
           }
           return;
         }
@@ -238,6 +245,7 @@ export function useRealtimeSync(options: {
             void callbacksRef.current.onFullResync();
             window.dispatchEvent(new Event(PARTS_QUEUE_REFRESH_EVENT));
             window.dispatchEvent(new Event(TECHNICIANS_REFRESH_EVENT));
+            window.dispatchEvent(new Event(NOTIFICATIONS_REFRESH_EVENT));
           }
         });
 

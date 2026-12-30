@@ -4,6 +4,11 @@ import { syncUsedPartToDraftInvoice } from "./lib/billing-pipeline.js";
 import { recordJobAudit, resolveActorFromContext } from "./fsm-intake-audit.js";
 import { ensureAiSchema } from "./lib/ai-provider.js";
 import { canViewWholesaleCosts, checkPermission, redactWholesaleFields } from "./middleware/permissions.js";
+import {
+  defaultPartBillingModeForJob,
+  ensureMultiPayerSchema,
+  maybeStageOemAutoRmaForPartUnit,
+} from "./lib/multi-payer-billing.js";
 
 const UUID_DEFAULT_EXPR =
   "(lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-' || substr('89ab', abs(random() % 4) + 1, 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6))))";
@@ -914,8 +919,9 @@ fsmPartUnitsApp.openapi(
       return c.json({ error: `Unit ${unit.unit_code} is already ${unit.status.replaceAll("_", " ")}.` }, 400);
     }
 
-    const job = await get<{ id: string; identifier: string; asset_id: string | null }>(
-      "SELECT id, identifier, asset_id FROM jobs WHERE id = ?",
+    await ensureMultiPayerSchema();
+    const job = await get<{ id: string; identifier: string; asset_id: string | null; billing_mode: string }>(
+      "SELECT id, identifier, asset_id, COALESCE(billing_mode, 'cod') AS billing_mode FROM jobs WHERE id = ?",
       [b.job_id],
     );
     if (!job) return c.json({ error: "Job not found" }, 404);
@@ -926,6 +932,7 @@ fsmPartUnitsApp.openapi(
     );
     const cost = Number(unit.unit_cost || mat?.unit_cost || 0);
     const retail = Number(mat?.retail_price || 0) > 0 ? Number(mat?.retail_price) : cost;
+    const partBillingMode = defaultPartBillingModeForJob(job.billing_mode);
 
     await run(
       `UPDATE part_units
@@ -945,9 +952,9 @@ fsmPartUnitsApp.openapi(
     }
 
     const jmRow = await get<{ id: string }>(
-      `INSERT INTO job_materials (job_id, material_id, quantity, unit_cost, unit_cost_snapshot, retail_price_snapshot, part_unit_id, unit_code, occurred_at, synced_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now')) RETURNING id`,
-      [job.id, unit.material_id, unit.quantity || 1, cost, cost, retail, unit.id, unit.unit_code],
+      `INSERT INTO job_materials (job_id, material_id, quantity, unit_cost, unit_cost_snapshot, retail_price_snapshot, part_unit_id, unit_code, part_billing_mode, occurred_at, synced_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now')) RETURNING id`,
+      [job.id, unit.material_id, unit.quantity || 1, cost, cost, retail, unit.id, unit.unit_code, partBillingMode],
     );
 
     await syncLocationAndMaterialStock(unit.material_id, unit.location_id, -(unit.quantity || 1));
@@ -958,6 +965,8 @@ fsmPartUnitsApp.openapi(
       description: mat?.name || unit.part_number || "Used Part",
       quantity: unit.quantity || 1,
       unitPrice: retail,
+      unitCost: cost,
+      partBillingMode,
       sourcePartLogId: jmRow?.id ?? null,
       sourceBoxId: unit.current_box_id ?? null,
     });
@@ -974,6 +983,13 @@ fsmPartUnitsApp.openapi(
       details: b.notes || `${unit.part_number} (${mat?.name || "Part"})`,
     });
 
+    const autoRma = await maybeStageOemAutoRmaForPartUnit({
+      partUnitId: unit.id,
+      jobId: job.id,
+      partBillingMode,
+      actorName: actor.actorName,
+    });
+
     await recordJobAudit({
       jobId: job.id,
       actorName: actor.actorName,
@@ -985,12 +1001,12 @@ fsmPartUnitsApp.openapi(
           field: "job_materials",
           label: `${unit.unit_code} · ${unit.part_number}`,
           before: unit.status.replaceAll("_", " "),
-          after: "Used on job",
+          after: autoRma.staged ? "Used on job (OEM Auto-RMA staged)" : "Used on job",
         },
       ],
     });
 
-    return c.json({ ok: true, unit: await loadPartUnitById(unit.id) }, 200);
+    return c.json({ ok: true, unit: await loadPartUnitById(unit.id), oem_auto_rma: autoRma }, 200);
   },
 );
 

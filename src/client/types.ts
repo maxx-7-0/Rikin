@@ -219,6 +219,84 @@ export interface WorkspaceSettings {
   app_icon_192_url?: string | null;
   app_icon_512_url?: string | null;
   accounting_enabled?: boolean;
+  warranty_billing_enabled?: boolean;
+}
+
+export type PayerType = "home_warranty" | "oem_warranty" | "recall" | "commercial_third_party";
+export type PartsPricingMode = "retail_pricebook" | "exact_distributor_cost" | "cost_plus_percent";
+export type TaxTreatment = "tax_inclusive_payout" | "tax_exempt_resale" | "standard_taxable";
+export type JobBillingMode = "cod" | "home_warranty" | "oem_warranty" | "recall";
+export type PartBillingMode = "customer_billable" | "payer_billable" | "distributor_rma" | "no_charge";
+export type InvoiceBillToType = "customer" | "payer";
+export type PayerAuthStatus =
+  | "none"
+  | "pending_estimate"
+  | "submitted"
+  | "approved_full"
+  | "approved_partial"
+  | "denied"
+  | "claim_submitted"
+  | "paid";
+
+export interface BillingPayer {
+  id: string;
+  name: string;
+  payer_type: PayerType;
+  linked_customer_id: string;
+  parts_pricing_mode: PartsPricingMode;
+  cost_markup_percent: number;
+  tax_treatment: TaxTreatment;
+  default_diagnostic_fee: number;
+  diagnostic_credits_toward_repair: boolean;
+  allow_variable_copay_split: boolean;
+  requires_pre_authorization: boolean;
+  suppress_auto_customer_invoice: boolean;
+  auto_apply_tags: string[];
+  match_dispatch_sources: string[];
+  match_when_warranty_number_present: boolean;
+  active: boolean;
+  email?: string;
+  phone?: string;
+  notes?: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface JobBillingRmaUnit {
+  id: string;
+  unit_code: string;
+  part_number: string;
+  status: PartUnitStatus;
+  rma_reason: string;
+  distributor_name: string;
+  distributor_invoice_number: string;
+  rma_credit_amount: number;
+  rma_requested_at: string;
+}
+
+export interface JobBillingSummary {
+  warranty_billing_enabled: boolean;
+  job_id: string;
+  billing_mode: JobBillingMode;
+  payer_id: string | null;
+  payer: BillingPayer | null;
+  warranty_claim_number: string;
+  approval_number: string;
+  diagnostic_total_fee: number;
+  customer_copay_amount: number;
+  payer_diagnostic_share: number;
+  has_split_diagnostic_line?: boolean;
+  labor_billing_mode?: "customer_billable" | "covered";
+  customer_invoices: Invoice[];
+  payer_invoices: Invoice[];
+  materials: JobMaterial[];
+  rma_units?: JobBillingRmaUnit[];
+  estimated_contractor_tax_hint: {
+    applicable: boolean;
+    workspace_tax_rate: number;
+    estimated_implied_tax: number;
+    note: string;
+  } | null;
 }
 
 export type AccountingEntityType = "customer" | "invoice" | "payment" | "bill";
@@ -512,6 +590,31 @@ export interface TicketTimerLog {
   synced_at: string;
 }
 
+export interface PartsOrderLiveStockUnit {
+  id: string;
+  unit_code: string;
+  material_id: string;
+  location_id: string | null;
+  location_name: string;
+  quantity: number;
+  received_at: string;
+}
+
+export interface PartsOrderLiveStock {
+  main_warehouse_qty: number;
+  vans_qty: number;
+  total_available_qty: number;
+  by_location: Array<{ location_id: string; location_name: string; location_type: string; quantity: number }>;
+  matched_material_ids: string[];
+  available_units: PartsOrderLiveStockUnit[];
+}
+
+export interface PartsQueueWatchdogs {
+  overdue_in_transit_count: number;
+  ready_unscheduled_count: number;
+  ready_unscheduled_job_ids: string[];
+}
+
 export interface PartsOrder {
   id: string;
   job_id: string;
@@ -522,17 +625,22 @@ export interface PartsOrder {
   material_id: string | null;
   part_name: string;
   part_number: string;
+  superseded_part_number?: string;
   quantity: number;
   technician_id?: string | null;
   technician_name?: string | null;
   destination_location_id?: string | null;
   destination_location_name?: string | null;
-  status: "requested" | "ordered" | "received" | "cancelled";
+  status: "requested" | "ordered" | "partially_received" | "received" | "fulfilled_from_stock" | "cancelled";
   supplier: string;
   vendor_name?: string;
   po_invoice_number?: string;
   invoice_attachment_id?: string | null;
+  attachment_id?: string | null;
   invoice_pending?: number;
+  eta_date?: string;
+  tracking_number?: string;
+  carrier?: string;
   unit_cost?: number;
   retail_price?: number;
   equipment_model?: string;
@@ -547,6 +655,102 @@ export interface PartsOrder {
   requested_at: string;
   ordered_at: string;
   received_at: string;
+  overdue_in_transit?: boolean;
+  ready_unscheduled?: boolean;
+  live_stock?: PartsOrderLiveStock | null;
+}
+
+export interface InAppNotification {
+  id: string;
+  user_id: string;
+  type: string;
+  job_id: string | null;
+  job_identifier?: string | null;
+  box_code: string;
+  customer_name: string;
+  mpn: string;
+  message: string;
+  created_at: string;
+  read_at: string | null;
+}
+
+export interface IncomingMatchCandidate {
+  part_request_id: string;
+  job_id: string;
+  job_identifier: string;
+  customer_name: string;
+  part_name: string;
+  part_number: string;
+  superseded_part_number: string;
+  status: string;
+  urgency: string;
+  urgency_rank: number;
+  requested_at: string;
+  vendor_name: string;
+  po_invoice_number: string;
+  quantity: number;
+  received_qty: number;
+  remaining_qty: number;
+  in_transit_unit_count: number;
+  match_tier: 1 | 2 | 3;
+  match_reason: string;
+}
+
+export interface IncomingProposedAllocation {
+  destination: "job_box" | "main_warehouse";
+  part_request_id: string | null;
+  job_id: string | null;
+  job_identifier: string | null;
+  customer_name: string | null;
+  quantity: number;
+  match_tier: 1 | 2 | 3 | 4;
+  match_reason: string;
+}
+
+export interface IncomingMatchedLine {
+  line_id: string;
+  mpn: string;
+  normalized_mpn: string;
+  description: string;
+  quantity: number;
+  unit_cost?: number;
+  distributor_name: string;
+  distributor_invoice_number: string;
+  catalog_material: {
+    id: string;
+    name: string;
+    part_number: string;
+    sku: string;
+    alternate_mpns: string;
+    unit: string;
+    unit_cost?: number;
+  } | null;
+  scanned_unit: {
+    id: string;
+    unit_code: string;
+    status: string;
+    part_request_id: string | null;
+    job_id: string | null;
+  } | null;
+  match_tier: 1 | 2 | 3 | 4;
+  has_collision: boolean;
+  total_open_demand: number;
+  candidates: IncomingMatchCandidate[];
+  allocations: IncomingProposedAllocation[];
+  duplicate_warning: boolean;
+  duplicate_details: {
+    isDuplicate: boolean;
+    existingReceivedQty: number;
+    openInTransitQty: number;
+    message: string;
+  } | null;
+}
+
+export interface IncomingMatchResponse {
+  ok: boolean;
+  has_any_duplicate_warning: boolean;
+  has_any_collision: boolean;
+  lines: IncomingMatchedLine[];
 }
 
 export interface RecurringSchedule {
@@ -690,6 +894,15 @@ export interface Job {
   warranty_status?: WarrantyStatus;
   warranty_end?: string | null;
   warranty_provider?: string | null;
+  billing_mode?: JobBillingMode;
+  payer_id?: string | null;
+  payer_name?: string;
+  warranty_claim_number?: string;
+  approval_number?: string;
+  diagnostic_total_fee?: number;
+  customer_copay_amount?: number;
+  payer_diagnostic_share?: number;
+  labor_billing_mode?: "customer_billable" | "covered";
   repeat_repair_job?: RepeatRepairRef | null;
   sla_warning?: SlaWarningInfo;
   created_at: string;
@@ -804,6 +1017,7 @@ export interface Customer {
   email_opt_in?: number | boolean;
   sms_opt_in?: number | boolean;
   job_count?: number;
+  customer_kind?: "customer" | "billing_payer";
   custom_fields?: Record<string, unknown>;
   tags?: EntityTagBadge[];
   created_at: string;
@@ -907,6 +1121,7 @@ export interface MaterialActiveBoxRef {
 }
 
 export type PartUnitStatus =
+  | "in_transit"
   | "in_stock"
   | "with_tech"
   | "awaiting_return"
@@ -943,6 +1158,9 @@ export interface PartUnit {
   distributor_invoice_number: string;
   purchase_order_id: string | null;
   purchase_order_identifier?: string | null;
+  part_request_id?: string | null;
+  expected_eta?: string;
+  tracking_number?: string;
   unit_cost: number;
   quantity: number;
   location_id: string | null;
@@ -978,6 +1196,7 @@ export interface PartUnit {
 export interface Material {
   id: string;
   part_code?: string;
+  alternate_mpns?: string;
   name: string;
   sku?: string;
   part_number?: string;
@@ -1067,6 +1286,7 @@ export interface JobMaterial {
   unit_cost?: number;
   unit_cost_snapshot?: number;
   retail_price_snapshot?: number;
+  part_billing_mode?: PartBillingMode;
   stock_discrepancy?: number;
   pending?: boolean;
 }
@@ -1129,6 +1349,14 @@ export interface Invoice {
   identifier: string;
   customer_id: string;
   job_id: string | null;
+  bill_to_type?: InvoiceBillToType;
+  payer_id?: string | null;
+  claim_number?: string;
+  auth_number?: string;
+  auth_status?: PayerAuthStatus;
+  submitted_estimate_total?: number;
+  approved_payout_amount?: number;
+  claim_notes?: string;
   status: InvoiceStatus;
   subtotal: number;
   tax_rate: number;

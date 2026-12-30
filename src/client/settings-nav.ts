@@ -8,6 +8,7 @@ import {
   Palette,
   Plug,
   Receipt,
+  ShieldCheck,
   SlidersHorizontal,
   Smartphone,
   Sparkles,
@@ -29,7 +30,7 @@ export type SettingsTopTabId =
   | "field-app"
   | "integrations";
 
-export type BillingSubTabId = "tax" | "payments" | "accounting";
+export type BillingSubTabId = "tax" | "payments" | "accounting" | "payers";
 export type WorkflowSubTabId = "services" | "statuses";
 export type CommunicationsSubTabId = "channels" | "templates" | "reviews";
 export type IntegrationsSubTabId = "ai" | "maps" | "browser-bridge" | "webhooks";
@@ -134,6 +135,14 @@ export const SETTINGS_TOP_TABS: readonly SettingsTopTabDef[] = [
         icon: Landmark,
         access: "admin",
         legacyTourId: "accounting",
+      },
+      {
+        id: "payers",
+        label: "Payers & Warranties",
+        description: "Master switch for third-party payers, warranty claim profiles, auto-trigger rules, split billing, and OEM Distributor RMA staging.",
+        path: "/settings/billing/payers",
+        icon: ShieldCheck,
+        access: "admin",
       },
     ],
   },
@@ -343,6 +352,9 @@ const LEGACY_REDIRECT_MAP: Record<string, ResolvedSettingsRoute> = {
   "billing/accounting": { kind: "settings", tab: "billing", subTab: "accounting", canonicalPath: "/settings/billing/accounting", needsRedirect: false },
   accounting: { kind: "settings", tab: "billing", subTab: "accounting", canonicalPath: "/settings/billing/accounting", needsRedirect: true },
   bigcapital: { kind: "settings", tab: "billing", subTab: "accounting", canonicalPath: "/settings/billing/accounting", needsRedirect: true },
+  "billing/payers": { kind: "settings", tab: "billing", subTab: "payers", canonicalPath: "/settings/billing/payers", needsRedirect: false },
+  payers: { kind: "settings", tab: "billing", subTab: "payers", canonicalPath: "/settings/billing/payers", needsRedirect: true },
+  warranties: { kind: "settings", tab: "billing", subTab: "payers", canonicalPath: "/settings/billing/payers", needsRedirect: true },
 
   // Tab 5: Job Workflow
   workflow: { kind: "settings", tab: "workflow", subTab: "services", canonicalPath: "/settings/workflow/services", needsRedirect: true },

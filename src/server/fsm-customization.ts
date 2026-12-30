@@ -1,6 +1,6 @@
 import { OpenAPIHono, createRoute, z } from "./app-factory.js";
 import type { Context } from "hono";
-import { get, getRawDatabase, query, run } from "./db.js";
+import { get, getRawDatabase, query, run, runInTransactionSync } from "./db.js";
 import {
   checkPermission,
   getActorAttribution,
@@ -528,13 +528,156 @@ export async function getCustomizationBootstrap(includeInactive = false): Promis
     is_system_admin: Number(r.is_system) === 1 && r.name.toLowerCase() === "admin",
   }));
 
+  const mappedFields = fieldRows.map(mapCustomFieldRow);
+  let activeFields = mappedFields;
+  let archivedCustomFields: CustomFieldDefinition[];
+
+  if (includeInactive) {
+    archivedCustomFields = mappedFields.filter(
+      (f) => !f.is_active && !(f.entity_type === "job" && f.field_key === "cf_dispatch_source"),
+    );
+  } else {
+    activeFields = mappedFields.filter((f) => f.is_active);
+    const archivedRows = await query<{
+      id: string;
+      entity_type: string;
+      field_key: string;
+      display_label: string;
+      field_type: string;
+      options_json: string;
+      default_value: string | null;
+      placeholder: string | null;
+      is_required: number;
+      show_on_hud_card?: number;
+      show_on_portal_pdf?: number;
+      sort_order: number;
+      visibility_rules_json: string;
+      editable_role_ids_json?: string;
+      is_active: number;
+      created_at: string;
+    }>(
+      "SELECT * FROM custom_field_definitions WHERE is_active = 0 ORDER BY entity_type ASC, sort_order ASC, created_at ASC",
+    );
+    archivedCustomFields = archivedRows
+      .map(mapCustomFieldRow)
+      .filter((f) => !(f.entity_type === "job" && f.field_key === "cf_dispatch_source"));
+  }
+
   return {
     coreOverrides: overrideRows.map(mapCoreOverrideRow),
-    customFields: fieldRows.map(mapCustomFieldRow),
+    customFields: activeFields,
+    archivedCustomFields,
     tags: tagRows.map(mapTagRow),
     roles,
     updatedAt: new Date().toISOString(),
   };
+}
+
+function isNonEmptyCustomFieldValue(val: unknown): boolean {
+  if (val === null || val === undefined) return false;
+  if (typeof val === "boolean") return val === true;
+  if (typeof val === "number") return Number.isFinite(val);
+  if (Array.isArray(val)) return val.some((item) => String(item ?? "").trim() !== "");
+  return String(val).trim() !== "";
+}
+
+interface CustomFieldStorageTarget {
+  table: string;
+  column: string;
+  entityType: EntityType | null;
+}
+
+const KNOWN_CUSTOM_FIELD_TARGETS: ReadonlyArray<CustomFieldStorageTarget> = [
+  { table: "jobs", column: "custom_fields", entityType: "job" },
+  { table: "job_templates", column: "custom_fields_json", entityType: "job" },
+  { table: "customers", column: "custom_fields", entityType: "customer" },
+  { table: "assets", column: "custom_fields", entityType: "equipment" },
+  { table: "materials", column: "custom_fields", entityType: "inventory" },
+];
+
+function discoverCustomFieldStorageTargetsSync(): CustomFieldStorageTarget[] {
+  const db = getRawDatabase();
+  const existingTables = new Set(
+    (
+      db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        .all() as Array<{ name: string }>
+    ).map((r) => r.name),
+  );
+
+  const targets: CustomFieldStorageTarget[] = [];
+  const seen = new Set<string>();
+
+  for (const known of KNOWN_CUSTOM_FIELD_TARGETS) {
+    if (!existingTables.has(known.table)) continue;
+    const cols = db.prepare(`PRAGMA table_info("${known.table}")`).all() as Array<{ name: string }>;
+    if (cols.some((col) => col.name === known.column)) {
+      targets.push(known);
+      seen.add(`${known.table}.${known.column}`);
+    }
+  }
+
+  // Safety scan: include any additional tables in the schema that store custom field JSON columns
+  for (const tableName of existingTables) {
+    if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(tableName)) continue;
+    const cols = db.prepare(`PRAGMA table_info("${tableName}")`).all() as Array<{ name: string }>;
+    for (const col of cols) {
+      if (col.name !== "custom_fields" && col.name !== "custom_fields_json") continue;
+      const key = `${tableName}.${col.name}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      targets.push({ table: tableName, column: col.name, entityType: null });
+    }
+  }
+
+  return targets;
+}
+
+export async function computeCustomFieldUsageCounts(
+  fields: ReadonlyArray<CustomFieldDefinition>,
+): Promise<Record<string, number>> {
+  await ensureCustomizationSchema();
+  const counts: Record<string, number> = {};
+  for (const f of fields) counts[f.id] = 0;
+  if (fields.length === 0) return counts;
+
+  const byEntity = new Map<EntityType, CustomFieldDefinition[]>();
+  for (const f of fields) {
+    const arr = byEntity.get(f.entity_type) || [];
+    arr.push(f);
+    byEntity.set(f.entity_type, arr);
+  }
+
+  const db = getRawDatabase();
+  const targets = discoverCustomFieldStorageTargetsSync();
+
+  for (const target of targets) {
+    const candidateFields =
+      target.entityType !== null
+        ? byEntity.get(target.entityType) || []
+        : fields;
+    if (candidateFields.length === 0) continue;
+
+    const rows = db
+      .prepare(
+        `SELECT "${target.column}" AS raw_cf FROM "${target.table}" WHERE "${target.column}" IS NOT NULL AND "${target.column}" != '' AND "${target.column}" != '{}'`,
+      )
+      .all() as Array<{ raw_cf: string }>;
+
+    for (const row of rows) {
+      const parsed = parseCustomFieldsJson(row.raw_cf);
+      for (const field of candidateFields) {
+        if (
+          Object.prototype.hasOwnProperty.call(parsed, field.field_key) &&
+          isNonEmptyCustomFieldValue(parsed[field.field_key])
+        ) {
+          counts[field.id] = (counts[field.id] || 0) + 1;
+        }
+      }
+    }
+  }
+
+  return counts;
 }
 
 export async function getActiveCustomFieldDefinitions(entityType: EntityType): Promise<CustomFieldDefinition[]> {
@@ -968,6 +1111,7 @@ fsmCustomizationApp.openapi(
     },
   }),
   async (c) => {
+    c.header("Cache-Control", "no-store");
     const [data, flagRow] = await Promise.all([
       getCustomizationBootstrap(false),
       get<{ value: string }>("SELECT value FROM app_settings WHERE key = 'warranty_billing_enabled'").catch(
@@ -1001,10 +1145,14 @@ fsmCustomizationApp.openapi(
     });
     if (errorResponse) return errorResponse as never;
 
+    c.header("Cache-Control", "no-store");
     const data = await getCustomizationBootstrap(true);
-    const usageRows = await query<{ tag_id: string; cnt: number }>(
-      "SELECT tag_id, COUNT(*) AS cnt FROM entity_tags GROUP BY tag_id",
-    );
+    const [usageRows, fieldUsageCounts] = await Promise.all([
+      query<{ tag_id: string; cnt: number }>(
+        "SELECT tag_id, COUNT(*) AS cnt FROM entity_tags GROUP BY tag_id",
+      ),
+      computeCustomFieldUsageCounts(data.customFields),
+    ]);
     const tagUsageCounts: Record<string, number> = {};
     for (const r of usageRows) tagUsageCounts[r.tag_id] = Number(r.cnt || 0);
 
@@ -1013,6 +1161,7 @@ fsmCustomizationApp.openapi(
         ...data,
         coreRegistry: CORE_FIELD_REGISTRY,
         tagUsageCounts,
+        fieldUsageCounts,
       },
       200,
     );
@@ -1402,6 +1551,91 @@ fsmCustomizationApp.openapi(
     );
 
     return c.json({ field: mapCustomFieldRow(updated!) }, 200);
+  },
+);
+
+// 6b. Permanently delete an archived custom field definition and purge its stored JSON values across all scopes (Admin + Step-Up PIN)
+fsmCustomizationApp.openapi(
+  createRoute({
+    method: "delete",
+    path: "/api/admin/fields/custom/{id}",
+    request: {
+      params: z.object({ id: z.string().uuid() }),
+    },
+    responses: {
+      200: { description: "Custom field permanently deleted and stored values purged", content: json(z.any()) },
+      400: { description: "Field must be archived first", content: json(ErrorSchema) },
+      403: { description: "Admin sudo required", content: json(ErrorSchema) },
+      404: { description: "Not found", content: json(ErrorSchema) },
+    },
+  }),
+  async (c) => {
+    const { errorResponse } = await checkPermission(c, "tab.settings", {
+      requireAdminRole: true,
+      requireAdminStepUp: true,
+    });
+    if (errorResponse) return errorResponse as never;
+
+    await ensureCustomizationSchema();
+    const { id } = c.req.valid("param");
+    const existing = await get<{
+      id: string;
+      entity_type: string;
+      field_key: string;
+      display_label: string;
+      is_active: number;
+    }>("SELECT id, entity_type, field_key, display_label, is_active FROM custom_field_definitions WHERE id = ?", [id]);
+
+    if (!existing) {
+      return c.json({ error: "Custom field not found." }, 404);
+    }
+
+    if (Number(existing.is_active) === 1) {
+      return c.json(
+        { error: "Archive this custom field before permanently deleting it." },
+        400,
+      );
+    }
+
+    const targets = discoverCustomFieldStorageTargetsSync().filter(
+      (t) => t.entityType === null || t.entityType === existing.entity_type,
+    );
+
+    const purgedRecords = runInTransactionSync((db) => {
+      db.prepare("DELETE FROM custom_field_definitions WHERE id = ?").run(id);
+
+      let purged = 0;
+      for (const target of targets) {
+        const rows = db
+          .prepare(
+            `SELECT id, "${target.column}" AS raw_cf FROM "${target.table}" WHERE "${target.column}" IS NOT NULL AND "${target.column}" != '' AND "${target.column}" != '{}'`,
+          )
+          .all() as Array<{ id: string; raw_cf: string }>;
+
+        const updateStmt = db.prepare(
+          `UPDATE "${target.table}" SET "${target.column}" = ? WHERE id = ?`,
+        );
+
+        for (const row of rows) {
+          const parsed = parseCustomFieldsJson(row.raw_cf);
+          if (!Object.prototype.hasOwnProperty.call(parsed, existing.field_key)) continue;
+          delete parsed[existing.field_key];
+          updateStmt.run(JSON.stringify(parsed), row.id);
+          purged += 1;
+        }
+      }
+      return purged;
+    });
+
+    return c.json(
+      {
+        ok: true,
+        deleted_id: id,
+        field_key: existing.field_key,
+        purged_records: purgedRecords,
+      },
+      200,
+    );
   },
 );
 

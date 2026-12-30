@@ -67,6 +67,13 @@ import {
   redactWholesaleFields,
   sensitiveNoStoreCacheMiddleware,
 } from "./middleware/permissions.js";
+import {
+  applyDispatchNotesVisibility,
+  applyDispatchNotesVisibilityList,
+  canAccessDispatchNotes,
+  ensureDispatchNotesSchema,
+  filterEditHistoryForDispatchNotes,
+} from "./lib/dispatch-notes.js";
 import { fsmAdminUsersApp } from "./fsm-admin-users.js";
 import {
   assertFieldEditPermissions,
@@ -83,6 +90,13 @@ import { isFieldScopedSession } from "../shared/permissions.js";
 import { ensureCommsSchema, fsmCommsApp, triggerCustomerNotification } from "./fsm-comms.js";
 import { dispatchLifecycleNotification } from "./lib/notifications.js";
 import { isTimestampNewer, mergeStaleOfflineNote } from "./lib/offline-conflict.js";
+import {
+  ensureInventoryPricingSchema,
+  normalizePricingMode,
+  resolveMaterialPricingOnCreate,
+  resolveMaterialPricingOnUpdate,
+  sanitizeNullablePositivePrice,
+} from "./lib/inventory-pricing.js";
 import {
   ensureJobTemplatesSchema,
   enrichJobsWithOperationalSignals,
@@ -458,6 +472,7 @@ const JobSchema = z.object({
   drive_minutes: z.number().int().nullable().optional(),
   route_order: z.number().int().nullable().optional(),
   notes: z.string(),
+  dispatch_notes: z.string().nullable().optional(),
   completion_notes: z.string(),
   is_recurring: z.number().int(),
   recurrence_interval: z.string(),
@@ -602,9 +617,12 @@ const listJobs = createRoute({
 });
 
 app.openapi(listJobs, async (c) => {
-  await generateDueRecurringJobs();
+  await Promise.all([generateDueRecurringJobs(), ensureDispatchNotesSchema()]);
   const q = c.req.valid("query");
-  const session = await resolveAuthSession(c);
+  const [session, allowDispatchNotes] = await Promise.all([
+    resolveAuthSession(c),
+    canAccessDispatchNotes(c),
+  ]);
   const page = parseInt(q.page || "1", 10);
   const limit = parseInt(q.limit || "50", 10);
   const offset = (page - 1) * limit;
@@ -665,11 +683,14 @@ app.openapi(listJobs, async (c) => {
       getEntityTagsMap("job", paged.map((j) => String(j.id))),
       attachHelpersToJobs(paged),
     ]);
-    const jobs = pagedWithHelpers.map((j) => ({
-      ...j,
-      custom_fields: parseCustomFieldsJson(j.custom_fields),
-      tags: tagMap.get(String(j.id)) || [],
-    })) as z.infer<typeof JobSchema>[];
+    const jobs = applyDispatchNotesVisibilityList(
+      pagedWithHelpers.map((j) => ({
+        ...j,
+        custom_fields: parseCustomFieldsJson(j.custom_fields),
+        tags: tagMap.get(String(j.id)) || [],
+      })),
+      allowDispatchNotes,
+    ) as z.infer<typeof JobSchema>[];
     return c.json({ jobs, total: matched.length }, 200);
   }
 
@@ -690,11 +711,14 @@ app.openapi(listJobs, async (c) => {
     ),
   ]);
   const withHelpers = await attachHelpersToJobs(enrichedRaw);
-  const jobs = withHelpers.map((j) => ({
-    ...j,
-    custom_fields: parseCustomFieldsJson(j.custom_fields),
-    tags: tagMap.get(String(j.id)) || [],
-  })) as z.infer<typeof JobSchema>[];
+  const jobs = applyDispatchNotesVisibilityList(
+    withHelpers.map((j) => ({
+      ...j,
+      custom_fields: parseCustomFieldsJson(j.custom_fields),
+      tags: tagMap.get(String(j.id)) || [],
+    })),
+    allowDispatchNotes,
+  ) as z.infer<typeof JobSchema>[];
 
   return c.json({ jobs, total: countRow?.count || 0 }, 200);
 });
@@ -710,7 +734,7 @@ const getJob = createRoute({
 });
 
 app.openapi(getJob, async (c) => {
-  await Promise.all([ensureServiceReportSchema(), ensureMultiPayerSchema()]);
+  await Promise.all([ensureServiceReportSchema(), ensureMultiPayerSchema(), ensureDispatchNotesSchema()]);
   const { id } = c.req.valid("param");
   const job = await get<z.infer<typeof JobSchema>>(
     `SELECT j.*,
@@ -792,7 +816,10 @@ app.openapi(getJob, async (c) => {
     [job.customer_id, id],
   );
   const portalUrl = portalTokenRow?.token ? `/portal/${portalTokenRow.token}` : null;
-  const allowCosts = await canViewPartCost(c);
+  const [allowCosts, allowDispatchNotes] = await Promise.all([
+    canViewPartCost(c),
+    canAccessDispatchNotes(c),
+  ]);
   const [jobTags, helpersMap, [enrichedJob], statusHistory, timerLogs, partRequests, statusRow] = await Promise.all([
     getEntityTags("job", id),
     getJobHelpersMap([id]),
@@ -820,8 +847,8 @@ app.openapi(getJob, async (c) => {
   ]);
   const helperInfo = helpersMap.get(id);
   const rawJobRec = job as unknown as Record<string, unknown>;
-  return c.json({
-    job: {
+  const safeJob = applyDispatchNotesVisibility(
+    {
       ...enrichedJob,
       version: Number(rawJobRec.version || 1),
       status_id: rawJobRec.status_id ?? null,
@@ -842,13 +869,18 @@ app.openapi(getJob, async (c) => {
       job_materials: redactWholesaleFields(jobMaterials, allowCosts),
       photos,
       signature: signature ?? null,
-      edit_history: editHistory,
+      edit_history: filterEditHistoryForDispatchNotes(
+        editHistory as unknown as Record<string, unknown>[],
+        allowDispatchNotes,
+      ),
       parts_boxes: redactWholesaleFields(partsBoxes, allowCosts),
       status_history: statusHistory,
       timer_logs: timerLogs,
       part_requests: redactWholesaleFields(partRequests, allowCosts),
     },
-  }, 200);
+    allowDispatchNotes,
+  );
+  return c.json({ job: safeJob }, 200);
 });
 
 const createJob = createRoute({
@@ -873,6 +905,7 @@ const createJob = createRoute({
         lng: z.number().nullable().optional(),
         place_id: z.string().optional(),
         notes: z.string().optional(),
+        dispatch_notes: z.string().nullable().optional(),
         is_recurring: z.number().int().optional(),
         recurrence_interval: z.string().optional(),
         attachment_id: z.string().uuid().nullable().optional(),
@@ -896,9 +929,17 @@ const createJob = createRoute({
 });
 
 app.openapi(createJob, async (c) => {
+  await ensureDispatchNotesSchema();
   const { session, errorResponse } = await checkPermission(c, "action.jobs.create_edit");
   if (errorResponse) return errorResponse as never;
   const data = c.req.valid("json");
+  const allowDispatchNotes = await canAccessDispatchNotes(c);
+  if (data.dispatch_notes !== undefined && !allowDispatchNotes) {
+    return c.json(
+      { error: "Permission denied: Internal Dispatch Notes access is restricted for your role." },
+      403,
+    );
+  }
   if (data.asset_id != null && !await get("SELECT id FROM assets WHERE id = ? AND customer_id = ?", [data.asset_id, data.customer_id])) {
     return c.json({ error: "Equipment must belong to the job customer" }, 400);
   }
@@ -993,9 +1034,9 @@ app.openapi(createJob, async (c) => {
 
   await run(
     `INSERT INTO jobs (identifier, customer_id, asset_id, technician_id, service_type_id, status, status_id, version, priority,
-       scheduled_date, scheduled_time, duration, price, address, lat, lng, place_id, geocoded_at, notes, is_recurring, recurrence_interval, attachment_id, custom_fields,
+       scheduled_date, scheduled_time, duration, price, address, lat, lng, place_id, geocoded_at, notes, dispatch_notes, is_recurring, recurrence_interval, attachment_id, custom_fields,
        warranty_claim_number, approval_number, diagnostic_total_fee)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       identifier,
       data.customer_id,
@@ -1015,6 +1056,7 @@ app.openapi(createJob, async (c) => {
       placeId,
       lat != null && lng != null ? new Date().toISOString() : "",
       data.notes || "",
+      allowDispatchNotes ? (data.dispatch_notes ?? null) : null,
       data.is_recurring || 0,
       data.recurrence_interval || "",
       data.attachment_id ?? null,
@@ -1110,13 +1152,16 @@ app.openapi(createJob, async (c) => {
     ? await enrichJobsWithOperationalSignals([job as Record<string, unknown> & { id: string; customer_id: string }])
     : [job!];
   return c.json(
-    {
-      ...enrichedCreated,
-      helper_technician_ids: assignedHelpers.map((h) => h.id),
-      helper_technicians: assignedHelpers,
-      custom_fields: cfCheck.sanitized,
-      tags: assignedTags,
-    } as z.infer<typeof JobSchema>,
+    applyDispatchNotesVisibility(
+      {
+        ...enrichedCreated,
+        helper_technician_ids: assignedHelpers.map((h) => h.id),
+        helper_technicians: assignedHelpers,
+        custom_fields: cfCheck.sanitized,
+        tags: assignedTags,
+      },
+      allowDispatchNotes,
+    ) as z.infer<typeof JobSchema>,
     201,
   );
 });
@@ -1149,6 +1194,7 @@ const updateJob = createRoute({
         drive_minutes: z.number().int().optional(),
         route_order: z.number().int().optional(),
         notes: z.string().optional(),
+        dispatch_notes: z.string().nullable().optional(),
         completion_notes: z.string().optional(),
         is_recurring: z.number().int().optional(),
         recurrence_interval: z.string().optional(),
@@ -1173,8 +1219,16 @@ const updateJob = createRoute({
 });
 
 app.openapi(updateJob, async (c) => {
+  await ensureDispatchNotesSchema();
   const { id } = c.req.valid("param");
   const data = c.req.valid("json");
+  const allowDispatchNotes = await canAccessDispatchNotes(c);
+  if (data.dispatch_notes !== undefined && !allowDispatchNotes) {
+    return c.json(
+      { error: "Permission denied: Internal Dispatch Notes access is restricted for your role." },
+      403,
+    );
+  }
   const existing = await get<Record<string, unknown>>("SELECT * FROM jobs WHERE id = ?", [id]);
   if (!existing) return c.json({ error: "Job not found" }, 404);
   const existingHelpersMap = await getJobHelpersMap([id]);
@@ -1763,6 +1817,7 @@ const getCustomer = createRoute({
 });
 
 app.openapi(getCustomer, async (c) => {
+  await ensureDispatchNotesSchema();
   const { id } = c.req.valid("param");
   const rawCustomer = await get<Record<string, unknown>>("SELECT * FROM customers WHERE id = ?", [id]);
   if (!rawCustomer) return c.json({ error: "Customer not found" }, 404);
@@ -1777,20 +1832,24 @@ app.openapi(getCustomer, async (c) => {
      LIMIT 50`,
     [id]
   );
-  const [custTags, jobTagMap] = await Promise.all([
+  const [custTags, jobTagMap, allowDispatchNotes] = await Promise.all([
     getEntityTags("customer", id),
     getEntityTagsMap("job", rawJobs.map((j) => String(j.id))),
+    canAccessDispatchNotes(c),
   ]);
   const customer = {
     ...rawCustomer,
     custom_fields: parseCustomFieldsJson(rawCustomer.custom_fields),
     tags: custTags,
   } as z.infer<typeof CustomerSchema>;
-  const jobs = rawJobs.map((j) => ({
-    ...j,
-    custom_fields: parseCustomFieldsJson(j.custom_fields),
-    tags: jobTagMap.get(String(j.id)) || [],
-  })) as z.infer<typeof JobSchema>[];
+  const jobs = applyDispatchNotesVisibilityList(
+    rawJobs.map((j) => ({
+      ...j,
+      custom_fields: parseCustomFieldsJson(j.custom_fields),
+      tags: jobTagMap.get(String(j.id)) || [],
+    })),
+    allowDispatchNotes,
+  ) as z.infer<typeof JobSchema>[];
   return c.json({ customer, jobs }, 200);
 });
 
@@ -2372,9 +2431,12 @@ const getSchedule = createRoute({
 });
 
 app.openapi(getSchedule, async (c) => {
-  await generateDueRecurringJobs();
+  await Promise.all([generateDueRecurringJobs(), ensureDispatchNotesSchema()]);
   const q = c.req.valid("query");
-  const session = await resolveAuthSession(c);
+  const [session, allowDispatchNotes] = await Promise.all([
+    resolveAuthSession(c),
+    canAccessDispatchNotes(c),
+  ]);
   let where = "WHERE j.scheduled_date >= ? AND j.scheduled_date <= ?";
   const params: unknown[] = [q.start, q.end];
   const effectiveTechId =
@@ -2401,11 +2463,14 @@ app.openapi(getSchedule, async (c) => {
     getEntityTagsMap("job", rawJobs.map((j) => String(j.id))),
     attachHelpersToJobs(rawJobs),
   ]);
-  const jobs = withHelpers.map((j) => ({
-    ...j,
-    custom_fields: parseCustomFieldsJson(j.custom_fields),
-    tags: tagMap.get(String(j.id)) || [],
-  })) as z.infer<typeof JobSchema>[];
+  const jobs = applyDispatchNotesVisibilityList(
+    withHelpers.map((j) => ({
+      ...j,
+      custom_fields: parseCustomFieldsJson(j.custom_fields),
+      tags: tagMap.get(String(j.id)) || [],
+    })),
+    allowDispatchNotes,
+  ) as z.infer<typeof JobSchema>[];
   return c.json({ jobs }, 200);
 });
 
@@ -2505,6 +2570,7 @@ const listMaterials = createRoute({
 });
 
 app.openapi(listMaterials, async (c) => {
+  await ensureInventoryPricingSchema();
   const rows = await query<Record<string, unknown>>(
     "SELECT * FROM materials ORDER BY CASE WHEN COALESCE(part_number, '') != '' THEN 0 ELSE 1 END, name ASC",
   );
@@ -2519,9 +2585,19 @@ app.openapi(listMaterials, async (c) => {
     const unitSummary = unitSummaryMap.get(id);
     const withTechQty = Math.max(boxSummary?.with_tech_qty ?? 0, (unitSummary?.with_tech_units ?? 0) + (unitSummary?.awaiting_return_units ?? 0));
     const awaitingReturnQty = Math.max(boxSummary?.awaiting_return_qty ?? 0, unitSummary?.awaiting_return_units ?? 0);
-    const effectiveRetail = Number(m.retail_price || 0) > 0 ? Number(m.retail_price) : Number(m.unit_cost || 0);
+    const listPrice = sanitizeNullablePositivePrice(m.list_price);
+    const pricingMode = normalizePricingMode(m.pricing_mode);
+    const storedRetail = Number(m.retail_price || 0);
+    const effectiveRetail =
+      storedRetail > 0
+        ? storedRetail
+        : listPrice != null && listPrice > 0
+          ? listPrice
+          : Number(m.unit_cost || 0);
     return {
       ...m,
+      list_price: listPrice,
+      pricing_mode: pricingMode,
       retail_price: effectiveRetail,
       custom_fields: parseCustomFieldsJson(m.custom_fields),
       tags: tagMap.get(id) || [],
@@ -2556,8 +2632,10 @@ const createMaterial = createRoute({
       reorder_point: z.number().optional(),
       unit: z.string().optional(),
       unit_cost: z.number().optional(),
+      list_price: z.number().min(0).nullable().optional(),
       retail_price: z.number().min(0).optional(),
       markup_pct: z.number().nullable().optional(),
+      pricing_mode: z.enum(["msrp", "custom_markup", "custom_price"]).optional(),
       in_stock: z.number().optional(),
       custom_fields: z.record(z.string(), z.any()).optional(),
       tag_ids: z.array(z.string().uuid()).max(50).optional(),
@@ -2573,6 +2651,7 @@ const createMaterial = createRoute({
 app.openapi(createMaterial, async (c) => {
   const { session, errorResponse } = await checkPermission(c, "action.inventory.receive_mint");
   if (errorResponse) return errorResponse as never;
+  await ensureInventoryPricingSchema();
   const data = c.req.valid("json");
   const allowCosts = await canViewPartCost(c);
   const badCostFields = findUnauthorizedCostWriteFields(data as unknown as Record<string, unknown>, allowCosts);
@@ -2599,17 +2678,32 @@ app.openapi(createMaterial, async (c) => {
     return c.json({ error: Object.values(cfCheck.errors)[0] || "Invalid custom field values" }, 400);
   }
   const partCode = data.part_code?.trim() || await nextPartCode();
-  const safeCost = allowCosts ? Number(data.unit_cost || 0) : 0;
-  const safeMarkup = allowCosts && data.markup_pct !== undefined ? data.markup_pct : null;
-  const computedRetail =
-    data.retail_price !== undefined
-      ? Number(data.retail_price)
-      : safeMarkup != null && safeCost > 0
-        ? Math.round(safeCost * (1 + safeMarkup / 100) * 100) / 100
-        : safeCost;
+  const resolvedPricing = resolveMaterialPricingOnCreate({
+    unitCost: data.unit_cost,
+    listPrice: data.list_price,
+    retailPrice: data.retail_price,
+    markupPct: data.markup_pct,
+    pricingMode: data.pricing_mode,
+    allowCostWrite: allowCosts,
+  });
   const created = await get<Record<string, unknown>>(
-    "INSERT INTO materials (part_code, name, sku, part_number, supplier, reorder_point, unit, unit_cost, retail_price, markup_pct, in_stock, custom_fields) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
-    [partCode, data.name, data.sku || "", data.part_number || "", data.supplier || "", data.reorder_point ?? 5, data.unit || "ea", safeCost, computedRetail, safeMarkup, data.in_stock || 0, cfCheck.sanitizedJson],
+    "INSERT INTO materials (part_code, name, sku, part_number, supplier, reorder_point, unit, unit_cost, list_price, retail_price, markup_pct, pricing_mode, in_stock, custom_fields) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
+    [
+      partCode,
+      data.name,
+      data.sku || "",
+      data.part_number || "",
+      data.supplier || "",
+      data.reorder_point ?? 5,
+      data.unit || "ea",
+      resolvedPricing.unit_cost,
+      resolvedPricing.list_price,
+      resolvedPricing.retail_price,
+      resolvedPricing.markup_pct,
+      resolvedPricing.pricing_mode,
+      data.in_stock || 0,
+      cfCheck.sanitizedJson,
+    ],
   );
   const actor = await resolveActorFromContext(c);
   let assignedTags: unknown[] = [];
@@ -2635,7 +2729,8 @@ app.openapi(createMaterial, async (c) => {
       qty: Number(data.in_stock || 0),
       distributorName: data.supplier || "",
       distributorInvoiceNumber: data.distributor_invoice_number || "",
-      unitCost: safeCost,
+      unitCost: resolvedPricing.unit_cost,
+      listPrice: resolvedPricing.list_price,
       locationId: targetLocId,
       actorName: actor.actorName,
     });
@@ -2667,8 +2762,10 @@ const updateMaterial = createRoute({
       reorder_point: z.number().optional(),
       unit: z.string().optional(),
       unit_cost: z.number().optional(),
+      list_price: z.number().min(0).nullable().optional(),
       retail_price: z.number().min(0).optional(),
       markup_pct: z.number().nullable().optional(),
+      pricing_mode: z.enum(["msrp", "custom_markup", "custom_price"]).optional(),
       in_stock: z.number().optional(),
       custom_fields: z.record(z.string(), z.any()).optional(),
     }) } } },
@@ -2684,6 +2781,7 @@ const updateMaterial = createRoute({
 app.openapi(updateMaterial, async (c) => {
   const { errorResponse } = await checkPermission(c, "action.inventory.receive_mint");
   if (errorResponse) return errorResponse as never;
+  await ensureInventoryPricingSchema();
   const { id } = c.req.valid("param");
   const existing = await get<Record<string, unknown>>("SELECT * FROM materials WHERE id = ?", [id]);
   if (!existing) return c.json({ error: "Part not found" }, 404);
@@ -2705,6 +2803,42 @@ app.openapi(updateMaterial, async (c) => {
     return c.json({ error: fieldPerm.error }, 403);
   }
   const payload: Record<string, unknown> = { ...data };
+  const touchedPricing =
+    data.unit_cost !== undefined ||
+    data.list_price !== undefined ||
+    data.retail_price !== undefined ||
+    data.markup_pct !== undefined ||
+    data.pricing_mode !== undefined;
+  if (touchedPricing) {
+    const resolvedPricing = resolveMaterialPricingOnUpdate(
+      {
+        unit_cost: Number(existing.unit_cost || 0),
+        retail_price: Number(existing.retail_price || 0),
+        list_price: sanitizeNullablePositivePrice(existing.list_price),
+        markup_pct:
+          existing.markup_pct !== null && existing.markup_pct !== undefined ? Number(existing.markup_pct) : null,
+        pricing_mode: normalizePricingMode(existing.pricing_mode),
+      },
+      {
+        unit_cost: data.unit_cost,
+        list_price: data.list_price,
+        retail_price: data.retail_price,
+        markup_pct: data.markup_pct,
+        pricing_mode: data.pricing_mode,
+      },
+      allowCosts,
+    );
+    if (allowCosts) {
+      payload.unit_cost = resolvedPricing.unit_cost;
+      payload.markup_pct = resolvedPricing.markup_pct;
+    } else {
+      delete payload.unit_cost;
+      delete payload.markup_pct;
+    }
+    payload.list_price = resolvedPricing.list_price;
+    payload.retail_price = resolvedPricing.retail_price;
+    payload.pricing_mode = resolvedPricing.pricing_mode;
+  }
   if (data.custom_fields !== undefined) {
     const cfCheck = await validateAndPrepareEntityCustomFields("inventory", data.custom_fields, {
       coreValues: { ...existing, ...data },

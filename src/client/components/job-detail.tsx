@@ -182,6 +182,10 @@ export function JobDetail() {
   const [togglingMaterialId, setTogglingMaterialId] = useState<string | null>(null);
   const [togglingLaborMode, setTogglingLaborMode] = useState(false);
   const [billingRefreshSignal, setBillingRefreshSignal] = useState(0);
+  const [dispatchNotesDraft, setDispatchNotesDraft] = useState("");
+  const [dispatchNotesBaseline, setDispatchNotesBaseline] = useState("");
+  const [savingDispatchNotes, setSavingDispatchNotes] = useState(false);
+  const [savedDispatchNotes, setSavedDispatchNotes] = useState(false);
 
   const handleBillingSummaryLoaded = useCallback((summary: TicketBillingSummary) => {
     setBillingSummary(summary);
@@ -189,6 +193,32 @@ export function JobDetail() {
 
   const jobIdVal = job?.id || null;
   const canAssignDispatch = hasPermission("action.jobs.assign_dispatch");
+  const canManageDispatchNotes = hasPermission("action.jobs.dispatch_notes");
+
+  useEffect(() => {
+    const val = job?.dispatch_notes || "";
+    setDispatchNotesDraft(val);
+    setDispatchNotesBaseline(val);
+    setSavedDispatchNotes(false);
+  }, [job?.id, job?.dispatch_notes]);
+
+  const handleSaveDispatchNotes = async () => {
+    if (!job || !canManageDispatchNotes || savingDispatchNotes) return;
+    if (dispatchNotesDraft === dispatchNotesBaseline) return;
+    setSavingDispatchNotes(true);
+    try {
+      await api("PATCH", `/api/jobs/${encodeURIComponent(job.id)}`, {
+        dispatch_notes: dispatchNotesDraft,
+      });
+      setDispatchNotesBaseline(dispatchNotesDraft);
+      setSavedDispatchNotes(true);
+      window.setTimeout(() => setSavedDispatchNotes(false), 2000);
+    } catch {
+      // keep draft intact so user can retry
+    } finally {
+      setSavingDispatchNotes(false);
+    }
+  };
   const isAdminOrDispatcher =
     !authStatus.rbacEnabled ||
     Boolean(authStatus.user?.isSystemAdmin) ||
@@ -731,8 +761,48 @@ export function JobDetail() {
 
           {job.notes && (
             <div class="detail-section">
-              <h3>Notes</h3>
+              <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: "8px", flexWrap: "wrap" }}>
+                <h3>Customer Issue &amp; Job Notes</h3>
+                <span class="text-muted" style={{ fontSize: "11.5px" }}>
+                  Visible to Dispatch &amp; Field Techs; includes portal/complaint notes
+                </span>
+              </div>
               <p class="detail-notes">{job.notes}</p>
+            </div>
+          )}
+
+          {canManageDispatchNotes && (
+            <div class="detail-section" data-testid="job-detail-dispatch-notes">
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", flexWrap: "wrap", marginBottom: "6px" }}>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                  <Lock size={13} class="text-muted" />
+                  <h3 style={{ margin: 0 }}>Internal Dispatch Notes</h3>
+                </div>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                  {savedDispatchNotes && (
+                    <span style={{ fontSize: "12px", fontWeight: 600, color: "#059669" }}>Saved</span>
+                  )}
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    disabled={savingDispatchNotes || dispatchNotesDraft === dispatchNotesBaseline}
+                    onClick={() => void handleSaveDispatchNotes()}
+                  >
+                    {savingDispatchNotes ? "Saving…" : "Save"}
+                  </button>
+                </div>
+              </div>
+              <textarea
+                rows={2}
+                style={{ width: "100%" }}
+                placeholder="Office scheduling notes, routing context, or internal handoff..."
+                value={dispatchNotesDraft}
+                onInput={(e) => setDispatchNotesDraft((e.target as HTMLTextAreaElement).value)}
+                onBlur={() => void handleSaveDispatchNotes()}
+              />
+              <small class="text-muted" style={{ fontSize: "11.5px", display: "block", marginTop: "4px" }}>
+                Office scheduling only; hidden from customers, Service Reports, and Tech HUD
+              </small>
             </div>
           )}
 

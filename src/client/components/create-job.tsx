@@ -43,6 +43,7 @@ export function CreateJob({
   const [lng, setLng] = useState<number | null>(null);
   const [placeId, setPlaceId] = useState("");
   const [notes, setNotes] = useState("");
+  const [dispatchNotes, setDispatchNotes] = useState("");
   const [durationOverride, setDurationOverride] = useState<number | undefined>(undefined);
   const [priceOverride, setPriceOverride] = useState<number | undefined>(undefined);
   const [templates, setTemplates] = useState<JobTemplate[]>([]);
@@ -65,6 +66,7 @@ export function CreateJob({
   const notesMeta = getCoreFieldMeta("job", "notes");
   const dispatchSourceMeta = getCoreFieldMeta("job", "dispatch_source");
   const canAssignDispatch = hasPermission("action.jobs.assign_dispatch");
+  const canManageDispatchNotes = hasPermission("action.jobs.dispatch_notes");
   const isAdminOrDispatcher =
     !authStatus.rbacEnabled ||
     Boolean(authStatus.user?.isSystemAdmin) ||
@@ -140,6 +142,7 @@ export function CreateJob({
         lng,
         place_id: placeId || undefined,
         notes: notesMeta.can_edit ? notes : "",
+        ...(canManageDispatchNotes ? { dispatch_notes: dispatchNotes.trim() } : {}),
         custom_fields: customFields,
         tag_ids: selectedTagIds,
         ...(warrantyBillingEnabled
@@ -477,8 +480,29 @@ export function CreateJob({
                     required={notesMeta.is_required && notesMeta.can_edit}
                     value={notes}
                     onInput={(e) => setNotes((e.target as HTMLTextAreaElement).value)}
-                    placeholder={notesMeta.placeholder || "Job notes..."}
+                    placeholder={notesMeta.placeholder || "Describe symptoms, access notes, or instructions..."}
                   />
+                  <small class="text-muted" style={{ fontSize: "11.5px" }}>
+                    Visible to Dispatch &amp; Field Techs; includes portal/complaint notes
+                  </small>
+                </div>
+              )}
+              {canManageDispatchNotes && (
+                <div class="form-group full-width">
+                  <label htmlFor="job-dispatch-notes" class="field-label-with-lock">
+                    <span>Internal Dispatch Notes</span>
+                    <span class="field-lock-hint"><Lock size={11} /> Office only</span>
+                  </label>
+                  <textarea
+                    id="job-dispatch-notes"
+                    rows={2}
+                    value={dispatchNotes}
+                    onInput={(e) => setDispatchNotes((e.target as HTMLTextAreaElement).value)}
+                    placeholder="Scheduling notes, dispatcher handoff, or internal routing instructions..."
+                  />
+                  <small class="text-muted" style={{ fontSize: "11.5px" }}>
+                    Office scheduling only; hidden from customers, Service Reports, and Tech HUD
+                  </small>
                 </div>
               )}
             </div>

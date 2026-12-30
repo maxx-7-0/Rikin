@@ -26,6 +26,11 @@ import {
   isOverdueInTransitOrder,
   normalizeMpn,
 } from "../lib/parts-automation.js";
+import {
+  applyDispatchNotesVisibility,
+  canAccessDispatchNotes,
+  ensureDispatchNotesSchema,
+} from "../lib/dispatch-notes.js";
 
 const rootDir = fileURLToPath(new URL("../../..", import.meta.url));
 const uploadsDir = (process.env.UPLOADS_DIR || "").trim()
@@ -817,8 +822,12 @@ export async function resolveStatusByIdOrKey(
   );
 }
 
-async function hydrateTicketPayload(ticketId: string, allowCosts: boolean): Promise<Record<string, unknown> | null> {
-  await ensureTicketWorkflowSchema();
+async function hydrateTicketPayload(
+  ticketId: string,
+  allowCosts: boolean,
+  allowDispatchNotes = false,
+): Promise<Record<string, unknown> | null> {
+  await Promise.all([ensureTicketWorkflowSchema(), ensureDispatchNotesSchema()]);
   const job = await get<Record<string, unknown>>(
     `SELECT j.*,
        c.name AS customer_name, c.phone AS customer_phone, c.email AS customer_email,
@@ -891,7 +900,7 @@ async function hydrateTicketPayload(ticketId: string, allowCosts: boolean): Prom
     part_requests: partRequests,
   };
 
-  return redactWholesaleFields(hydrated, allowCosts);
+  return applyDispatchNotesVisibility(redactWholesaleFields(hydrated, allowCosts), allowDispatchNotes);
 }
 
 async function fireStatusSideEffects(params: {
@@ -990,6 +999,7 @@ const MUTABLE_TICKET_FIELDS = new Set<string>([
   "lng",
   "place_id",
   "notes",
+  "dispatch_notes",
   "completion_notes",
   "model_number",
   "serial_number",
@@ -1235,19 +1245,25 @@ ticketWorkflowsApp.delete("/api/ticket-statuses/:id", async (c) => {
 
 ticketWorkflowsApp.get("/api/tickets/:id", async (c) => {
   const id = c.req.param("id");
-  const allowCosts = await canViewPartCost(c);
-  const ticket = await hydrateTicketPayload(id, allowCosts);
+  const [allowCosts, allowDispatchNotes] = await Promise.all([
+    canViewPartCost(c),
+    canAccessDispatchNotes(c),
+  ]);
+  const ticket = await hydrateTicketPayload(id, allowCosts, allowDispatchNotes);
   if (!ticket) return c.json({ error: "Ticket not found" }, 404);
   return c.json({ ticket, job: ticket }, 200);
 });
 
 async function handlePatchTicket(c: import("hono").Context) {
-  await ensureTicketWorkflowSchema();
+  await Promise.all([ensureTicketWorkflowSchema(), ensureDispatchNotesSchema()]);
   const id = c.req.param("id") || "";
   const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
   if (!body) return c.json({ error: "Invalid JSON payload" }, 400);
 
-  const allowCosts = await canViewPartCost(c);
+  const [allowCosts, allowDispatchNotes] = await Promise.all([
+    canViewPartCost(c),
+    canAccessDispatchNotes(c),
+  ]);
   const rawChanges =
     body.changes && typeof body.changes === "object" && !Array.isArray(body.changes)
       ? (body.changes as Record<string, unknown>)
@@ -1272,10 +1288,21 @@ async function handlePatchTicket(c: import("hono").Context) {
     );
   }
 
+  if (
+    Object.prototype.hasOwnProperty.call(rawChanges, "dispatch_notes") &&
+    rawChanges.dispatch_notes !== undefined &&
+    !allowDispatchNotes
+  ) {
+    return c.json(
+      { error: "Permission denied: Internal Dispatch Notes access is restricted for your role.", code: "FORBIDDEN" },
+      403,
+    );
+  }
+
   const changingAssignment = rawChanges.technician_id !== undefined;
   const { errorResponse } = await checkPermission(
     c,
-    changingAssignment ? "action.jobs.assign_dispatch" : ["action.jobs.create_edit", "tab.jobs"],
+    changingAssignment ? "action.jobs.assign_dispatch" : ["action.jobs.create_edit", "tab.jobs", "action.jobs.dispatch_notes"],
   );
   if (errorResponse) return errorResponse;
 
@@ -1290,7 +1317,7 @@ async function handlePatchTicket(c: import("hono").Context) {
   }
 
   if (Object.keys(sanitizedChanges).length === 0) {
-    const ticket = await hydrateTicketPayload(id, allowCosts);
+    const ticket = await hydrateTicketPayload(id, allowCosts, allowDispatchNotes);
     return c.json({ ok: true, ticket, merged_fields: [] }, 200);
   }
 
@@ -1441,7 +1468,7 @@ async function handlePatchTicket(c: import("hono").Context) {
   }
 
   if (txResult.status === "conflict") {
-    const latestTicket = await hydrateTicketPayload(id, allowCosts);
+    const latestTicket = await hydrateTicketPayload(id, allowCosts, allowDispatchNotes);
     return c.json(
       {
         error: "Conflict: one or more fields were updated by another user.",
@@ -1474,7 +1501,7 @@ async function handlePatchTicket(c: import("hono").Context) {
     });
   }
 
-  const ticket = await hydrateTicketPayload(id, allowCosts);
+  const ticket = await hydrateTicketPayload(id, allowCosts, allowDispatchNotes);
   const statusConflicts = "statusConflicts" in txResult ? txResult.statusConflicts || [] : [];
   const mergedNoteFields = "mergedNoteFields" in txResult ? txResult.mergedNoteFields || [] : [];
   return c.json(
@@ -1510,7 +1537,10 @@ async function handleStatusTransition(c: import("hono").Context) {
   const clientMutationId = String(
     body.client_mutation_id || c.req.header("X-Mutation-Id") || c.req.header("X-Idempotency-Key") || "",
   ).trim();
-  const allowCosts = await canViewPartCost(c);
+  const [allowCosts, allowDispatchNotes] = await Promise.all([
+    canViewPartCost(c),
+    canAccessDispatchNotes(c),
+  ]);
 
   // Idempotency replay by client_mutation_id (returns 200 OK with existing history record)
   if (clientMutationId) {
@@ -1519,7 +1549,7 @@ async function handleStatusTransition(c: import("hono").Context) {
       [clientMutationId],
     );
     if (dup) {
-      const ticket = await hydrateTicketPayload(ticketId, allowCosts);
+      const ticket = await hydrateTicketPayload(ticketId, allowCosts, allowDispatchNotes);
       return c.json(
         {
           ok: true,
@@ -1698,7 +1728,7 @@ async function handleStatusTransition(c: import("hono").Context) {
   });
 
   if (txOut.idempotentReplay) {
-    const ticket = await hydrateTicketPayload(ticketId, allowCosts);
+    const ticket = await hydrateTicketPayload(ticketId, allowCosts, allowDispatchNotes);
     return c.json(
       {
         ok: true,
@@ -1760,7 +1790,7 @@ async function handleStatusTransition(c: import("hono").Context) {
     });
   }
 
-  const ticket = await hydrateTicketPayload(ticketId, allowCosts);
+  const ticket = await hydrateTicketPayload(ticketId, allowCosts, allowDispatchNotes);
   return c.json(
     {
       ok: true,
@@ -1879,8 +1909,11 @@ async function handleResolveStatusConflict(c: import("hono").Context) {
     version: txOut.version,
   });
 
-  const allowCosts = await canViewPartCost(c);
-  const ticket = await hydrateTicketPayload(ticketId, allowCosts);
+  const [allowCosts, allowDispatchNotes] = await Promise.all([
+    canViewPartCost(c),
+    canAccessDispatchNotes(c),
+  ]);
+  const ticket = await hydrateTicketPayload(ticketId, allowCosts, allowDispatchNotes);
   return c.json(
     {
       ok: true,

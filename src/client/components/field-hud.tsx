@@ -211,6 +211,7 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
   const [wrenchEditNote, setWrenchEditNote] = useState("");
   const [wrenchEditBusy, setWrenchEditBusy] = useState(false);
   const [wrenchEditError, setWrenchEditError] = useState<string | null>(null);
+  const [issueNotesExpanded, setIssueNotesExpanded] = useState(false);
 
   // Admin-configurable ticket statuses
   const [ticketStatuses, setTicketStatuses] = useState<TicketStatus[]>([]);
@@ -434,6 +435,7 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
   useEffect(() => {
     setFieldCustomDraft(activeJob?.custom_fields || {});
     setFieldCustomDirty(false);
+    setIssueNotesExpanded(false);
   }, [activeJob?.id, activeJob?.updated_at]);
 
   const jobQuotes = useMemo(() => {
@@ -1391,6 +1393,31 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                   />
                 </div>
               </div>
+
+              {(() => {
+                const trimmedNotes = (activeJob.notes || "").trim();
+                if (!trimmedNotes) return null;
+                const canToggleExpand = trimmedNotes.length > 130 || trimmedNotes.split("\n").length > 3;
+                return (
+                  <div class="field-issue-notes-card" data-testid="field-hud-issue-notes">
+                    <div class="field-issue-notes-head">
+                      <span>Customer Issue &amp; Job Notes</span>
+                    </div>
+                    <p class={`field-issue-notes-text${!issueNotesExpanded && canToggleExpand ? " is-clamped" : ""}`}>
+                      {trimmedNotes}
+                    </p>
+                    {canToggleExpand && (
+                      <button
+                        type="button"
+                        class="field-issue-toggle-btn"
+                        onClick={() => setIssueNotesExpanded((prev) => !prev)}
+                      >
+                        {issueNotesExpanded ? "Show less" : "Show more"}
+                      </button>
+                    )}
+                  </div>
+                );
+              })()}
 
               <div class="field-time-strip">
                 <div class="field-time-cell">

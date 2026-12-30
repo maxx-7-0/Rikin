@@ -714,6 +714,7 @@ export interface IncomingMatchedLine {
   description: string;
   quantity: number;
   unit_cost?: number;
+  list_price?: number | null;
   distributor_name: string;
   distributor_invoice_number: string;
   catalog_material: {
@@ -724,6 +725,9 @@ export interface IncomingMatchedLine {
     alternate_mpns: string;
     unit: string;
     unit_cost?: number;
+    list_price?: number | null;
+    retail_price?: number;
+    pricing_mode?: MaterialPricingMode;
   } | null;
   scanned_unit: {
     id: string;
@@ -836,7 +840,14 @@ export interface Job {
   drive_minutes?: number | null;
   route_order?: number | null;
   notes: string;
+  dispatch_notes?: string | null;
   completion_notes: string;
+  parts_readiness?: {
+    state: "box_packed" | "with_tech" | "received" | "ordered" | "requested";
+    label: string;
+    box_code?: string;
+    count?: number;
+  } | null;
   is_recurring: number;
   recurrence_interval: string;
   next_recurrence_date: string;
@@ -1162,6 +1173,7 @@ export interface PartUnit {
   expected_eta?: string;
   tracking_number?: string;
   unit_cost: number;
+  list_price?: number | null;
   quantity: number;
   location_id: string | null;
   location_name?: string | null;
@@ -1193,6 +1205,8 @@ export interface PartUnit {
   events?: PartUnitEvent[];
 }
 
+export type MaterialPricingMode = "msrp" | "custom_markup" | "custom_price";
+
 export interface Material {
   id: string;
   part_code?: string;
@@ -1203,8 +1217,11 @@ export interface Material {
   supplier?: string;
   unit: string;
   unit_cost?: number;
+  list_price?: number | null;
   retail_price?: number;
   markup_pct?: number | null;
+  pricing_mode?: MaterialPricingMode;
+  needs_pricing?: boolean;
   in_stock: number;
   reorder_point?: number;
   with_tech_qty?: number;
@@ -1747,6 +1764,7 @@ export interface ParsedInvoiceLineItem {
   description: string | null;
   quantity: number;
   unit_cost: number;
+  list_price?: number | null;
   extended_cost: number | null;
 }
 
@@ -1758,6 +1776,9 @@ export interface ParsedInvoiceLineMatch {
   matched_part_number: string | null;
   matched_unit: string;
   current_stock: number;
+  matched_list_price?: number | null;
+  matched_retail_price?: number | null;
+  matched_pricing_mode?: MaterialPricingMode | null;
 }
 
 export interface ParsedInvoiceResponse {

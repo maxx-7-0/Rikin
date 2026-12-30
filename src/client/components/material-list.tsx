@@ -19,7 +19,15 @@ import { EntityTagBadges, EntityTagsPicker } from "./entity-tags-picker";
 import { DynamicCustomFields } from "./dynamic-custom-fields";
 import { TagFilterBar } from "./tag-filter-bar";
 import { api } from "../api";
-import type { EntityTagBadge, Material, PartsBox, PartUnit, StockLocation, TagMatchMode } from "../types";
+import type {
+  EntityTagBadge,
+  Material,
+  MaterialPricingMode,
+  PartsBox,
+  PartUnit,
+  StockLocation,
+  TagMatchMode,
+} from "../types";
 import {
   AlertTriangle,
   ArrowRightLeft,
@@ -52,8 +60,11 @@ interface StockMatrixItem {
   supplier: string;
   unit: string;
   unit_cost?: number;
+  list_price?: number | null;
   retail_price?: number;
   markup_pct?: number | null;
+  pricing_mode?: MaterialPricingMode;
+  needs_pricing?: boolean;
   in_stock: number;
   reorder_point: number;
   by_location: Record<string, number>;
@@ -67,6 +78,11 @@ interface StockMatrixItem {
   used_units: number;
   custom_fields?: Record<string, unknown>;
   tags?: EntityTagBadge[];
+}
+
+const USD_FMT = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+function formatUsd(val: number): string {
+  return USD_FMT.format(Number.isFinite(val) ? val : 0);
 }
 
 type UnitFilterTab = "in_transit" | "on_hand" | "with_tech" | "used" | "rma" | "all";
@@ -209,8 +225,10 @@ export function MaterialList() {
     supplier: "",
     unit: "",
     unit_cost: 0,
+    list_price: "",
     retail_price: 0,
     markup_pct: "",
+    pricing_mode: "msrp" as MaterialPricingMode,
     in_stock: 0,
     reorder_point: 5,
     custom_fields: {} as Record<string, unknown>,
@@ -223,8 +241,10 @@ export function MaterialList() {
     distributor_invoice_number: "",
     unit: "ea",
     unit_cost: 0,
+    list_price: "",
     retail_price: 0,
     markup_pct: "",
+    pricing_mode: "msrp" as MaterialPricingMode,
     in_stock: 0,
     reorder_point: 5,
     custom_fields: {} as Record<string, unknown>,
@@ -349,8 +369,10 @@ export function MaterialList() {
     supplier?: string;
     unit: string;
     unit_cost?: number;
+    list_price?: number | null;
     retail_price?: number;
     markup_pct?: number | null;
+    pricing_mode?: MaterialPricingMode;
     in_stock: number;
     reorder_point?: number;
     custom_fields?: Record<string, unknown>;
@@ -363,8 +385,10 @@ export function MaterialList() {
       supplier: m.supplier || "",
       unit: m.unit,
       unit_cost: Number(m.unit_cost ?? 0),
+      list_price: m.list_price != null && m.list_price > 0 ? String(m.list_price) : "",
       retail_price: Number(m.retail_price ?? 0),
       markup_pct: m.markup_pct != null ? String(m.markup_pct) : "",
+      pricing_mode: m.pricing_mode || "msrp",
       in_stock: m.in_stock,
       reorder_point: m.reorder_point ?? 5,
       custom_fields: { ...(m.custom_fields || {}) },
@@ -373,10 +397,18 @@ export function MaterialList() {
   };
 
   const saveEdit = async (id: string) => {
+    const parsedList = editForm.list_price.trim() === "" ? null : parseFloat(editForm.list_price);
+    const safeList = parsedList !== null && Number.isFinite(parsedList) && parsedList > 0 ? parsedList : null;
+    const effectiveMode: MaterialPricingMode =
+      !canViewCosts && editForm.pricing_mode === "custom_markup" ? "custom_price" : editForm.pricing_mode;
+
     const payload: Record<string, unknown> = {
       custom_fields: editForm.custom_fields,
       in_stock: editForm.in_stock,
-      retail_price: editForm.retail_price,
+      list_price: safeList,
+      pricing_mode: effectiveMode,
+      retail_price:
+        effectiveMode === "msrp" && safeList !== null ? safeList : editForm.retail_price,
     };
     if (mpnMeta.can_edit) payload.part_number = editForm.part_number;
     if (nameMeta.can_edit) payload.name = editForm.name;
@@ -384,7 +416,10 @@ export function MaterialList() {
     if (skuMeta.can_edit) payload.sku = editForm.sku;
     if (canViewCosts && costMeta.can_edit) {
       payload.unit_cost = editForm.unit_cost;
-      payload.markup_pct = editForm.markup_pct.trim() === "" ? null : parseFloat(editForm.markup_pct);
+      payload.markup_pct =
+        effectiveMode === "custom_markup" && editForm.markup_pct.trim() !== ""
+          ? parseFloat(editForm.markup_pct)
+          : null;
     }
     if (unitMeta.can_edit) payload.unit = editForm.unit;
     if (reorderMeta.can_edit) payload.reorder_point = editForm.reorder_point;
@@ -399,10 +434,18 @@ export function MaterialList() {
       return;
     }
     try {
+      const parsedList = newForm.list_price.trim() === "" ? null : parseFloat(newForm.list_price);
+      const safeList = parsedList !== null && Number.isFinite(parsedList) && parsedList > 0 ? parsedList : null;
+      const effectiveMode: MaterialPricingMode =
+        !canViewCosts && newForm.pricing_mode === "custom_markup" ? "custom_price" : newForm.pricing_mode;
+
       const payload: Record<string, unknown> = {
         distributor_invoice_number: newForm.distributor_invoice_number.trim() || undefined,
         in_stock: newForm.in_stock,
-        retail_price: newForm.retail_price,
+        list_price: safeList,
+        pricing_mode: effectiveMode,
+        retail_price:
+          effectiveMode === "msrp" && safeList !== null ? safeList : newForm.retail_price,
         custom_fields: newForm.custom_fields,
         tag_ids: newForm.tag_ids,
       };
@@ -413,7 +456,7 @@ export function MaterialList() {
       if (unitMeta.can_edit) payload.unit = newForm.unit || "ea";
       if (canViewCosts && costMeta.can_edit) {
         payload.unit_cost = newForm.unit_cost;
-        if (newForm.markup_pct.trim() !== "") {
+        if (effectiveMode === "custom_markup" && newForm.markup_pct.trim() !== "") {
           payload.markup_pct = parseFloat(newForm.markup_pct);
         }
       }
@@ -432,8 +475,10 @@ export function MaterialList() {
         distributor_invoice_number: "",
         unit: "ea",
         unit_cost: 0,
+        list_price: "",
         retail_price: 0,
         markup_pct: "",
+        pricing_mode: "msrp",
         in_stock: 0,
         reorder_point: 5,
         custom_fields: {},
@@ -509,10 +554,10 @@ export function MaterialList() {
     return (
       <div class="page">
         <div class="page-header">
-          <h1>Materials &amp; Inventory</h1>
+          <h1>Inventory &amp; Serialized Parts</h1>
         </div>
         <OfflineUnavailable
-          title="Materials"
+          title="Inventory"
           description="Inventory records stay off-device. Open Schedule to view saved visits and job packets."
         />
       </div>
@@ -531,8 +576,11 @@ export function MaterialList() {
           supplier: m.supplier || "",
           unit: m.unit,
           unit_cost: m.unit_cost,
+          list_price: m.list_price ?? null,
           retail_price: m.retail_price,
           markup_pct: m.markup_pct,
+          pricing_mode: m.pricing_mode || "msrp",
+          needs_pricing: m.needs_pricing,
           in_stock: m.in_stock,
           reorder_point: m.reorder_point ?? 5,
           by_location: {},
@@ -613,13 +661,13 @@ export function MaterialList() {
     .filter((u) => u.status === "rma_credited")
     .reduce((sum, u) => sum + Number(u.rma_credit_amount || 0), 0);
 
-  const colSpanTotal = (canViewCosts ? 7 : 6) + Math.min(4, visibleLocations.length);
+  const colSpanTotal = (canViewCosts ? 8 : 7) + Math.min(4, visibleLocations.length);
 
   return (
     <div class="page">
       <div class="page-header flex-col items-stretch lg:flex-row lg:items-center gap-3">
         <div class="min-w-0 flex-1">
-          <h1>Materials &amp; Serialized Part Inventory</h1>
+          <h1>Inventory &amp; Serialized Parts</h1>
           <p class="text-muted">
             Cataloged by actual Manufacturer Part Number (MPN) with expandable <span class="mono-num">P-xxxx</span> physical units, distributor invoice provenance, job Parts Boxes (<span class="mono-num">BO-xxxx</span>), and vendor RMAs.
           </p>
@@ -1015,8 +1063,9 @@ export function MaterialList() {
                     <th style={{ width: "36px" }}></th>
                     <th>{mpnMeta.label} &amp; {nameMeta.label}</th>
                     <th>{supplierMeta.label} / {skuMeta.label}</th>
-                    <th>Retail Price</th>
-                    {canViewCosts && <th>{costMeta.label} / Markup</th>}
+                    <th>Customer Price</th>
+                    <th>List Price (MSRP)</th>
+                    {canViewCosts && <th>Wholesale Cost</th>}
                     {visibleLocations.slice(0, 4).map((loc) => (
                       <th key={loc.id} class="text-right">{loc.name}</th>
                     ))}
@@ -1078,45 +1127,29 @@ export function MaterialList() {
                           </div>
                         </td>
                         <td>
-                          <input
-                            type="number"
-                            step="0.01"
-                            min="0"
-                            value={newForm.retail_price}
-                            onInput={(e) =>
-                              setNewForm({ ...newForm, retail_price: parseFloat((e.target as HTMLInputElement).value) || 0 })
-                            }
-                            class="inline-input"
-                            placeholder="Retail $"
-                            style={{ width: 84 }}
-                          />
-                        </td>
-                        {canViewCosts && (
-                          <td>
-                            <div style={{ display: "flex", gap: "4px", flexDirection: "column" }}>
-                              <input
-                                type="number"
-                                step="0.01"
-                                min="0"
-                                value={newForm.unit_cost}
-                                disabled={!costMeta.can_edit}
-                                title={!costMeta.can_edit ? "Read-only for your role" : "Wholesale Unit Cost"}
-                                onInput={(e) => {
-                                  const nextCost = parseFloat((e.target as HTMLInputElement).value) || 0;
-                                  const pct = parseFloat(newForm.markup_pct);
-                                  setNewForm({
-                                    ...newForm,
-                                    unit_cost: nextCost,
-                                    retail_price:
-                                      !Number.isNaN(pct) && newForm.markup_pct.trim() !== ""
-                                        ? Math.round(nextCost * (1 + pct / 100) * 100) / 100
-                                        : newForm.retail_price,
-                                  });
-                                }}
-                                class={`inline-input${!costMeta.can_edit ? " is-field-locked" : ""}`}
-                                placeholder="Cost $"
-                                style={{ width: 84 }}
-                              />
+                          <div style={{ display: "flex", gap: "4px", flexDirection: "column" }}>
+                            <select
+                              class="inline-input"
+                              style={{ width: 112, fontSize: "11.5px" }}
+                              value={newForm.pricing_mode}
+                              onChange={(e) => {
+                                const nextMode = (e.target as HTMLSelectElement).value as MaterialPricingMode;
+                                const lp = parseFloat(newForm.list_price);
+                                const pct = parseFloat(newForm.markup_pct);
+                                let nextRetail = newForm.retail_price;
+                                if (nextMode === "msrp" && Number.isFinite(lp) && lp > 0) {
+                                  nextRetail = lp;
+                                } else if (nextMode === "custom_markup" && Number.isFinite(pct) && newForm.unit_cost > 0) {
+                                  nextRetail = Math.round(newForm.unit_cost * (1 + pct / 100) * 100) / 100;
+                                }
+                                setNewForm({ ...newForm, pricing_mode: nextMode, retail_price: nextRetail });
+                              }}
+                            >
+                              <option value="msrp">MSRP</option>
+                              <option value="custom_price">Custom Price</option>
+                              {canViewCosts && <option value="custom_markup">Custom Markup %</option>}
+                            </select>
+                            {newForm.pricing_mode === "custom_markup" && canViewCosts ? (
                               <input
                                 type="number"
                                 step="0.1"
@@ -1134,11 +1167,81 @@ export function MaterialList() {
                                         : newForm.retail_price,
                                   });
                                 }}
-                                class="inline-input"
+                                class="inline-input tabular-nums"
                                 placeholder="Markup %"
-                                style={{ width: 84, fontSize: "11.5px" }}
+                                style={{ width: 112, fontSize: "11.5px" }}
                               />
-                            </div>
+                            ) : (
+                              <input
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                value={newForm.retail_price}
+                                disabled={newForm.pricing_mode === "msrp" && parseFloat(newForm.list_price) > 0}
+                                onInput={(e) =>
+                                  setNewForm({
+                                    ...newForm,
+                                    retail_price: parseFloat((e.target as HTMLInputElement).value) || 0,
+                                    pricing_mode: "custom_price",
+                                  })
+                                }
+                                class="inline-input tabular-nums"
+                                placeholder="Customer $"
+                                style={{ width: 112 }}
+                              />
+                            )}
+                          </div>
+                        </td>
+                        <td>
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            value={newForm.list_price}
+                            onInput={(e) => {
+                              const raw = (e.target as HTMLInputElement).value;
+                              const lp = parseFloat(raw);
+                              setNewForm({
+                                ...newForm,
+                                list_price: raw,
+                                retail_price:
+                                  newForm.pricing_mode === "msrp" && Number.isFinite(lp) && lp > 0
+                                    ? lp
+                                    : newForm.retail_price,
+                              });
+                            }}
+                            class="inline-input tabular-nums"
+                            placeholder="MSRP $"
+                            style={{ width: 88 }}
+                          />
+                        </td>
+                        {canViewCosts && (
+                          <td>
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0"
+                              value={newForm.unit_cost}
+                              disabled={!costMeta.can_edit}
+                              title={!costMeta.can_edit ? "Read-only for your role" : "Wholesale Cost"}
+                              onInput={(e) => {
+                                const nextCost = parseFloat((e.target as HTMLInputElement).value) || 0;
+                                const pct = parseFloat(newForm.markup_pct);
+                                setNewForm({
+                                  ...newForm,
+                                  unit_cost: nextCost,
+                                  retail_price:
+                                    newForm.pricing_mode === "custom_markup" &&
+                                    !Number.isNaN(pct) &&
+                                    newForm.markup_pct.trim() !== ""
+                                      ? Math.round(nextCost * (1 + pct / 100) * 100) / 100
+                                      : newForm.retail_price,
+                                });
+                              }}
+                              class={`inline-input tabular-nums${!costMeta.can_edit ? " is-field-locked" : ""}`}
+                              placeholder="Wholesale $"
+                              style={{ width: 88 }}
+                            />
                           </td>
                         )}
                         {visibleLocations.slice(0, 4).map((loc) => (
@@ -1245,43 +1348,33 @@ export function MaterialList() {
                                 </div>
                               </td>
                               <td>
-                                <input
-                                  type="number"
-                                  step="0.01"
-                                  min="0"
-                                  value={editForm.retail_price}
-                                  onInput={(e) =>
-                                    setEditForm({ ...editForm, retail_price: parseFloat((e.target as HTMLInputElement).value) || 0 })
-                                  }
-                                  class="inline-input"
-                                  style={{ width: 84 }}
-                                />
-                              </td>
-                              {canViewCosts && (
-                                <td>
-                                  <div style={{ display: "flex", gap: "4px", flexDirection: "column" }}>
-                                    <input
-                                      type="number"
-                                      step="0.01"
-                                      min="0"
-                                      value={editForm.unit_cost}
-                                      disabled={!costMeta.can_edit}
-                                      title={!costMeta.can_edit ? "Read-only for your role" : "Wholesale Unit Cost"}
-                                      onInput={(e) => {
-                                        const nextCost = parseFloat((e.target as HTMLInputElement).value) || 0;
-                                        const pct = parseFloat(editForm.markup_pct);
-                                        setEditForm({
-                                          ...editForm,
-                                          unit_cost: nextCost,
-                                          retail_price:
-                                            !Number.isNaN(pct) && editForm.markup_pct.trim() !== ""
-                                              ? Math.round(nextCost * (1 + pct / 100) * 100) / 100
-                                              : editForm.retail_price,
-                                        });
-                                      }}
-                                      class={`inline-input${!costMeta.can_edit ? " is-field-locked" : ""}`}
-                                      style={{ width: 84 }}
-                                    />
+                                <div style={{ display: "flex", gap: "4px", flexDirection: "column" }}>
+                                  <select
+                                    class="inline-input"
+                                    style={{ width: 112, fontSize: "11.5px" }}
+                                    value={editForm.pricing_mode}
+                                    onChange={(e) => {
+                                      const nextMode = (e.target as HTMLSelectElement).value as MaterialPricingMode;
+                                      const lp = parseFloat(editForm.list_price);
+                                      const pct = parseFloat(editForm.markup_pct);
+                                      let nextRetail = editForm.retail_price;
+                                      if (nextMode === "msrp" && Number.isFinite(lp) && lp > 0) {
+                                        nextRetail = lp;
+                                      } else if (
+                                        nextMode === "custom_markup" &&
+                                        Number.isFinite(pct) &&
+                                        editForm.unit_cost > 0
+                                      ) {
+                                        nextRetail = Math.round(editForm.unit_cost * (1 + pct / 100) * 100) / 100;
+                                      }
+                                      setEditForm({ ...editForm, pricing_mode: nextMode, retail_price: nextRetail });
+                                    }}
+                                  >
+                                    <option value="msrp">MSRP</option>
+                                    <option value="custom_price">Custom Price</option>
+                                    {canViewCosts && <option value="custom_markup">Custom Markup %</option>}
+                                  </select>
+                                  {editForm.pricing_mode === "custom_markup" && canViewCosts ? (
                                     <input
                                       type="number"
                                       step="0.1"
@@ -1299,11 +1392,79 @@ export function MaterialList() {
                                               : editForm.retail_price,
                                         });
                                       }}
-                                      class="inline-input"
+                                      class="inline-input tabular-nums"
                                       placeholder="Markup %"
-                                      style={{ width: 84, fontSize: "11.5px" }}
+                                      style={{ width: 112, fontSize: "11.5px" }}
                                     />
-                                  </div>
+                                  ) : (
+                                    <input
+                                      type="number"
+                                      step="0.01"
+                                      min="0"
+                                      value={editForm.retail_price}
+                                      disabled={editForm.pricing_mode === "msrp" && parseFloat(editForm.list_price) > 0}
+                                      onInput={(e) =>
+                                        setEditForm({
+                                          ...editForm,
+                                          retail_price: parseFloat((e.target as HTMLInputElement).value) || 0,
+                                          pricing_mode: "custom_price",
+                                        })
+                                      }
+                                      class="inline-input tabular-nums"
+                                      style={{ width: 112 }}
+                                    />
+                                  )}
+                                </div>
+                              </td>
+                              <td>
+                                <input
+                                  type="number"
+                                  step="0.01"
+                                  min="0"
+                                  value={editForm.list_price}
+                                  placeholder="MSRP $"
+                                  onInput={(e) => {
+                                    const raw = (e.target as HTMLInputElement).value;
+                                    const lp = parseFloat(raw);
+                                    setEditForm({
+                                      ...editForm,
+                                      list_price: raw,
+                                      retail_price:
+                                        editForm.pricing_mode === "msrp" && Number.isFinite(lp) && lp > 0
+                                          ? lp
+                                          : editForm.retail_price,
+                                    });
+                                  }}
+                                  class="inline-input tabular-nums"
+                                  style={{ width: 88 }}
+                                />
+                              </td>
+                              {canViewCosts && (
+                                <td>
+                                  <input
+                                    type="number"
+                                    step="0.01"
+                                    min="0"
+                                    value={editForm.unit_cost}
+                                    disabled={!costMeta.can_edit}
+                                    title={!costMeta.can_edit ? "Read-only for your role" : "Wholesale Cost"}
+                                    onInput={(e) => {
+                                      const nextCost = parseFloat((e.target as HTMLInputElement).value) || 0;
+                                      const pct = parseFloat(editForm.markup_pct);
+                                      setEditForm({
+                                        ...editForm,
+                                        unit_cost: nextCost,
+                                        retail_price:
+                                          editForm.pricing_mode === "custom_markup" &&
+                                          !Number.isNaN(pct) &&
+                                          editForm.markup_pct.trim() !== ""
+                                            ? Math.round(nextCost * (1 + pct / 100) * 100) / 100
+                                            : editForm.retail_price,
+                                      });
+                                    }}
+                                    class={`inline-input tabular-nums${!costMeta.can_edit ? " is-field-locked" : ""}`}
+                                    style={{ width: 88 }}
+                                  />
                                 </td>
                               )}
                               {visibleLocations.slice(0, 4).map((loc) => (
@@ -1373,17 +1534,34 @@ export function MaterialList() {
                                 <div>{m.supplier || "—"}</div>
                                 {m.sku && <div class="mono-num" style={{ fontSize: "11.5px" }}>SKU {m.sku}</div>}
                               </td>
-                              <td class="tabular-nums text-bold">
-                                ${Number(m.retail_price ?? 0).toFixed(2)}
+                              <td class="tabular-nums">
+                                <div class="text-bold">{formatUsd(Number(m.retail_price ?? 0))}</div>
+                                {m.needs_pricing ? (
+                                  <div class="text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                                    No MSRP
+                                  </div>
+                                ) : m.pricing_mode === "custom_markup" ? (
+                                  <div class="text-muted" style={{ fontSize: "11px" }}>
+                                    {canViewCosts && m.markup_pct != null
+                                      ? `+${Number(m.markup_pct).toFixed(0)}%`
+                                      : "Custom"}
+                                  </div>
+                                ) : m.pricing_mode === "custom_price" ? (
+                                  <div class="text-muted" style={{ fontSize: "11px" }}>
+                                    Custom
+                                  </div>
+                                ) : (
+                                  <div class="text-muted" style={{ fontSize: "11px" }}>
+                                    MSRP
+                                  </div>
+                                )}
+                              </td>
+                              <td class="tabular-nums text-muted">
+                                {m.list_price != null && m.list_price > 0 ? formatUsd(Number(m.list_price)) : "—"}
                               </td>
                               {canViewCosts && (
                                 <td class="tabular-nums">
-                                  <div>{m.unit_cost != null ? `$${Number(m.unit_cost).toFixed(2)}` : "—"}</div>
-                                  {m.markup_pct != null && (
-                                    <div class="text-muted" style={{ fontSize: "11px" }}>
-                                      +{Number(m.markup_pct).toFixed(0)}%
-                                    </div>
-                                  )}
+                                  <div>{m.unit_cost != null ? formatUsd(Number(m.unit_cost)) : "—"}</div>
                                 </td>
                               )}
                               {visibleLocations.slice(0, 4).map((loc) => {
@@ -1530,7 +1708,9 @@ export function MaterialList() {
                           <tr class="mpn-expand-row">
                             <td colSpan={colSpanTotal}>
                               <div class="unit-ledger-wrap">
-                                {(allowedInventoryTags.length > 0 || inventoryCustomFieldDefs.length > 0) && (
+                                {(allowedInventoryTags.length > 0 ||
+                                  inventoryCustomFieldDefs.length > 0 ||
+                                  Object.keys(m.custom_fields || {}).length > 0) && (
                                   <div class="inventory-expanded-meta">
                                     <EntityTagsPicker
                                       entityType="inventory"
@@ -1789,12 +1969,29 @@ export function MaterialList() {
                     <div class="text-right">
                       <strong class={m.low_stock ? "text-danger mono-num" : "mono-num"}>{m.in_stock} {m.unit}</strong>
                       <div class="mono-num" style={{ fontSize: 12 }}>
-                        Retail ${Number(m.retail_price ?? 0).toFixed(2)}
+                        Customer {formatUsd(Number(m.retail_price ?? 0))}
+                        {m.needs_pricing ? (
+                          <span class="ml-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                            · No MSRP
+                          </span>
+                        ) : m.pricing_mode === "custom_price" ? (
+                          <span class="text-muted ml-1" style={{ fontSize: 11 }}>· Custom</span>
+                        ) : m.pricing_mode === "custom_markup" ? (
+                          <span class="text-muted ml-1" style={{ fontSize: 11 }}>
+                            · {canViewCosts && m.markup_pct != null ? `+${Number(m.markup_pct).toFixed(0)}%` : "Custom"}
+                          </span>
+                        ) : (
+                          <span class="text-muted ml-1" style={{ fontSize: 11 }}>· MSRP</span>
+                        )}
                       </div>
+                      {m.list_price != null && m.list_price > 0 && (
+                        <div class="text-muted mono-num" style={{ fontSize: 11.5 }}>
+                          MSRP {formatUsd(Number(m.list_price))}
+                        </div>
+                      )}
                       {canViewCosts && m.unit_cost != null && (
                         <div class="text-muted mono-num" style={{ fontSize: 11.5 }}>
-                          Cost ${Number(m.unit_cost).toFixed(2)}
-                          {m.markup_pct != null ? ` (+${Number(m.markup_pct).toFixed(0)}%)` : ""}
+                          Wholesale {formatUsd(Number(m.unit_cost))}
                         </div>
                       )}
                       {m.with_tech_qty > 0 && (

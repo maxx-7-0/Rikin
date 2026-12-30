@@ -69,6 +69,7 @@ interface DraftIncomingLine {
   description: string;
   quantity: string;
   unit_cost: string;
+  list_price: string;
   unit: string;
   material_id: string;
   part_unit_id?: string | null;
@@ -190,9 +191,9 @@ export function MatchConfirmSheet({
   onCompleted,
 }: {
   mode: MatchConfirmEntryMode;
-  materials: Array<Pick<Material, "id" | "name" | "part_number" | "supplier" | "unit" | "unit_cost">>;
+  materials: Array<Pick<Material, "id" | "name" | "part_number" | "supplier" | "unit" | "unit_cost" | "list_price" | "pricing_mode">>;
   locations: StockLocation[];
-  prefillMaterial?: Pick<Material, "id" | "name" | "part_number" | "supplier" | "unit" | "unit_cost"> | null;
+  prefillMaterial?: Pick<Material, "id" | "name" | "part_number" | "supplier" | "unit" | "unit_cost" | "list_price" | "pricing_mode"> | null;
   scannedUnit?: PartUnit | null;
   onClose: () => void;
   onCompleted: () => Promise<void> | void;
@@ -241,6 +242,7 @@ export function MatchConfirmSheet({
           description: scannedUnit.material_name || scannedUnit.part_number || "",
           quantity: String(scannedUnit.quantity || 1),
           unit_cost: canViewCosts && scannedUnit.unit_cost != null ? String(scannedUnit.unit_cost) : "",
+          list_price: scannedUnit.list_price != null && scannedUnit.list_price > 0 ? String(scannedUnit.list_price) : "",
           unit: scannedUnit.material_unit || "ea",
           material_id: scannedUnit.material_id || "",
           part_unit_id: scannedUnit.id,
@@ -259,6 +261,10 @@ export function MatchConfirmSheet({
         quantity: "1",
         unit_cost:
           canViewCosts && prefillMaterial?.unit_cost != null ? String(prefillMaterial.unit_cost) : "",
+        list_price:
+          prefillMaterial?.list_price != null && prefillMaterial.list_price > 0
+            ? String(prefillMaterial.list_price)
+            : "",
         unit: prefillMaterial?.unit || "ea",
         material_id: prefillMaterial?.id || "",
         matched: null,
@@ -331,6 +337,10 @@ export function MatchConfirmSheet({
               const parsed = parseFloat(l.unit_cost);
               if (Number.isFinite(parsed) && parsed >= 0) payload.unit_cost = parsed;
             }
+            if (l.list_price.trim() !== "") {
+              const parsedMsrp = parseFloat(l.list_price);
+              if (Number.isFinite(parsedMsrp) && parsedMsrp > 0) payload.list_price = parsedMsrp;
+            }
             return payload;
           }),
         });
@@ -350,6 +360,10 @@ export function MatchConfirmSheet({
               canViewCosts && l.unit_cost === "" && ml.unit_cost != null
                 ? String(ml.unit_cost)
                 : l.unit_cost,
+            list_price:
+              l.list_price === "" && ml.list_price != null && ml.list_price > 0
+                ? String(ml.list_price)
+                : l.list_price,
             matched: ml,
             allocations: ml.allocations || [],
           };
@@ -420,12 +434,19 @@ export function MatchConfirmSheet({
 
         const extractedLines: DraftIncomingLine[] = (res.extracted.line_items || []).map((item, idx) => {
           const catalogMatch = res.line_matches?.[idx];
+          const extractedMsrp =
+            item.list_price != null && item.list_price > 0
+              ? item.list_price
+              : catalogMatch?.matched_list_price != null && catalogMatch.matched_list_price > 0
+                ? catalogMatch.matched_list_price
+                : null;
           return {
             line_id: `inv-${idx + 1}-${Date.now()}`,
             mpn: item.mpn || "",
             description: item.description || catalogMatch?.matched_name || item.mpn || "",
             quantity: String(item.quantity || 1),
             unit_cost: canViewCosts && item.unit_cost != null ? String(item.unit_cost) : "",
+            list_price: extractedMsrp != null ? String(extractedMsrp) : "",
             unit: catalogMatch?.matched_unit || "ea",
             material_id: catalogMatch?.material_id || "",
             matched: null,
@@ -467,6 +488,7 @@ export function MatchConfirmSheet({
         description: "",
         quantity: "1",
         unit_cost: "",
+        list_price: "",
         unit: "ea",
         material_id: "",
         matched: null,
@@ -496,6 +518,7 @@ export function MatchConfirmSheet({
       description: mat.name || "",
       unit: mat.unit || "ea",
       unit_cost: canViewCosts && mat.unit_cost != null ? String(mat.unit_cost) : "",
+      list_price: mat.list_price != null && mat.list_price > 0 ? String(mat.list_price) : "",
     });
     if (!distributorName && mat.supplier) {
       setDistributorName(mat.supplier);
@@ -624,6 +647,10 @@ export function MatchConfirmSheet({
           if (canViewCosts && l.unit_cost.trim() !== "") {
             const parsed = parseFloat(l.unit_cost);
             if (Number.isFinite(parsed) && parsed >= 0) linePayload.unit_cost = parsed;
+          }
+          if (l.list_price.trim() !== "") {
+            const parsedMsrp = parseFloat(l.list_price);
+            if (Number.isFinite(parsedMsrp) && parsedMsrp > 0) linePayload.list_price = parsedMsrp;
           }
           return linePayload;
         }),
@@ -886,7 +913,7 @@ export function MatchConfirmSheet({
                         class="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
                       />
                     </div>
-                    <div class={canViewCosts ? "sm:col-span-2" : "sm:col-span-4"}>
+                    <div class={canViewCosts ? "sm:col-span-2" : "sm:col-span-3"}>
                       <label class="mb-1 block text-[11px] font-medium text-slate-500 dark:text-slate-400">
                         Description
                       </label>
@@ -915,10 +942,26 @@ export function MatchConfirmSheet({
                         class="w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs tabular-nums text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
                       />
                     </div>
+                    <div class={canViewCosts ? "sm:col-span-1" : "sm:col-span-2"}>
+                      <label class="mb-1 block text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                        MSRP ($)
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        value={line.list_price}
+                        placeholder="List"
+                        onInput={(e) =>
+                          updateDraftLine(line.line_id, { list_price: (e.target as HTMLInputElement).value })
+                        }
+                        class="w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs tabular-nums text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                      />
+                    </div>
                     {canViewCosts && (
-                      <div class="sm:col-span-2">
+                      <div class="sm:col-span-1">
                         <label class="mb-1 block text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                          Unit Cost ($)
+                          Wholesale
                         </label>
                         <input
                           type="number"
@@ -1127,9 +1170,32 @@ export function MatchConfirmSheet({
                                     class="w-16 rounded-md border border-slate-300 bg-white px-2 py-1 text-right text-xs font-semibold tabular-nums dark:border-slate-700 dark:bg-slate-950"
                                   />
                                 </div>
+                                <div class="flex items-center gap-1.5 text-xs">
+                                  <span class="text-slate-500 dark:text-slate-400">MSRP $</span>
+                                  <input
+                                    type="number"
+                                    min="0"
+                                    step="0.01"
+                                    value={line.list_price}
+                                    placeholder="—"
+                                    onInput={(e) =>
+                                      updateDraftLine(line.line_id, {
+                                        list_price: (e.target as HTMLInputElement).value,
+                                      })
+                                    }
+                                    class="w-20 rounded-md border border-slate-300 bg-white px-2 py-1 text-right text-xs tabular-nums dark:border-slate-700 dark:bg-slate-950"
+                                  />
+                                </div>
+                                {!(parseFloat(line.list_price) > 0) &&
+                                  ml?.catalog_material?.pricing_mode !== "custom_price" &&
+                                  ml?.catalog_material?.pricing_mode !== "custom_markup" && (
+                                    <span class="rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300">
+                                      No MSRP
+                                    </span>
+                                  )}
                                 {canViewCosts && (
                                   <div class="flex items-center gap-1.5 text-xs">
-                                    <span class="text-slate-500 dark:text-slate-400">Cost $</span>
+                                    <span class="text-slate-500 dark:text-slate-400">Wholesale $</span>
                                     <input
                                       type="number"
                                       min="0"

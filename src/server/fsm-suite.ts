@@ -23,6 +23,11 @@ import {
 import { recordJobAudit, resolveActorFromContext } from "./fsm-intake-audit.js";
 import { getUnconfirmedBoxQuantitiesMap, nextBoxIdentifier } from "./fsm-parts-boxes.js";
 import { ensurePartUnitsSchema, getPartUnitSummaryMap, mintPartUnits, recordPartUnitEvent } from "./fsm-part-units.js";
+import {
+  ensureInventoryPricingSchema,
+  normalizePricingMode,
+  sanitizeNullablePositivePrice,
+} from "./lib/inventory-pricing.js";
 import { ensureAiSchema } from "./lib/ai-provider.js";
 import { canViewWholesaleCosts, checkPermission, redactWholesaleFields } from "./middleware/permissions.js";
 import { ensureCustomizationSchema, getEntityTagsMap } from "./fsm-customization.js";
@@ -2986,6 +2991,7 @@ fsmSuiteApp.openapi(
     responses: { 200: { description: "Multi-location stock matrix", content: json(z.any()) } },
   }),
   async (c) => {
+    await ensureInventoryPricingSchema();
     const session = await resolveAuthSession(c);
     const locations = await query<{
       id: string;
@@ -3014,15 +3020,18 @@ fsmSuiteApp.openapi(
       supplier: string;
       unit: string;
       unit_cost: number;
+      list_price: number | null;
       retail_price: number;
       markup_pct: number | null;
+      pricing_mode: string | null;
       in_stock: number;
       reorder_point: number;
       custom_fields: string;
     }>(
       `SELECT id, COALESCE(part_code, '') as part_code, name, COALESCE(sku, '') as sku,
          COALESCE(part_number, '') as part_number, COALESCE(supplier, '') as supplier,
-         unit, unit_cost, COALESCE(retail_price, 0) as retail_price, markup_pct,
+         unit, unit_cost, list_price, COALESCE(retail_price, 0) as retail_price, markup_pct,
+         COALESCE(pricing_mode, 'msrp') as pricing_mode,
          in_stock, COALESCE(reorder_point, 5) as reorder_point,
          COALESCE(custom_fields, '{}') as custom_fields
        FROM materials ORDER BY name ASC`,
@@ -3052,10 +3061,21 @@ fsmSuiteApp.openapi(
       const totalStock = Object.keys(byLocation).length > 0 ? locSum : Number(m.in_stock || 0);
       const boxSummary = boxQtyMap.get(m.id);
       const unitSummary = unitSummaryMap.get(m.id);
-      const effectiveRetail = Number(m.retail_price || 0) > 0 ? Number(m.retail_price) : Number(m.unit_cost || 0);
+      const rawRetail = Number(m.retail_price || 0);
+      const rawCost = Number(m.unit_cost || 0);
+      const pricingMode = normalizePricingMode(m.pricing_mode);
+      const listPrice = sanitizeNullablePositivePrice(m.list_price);
+      const effectiveRetail = rawRetail > 0 ? rawRetail : rawCost;
+      const needsPricing =
+        pricingMode === "msrp" &&
+        listPrice === null &&
+        (rawRetail <= 0 || Math.abs(rawRetail - rawCost) < 0.005);
       return {
         ...m,
+        list_price: listPrice,
+        pricing_mode: pricingMode,
         retail_price: effectiveRetail,
+        needs_pricing: needsPricing,
         custom_fields: parseCustomFieldsJson(m.custom_fields),
         tags: tagsMap.get(m.id) || [],
         in_stock: totalStock,

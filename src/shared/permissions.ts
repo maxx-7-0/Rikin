@@ -17,6 +17,7 @@ export type PermissionKey =
   // Group B: Operational & Financial Actions
   | "action.jobs.create_edit"
   | "action.jobs.assign_dispatch"
+  | "action.jobs.dispatch_notes"
   | "action.field_assignable"
   | "action.fleet.manage_technicians"
   | "action.fleet.manage_vans"
@@ -143,6 +144,12 @@ export const PERMISSIONS_CATALOG: readonly PermissionDefinition[] = [
     group: "action",
     label: "Assign & Optimize Dispatch",
     description: "Assign technicians, drag-and-drop jobs, and optimize geospatial routes.",
+  },
+  {
+    key: "action.jobs.dispatch_notes",
+    group: "action",
+    label: "Internal Dispatch Notes",
+    description: "View and edit internal office scheduling notes on jobs and the Dispatch Map. Always hidden from customers, Service Reports, and Tech Field HUD.",
   },
   {
     key: "action.field_assignable",
@@ -349,6 +356,7 @@ export const PERMISSION_UI_GROUPS: readonly PermissionUiGroup[] = [
     keys: [
       "action.jobs.create_edit",
       "action.jobs.assign_dispatch",
+      "action.jobs.dispatch_notes",
       "action.field_assignable",
       "action.fleet.manage_technicians",
       "action.fleet.manage_vans",
@@ -536,6 +544,7 @@ export const SYSTEM_ROLE_SEEDS: readonly SystemRoleSeed[] = [
       "tab.ai_import",
       "action.jobs.create_edit",
       "action.jobs.assign_dispatch",
+      "action.jobs.dispatch_notes",
       "action.dispatch.view_live_location",
       "action.inventory.receive_mint",
       "action.inventory.manage_boxes",

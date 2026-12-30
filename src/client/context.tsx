@@ -29,6 +29,7 @@ export interface AppContextValue {
   canEditCoreField: (entityType: EntityType, fieldKey: string) => boolean;
   canEditCustomField: (entityType: EntityType, fieldKey: string) => boolean;
   getCustomFields: (entityType: EntityType) => CustomFieldDefinition[];
+  getArchivedCustomFields: (entityType: EntityType) => CustomFieldDefinition[];
   getAllowedTags: (entityType: EntityType) => TagDefinition[];
   assignEntityTag: (entityType: EntityType, entityId: string, tag: EntityTagBadge) => Promise<{ tags: EntityTagBadge[]; offlineQueued: boolean }>;
   removeEntityTag: (entityType: EntityType, entityId: string, tagId: string) => Promise<{ tags?: EntityTagBadge[]; offlineQueued: boolean }>;
@@ -64,6 +65,7 @@ export interface AppContextValue {
     lng?: number | null;
     place_id?: string;
     notes?: string;
+    dispatch_notes?: string | null;
     priority?: Priority;
     is_recurring?: number;
     recurrence_interval?: string;

@@ -158,6 +158,7 @@ export function RapidIntakeDrawer({
   const [price, setPrice] = useState("0");
   const [priority, setPriority] = useState<Priority>("normal");
   const [notes, setNotes] = useState("");
+  const [dispatchNotes, setDispatchNotes] = useState("");
   const [templates, setTemplates] = useState<JobTemplate[]>([]);
   const [templateId, setTemplateId] = useState("");
   const [jobCustomFields, setJobCustomFields] = useState<Record<string, unknown>>({});
@@ -207,6 +208,7 @@ export function RapidIntakeDrawer({
   const jNotesMeta = getCoreFieldMeta("job", "notes");
   const jAddressMeta = getCoreFieldMeta("job", "address");
   const canAssignDispatch = hasPermission("action.jobs.assign_dispatch");
+  const canManageDispatchNotes = hasPermission("action.jobs.dispatch_notes");
 
   const applyTemplate = (id: string) => {
     setTemplateId(id);
@@ -538,6 +540,9 @@ export function RapidIntakeDrawer({
       if (jPriorityMeta.can_edit) jobPayload.priority = priority;
       if (jAddressMeta.can_edit) jobPayload.address = address.trim();
       if (jNotesMeta.can_edit) jobPayload.notes = notes.trim();
+      if (canManageDispatchNotes && dispatchNotes.trim()) {
+        jobPayload.dispatch_notes = dispatchNotes.trim();
+      }
 
       const job = await addJob(jobPayload as Parameters<typeof addJob>[0]);
       onClose();
@@ -1074,6 +1079,26 @@ export function RapidIntakeDrawer({
                   value={notes}
                   onInput={(e) => setNotes((e.target as HTMLTextAreaElement).value)}
                 />
+                <small class="text-muted" style={{ fontSize: "11.5px" }}>
+                  Visible to Dispatch &amp; Field Techs; includes portal/complaint notes
+                </small>
+              </div>
+            )}
+            {canManageDispatchNotes && (
+              <div class="form-group full-width">
+                <label class="field-label-with-lock">
+                  <span>Internal Dispatch Notes</span>
+                  <span class="field-lock-hint"><Lock size={11} /> Office only</span>
+                </label>
+                <textarea
+                  rows={2}
+                  placeholder="Office scheduling notes, routing context, or internal handoff..."
+                  value={dispatchNotes}
+                  onInput={(e) => setDispatchNotes((e.target as HTMLTextAreaElement).value)}
+                />
+                <small class="text-muted" style={{ fontSize: "11.5px" }}>
+                  Office scheduling only; hidden from customers, Service Reports, and Tech HUD
+                </small>
               </div>
             )}
           </div>

@@ -377,6 +377,38 @@ export async function ensureAuthRbacSchema(): Promise<void> {
       }
     }
 
+    // One-time backfill for existing databases: action.jobs.dispatch_notes ON for built-in Owner/Admin/Dispatcher, OFF for Technician/Warehouse/custom
+    const dispatchNotesBackfillKey = "roles_dispatch_notes_perm_backfilled_v1";
+    const dispatchNotesBackfilled = hasAppSettings
+      ? await get<{ value: string }>("SELECT value FROM app_settings WHERE key = ?", [dispatchNotesBackfillKey])
+      : null;
+    if (!dispatchNotesBackfilled) {
+      const allRoles = await query<{ id: string; name: string; is_system: number }>(
+        "SELECT id, name, is_system FROM roles",
+      );
+      for (const r of allRoles) {
+        const lower = r.name.trim().toLowerCase();
+        const defaultOn =
+          r.is_system === 1 && (lower === "owner" || lower === "admin" || lower === "administrator" || lower === "dispatcher");
+        await run(
+          "INSERT OR IGNORE INTO role_permissions (role_id, permission_key, enabled) VALUES (?, 'action.jobs.dispatch_notes', ?)",
+          [r.id, defaultOn ? 1 : 0],
+        );
+        if (defaultOn) {
+          await run(
+            "UPDATE role_permissions SET enabled = 1 WHERE role_id = ? AND permission_key = 'action.jobs.dispatch_notes'",
+            [r.id],
+          );
+        }
+      }
+      if (hasAppSettings) {
+        await run(
+          "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, '1', datetime('now'))",
+          [dispatchNotesBackfillKey],
+        );
+      }
+    }
+
     // Always lock `action.users.manage` and `can_access_accounting` ON for built-in Admin role
     const adminRoleId = roleIdByName.get("admin")!;
     await run(

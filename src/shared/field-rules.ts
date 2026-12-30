@@ -145,6 +145,7 @@ export interface EntityTagBadge {
 export interface CustomizationBootstrap {
   coreOverrides: CoreFieldOverride[];
   customFields: CustomFieldDefinition[];
+  archivedCustomFields?: CustomFieldDefinition[];
   tags: TagDefinition[];
   roles?: RoleSummary[];
   updatedAt: string;
@@ -188,7 +189,7 @@ export const CORE_FIELD_REGISTRY: Record<EntityType, readonly CoreFieldSpec[]> =
     { entity_type: "job", field_key: "address", default_label: "Service Address", default_placeholder: "Street address, city, state", default_required: false },
     { entity_type: "job", field_key: "duration", default_label: "Duration (min)", default_placeholder: "60", default_required: false },
     { entity_type: "job", field_key: "price", default_label: "Estimated Price", default_placeholder: "0.00", default_required: false },
-    { entity_type: "job", field_key: "notes", default_label: "Job Notes / Reported Issue", default_placeholder: "Describe symptoms, access notes, or instructions", default_required: false },
+    { entity_type: "job", field_key: "notes", default_label: "Customer Issue & Job Notes", default_placeholder: "Describe symptoms, access notes, or instructions", default_required: false },
     { entity_type: "job", field_key: "completion_notes", default_label: "Completion Notes", default_placeholder: "Resolution summary for customer & billing", default_required: false },
   ],
   customer: [

@@ -63,6 +63,7 @@ export function EditJobModal({
   const [lng, setLng] = useState<number | null>(job.lng ?? null);
   const [placeId, setPlaceId] = useState(job.place_id || "");
   const [notes, setNotes] = useState(job.notes || "");
+  const [dispatchNotes, setDispatchNotes] = useState(job.dispatch_notes || "");
   const [completionNotes, setCompletionNotes] = useState(job.completion_notes || "");
   const [isRecurring, setIsRecurring] = useState(job.is_recurring === 1);
   const [recurrenceInterval, setRecurrenceInterval] = useState(job.recurrence_interval || "quarterly");
@@ -88,6 +89,7 @@ export function EditJobModal({
   const completionMeta = getCoreFieldMeta("job", "completion_notes");
   const dispatchSourceMeta = getCoreFieldMeta("job", "dispatch_source");
   const canAssignDispatch = hasPermission("action.jobs.assign_dispatch");
+  const canManageDispatchNotes = hasPermission("action.jobs.dispatch_notes");
   const isAdminOrDispatcher =
     !authStatus.rbacEnabled ||
     Boolean(authStatus.user?.isSystemAdmin) ||
@@ -142,6 +144,7 @@ export function EditJobModal({
       if (durationMeta.can_edit) payload.duration = Math.max(15, parseInt(duration, 10) || 60);
       if (priceMeta.can_edit) payload.price = Math.max(0, parseFloat(price) || 0);
       if (notesMeta.can_edit) payload.notes = notes.trim();
+      if (canManageDispatchNotes) payload.dispatch_notes = dispatchNotes.trim();
       if (completionMeta.can_edit) payload.completion_notes = completionNotes.trim();
       if (addressMeta.can_edit) {
         payload.address = address.trim();
@@ -558,6 +561,27 @@ export function EditJobModal({
                   value={notes}
                   onInput={(e) => setNotes((e.target as HTMLTextAreaElement).value)}
                 />
+                <small class="text-muted" style={{ fontSize: "11.5px" }}>
+                  Visible to Dispatch &amp; Field Techs; includes portal/complaint notes
+                </small>
+              </div>
+            )}
+
+            {canManageDispatchNotes && (
+              <div class="form-group full-width">
+                <label class="field-label-with-lock">
+                  <span>Internal Dispatch Notes</span>
+                  <span class="field-lock-hint"><Lock size={11} /> Office only</span>
+                </label>
+                <textarea
+                  rows={2}
+                  placeholder="Scheduling notes, dispatcher handoff, or internal routing instructions..."
+                  value={dispatchNotes}
+                  onInput={(e) => setDispatchNotes((e.target as HTMLTextAreaElement).value)}
+                />
+                <small class="text-muted" style={{ fontSize: "11.5px" }}>
+                  Office scheduling only; hidden from customers, Service Reports, and Tech HUD
+                </small>
               </div>
             )}
 

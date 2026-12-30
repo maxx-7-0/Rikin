@@ -6,7 +6,12 @@ import { get, query, run } from "./db.js";
 import type { Context } from "hono";
 import { emitWebhookEvent } from "./fsm-auth-webhooks.js";
 import { mintPartUnits, recordPartUnitEvent, syncLocationAndMaterialStock } from "./fsm-part-units.js";
-import { checkPermission, getActorAttribution } from "./middleware/permissions.js";
+import { canViewWholesaleCosts, checkPermission, getActorAttribution, redactWholesaleFields } from "./middleware/permissions.js";
+import {
+  applyIncomingPricingToMaterial,
+  ensureInventoryPricingSchema,
+  resolveMaterialPricingOnCreate,
+} from "./lib/inventory-pricing.js";
 import {
   assignTagIdsToEntity,
   buildAiCustomizationPromptContext,
@@ -674,6 +679,7 @@ fsmAiIngestionApp.openapi(
     const userPrompt = prepared.kind === "text"
       ? [
           "Extract distributor invoice header fields and every part line item from this distributor invoice.",
+          "For each line item, extract both wholesale unit_cost (Net / Unit Price / Your Cost) AND list_price (Manufacturer List / MSRP / Retail List column) whenever present; keep list_price null if no List/MSRP column is shown.",
           "Return ONLY valid JSON matching the schema. Use null for missing scalar values.",
           invCustomBlock,
           "",
@@ -682,13 +688,13 @@ fsmAiIngestionApp.openapi(
         ]
           .filter(Boolean)
           .join("\n")
-      : `Extract distributor invoice details (distributor_name, distributor_invoice_number, po_reference, invoice_date YYYY-MM-DD, tax_amount, shipping_amount, and line_items with mpn, description, quantity, unit_cost, extended_cost) from this attached invoice image/PDF. Use null when unknown.${invCustomBlock}`;
+      : `Extract distributor invoice details (distributor_name, distributor_invoice_number, po_reference, invoice_date YYYY-MM-DD, tax_amount, shipping_amount, and line_items with mpn, description, quantity, unit_cost, list_price [manufacturer List/MSRP column distinct from wholesale unit_cost], extended_cost) from this attached invoice image/PDF. Use null when unknown.${invCustomBlock}`;
 
     const aiResult = await runStructuredExtraction<ParsedInvoicePayload>({
       docType: "invoice",
       filename,
       systemPrompt:
-        "You are an HVAC/plumbing/electrical parts distributor invoice parser. Extract exact Manufacturer Part Numbers (MPN / part #), quantities, unit costs, invoice numbers, and distributor names. Never invent part numbers, dollar amounts, or tags outside the allowed list.",
+        "You are an HVAC/plumbing/electrical parts distributor invoice parser. Extract exact Manufacturer Part Numbers (MPN / part #), quantities, wholesale unit costs, per-line manufacturer List Price (MSRP) when printed on the invoice, invoice numbers, and distributor names. Never confuse wholesale unit_cost with list_price, and never invent part numbers, dollar amounts, or tags outside the allowed list.",
       userPrompt,
       schemaName: "distributor_invoice_extraction",
       jsonSchema: INVOICE_JSON_SCHEMA,
@@ -716,6 +722,7 @@ fsmAiIngestionApp.openapi(
       );
     }
 
+    await ensureInventoryPricingSchema();
     const extracted = aiResult.data;
     const allMaterials = await query<{
       id: string;
@@ -725,8 +732,11 @@ fsmAiIngestionApp.openapi(
       supplier: string;
       unit: string;
       unit_cost: number;
+      list_price: number | null;
+      retail_price: number;
+      pricing_mode: string | null;
       in_stock: number;
-    }>("SELECT id, name, COALESCE(part_number,'') AS part_number, COALESCE(sku,'') AS sku, COALESCE(supplier,'') AS supplier, unit, unit_cost, in_stock FROM materials");
+    }>("SELECT id, name, COALESCE(part_number,'') AS part_number, COALESCE(sku,'') AS sku, COALESCE(supplier,'') AS supplier, unit, unit_cost, list_price, COALESCE(retail_price, 0) AS retail_price, COALESCE(pricing_mode, 'msrp') AS pricing_mode, in_stock FROM materials");
 
     const lineMatches = extracted.line_items.map((item) => {
       const normMpn = item.mpn.trim().toLowerCase();
@@ -752,6 +762,9 @@ fsmAiIngestionApp.openapi(
         matched_name: match?.name || null,
         matched_part_number: match?.part_number || match?.sku || null,
         matched_unit: match?.unit || "ea",
+        matched_list_price: match?.list_price != null && Number(match.list_price) > 0 ? Number(match.list_price) : null,
+        matched_retail_price: match ? Number(match.retail_price || 0) : 0,
+        matched_pricing_mode: match?.pricing_mode || "msrp",
         current_stock: match ? Number(match.in_stock || 0) : 0,
       };
     });
@@ -845,7 +858,8 @@ fsmAiIngestionApp.openapi(
                   description: z.string().trim().max(240).optional(),
                   unit: z.string().trim().max(24).optional(),
                   quantity: z.number().positive().max(500),
-                  unit_cost: z.number().min(0).default(0),
+                  unit_cost: z.number().min(0).optional(),
+                  list_price: z.number().min(0).nullable().optional(),
                   create_if_missing: z.boolean().optional(),
                 }),
               )
@@ -865,8 +879,10 @@ fsmAiIngestionApp.openapi(
     if (errorResponse) return errorResponse as never;
     await ensureAiSchema();
     await ensurePartsBoxesSchema();
+    await ensureInventoryPricingSchema();
 
     const b = c.req.valid("json");
+    const allowCosts = await canViewWholesaleCosts(c);
     const actor = await resolveActorFromContext(c);
     const canAssignTags = !session || session.effectivePermissions["action.tags.assign"] === true;
     const pendingTagIds = canAssignTags && Array.isArray(b.tag_ids) ? b.tag_ids : [];
@@ -942,30 +958,35 @@ fsmAiIngestionApp.openapi(
         if (line.create_if_missing === false) {
           return c.json({ error: `MPN '${mpn}' does not match an existing catalog part.` }, 400);
         }
+        const initialPricing = resolveMaterialPricingOnCreate({
+          unitCost: allowCosts ? line.unit_cost : undefined,
+          listPrice: line.list_price,
+          allowCostWrite: allowCosts,
+        });
         const createdMat = await get<{ id: string }>(
-          `INSERT INTO materials (part_code, name, sku, part_number, supplier, reorder_point, unit, unit_cost, in_stock)
-           VALUES ('', ?, ?, ?, ?, 2, ?, ?, 0) RETURNING id`,
+          `INSERT INTO materials (part_code, name, sku, part_number, supplier, reorder_point, unit, unit_cost, list_price, retail_price, markup_pct, pricing_mode, in_stock)
+           VALUES ('', ?, ?, ?, ?, 2, ?, ?, ?, ?, ?, ?, 0) RETURNING id`,
           [
             line.description?.trim() || mpn,
             "",
             mpn,
             b.distributor_name?.trim() || "",
             line.unit?.trim() || "ea",
-            line.unit_cost ?? 0,
+            initialPricing.unit_cost,
+            initialPricing.list_price,
+            initialPricing.retail_price,
+            initialPricing.markup_pct,
+            initialPricing.pricing_mode,
           ],
         );
         materialId = createdMat!.id;
       } else {
-        const existingMat = await get<{ unit_cost: number; supplier: string; custom_fields?: string }>(
-          "SELECT unit_cost, COALESCE(supplier,'') AS supplier, custom_fields FROM materials WHERE id = ?",
-          [materialId],
-        );
-        if (existingMat && line.unit_cost > 0 && Number(existingMat.unit_cost || 0) === 0) {
-          await run("UPDATE materials SET unit_cost = ? WHERE id = ?", [line.unit_cost, materialId]);
-        }
-        if (existingMat && b.distributor_name?.trim() && !existingMat.supplier) {
-          await run("UPDATE materials SET supplier = ? WHERE id = ?", [b.distributor_name.trim(), materialId]);
-        }
+        await applyIncomingPricingToMaterial(materialId, {
+          unitCost: allowCosts ? line.unit_cost : undefined,
+          listPrice: line.list_price,
+          distributorName: b.distributor_name,
+          allowCostWrite: allowCosts,
+        });
       }
 
       if (b.custom_fields && Object.keys(b.custom_fields).length > 0) {
@@ -991,7 +1012,8 @@ fsmAiIngestionApp.openapi(
         distributorInvoiceNumber: b.distributor_invoice_number,
         purchaseOrderId: matchedPo?.id ?? null,
         purchaseOrderIdentifier: matchedPo?.identifier ?? null,
-        unitCost: line.unit_cost,
+        unitCost: allowCosts ? line.unit_cost : undefined,
+        listPrice: line.list_price,
         locationId: warehouseLocId,
         actorName: actor.actorName,
         notes: combinedNote,
@@ -1069,7 +1091,7 @@ fsmAiIngestionApp.openapi(
     return c.json(
       {
         ok: true,
-        units: allMintedUnits,
+        units: redactWholesaleFields(allMintedUnits, allowCosts),
         box: targetBox,
         attachment_id: b.attachment_id ?? null,
       },

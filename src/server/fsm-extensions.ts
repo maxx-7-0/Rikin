@@ -34,6 +34,12 @@ import {
   RIKIN_GEO_USER_AGENT,
   type GeocodeResult,
 } from "./lib/geocoder.js";
+import {
+  applyDispatchNotesVisibilityList,
+  canAccessDispatchNotes,
+  ensureDispatchNotesSchema,
+  getPartsReadinessByJobIds,
+} from "./lib/dispatch-notes.js";
 
 const rootDir = fileURLToPath(new URL("../..", import.meta.url));
 const uploadsDir = (process.env.UPLOADS_DIR || "").trim()
@@ -841,6 +847,7 @@ fsmExtensionsApp.openapi(
       scope === "all_open"
         ? "ORDER BY j.technician_id IS NULL DESC, j.scheduled_date ASC, j.route_order ASC, j.scheduled_time ASC"
         : "ORDER BY j.technician_id IS NULL DESC, j.route_order ASC, j.scheduled_time ASC";
+    await ensureDispatchNotesSchema();
     const rawJobs = await query<Record<string, unknown>>(
       `SELECT j.*,
          COALESCE(j.lat, s.lat, c.lat) as lat,
@@ -851,6 +858,7 @@ fsmExtensionsApp.openapi(
          t.name as technician_name, t.color as technician_color,
          st.name as service_type_name, st.color as service_type_color,
          a.name as asset_name, a.serial_number as asset_serial_number,
+         a.manufacturer as asset_manufacturer, a.model as asset_model,
          s.name as site_name, s.access_instructions as site_access_instructions, s.safety_notes as site_safety_notes
        FROM jobs j
        LEFT JOIN customers c ON j.customer_id = c.id
@@ -862,18 +870,25 @@ fsmExtensionsApp.openapi(
        ${orderClause}`,
       params,
     );
-    const [tagMap, enrichedRaw] = await Promise.all([
-      getEntityTagsMap("job", rawJobs.map((j) => String(j.id))),
+    const jobIds = rawJobs.map((j) => String(j.id));
+    const [tagMap, enrichedRaw, readinessMap, canManageDispatchNotes] = await Promise.all([
+      getEntityTagsMap("job", jobIds),
       enrichJobsWithOperationalSignals(
         rawJobs as Array<Record<string, unknown> & { id: string; customer_id: string }>,
       ),
+      getPartsReadinessByJobIds(jobIds),
+      canAccessDispatchNotes(c),
     ]);
     const withHelpers = await attachHelpersToJobs(enrichedRaw);
-    const jobs = withHelpers.map((j) => ({
-      ...j,
-      custom_fields: parseCustomFieldsJson(j.custom_fields),
-      tags: tagMap.get(String(j.id)) || [],
-    }));
+    const jobs = applyDispatchNotesVisibilityList(
+      withHelpers.map((j) => ({
+        ...j,
+        parts_readiness: readinessMap.get(String(j.id)) ?? null,
+        custom_fields: parseCustomFieldsJson(j.custom_fields),
+        tags: tagMap.get(String(j.id)) || [],
+      })),
+      canManageDispatchNotes,
+    );
     await ensureLiveGpsSchema();
     const canViewLiveLocation =
       isAgentBypassRequest(c) ||
@@ -902,6 +917,7 @@ fsmExtensionsApp.openapi(
         jobs,
         technicians,
         can_view_live_location: canViewLiveLocation,
+        can_manage_dispatch_notes: canManageDispatchNotes,
         provider: settings.activeProvider,
       },
       200,

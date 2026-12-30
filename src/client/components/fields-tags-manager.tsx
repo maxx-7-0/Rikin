@@ -44,6 +44,7 @@ interface AdminCustomizationPayload {
   customFields: CustomFieldDefinition[];
   tags: TagDefinition[];
   tagUsageCounts: Record<string, number>;
+  fieldUsageCounts: Record<string, number>;
   roles?: RoleSummary[];
 }
 
@@ -164,8 +165,12 @@ export function FieldsTagsManager({
     customFields: [],
     tags: [],
     tagUsageCounts: {},
+    fieldUsageCounts: {},
     roles: [],
   });
+  const [customFieldStatusFilter, setCustomFieldStatusFilter] = useState<"active" | "archived">("active");
+  const [deleteTargetField, setDeleteTargetField] = useState<CustomFieldDefinition | null>(null);
+  const [deletingField, setDeletingField] = useState(false);
 
   // Inline drafts for core fields of the currently active entity
   const [coreDrafts, setCoreDrafts] = useState<Record<string, CoreDraft>>({});
@@ -180,6 +185,13 @@ export function FieldsTagsManager({
     id: "custom-field-modal",
     onClose: () => setFieldModalOpen(false),
     disabled: savingField,
+  });
+
+  useBackLayer({
+    open: deleteTargetField !== null,
+    id: "delete-custom-field-modal",
+    onClose: () => setDeleteTargetField(null),
+    disabled: deletingField,
   });
 
   // Tag create/edit form state
@@ -203,6 +215,7 @@ export function FieldsTagsManager({
         customFields: res.customFields || [],
         tags: res.tags || [],
         tagUsageCounts: res.tagUsageCounts || {},
+        fieldUsageCounts: res.fieldUsageCounts || {},
         roles: res.roles || [],
       });
     } catch (err) {
@@ -266,6 +279,19 @@ export function FieldsTagsManager({
         .sort((a, b) => a.sort_order - b.sort_order),
     [data.customFields, entityType],
   );
+
+  const activeEntityCustomFields = useMemo(
+    () => entityCustomFields.filter((f) => f.is_active),
+    [entityCustomFields],
+  );
+
+  const archivedEntityCustomFields = useMemo(
+    () => entityCustomFields.filter((f) => !f.is_active),
+    [entityCustomFields],
+  );
+
+  const displayedEntityCustomFields =
+    customFieldStatusFilter === "active" ? activeEntityCustomFields : archivedEntityCustomFields;
 
   const sortedTags = useMemo(
     () => [...data.tags].sort((a, b) => a.sort_order - b.sort_order || a.name.localeCompare(b.name)),
@@ -562,17 +588,42 @@ export function FieldsTagsManager({
     }
   };
 
+  const handleDeleteFieldPermanently = async () => {
+    if (!deleteTargetField || deletingField) return;
+    setDeletingField(true);
+    try {
+      const res = await api<{ ok: boolean; purged_records?: number }>(
+        "DELETE",
+        `/api/admin/fields/custom/${deleteTargetField.id}`,
+      );
+      const purgedCount = Number(res.purged_records || 0);
+      const deletedLabel = deleteTargetField.display_label;
+      setDeleteTargetField(null);
+      await Promise.all([loadAdminCustomization(), refreshCustomization()]);
+      notify(
+        purgedCount > 0
+          ? `Permanently deleted "${deletedLabel}" and purged stored values from ${purgedCount} ${purgedCount === 1 ? "record" : "records"}.`
+          : `Permanently deleted "${deletedLabel}".`,
+      );
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setDeletingField(false);
+    }
+  };
+
   const handleMoveCustomField = async (index: number, delta: -1 | 1) => {
+    const list = activeEntityCustomFields;
     const target = index + delta;
-    if (target < 0 || target >= entityCustomFields.length) return;
-    const reordered = [...entityCustomFields];
+    if (target < 0 || target >= list.length) return;
+    const reordered = [...list];
     const [moved] = reordered.splice(index, 1);
     reordered.splice(target, 0, moved);
     setSavingKey(`reorder:${moved.id}`);
     try {
       await api("POST", "/api/admin/fields/custom/reorder", {
         entity_type: entityType,
-        ordered_ids: reordered.map((f) => f.id),
+        ordered_ids: [...reordered.map((f) => f.id), ...archivedEntityCustomFields.map((f) => f.id)],
       });
       await Promise.all([loadAdminCustomization(), refreshCustomization()]);
     } catch (err) {
@@ -1078,29 +1129,61 @@ export function FieldsTagsManager({
 
           {/* ── Dynamic Custom Fields Builder ── */}
           <section class="settings-card settings-card-full">
-            <div class="settings-card-head" style={{ justifyContent: "space-between", alignItems: "center" }}>
+            <div class="settings-card-head" style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "12px" }}>
               <div style={{ display: "flex", gap: "10px", alignItems: "flex-start" }}>
                 <Eye size={18} />
                 <div>
                   <h2>Custom Fields &amp; Conditional Visibility — {ENTITY_LABELS[entityType]}</h2>
                   <p class="text-muted">
-                    Add custom inputs with per-role edit permissions and live conditional show/hide rules.
+                    Add custom inputs with per-role edit permissions and live conditional show/hide rules. Archive a field first before permanently deleting it.
                   </p>
                 </div>
               </div>
-              <button type="button" class="btn btn-primary btn-sm" onClick={openCreateField}>
-                <Plus size={14} /> Add Custom Field
-              </button>
+              <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                <div class="entity-subtabs" role="tablist" aria-label="Custom field status filter">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={customFieldStatusFilter === "active"}
+                    class={`entity-subtab${customFieldStatusFilter === "active" ? " active" : ""}`}
+                    onClick={() => setCustomFieldStatusFilter("active")}
+                  >
+                    Active ({activeEntityCustomFields.length})
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={customFieldStatusFilter === "archived"}
+                    class={`entity-subtab${customFieldStatusFilter === "archived" ? " active" : ""}`}
+                    onClick={() => setCustomFieldStatusFilter("archived")}
+                  >
+                    Archived ({archivedEntityCustomFields.length})
+                  </button>
+                </div>
+                <button type="button" class="btn btn-primary btn-sm" onClick={openCreateField}>
+                  <Plus size={14} /> Add Custom Field
+                </button>
+              </div>
             </div>
 
-            {entityCustomFields.length === 0 ? (
+            {displayedEntityCustomFields.length === 0 ? (
               <div class="empty-state-inline">
-                No custom fields configured for {ENTITY_LABELS[entityType]} yet. Click <strong>Add Custom Field</strong> to create one.
+                {customFieldStatusFilter === "active" ? (
+                  <>
+                    No active custom fields configured for {ENTITY_LABELS[entityType]} yet. Click{" "}
+                    <strong>Add Custom Field</strong> to create one.
+                  </>
+                ) : (
+                  <>
+                    No archived custom fields for {ENTITY_LABELS[entityType]}. Archived fields are hidden from active forms and can be restored or permanently deleted here.
+                  </>
+                )}
               </div>
             ) : (
               <div class="custom-fields-admin-list">
-                {entityCustomFields.map((field, idx) => {
+                {displayedEntityCustomFields.map((field, idx) => {
                   const restrictedRoles = field.editable_role_ids || [];
+                  const usageCount = data.fieldUsageCounts[field.id] ?? 0;
                   return (
                   <div
                     key={field.id}
@@ -1111,6 +1194,9 @@ export function FieldsTagsManager({
                         <strong>{field.display_label}</strong>
                         <span class="mono-num text-muted">{field.field_key}</span>
                         <span class="field-meta-chip">{field.field_type}</span>
+                        <span class="field-meta-chip tabular-nums" title="Records with a saved value for this custom field">
+                          Used on {usageCount} {usageCount === 1 ? "record" : "records"}
+                        </span>
                         {field.is_required && <span class="field-meta-chip chip-required">Required</span>}
                         {entityType === "job" && field.show_on_hud_card && (
                           <span class="field-meta-chip chip-hud-card">HUD Card</span>
@@ -1166,41 +1252,55 @@ export function FieldsTagsManager({
                         </label>
                       )}
                       <div class="custom-field-row-actions">
-                        <button
-                          type="button"
-                          class="btn-icon"
-                          title="Move up"
-                          aria-label={`Move ${field.display_label} up`}
-                          disabled={idx === 0 || savingKey !== null}
-                          onClick={() => void handleMoveCustomField(idx, -1)}
-                        >
-                          <ArrowUp size={14} />
-                        </button>
-                        <button
-                          type="button"
-                          class="btn-icon"
-                          title="Move down"
-                          aria-label={`Move ${field.display_label} down`}
-                          disabled={idx === entityCustomFields.length - 1 || savingKey !== null}
-                          onClick={() => void handleMoveCustomField(idx, 1)}
-                        >
-                          <ArrowDown size={14} />
-                        </button>
+                        {field.is_active && (
+                          <>
+                            <button
+                              type="button"
+                              class="btn-icon"
+                              title="Move up"
+                              aria-label={`Move ${field.display_label} up`}
+                              disabled={idx === 0 || savingKey !== null}
+                              onClick={() => void handleMoveCustomField(idx, -1)}
+                            >
+                              <ArrowUp size={14} />
+                            </button>
+                            <button
+                              type="button"
+                              class="btn-icon"
+                              title="Move down"
+                              aria-label={`Move ${field.display_label} down`}
+                              disabled={idx === displayedEntityCustomFields.length - 1 || savingKey !== null}
+                              onClick={() => void handleMoveCustomField(idx, 1)}
+                            >
+                              <ArrowDown size={14} />
+                            </button>
+                            <button
+                              type="button"
+                              class="btn btn-sm"
+                              onClick={() => openEditField(field)}
+                            >
+                              <Edit3 size={13} /> Edit
+                            </button>
+                          </>
+                        )}
                         <button
                           type="button"
                           class="btn btn-sm"
-                          onClick={() => openEditField(field)}
-                        >
-                          <Edit3 size={13} /> Edit
-                        </button>
-                        <button
-                          type="button"
-                          class="btn btn-sm"
-                          disabled={savingKey === `field:${field.id}`}
+                          disabled={savingKey === `field:${field.id}` || deletingField}
                           onClick={() => void handleToggleFieldActive(field)}
                         >
                           <Archive size={13} /> {field.is_active ? "Archive" : "Restore"}
                         </button>
+                        {!field.is_active && (
+                          <button
+                            type="button"
+                            class="btn btn-sm btn-danger"
+                            disabled={savingKey !== null || deletingField}
+                            onClick={() => setDeleteTargetField(field)}
+                          >
+                            <Trash2 size={13} /> Delete Permanently
+                          </button>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -1796,6 +1896,88 @@ export function FieldsTagsManager({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* ── Permanent Custom Field Delete Confirmation Modal ── */}
+      {deleteTargetField && (
+        <div
+          class="modal-overlay"
+          onClick={() => !deletingField && setDeleteTargetField(null)}
+        >
+          <div
+            class="modal"
+            style={{ maxWidth: "460px" }}
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="delete-cf-modal-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div class="modal-header">
+              <h2 id="delete-cf-modal-title">Delete Custom Field Permanently?</h2>
+              <button
+                type="button"
+                class="modal-close"
+                aria-label="Close"
+                disabled={deletingField}
+                onClick={() => setDeleteTargetField(null)}
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <div class="form" style={{ gap: "12px" }}>
+              <p style={{ margin: 0, lineHeight: 1.5 }}>
+                You are about to permanently delete <strong>{deleteTargetField.display_label}</strong>{" "}
+                (<span class="mono-num">{deleteTargetField.field_key}</span>) from{" "}
+                <strong>{ENTITY_LABELS[deleteTargetField.entity_type]}</strong>.
+              </p>
+              {(() => {
+                const affectedCount = data.fieldUsageCounts[deleteTargetField.id] ?? 0;
+                return (
+                  <div
+                    class="rounded-lg border p-3 text-sm"
+                    style={{
+                      background: "color-mix(in srgb, var(--danger) 8%, var(--surface))",
+                      borderColor: "color-mix(in srgb, var(--danger) 30%, var(--border))",
+                      color: "var(--text)",
+                    }}
+                  >
+                    {affectedCount > 0 ? (
+                      <>
+                        This will permanently remove the field definition and purge its stored values from{" "}
+                        <strong class="tabular-nums">
+                          {affectedCount} {affectedCount === 1 ? "record" : "records"}
+                        </strong>
+                        . This action cannot be undone.
+                      </>
+                    ) : (
+                      <>
+                        No records currently have a saved value for this field. The field definition will be permanently removed and cannot be undone.
+                      </>
+                    )}
+                  </div>
+                );
+              })()}
+              <div class="form-actions">
+                <button
+                  type="button"
+                  class="btn"
+                  disabled={deletingField}
+                  onClick={() => setDeleteTargetField(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-danger"
+                  disabled={deletingField}
+                  onClick={() => void handleDeleteFieldPermanently()}
+                >
+                  <Trash2 size={14} /> {deletingField ? "Deleting..." : "Delete Permanently"}
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

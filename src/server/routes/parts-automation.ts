@@ -15,6 +15,10 @@ import { ensureTicketWorkflowSchema } from "./ticket-workflows.js";
 import { createPartReceivedNotifications, ensureInAppNotificationsSchema } from "./in-app-notifications.js";
 import { emitRealtimeEvent } from "../lib/realtime-bus.js";
 import {
+  ensureInventoryPricingSchema,
+  sanitizeNullablePositivePrice,
+} from "../lib/inventory-pricing.js";
+import {
   applyMultiPartTicketGuardSync,
   checkDuplicateInvoiceForMpnSync,
   collectNormalizedMpns,
@@ -83,6 +87,7 @@ partsAutomationApp.post("/api/inventory/match-incoming", async (c) => {
   await ensureTicketWorkflowSchema();
   await ensurePartUnitsSchema();
   await ensurePartsBoxesSchema();
+  await ensureInventoryPricingSchema();
 
   const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
   if (!body) return c.json({ error: "Invalid JSON payload." }, 400);
@@ -142,7 +147,9 @@ partsAutomationApp.post("/api/inventory/match-incoming", async (c) => {
       .prepare(
         `SELECT id, name, COALESCE(part_number, '') AS part_number, COALESCE(sku, '') AS sku,
                 COALESCE(alternate_mpns, '') AS alternate_mpns, COALESCE(unit, 'ea') AS unit,
-                COALESCE(unit_cost, 0) AS unit_cost
+                COALESCE(unit_cost, 0) AS unit_cost, list_price,
+                COALESCE(retail_price, 0) AS retail_price,
+                COALESCE(pricing_mode, 'msrp') AS pricing_mode
          FROM materials`,
       )
       .all() as Array<{
@@ -153,6 +160,9 @@ partsAutomationApp.post("/api/inventory/match-incoming", async (c) => {
       alternate_mpns: string;
       unit: string;
       unit_cost: number;
+      list_price: number | null;
+      retail_price: number;
+      pricing_mode: string;
     }>;
 
     // Track remaining demand across multiple lines in the same batch so two identical lines don't double-allocate
@@ -169,6 +179,7 @@ partsAutomationApp.post("/api/inventory/match-incoming", async (c) => {
       let description = String(line.description ?? line.part_name ?? "").trim();
       let qty = Number(line.quantity ?? 1);
       let unitCost = Number(line.unit_cost ?? 0);
+      let listPrice = sanitizeNullablePositivePrice(line.list_price);
       let lineDistributor = String(line.distributor_name ?? line.vendor_name ?? headerDistributor).trim();
       let lineInvoice = String(line.distributor_invoice_number ?? line.invoice_number ?? headerInvoice).trim();
       const linePoRef = String(line.po_reference ?? line.po_number ?? headerPoRef).trim();
@@ -347,6 +358,7 @@ partsAutomationApp.post("/api/inventory/match-incoming", async (c) => {
         description,
         quantity: qty,
         unit_cost: unitCost,
+        list_price: listPrice ?? sanitizeNullablePositivePrice(matchedCatalog?.list_price),
         distributor_name: lineDistributor,
         distributor_invoice_number: lineInvoice,
         catalog_material: matchedCatalog,
@@ -392,6 +404,7 @@ partsAutomationApp.post("/api/inventory/confirm-incoming", async (c) => {
   await ensurePartUnitsSchema();
   await ensurePartsBoxesSchema();
   await ensureInAppNotificationsSchema();
+  await ensureInventoryPricingSchema();
 
   const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
   if (!body) return c.json({ error: "Invalid JSON payload." }, 400);
@@ -492,6 +505,7 @@ partsAutomationApp.post("/api/inventory/confirm-incoming", async (c) => {
       const lineInvoice = String(line.distributor_invoice_number ?? line.invoice_number ?? headerInvoice).trim();
       const lineAttachmentId = line.attachment_id ? String(line.attachment_id).trim() : headerAttachmentId;
       const lineUnitCost = allowCosts && line.unit_cost !== undefined ? Math.max(0, Number(line.unit_cost) || 0) : 0;
+      const lineListPrice = sanitizeNullablePositivePrice(line.list_price);
       const lineNotes = String(line.notes || "").trim();
       const preferredScannedUnitId = line.part_unit_id ? String(line.part_unit_id).trim() : null;
 
@@ -502,6 +516,8 @@ partsAutomationApp.post("/api/inventory/confirm-incoming", async (c) => {
         supplier: lineDistributor,
         unit: line.unit ? String(line.unit).trim() : "ea",
         unitCost: lineUnitCost,
+        listPrice: lineListPrice,
+        allowCostWrite: allowCosts,
         createIfMissing: true,
       });
       if (!resolvedMat) {
@@ -588,6 +604,7 @@ partsAutomationApp.post("/api/inventory/confirm-incoming", async (c) => {
                      distributor_name = ?,
                      distributor_invoice_number = ?,
                      unit_cost = ?,
+                     list_price = COALESCE(?, list_price),
                      location_id = COALESCE(?, location_id),
                      attachment_id = COALESCE(?, attachment_id),
                      received_at = ?,
@@ -601,6 +618,7 @@ partsAutomationApp.post("/api/inventory/confirm-incoming", async (c) => {
                 lineDistributor || String(unit.distributor_name || ""),
                 lineInvoice || String(unit.distributor_invoice_number || ""),
                 effectiveCost,
+                lineListPrice ?? resolvedMat.list_price,
                 warehouseId,
                 lineAttachmentId,
                 nowIso,
@@ -660,8 +678,8 @@ partsAutomationApp.post("/api/inventory/confirm-incoming", async (c) => {
               db.prepare(
                 `INSERT INTO part_units
                   (id, unit_code, material_id, part_number, distributor_name, distributor_invoice_number,
-                   part_request_id, attachment_id, unit_cost, quantity, location_id, status, current_box_id, job_id, received_at, notes)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'with_tech', ?, ?, ?, ?)`,
+                   part_request_id, attachment_id, unit_cost, list_price, quantity, location_id, status, current_box_id, job_id, received_at, notes)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'with_tech', ?, ?, ?, ?)`,
               ).run(
                 unitId,
                 unitCode,
@@ -672,6 +690,7 @@ partsAutomationApp.post("/api/inventory/confirm-incoming", async (c) => {
                 partRequestId,
                 lineAttachmentId,
                 effectiveCost,
+                lineListPrice ?? resolvedMat.list_price,
                 perUnitQty,
                 warehouseId,
                 box.id,
@@ -789,8 +808,8 @@ partsAutomationApp.post("/api/inventory/confirm-incoming", async (c) => {
               db.prepare(
                 `INSERT INTO part_units
                   (id, unit_code, material_id, part_number, distributor_name, distributor_invoice_number,
-                   attachment_id, unit_cost, quantity, location_id, status, received_at, notes)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'in_stock', ?, ?)`,
+                   attachment_id, unit_cost, list_price, quantity, location_id, status, received_at, notes)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'in_stock', ?, ?)`,
               ).run(
                 unitId,
                 unitCode,
@@ -800,6 +819,7 @@ partsAutomationApp.post("/api/inventory/confirm-incoming", async (c) => {
                 lineInvoice,
                 lineAttachmentId,
                 effectiveCost,
+                lineListPrice ?? resolvedMat.list_price,
                 perQty,
                 warehouseId,
                 nowIso,
@@ -834,8 +854,8 @@ partsAutomationApp.post("/api/inventory/confirm-incoming", async (c) => {
             db.prepare(
               `INSERT INTO part_units
                 (id, unit_code, material_id, part_number, distributor_name, distributor_invoice_number,
-                 attachment_id, unit_cost, quantity, location_id, status, received_at, notes)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'in_stock', ?, ?)`,
+                 attachment_id, unit_cost, list_price, quantity, location_id, status, received_at, notes)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'in_stock', ?, ?)`,
             ).run(
               unitId,
               unitCode,
@@ -845,6 +865,7 @@ partsAutomationApp.post("/api/inventory/confirm-incoming", async (c) => {
               lineInvoice,
               lineAttachmentId,
               effectiveCost,
+              lineListPrice ?? resolvedMat.list_price,
               perQty,
               targetLocId,
               nowIso,

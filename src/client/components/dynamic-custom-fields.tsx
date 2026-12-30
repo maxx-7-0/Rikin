@@ -35,6 +35,17 @@ function formatReadOnlyValue(field: CustomFieldDefinition, raw: unknown): string
   return String(raw);
 }
 
+function hasLegacyCustomFieldValue(field: CustomFieldDefinition, raw: unknown): boolean {
+  if (raw === null || raw === undefined) return false;
+  if (field.field_type === "checkbox") {
+    return raw === true || raw === "true" || raw === 1;
+  }
+  if (Array.isArray(raw)) {
+    return raw.some((item) => String(item ?? "").trim() !== "");
+  }
+  return String(raw).trim() !== "";
+}
+
 export function DynamicCustomFields({
   entityType,
   values,
@@ -45,11 +56,10 @@ export function DynamicCustomFields({
   readOnly = false,
   title = "Additional Fields",
 }: DynamicCustomFieldsProps) {
-  const { getCustomFields, canEditCustomField, workspace } = useApp();
-  const definitions = useMemo(() => {
-    const raw = getCustomFields(entityType);
-    if (entityType !== "job" || !workspace.warranty_billing_enabled) return raw;
-    return raw.filter((field) => {
+  const { getCustomFields, getArchivedCustomFields, canEditCustomField, workspace } = useApp();
+  const filterLegacyWarrantyFields = (list: CustomFieldDefinition[]) => {
+    if (entityType !== "job" || !workspace.warranty_billing_enabled) return list;
+    return list.filter((field) => {
       const normKey = String(field.field_key || "").trim().toLowerCase().replace(/[^a-z0-9]/g, "");
       const normLabel = String(field.display_label || "").trim().toLowerCase().replace(/[^a-z0-9]/g, "");
       const isLegacyWarranty =
@@ -71,7 +81,18 @@ export function DynamicCustomFields({
         normLabel === "approvalnumber";
       return !isLegacyWarranty && !isLegacyApproval;
     });
-  }, [getCustomFields, entityType, workspace.warranty_billing_enabled]);
+  };
+
+  const definitions = useMemo(
+    () => filterLegacyWarrantyFields(getCustomFields(entityType).filter((f) => f.is_active)),
+    [getCustomFields, entityType, workspace.warranty_billing_enabled],
+  );
+
+  const archivedLegacyFields = useMemo(() => {
+    if (!readOnly) return [];
+    const archivedDefs = filterLegacyWarrantyFields(getArchivedCustomFields(entityType));
+    return archivedDefs.filter((field) => hasLegacyCustomFieldValue(field, values[field.field_key]));
+  }, [readOnly, getArchivedCustomFields, entityType, workspace.warranty_billing_enabled, values]);
 
   const tagTokens = useMemo(() => {
     const out: string[] = [];
@@ -96,7 +117,7 @@ export function DynamicCustomFields({
     [definitions, coreValues, values, tagTokens],
   );
 
-  if (visibleFields.length === 0) return null;
+  if (visibleFields.length === 0 && archivedLegacyFields.length === 0) return null;
 
   const setFieldValue = (fieldKey: string, nextVal: unknown) => {
     if (!onChange) return;
@@ -116,6 +137,20 @@ export function DynamicCustomFields({
             return (
               <div key={field.id} class="dynamic-fields-kv-item">
                 <span class="dynamic-fields-kv-label">{field.display_label}</span>
+                <span class="dynamic-fields-kv-val">{formatReadOnlyValue(field, raw)}</span>
+              </div>
+            );
+          })}
+          {archivedLegacyFields.map((field) => {
+            const raw = values[field.field_key];
+            return (
+              <div key={`archived-${field.id}`} class="dynamic-fields-kv-item">
+                <span class="dynamic-fields-kv-label" style={{ display: "inline-flex", alignItems: "center", gap: "5px" }}>
+                  <span>{field.display_label}</span>
+                  <span class="field-meta-chip chip-archived" style={{ fontSize: "10px", padding: "1px 5px" }}>
+                    Archived
+                  </span>
+                </span>
                 <span class="dynamic-fields-kv-val">{formatReadOnlyValue(field, raw)}</span>
               </div>
             );

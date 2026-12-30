@@ -88,7 +88,7 @@ const navGroups: NavGroup[] = [
     title: "Catalog",
     items: [
       { view: "pricebook", path: "/pricebook", label: "Pricebook", icon: BookOpen, permissions: ["tab.pricebook"] },
-      { view: "materials", path: "/materials", label: "Materials & Vans", icon: Package, permissions: ["tab.inventory", "tab.boxes", "tab.rmas"] },
+      { view: "materials", path: "/materials", label: "Inventory", icon: Package, permissions: ["tab.inventory", "tab.boxes", "tab.rmas"] },
       { view: "parts-queue", path: "/parts-queue", label: "Parts Queue", icon: ClipboardList, permissions: ["tab.inventory", "tab.boxes", "tab.rmas"] },
       { view: "technicians", path: "/technicians", label: "Team & Fleet", icon: Wrench, permissions: ["tab.dispatch"] },
     ],

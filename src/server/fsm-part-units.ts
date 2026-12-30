@@ -5,6 +5,12 @@ import { recordJobAudit, resolveActorFromContext } from "./fsm-intake-audit.js";
 import { ensureAiSchema } from "./lib/ai-provider.js";
 import { canViewWholesaleCosts, checkPermission, redactWholesaleFields } from "./middleware/permissions.js";
 import {
+  applyIncomingPricingToMaterial,
+  ensureInventoryPricingSchema,
+  resolveMaterialPricingOnCreate,
+  sanitizeNullablePositivePrice,
+} from "./lib/inventory-pricing.js";
+import {
   defaultPartBillingModeForJob,
   ensureMultiPayerSchema,
   maybeStageOemAutoRmaForPartUnit,
@@ -237,7 +243,9 @@ export async function ensurePartUnitsSchema(): Promise<void> {
     await ensureColumn("part_units", "rma_shipped_at", "TEXT NOT NULL DEFAULT ''");
     await ensureColumn("part_units", "rma_credited_at", "TEXT NOT NULL DEFAULT ''");
     await ensureColumn("part_units", "rma_closed_at", "TEXT NOT NULL DEFAULT ''");
+    await ensureColumn("part_units", "list_price", "REAL");
     await ensureColumn("materials", "alternate_mpns", "TEXT NOT NULL DEFAULT ''");
+    await ensureInventoryPricingSchema();
     await ensureColumn("purchase_orders", "vendor_invoice_number", "TEXT NOT NULL DEFAULT ''");
     await ensureColumn("parts_box_items", "part_unit_id", "TEXT");
     await ensureColumn("parts_box_items", "unit_code", "TEXT NOT NULL DEFAULT ''");
@@ -387,6 +395,7 @@ export async function hydratePartUnits(rows: Array<Record<string, unknown>>) {
   return rows.map((r) => ({
     ...r,
     unit_cost: Number(r.unit_cost || 0),
+    list_price: r.list_price != null && Number(r.list_price) > 0 ? Number(r.list_price) : null,
     quantity: Number(r.quantity || 1),
     rma_credit_amount: Number(r.rma_credit_amount || 0),
     event_count: countMap.get(String(r.id)) ?? 0,
@@ -440,6 +449,7 @@ export async function loadPartUnitById(id: string) {
     ...row,
     part_number: String(row.resolved_part_number || row.part_number || ""),
     unit_cost: Number(row.unit_cost || 0),
+    list_price: row.list_price != null && Number(row.list_price) > 0 ? Number(row.list_price) : null,
     quantity: Number(row.quantity || 1),
     rma_credit_amount: Number(row.rma_credit_amount || 0),
     events,
@@ -454,6 +464,7 @@ export async function mintPartUnits(params: {
   purchaseOrderId?: string | null;
   purchaseOrderIdentifier?: string | null;
   unitCost?: number;
+  listPrice?: number | null;
   locationId?: string | null;
   actorName?: string;
   notes?: string;
@@ -469,8 +480,9 @@ export async function mintPartUnits(params: {
     supplier: string;
     unit: string;
     unit_cost: number;
+    list_price: number | null;
   }>(
-    "SELECT id, name, COALESCE(part_number, '') AS part_number, COALESCE(sku, '') AS sku, COALESCE(supplier, '') AS supplier, unit, unit_cost FROM materials WHERE id = ?",
+    "SELECT id, name, COALESCE(part_number, '') AS part_number, COALESCE(sku, '') AS sku, COALESCE(supplier, '') AS supplier, unit, unit_cost, list_price FROM materials WHERE id = ?",
     [params.materialId],
   );
   if (!mat) return [];
@@ -488,6 +500,8 @@ export async function mintPartUnits(params: {
   const distName = (params.distributorName || mat.supplier || "").trim();
   const distInv = (params.distributorInvoiceNumber || "").trim();
   const cost = params.unitCost !== undefined && params.unitCost >= 0 ? params.unitCost : Number(mat.unit_cost || 0);
+  const unitListPrice =
+    sanitizeNullablePositivePrice(params.listPrice) ?? sanitizeNullablePositivePrice(mat.list_price);
   const attachmentId = params.attachmentId ?? null;
   const mintedIds: string[] = [];
 
@@ -511,8 +525,8 @@ export async function mintPartUnits(params: {
     const created = await get<{ id: string }>(
       `INSERT INTO part_units (
          unit_code, material_id, part_number, distributor_name, distributor_invoice_number,
-         purchase_order_id, unit_cost, quantity, location_id, status, notes, attachment_id
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'in_stock', ?, ?) RETURNING id`,
+         purchase_order_id, unit_cost, list_price, quantity, location_id, status, notes, attachment_id
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'in_stock', ?, ?) RETURNING id`,
       [
         unitCode,
         mat.id,
@@ -521,6 +535,7 @@ export async function mintPartUnits(params: {
         distInv,
         params.purchaseOrderId ?? null,
         cost,
+        unitListPrice,
         perUnitQty,
         locId,
         params.notes || "",
@@ -783,6 +798,7 @@ fsmPartUnitsApp.openapi(
             unit: z.string().trim().max(24).optional(),
             quantity: z.number().positive().max(500),
             unit_cost: z.number().min(0).optional(),
+            list_price: z.number().min(0).nullable().optional(),
             distributor_name: z.string().trim().max(160).optional(),
             distributor_invoice_number: z.string().trim().max(120).optional(),
             location_id: z.string().uuid().nullable().optional(),
@@ -803,9 +819,11 @@ fsmPartUnitsApp.openapi(
     if (errorResponse) return errorResponse as never;
     await ensurePartUnitsSchema();
     const b = c.req.valid("json");
+    const allowCosts = await canViewWholesaleCosts(c);
     const actor = await resolveActorFromContext(c);
 
     let materialId = b.material_id || null;
+    let createdNewMaterial = false;
     if (!materialId) {
       const mpn = (b.part_number || "").trim();
       if (!mpn && !b.name?.trim()) {
@@ -819,33 +837,42 @@ fsmPartUnitsApp.openapi(
         if (existing?.id) materialId = existing.id;
       }
       if (!materialId) {
+        const initialPricing = resolveMaterialPricingOnCreate({
+          unitCost: b.unit_cost,
+          listPrice: b.list_price,
+          allowCostWrite: allowCosts,
+        });
         const created = await get<{ id: string }>(
-          `INSERT INTO materials (part_code, name, sku, part_number, supplier, reorder_point, unit, unit_cost, in_stock)
-           VALUES ('', ?, ?, ?, ?, 2, ?, ?, 0) RETURNING id`,
+          `INSERT INTO materials (part_code, name, sku, part_number, supplier, reorder_point, unit, unit_cost, list_price, retail_price, markup_pct, pricing_mode, in_stock)
+           VALUES ('', ?, ?, ?, ?, 2, ?, ?, ?, ?, ?, ?, 0) RETURNING id`,
           [
             b.name?.trim() || mpn,
             b.sku?.trim() || "",
             mpn,
             b.distributor_name?.trim() || "",
             b.unit?.trim() || "ea",
-            b.unit_cost ?? 0,
+            initialPricing.unit_cost,
+            initialPricing.list_price,
+            initialPricing.retail_price,
+            initialPricing.markup_pct,
+            initialPricing.pricing_mode,
           ],
         );
         materialId = created!.id;
+        createdNewMaterial = true;
       }
     }
 
-    const mat = await get<{ id: string; unit_cost: number; supplier: string }>(
-      "SELECT id, unit_cost, COALESCE(supplier, '') AS supplier FROM materials WHERE id = ?",
-      [materialId],
-    );
+    const mat = await get<{ id: string }>("SELECT id FROM materials WHERE id = ?", [materialId]);
     if (!mat) return c.json({ error: "Catalog part not found" }, 404);
 
-    if (b.unit_cost !== undefined && b.unit_cost > 0 && Number(mat.unit_cost || 0) === 0) {
-      await run("UPDATE materials SET unit_cost = ? WHERE id = ?", [b.unit_cost, materialId]);
-    }
-    if (b.distributor_name?.trim() && !mat.supplier) {
-      await run("UPDATE materials SET supplier = ? WHERE id = ?", [b.distributor_name.trim(), materialId]);
+    if (!createdNewMaterial) {
+      await applyIncomingPricingToMaterial(materialId, {
+        unitCost: allowCosts ? b.unit_cost : undefined,
+        listPrice: b.list_price,
+        distributorName: b.distributor_name,
+        allowCostWrite: allowCosts,
+      });
     }
 
     await syncLocationAndMaterialStock(materialId, b.location_id ?? null, b.quantity);
@@ -855,7 +882,8 @@ fsmPartUnitsApp.openapi(
       qty: b.quantity,
       distributorName: b.distributor_name,
       distributorInvoiceNumber: b.distributor_invoice_number,
-      unitCost: b.unit_cost,
+      unitCost: allowCosts ? b.unit_cost : undefined,
+      listPrice: b.list_price,
       locationId: b.location_id ?? null,
       actorName: actor.actorName,
       notes: b.notes,
@@ -870,7 +898,14 @@ fsmPartUnitsApp.openapi(
     }
 
     const updatedMat = await get<Record<string, unknown>>("SELECT * FROM materials WHERE id = ?", [materialId]);
-    return c.json({ ok: true, units, material: updatedMat }, 201);
+    return c.json(
+      {
+        ok: true,
+        units: redactWholesaleFields(units, allowCosts),
+        material: redactWholesaleFields(updatedMat, allowCosts),
+      },
+      201,
+    );
   },
 );
 

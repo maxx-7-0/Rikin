@@ -61,8 +61,10 @@ interface EditableInvoiceLine {
   unit: string;
   quantity: string;
   unit_cost: string;
+  list_price: string;
   material_id: string;
   match_kind: "exact_mpn" | "fuzzy" | "new_mpn";
+  matched_pricing_mode?: string | null;
 }
 
 export interface InvoiceManualFallback {
@@ -74,6 +76,7 @@ export interface InvoiceManualFallback {
     description?: string;
     quantity?: number;
     unitCost?: number;
+    listPrice?: number | null;
   };
 }
 
@@ -85,7 +88,7 @@ export function AiInvoiceModal({
   onPrintBatch,
   onSwitchToManual,
 }: {
-  materials: Array<Pick<Material, "id" | "name" | "part_number" | "supplier" | "unit" | "unit_cost">>;
+  materials: Array<Pick<Material, "id" | "name" | "part_number" | "supplier" | "unit" | "unit_cost" | "list_price" | "pricing_mode">>;
   locations: StockLocation[];
   onClose: () => void;
   onApproved: (result: { units: PartUnit[]; box: { id: string; identifier: string } | null }) => Promise<void> | void;
@@ -94,6 +97,7 @@ export function AiInvoiceModal({
 }) {
   const { technicianLookup, hasPermission, getAllowedTags } = useApp();
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const canViewCosts = hasPermission("action.view_part_cost");
   const canAssignTags = hasPermission("action.tags.assign");
   const allowedInventoryTags = getAllowedTags("inventory");
 
@@ -190,15 +194,23 @@ export function AiInvoiceModal({
 
         const mappedLines: EditableInvoiceLine[] = (res.extracted.line_items || []).map((item, idx) => {
           const match = res.line_matches[idx];
+          const extractedMsrp =
+            item.list_price != null && item.list_price > 0
+              ? item.list_price
+              : match?.matched_list_price != null && match.matched_list_price > 0
+                ? match.matched_list_price
+                : null;
           return {
             key: `line-${idx}-${Date.now()}`,
             mpn: item.mpn || "",
             description: item.description || match?.matched_name || item.mpn || "",
             unit: match?.matched_unit || "ea",
             quantity: String(item.quantity || 1),
-            unit_cost: String(item.unit_cost ?? 0),
+            unit_cost: canViewCosts && item.unit_cost != null ? String(item.unit_cost) : "",
+            list_price: extractedMsrp != null ? String(extractedMsrp) : "",
             material_id: match?.material_id || "",
             match_kind: match?.match_kind || "new_mpn",
+            matched_pricing_mode: match?.matched_pricing_mode || null,
           };
         });
         setLines(
@@ -211,7 +223,8 @@ export function AiInvoiceModal({
                   description: "",
                   unit: "ea",
                   quantity: "1",
-                  unit_cost: "0",
+                  unit_cost: "",
+                  list_price: "",
                   material_id: "",
                   match_kind: "new_mpn",
                 },
@@ -237,7 +250,7 @@ export function AiInvoiceModal({
 
   const handleSelectCatalogMatch = (idx: number, matId: string) => {
     if (!matId) {
-      updateLine(idx, { material_id: "", match_kind: "new_mpn" });
+      updateLine(idx, { material_id: "", match_kind: "new_mpn", matched_pricing_mode: null });
       return;
     }
     const mat = materials.find((m) => m.id === matId);
@@ -245,6 +258,10 @@ export function AiInvoiceModal({
       material_id: matId,
       match_kind: "exact_mpn",
       unit: mat?.unit || "ea",
+      matched_pricing_mode: mat?.pricing_mode || null,
+      ...(!lines[idx]?.list_price && mat?.list_price && mat.list_price > 0
+        ? { list_price: String(mat.list_price) }
+        : {}),
       ...(mat?.part_number && !lines[idx]?.mpn ? { mpn: mat.part_number } : {}),
       ...(mat?.name && !lines[idx]?.description ? { description: mat.name } : {}),
     });
@@ -256,16 +273,24 @@ export function AiInvoiceModal({
     setSubmitError(null);
 
     const preparedItems = lines
-      .map((l) => ({
-        material_id: l.material_id || null,
-        mpn: l.mpn.trim(),
-        description: l.description.trim() || undefined,
-        unit: l.unit.trim() || "ea",
-        quantity: parseFloat(l.quantity) || 0,
-        unit_cost: Math.max(0, parseFloat(l.unit_cost) || 0),
-        create_if_missing: true,
-      }))
-      .filter((l) => l.mpn && l.quantity > 0);
+      .map((l) => {
+        const parsedMsrp = l.list_price.trim() === "" ? null : parseFloat(l.list_price);
+        const item: Record<string, unknown> = {
+          material_id: l.material_id || null,
+          mpn: l.mpn.trim(),
+          description: l.description.trim() || undefined,
+          unit: l.unit.trim() || "ea",
+          quantity: parseFloat(l.quantity) || 0,
+          list_price: parsedMsrp !== null && Number.isFinite(parsedMsrp) && parsedMsrp > 0 ? parsedMsrp : null,
+          create_if_missing: true,
+        };
+        if (canViewCosts && l.unit_cost.trim() !== "") {
+          const parsedCost = parseFloat(l.unit_cost);
+          if (Number.isFinite(parsedCost) && parsedCost >= 0) item.unit_cost = parsedCost;
+        }
+        return item;
+      })
+      .filter((l) => Boolean(l.mpn) && Number(l.quantity) > 0);
 
     if (preparedItems.length === 0) {
       setSubmitError("Keep at least one valid line item with an MPN and quantity greater than 0.");
@@ -766,7 +791,8 @@ export function AiInvoiceModal({
                         description: "",
                         unit: "ea",
                         quantity: "1",
-                        unit_cost: "0",
+                        unit_cost: "",
+                        list_price: "",
                         material_id: "",
                         match_kind: "new_mpn",
                       },
@@ -784,109 +810,137 @@ export function AiInvoiceModal({
                       <th>MPN</th>
                       <th>Description</th>
                       <th>Catalog Match</th>
-                      <th style={{ width: "68px" }}>Unit</th>
-                      <th style={{ width: "78px" }}>Qty</th>
-                      <th style={{ width: "96px" }}>Unit Cost</th>
+                      <th style={{ width: "64px" }}>Unit</th>
+                      <th style={{ width: "70px" }}>Qty</th>
+                      {canViewCosts && <th style={{ width: "98px" }}>Wholesale Cost</th>}
+                      <th style={{ width: "110px" }}>List Price (MSRP)</th>
                       <th style={{ width: "40px" }}></th>
                     </tr>
                   </thead>
                   <tbody>
-                    {lines.map((line, idx) => (
-                      <tr key={line.key}>
-                        <td>
-                          <input
-                            type="text"
-                            required
-                            class="inline-input mono-num"
-                            value={line.mpn}
-                            placeholder="MPN"
-                            onInput={(e) => updateLine(idx, { mpn: (e.target as HTMLInputElement).value })}
-                          />
-                        </td>
-                        <td>
-                          <input
-                            type="text"
-                            class="inline-input"
-                            value={line.description}
-                            placeholder="Part description"
-                            onInput={(e) => updateLine(idx, { description: (e.target as HTMLInputElement).value })}
-                          />
-                        </td>
-                        <td>
-                          <select
-                            class="inline-input"
-                            value={line.material_id}
-                            onChange={(e) => handleSelectCatalogMatch(idx, (e.target as HTMLSelectElement).value)}
-                          >
-                            <option value="">
-                              + Create new catalog MPN
-                            </option>
-                            {materials.map((m) => (
-                              <option key={m.id} value={m.id}>
-                                {m.part_number ? `${m.part_number} — ${m.name}` : m.name}
-                              </option>
-                            ))}
-                          </select>
-                          <div class="text-muted" style={{ fontSize: "11px", marginTop: "2px" }}>
-                            {line.material_id
-                              ? line.match_kind === "exact_mpn"
-                                ? "Matched MPN"
-                                : "Linked catalog part"
-                              : "Will add new MPN"}
-                          </div>
-                        </td>
-                        <td>
-                          <input
-                            type="text"
-                            class="inline-input"
-                            value={line.unit}
-                            onInput={(e) => updateLine(idx, { unit: (e.target as HTMLInputElement).value })}
-                          />
-                        </td>
-                        <td>
-                          <input
-                            type="number"
-                            min="0.1"
-                            step="any"
-                            class="inline-input tabular-nums"
-                            value={line.quantity}
-                            onInput={(e) => updateLine(idx, { quantity: (e.target as HTMLInputElement).value })}
-                          />
-                        </td>
-                        <td>
-                          <input
-                            type="number"
-                            min="0"
-                            step="0.01"
-                            class="inline-input tabular-nums"
-                            value={line.unit_cost}
-                            onInput={(e) => updateLine(idx, { unit_cost: (e.target as HTMLInputElement).value })}
-                          />
-                        </td>
-                        <td>
-                          {lines.length > 1 && (
-                            <button
-                              type="button"
-                              class="btn-icon danger"
-                              aria-label="Remove line"
-                              onClick={() => setLines((prev) => prev.filter((_, i) => i !== idx))}
+                    {lines.map((line, idx) => {
+                      const hasMsrp = parseFloat(line.list_price) > 0;
+                      const isCustom =
+                        line.matched_pricing_mode === "custom_price" ||
+                        line.matched_pricing_mode === "custom_markup";
+                      return (
+                        <tr key={line.key}>
+                          <td>
+                            <input
+                              type="text"
+                              required
+                              class="inline-input mono-num"
+                              value={line.mpn}
+                              placeholder="MPN"
+                              onInput={(e) => updateLine(idx, { mpn: (e.target as HTMLInputElement).value })}
+                            />
+                          </td>
+                          <td>
+                            <input
+                              type="text"
+                              class="inline-input"
+                              value={line.description}
+                              placeholder="Part description"
+                              onInput={(e) => updateLine(idx, { description: (e.target as HTMLInputElement).value })}
+                            />
+                          </td>
+                          <td>
+                            <select
+                              class="inline-input"
+                              value={line.material_id}
+                              onChange={(e) => handleSelectCatalogMatch(idx, (e.target as HTMLSelectElement).value)}
                             >
-                              <Trash2 size={14} />
-                            </button>
+                              <option value="">
+                                + Create new catalog MPN
+                              </option>
+                              {materials.map((m) => (
+                                <option key={m.id} value={m.id}>
+                                  {m.part_number ? `${m.part_number} — ${m.name}` : m.name}
+                                </option>
+                              ))}
+                            </select>
+                            <div class="text-muted" style={{ fontSize: "11px", marginTop: "2px" }}>
+                              {line.material_id
+                                ? line.match_kind === "exact_mpn"
+                                  ? "Matched MPN"
+                                  : "Linked catalog part"
+                                : "Will add new MPN"}
+                            </div>
+                          </td>
+                          <td>
+                            <input
+                              type="text"
+                              class="inline-input"
+                              value={line.unit}
+                              onInput={(e) => updateLine(idx, { unit: (e.target as HTMLInputElement).value })}
+                            />
+                          </td>
+                          <td>
+                            <input
+                              type="number"
+                              min="0.1"
+                              step="any"
+                              class="inline-input tabular-nums"
+                              value={line.quantity}
+                              onInput={(e) => updateLine(idx, { quantity: (e.target as HTMLInputElement).value })}
+                            />
+                          </td>
+                          {canViewCosts && (
+                            <td>
+                              <input
+                                type="number"
+                                min="0"
+                                step="0.01"
+                                class="inline-input tabular-nums"
+                                value={line.unit_cost}
+                                placeholder="0.00"
+                                onInput={(e) => updateLine(idx, { unit_cost: (e.target as HTMLInputElement).value })}
+                              />
+                            </td>
                           )}
-                        </td>
-                      </tr>
-                    ))}
+                          <td>
+                            <input
+                              type="number"
+                              min="0"
+                              step="0.01"
+                              class="inline-input tabular-nums"
+                              value={line.list_price}
+                              placeholder="MSRP $"
+                              onInput={(e) => updateLine(idx, { list_price: (e.target as HTMLInputElement).value })}
+                            />
+                            {!hasMsrp && !isCustom && (
+                              <div class="text-[11px] text-amber-700 dark:text-amber-400" style={{ marginTop: "2px" }}>
+                                No MSRP
+                              </div>
+                            )}
+                          </td>
+                          <td>
+                            {lines.length > 1 && (
+                              <button
+                                type="button"
+                                class="btn-icon danger"
+                                aria-label="Remove line"
+                                onClick={() => setLines((prev) => prev.filter((_, i) => i !== idx))}
+                              >
+                                <Trash2 size={14} />
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
 
-              <div class="po-total-summary tabular-nums">
-                <span>Lines Subtotal: ${totalExtractedSpend.toFixed(2)}</span>
-                <strong>
-                  Invoice Total: ${(totalExtractedSpend + (parseFloat(taxAmount) || 0) + (parseFloat(shippingAmount) || 0)).toFixed(2)}
-                </strong>
-              </div>
+              {canViewCosts && (
+                <div class="po-total-summary tabular-nums">
+                  <span>Lines Subtotal: ${totalExtractedSpend.toFixed(2)}</span>
+                  <strong>
+                    Invoice Total: ${(totalExtractedSpend + (parseFloat(taxAmount) || 0) + (parseFloat(shippingAmount) || 0)).toFixed(2)}
+                  </strong>
+                </div>
+              )}
 
               <div class="modal-footer">
                 <button type="button" class="btn" disabled={submitting} onClick={onClose}>

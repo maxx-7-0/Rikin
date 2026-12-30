@@ -212,6 +212,9 @@ fsmAdminUsersApp.openapi(
         sessionExpiresAt: session ? session.sessionExpiresAt : null,
         default_offline_storage: session ? Boolean(session.defaultOfflineStorage) : false,
         defaultOfflineStorage: session ? Boolean(session.defaultOfflineStorage) : false,
+        can_manage_dispatch_notes: Boolean(
+          session && (session.isSystemAdmin || session.effectivePermissions["action.jobs.dispatch_notes"] === true),
+        ),
         permissionsCatalog: PERMISSIONS_CATALOG,
       },
       200,

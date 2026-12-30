@@ -169,9 +169,10 @@ export const INVOICE_JSON_SCHEMA: Record<string, unknown> = {
           description: { type: ["string", "null"] },
           quantity: { type: "number" },
           unit_cost: { type: ["number", "null"] },
+          list_price: { type: ["number", "null"] },
           extended_cost: { type: ["number", "null"] },
         },
-        required: ["mpn", "description", "quantity", "unit_cost", "extended_cost"],
+        required: ["mpn", "description", "quantity", "unit_cost", "list_price", "extended_cost"],
       },
     },
   },
@@ -191,6 +192,7 @@ const InvoiceLineItemZod = z.object({
   description: z.preprocess(coerceNullableString, z.string().nullable()),
   quantity: z.preprocess(coercePositiveQuantity, z.number().positive()),
   unit_cost: z.preprocess(coerceNullableNumber, z.number().min(0).nullable()),
+  list_price: z.preprocess(coerceNullableNumber, z.number().min(0).nullable()).optional().default(null),
   extended_cost: z.preprocess(coerceNullableNumber, z.number().min(0).nullable()),
 });
 
@@ -226,6 +228,7 @@ export const INVOICE_ZOD_SCHEMA = z
         const qty = li.quantity > 0 ? li.quantity : 1;
         let unitCost = li.unit_cost;
         let extCost = li.extended_cost;
+        const listPrice = li.list_price != null && li.list_price > 0 ? li.list_price : null;
         if (unitCost == null && extCost != null && qty > 0) {
           unitCost = Math.round((extCost / qty) * 100) / 100;
         }
@@ -237,6 +240,7 @@ export const INVOICE_ZOD_SCHEMA = z
           description: li.description,
           quantity: qty,
           unit_cost: unitCost,
+          list_price: listPrice,
           extended_cost: extCost,
         };
       }),

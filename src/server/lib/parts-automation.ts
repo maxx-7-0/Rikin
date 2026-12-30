@@ -4,6 +4,13 @@ import { getRawDatabase, query } from "../db.js";
 import { ensurePartUnitsSchema, isBulkConsumableUnit } from "../fsm-part-units.js";
 import { ensurePartsBoxesSchema } from "../fsm-parts-boxes.js";
 import { ensureTicketWorkflowSchema } from "../routes/ticket-workflows.js";
+import {
+  normalizePricingMode,
+  resolveMaterialPricingOnCreate,
+  resolveMaterialPricingOnImport,
+  sanitizeNullablePositivePrice,
+  type MaterialPricingMode,
+} from "./inventory-pricing.js";
 
 // ── 1. MPN & Vendor Normalization ─────────────────────────────────────
 
@@ -278,7 +285,9 @@ export interface ResolvedMaterialSync {
   supplier: string;
   unit: string;
   unit_cost: number;
+  list_price: number | null;
   retail_price: number;
+  pricing_mode: MaterialPricingMode;
   created: boolean;
 }
 
@@ -292,23 +301,27 @@ export function resolveOrCreateMaterialSync(
     supplier?: string | null;
     unit?: string | null;
     unitCost?: number;
+    listPrice?: number | null;
     retailPrice?: number | null;
+    allowCostWrite?: boolean;
     createIfMissing?: boolean;
   },
 ): ResolvedMaterialSync | null {
-  let row:
-    | {
-        id: string;
-        name: string;
-        part_number: string;
-        sku: string;
-        alternate_mpns: string;
-        supplier: string;
-        unit: string;
-        unit_cost: number;
-        retail_price: number;
-      }
-    | undefined;
+  type MatRow = {
+    id: string;
+    name: string;
+    part_number: string;
+    sku: string;
+    alternate_mpns: string;
+    supplier: string;
+    unit: string;
+    unit_cost: number;
+    list_price: number | null;
+    retail_price: number;
+    markup_pct: number | null;
+    pricing_mode: string | null;
+  };
+  let row: MatRow | undefined;
 
   if (params.materialId) {
     row = db
@@ -316,10 +329,11 @@ export function resolveOrCreateMaterialSync(
         `SELECT id, name, COALESCE(part_number, '') AS part_number, COALESCE(sku, '') AS sku,
                 COALESCE(alternate_mpns, '') AS alternate_mpns, COALESCE(supplier, '') AS supplier,
                 COALESCE(unit, 'ea') AS unit, COALESCE(unit_cost, 0) AS unit_cost,
-                COALESCE(retail_price, 0) AS retail_price
+                list_price, COALESCE(retail_price, 0) AS retail_price,
+                markup_pct, COALESCE(pricing_mode, 'msrp') AS pricing_mode
          FROM materials WHERE id = ?`,
       )
-      .get(params.materialId) as typeof row;
+      .get(params.materialId) as MatRow | undefined;
   }
 
   const targetNorm = normalizeMpn(params.mpn);
@@ -331,20 +345,11 @@ export function resolveOrCreateMaterialSync(
         `SELECT id, name, COALESCE(part_number, '') AS part_number, COALESCE(sku, '') AS sku,
                 COALESCE(alternate_mpns, '') AS alternate_mpns, COALESCE(supplier, '') AS supplier,
                 COALESCE(unit, 'ea') AS unit, COALESCE(unit_cost, 0) AS unit_cost,
-                COALESCE(retail_price, 0) AS retail_price
+                list_price, COALESCE(retail_price, 0) AS retail_price,
+                markup_pct, COALESCE(pricing_mode, 'msrp') AS pricing_mode
          FROM materials`,
       )
-      .all() as Array<{
-      id: string;
-      name: string;
-      part_number: string;
-      sku: string;
-      alternate_mpns: string;
-      supplier: string;
-      unit: string;
-      unit_cost: number;
-      retail_price: number;
-    }>;
+      .all() as MatRow[];
     for (const m of allMats) {
       const mSet = collectNormalizedMpns(m.part_number, null, m.alternate_mpns, m.sku);
       if ((targetNorm && mSet.has(targetNorm)) || (superNorm && mSet.has(superNorm))) {
@@ -355,7 +360,6 @@ export function resolveOrCreateMaterialSync(
   }
 
   if (row) {
-    // Persist any superseded / alternate MPN onto the catalog item cleanly
     const extraAlts: string[] = [];
     if (params.supersededMpn && normalizeMpn(params.supersededMpn) !== normalizeMpn(row.part_number)) {
       extraAlts.push(params.supersededMpn.trim());
@@ -366,20 +370,46 @@ export function resolveOrCreateMaterialSync(
     const mergedAlts = extraAlts.length > 0 ? mergeAlternateMpns(row.alternate_mpns, ...extraAlts) : row.alternate_mpns;
     const nextPartNo = !row.part_number && params.mpn?.trim() ? params.mpn.trim() : row.part_number;
     const nextSupplier = !row.supplier && params.supplier?.trim() ? params.supplier.trim() : row.supplier;
-    const nextCost =
-      params.unitCost !== undefined && params.unitCost > 0 && Number(row.unit_cost || 0) === 0
-        ? params.unitCost
-        : Number(row.unit_cost || 0);
+
+    const pricingResolved = resolveMaterialPricingOnImport(
+      {
+        unit_cost: Number(row.unit_cost || 0),
+        retail_price: Number(row.retail_price || 0),
+        list_price: sanitizeNullablePositivePrice(row.list_price),
+        markup_pct: row.markup_pct !== null && row.markup_pct !== undefined ? Number(row.markup_pct) : null,
+        pricing_mode: normalizePricingMode(row.pricing_mode),
+      },
+      {
+        unitCost: params.unitCost,
+        listPrice: params.listPrice,
+        allowCostWrite: params.allowCostWrite,
+      },
+    );
 
     if (
       mergedAlts !== row.alternate_mpns ||
       nextPartNo !== row.part_number ||
       nextSupplier !== row.supplier ||
-      nextCost !== Number(row.unit_cost || 0)
+      pricingResolved.unit_cost !== Number(row.unit_cost || 0) ||
+      pricingResolved.list_price !== sanitizeNullablePositivePrice(row.list_price) ||
+      pricingResolved.retail_price !== Number(row.retail_price || 0) ||
+      pricingResolved.pricing_mode !== normalizePricingMode(row.pricing_mode)
     ) {
       db.prepare(
-        "UPDATE materials SET part_number = ?, alternate_mpns = ?, supplier = ?, unit_cost = ? WHERE id = ?",
-      ).run(nextPartNo, mergedAlts, nextSupplier, nextCost, row.id);
+        `UPDATE materials
+         SET part_number = ?, alternate_mpns = ?, supplier = ?,
+             unit_cost = ?, list_price = ?, retail_price = ?, pricing_mode = ?
+         WHERE id = ?`,
+      ).run(
+        nextPartNo,
+        mergedAlts,
+        nextSupplier,
+        pricingResolved.unit_cost,
+        pricingResolved.list_price,
+        pricingResolved.retail_price,
+        pricingResolved.pricing_mode,
+        row.id,
+      );
     }
 
     return {
@@ -387,7 +417,10 @@ export function resolveOrCreateMaterialSync(
       part_number: nextPartNo,
       alternate_mpns: mergedAlts,
       supplier: nextSupplier,
-      unit_cost: nextCost,
+      unit_cost: pricingResolved.unit_cost,
+      list_price: pricingResolved.list_price,
+      retail_price: pricingResolved.retail_price,
+      pricing_mode: pricingResolved.pricing_mode,
       created: false,
     };
   }
@@ -399,20 +432,36 @@ export function resolveOrCreateMaterialSync(
   const cleanSuperseded = String(params.supersededMpn || "").trim();
   const cleanSupplier = String(params.supplier || "").trim();
   const cleanUnit = String(params.unit || "ea").trim() || "ea";
-  const cost = Math.max(0, Number(params.unitCost ?? 0) || 0);
-  const retail =
-    params.retailPrice !== undefined && params.retailPrice !== null && Number.isFinite(Number(params.retailPrice))
-      ? Math.max(0, Number(params.retailPrice))
-      : Math.round(cost * 1.5 * 100) / 100;
+  const resolvedCreate = resolveMaterialPricingOnCreate({
+    unitCost: params.unitCost ?? 0,
+    listPrice: params.listPrice ?? null,
+    retailPrice: params.retailPrice ?? null,
+    pricingMode: params.retailPrice !== undefined && params.retailPrice !== null ? undefined : "msrp",
+    allowCostWrite: params.allowCostWrite,
+  });
   const partCode = nextPartCodeSync(db);
   const matId = randomUUID();
   const alts = cleanSuperseded && normalizeMpn(cleanSuperseded) !== normalizeMpn(cleanMpn) ? cleanSuperseded : "";
 
   db.prepare(
     `INSERT INTO materials
-      (id, part_code, name, sku, part_number, alternate_mpns, supplier, reorder_point, unit, unit_cost, retail_price, in_stock)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 2, ?, ?, ?, 0)`,
-  ).run(matId, partCode, cleanName, cleanMpn, cleanMpn, alts, cleanSupplier, cleanUnit, cost, retail);
+      (id, part_code, name, sku, part_number, alternate_mpns, supplier, reorder_point, unit, unit_cost, list_price, retail_price, markup_pct, pricing_mode, in_stock)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 2, ?, ?, ?, ?, ?, ?, 0)`,
+  ).run(
+    matId,
+    partCode,
+    cleanName,
+    cleanMpn,
+    cleanMpn,
+    alts,
+    cleanSupplier,
+    cleanUnit,
+    resolvedCreate.unit_cost,
+    resolvedCreate.list_price,
+    resolvedCreate.retail_price,
+    resolvedCreate.markup_pct,
+    resolvedCreate.pricing_mode,
+  );
 
   return {
     id: matId,
@@ -422,8 +471,10 @@ export function resolveOrCreateMaterialSync(
     alternate_mpns: alts,
     supplier: cleanSupplier,
     unit: cleanUnit,
-    unit_cost: cost,
-    retail_price: retail,
+    unit_cost: resolvedCreate.unit_cost,
+    list_price: resolvedCreate.list_price,
+    retail_price: resolvedCreate.retail_price,
+    pricing_mode: resolvedCreate.pricing_mode,
     created: true,
   };
 }

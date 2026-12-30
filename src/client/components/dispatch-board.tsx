@@ -3,22 +3,28 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  Check,
   ChevronLeft,
   ChevronRight,
   Clock,
+  Copy,
   ExternalLink,
   FileUp,
   ListOrdered,
   Loader2,
+  Lock,
   MapPin,
   MessageSquare,
   MessageSquareWarning,
   Navigation,
+  Package,
+  Phone,
   Plus,
   Route,
   Smartphone,
   Sparkles,
   Users,
+  Wrench,
   X,
 } from "lucide-preact";
 import { api } from "../api";
@@ -110,7 +116,7 @@ const STATUS_OPTIONS: Array<{ value: JobStatus; label: string }> = [
 ];
 
 export function DispatchBoard() {
-  const { navigate, updateJob, hasPermission, setError } = useApp();
+  const { navigate, updateJob, hasPermission, setError, workspace } = useApp();
   const [date, setDate] = useState(() => calendarDate(new Date()));
   const [jobs, setJobs] = useState<Job[]>([]);
   const [technicians, setTechnicians] = useState<Technician[]>([]);
@@ -166,6 +172,24 @@ export function DispatchBoard() {
 
   const canAssignDispatch = hasPermission("action.jobs.assign_dispatch");
   const canViewLiveLocation = canViewLiveLocationServer && hasPermission("action.dispatch.view_live_location");
+  const canManageDispatchNotes = hasPermission("action.jobs.dispatch_notes");
+  const warrantyBillingEnabled = Boolean(workspace.warranty_billing_enabled);
+
+  // Guardrail #2: bind dispatch notes draft to captured jobId + dirty baseline so blur/switch never overwrites another job
+  const [dispatchNotesDraft, setDispatchNotesDraft] = useState<{ jobId: string; value: string; baseline: string }>({
+    jobId: "",
+    value: "",
+    baseline: "",
+  });
+  const dispatchDraftRef = useRef(dispatchNotesDraft);
+  dispatchDraftRef.current = dispatchNotesDraft;
+  const inFlightDispatchSaveRef = useRef<Map<string, string>>(new Map());
+  const savedNoticeTimerRef = useRef<number | null>(null);
+  const [savingDispatchNotesFor, setSavingDispatchNotesFor] = useState<string | null>(null);
+  const [savedDispatchNotesFor, setSavedDispatchNotesFor] = useState<string | null>(null);
+  const [dispatchNotesError, setDispatchNotesError] = useState<string | null>(null);
+  const [issuePreviewExpanded, setIssuePreviewExpanded] = useState(false);
+  const [copiedPhoneJobId, setCopiedPhoneJobId] = useState<string | null>(null);
 
   useEffect(() => {
     const id = window.setInterval(() => setNowTickMs(Date.now()), 30_000);
@@ -563,6 +587,94 @@ export function DispatchBoard() {
     () => jobs.find((j) => j.id === selectedJobId) || openMapJobs.find((j) => j.id === selectedJobId) || null,
     [jobs, openMapJobs, selectedJobId],
   );
+
+  const saveDispatchNotesForJob = useCallback(
+    async (targetJobId: string, nextValue: string, expectedBaseline: string) => {
+      if (!canManageDispatchNotes || !targetJobId) return;
+      if (nextValue === expectedBaseline) return;
+      if (inFlightDispatchSaveRef.current.get(targetJobId) === nextValue) return;
+
+      inFlightDispatchSaveRef.current.set(targetJobId, nextValue);
+      setSavingDispatchNotesFor(targetJobId);
+      setDispatchNotesError(null);
+      try {
+        await api("PATCH", `/api/jobs/${encodeURIComponent(targetJobId)}`, {
+          dispatch_notes: nextValue,
+        });
+        setJobs((prev) =>
+          prev.map((j) => (j.id === targetJobId ? { ...j, dispatch_notes: nextValue } : j)),
+        );
+        setOpenMapJobs((prev) =>
+          prev.map((j) => (j.id === targetJobId ? { ...j, dispatch_notes: nextValue } : j)),
+        );
+        if (dispatchDraftRef.current.jobId === targetJobId) {
+          const updatedDraft = {
+            ...dispatchDraftRef.current,
+            baseline: nextValue,
+          };
+          dispatchDraftRef.current = updatedDraft;
+          setDispatchNotesDraft(updatedDraft);
+        }
+        setSavedDispatchNotesFor(targetJobId);
+        if (savedNoticeTimerRef.current) window.clearTimeout(savedNoticeTimerRef.current);
+        savedNoticeTimerRef.current = window.setTimeout(() => {
+          setSavedDispatchNotesFor((cur) => (cur === targetJobId ? null : cur));
+        }, 2200);
+      } catch (err) {
+        setDispatchNotesError((err as Error).message || "Failed to save Internal Dispatch Notes.");
+      } finally {
+        if (inFlightDispatchSaveRef.current.get(targetJobId) === nextValue) {
+          inFlightDispatchSaveRef.current.delete(targetJobId);
+        }
+        setSavingDispatchNotesFor((cur) => (cur === targetJobId ? null : cur));
+      }
+    },
+    [canManageDispatchNotes],
+  );
+
+  // Sync draft when selectedJobId changes — flush previous job's dirty draft strictly to previous jobId first
+  useEffect(() => {
+    const prev = dispatchDraftRef.current;
+    if (prev.jobId && prev.jobId !== (selectedJob?.id || "") && prev.value !== prev.baseline) {
+      void saveDispatchNotesForJob(prev.jobId, prev.value, prev.baseline);
+    }
+
+    setIssuePreviewExpanded(false);
+    setDispatchNotesError(null);
+    setCopiedPhoneJobId(null);
+
+    if (!selectedJob) {
+      const empty = { jobId: "", value: "", baseline: "" };
+      dispatchDraftRef.current = empty;
+      setDispatchNotesDraft(empty);
+      return;
+    }
+
+    const serverNote = selectedJob.dispatch_notes || "";
+    const next = { jobId: selectedJob.id, value: serverNote, baseline: serverNote };
+    dispatchDraftRef.current = next;
+    setDispatchNotesDraft(next);
+  }, [selectedJob?.id, saveDispatchNotesForJob]);
+
+  useEffect(() => {
+    return () => {
+      if (savedNoticeTimerRef.current) window.clearTimeout(savedNoticeTimerRef.current);
+    };
+  }, []);
+
+  const handleCopyCustomerPhone = async (jobId: string, phone: string) => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(phone);
+      }
+      setCopiedPhoneJobId(jobId);
+      window.setTimeout(() => {
+        setCopiedPhoneJobId((cur) => (cur === jobId ? null : cur));
+      }, 1800);
+    } catch {
+      // non-fatal clipboard fallback
+    }
+  };
 
   const handleGeocodeAllMissing = async () => {
     const missing = activeMapSourceJobs.filter((j) => (j.lat == null || j.lng == null) && j.address?.trim());
@@ -1377,6 +1489,162 @@ export function DispatchBoard() {
                   {selectedJob.drive_minutes ? ` · ${selectedJob.drive_minutes}m drive` : ""}
                 </div>
               </div>
+
+              {(() => {
+                const applianceParts = [
+                  selectedJob.asset_manufacturer,
+                  selectedJob.asset_name,
+                  selectedJob.asset_model ? `Model ${selectedJob.asset_model}` : "",
+                ].filter((s) => Boolean(s && String(s).trim()));
+                const warrantyNum =
+                  warrantyBillingEnabled && selectedJob.warranty_claim_number
+                    ? String(selectedJob.warranty_claim_number).trim()
+                    : "";
+                const phone = (selectedJob.customer_phone || "").trim();
+                const readiness = selectedJob.parts_readiness || null;
+                if (applianceParts.length === 0 && !warrantyNum && !phone && !readiness) return null;
+                const pillToneClass = readiness
+                  ? readiness.state === "box_packed" || readiness.state === "received"
+                    ? "is-ready"
+                    : readiness.state === "with_tech"
+                      ? "is-with-tech"
+                      : readiness.state === "ordered"
+                        ? "is-ordered"
+                        : "is-requested"
+                  : "";
+                return (
+                  <div class="dispatch-popover-summary">
+                    {(applianceParts.length > 0 || warrantyNum) && (
+                      <div class="dispatch-popover-summary-row">
+                        <span class="dispatch-popover-appliance">
+                          <Wrench size={12} />
+                          <span>
+                            {applianceParts.length > 0 ? applianceParts.join(" · ") : "Equipment"}
+                            {warrantyNum ? ` · Warranty #${warrantyNum}` : ""}
+                          </span>
+                        </span>
+                      </div>
+                    )}
+                    {(phone || readiness) && (
+                      <div class="dispatch-popover-summary-row">
+                        {phone ? (
+                          <div class="dispatch-popover-phone-actions">
+                            <a href={`tel:${phone}`} class="dispatch-phone-link">
+                              <Phone size={12} /> {phone}
+                            </a>
+                            <button
+                              type="button"
+                              class="btn btn-sm"
+                              style={{ padding: "2px 7px", fontSize: "11px" }}
+                              onClick={() => void handleCopyCustomerPhone(selectedJob.id, phone)}
+                              title="Copy customer phone number"
+                            >
+                              {copiedPhoneJobId === selectedJob.id ? (
+                                <>
+                                  <Check size={11} /> Copied
+                                </>
+                              ) : (
+                                <>
+                                  <Copy size={11} /> Copy
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        ) : <span />}
+                        {readiness && (
+                          <span class={`dispatch-parts-pill ${pillToneClass}`}>
+                            <Package size={11} /> {readiness.label}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {(() => {
+                const trimmedIssue = (selectedJob.notes || "").trim();
+                if (!trimmedIssue) return null;
+                const canExpandIssue = trimmedIssue.length > 120 || trimmedIssue.split("\n").length > 3;
+                return (
+                  <div class="dispatch-popover-issue">
+                    <span class="dispatch-popover-issue-label">Customer Issue &amp; Job Notes</span>
+                    <p class={`dispatch-popover-issue-text${!issuePreviewExpanded && canExpandIssue ? " is-clamped" : ""}`}>
+                      {trimmedIssue}
+                    </p>
+                    {canExpandIssue && (
+                      <button
+                        type="button"
+                        class="field-issue-toggle-btn"
+                        onClick={() => setIssuePreviewExpanded((prev) => !prev)}
+                      >
+                        {issuePreviewExpanded ? "Show less" : "Expand"}
+                      </button>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {canManageDispatchNotes && (() => {
+                const draftMatchesJob = dispatchNotesDraft.jobId === selectedJob.id;
+                const currentDraftVal = draftMatchesJob ? dispatchNotesDraft.value : (selectedJob.dispatch_notes || "");
+                const currentBaseline = draftMatchesJob ? dispatchNotesDraft.baseline : (selectedJob.dispatch_notes || "");
+                const isDirty = currentDraftVal !== currentBaseline;
+                const isSaving = savingDispatchNotesFor === selectedJob.id;
+                const isSaved = savedDispatchNotesFor === selectedJob.id && !isDirty && !isSaving;
+                return (
+                  <div class="dispatch-popover-internal-notes">
+                    <div class="dispatch-popover-internal-head">
+                      <span class="dispatch-popover-issue-label" style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}>
+                        <Lock size={11} /> Internal Dispatch Notes
+                      </span>
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                        {isSaved && (
+                          <span style={{ fontSize: "11px", fontWeight: 600, color: "#059669" }}>Saved</span>
+                        )}
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          style={{ padding: "2px 8px", fontSize: "11px" }}
+                          disabled={!isDirty || isSaving}
+                          onClick={() => {
+                            const snap = dispatchDraftRef.current;
+                            if (snap.jobId === selectedJob.id) {
+                              void saveDispatchNotesForJob(snap.jobId, snap.value, snap.baseline);
+                            }
+                          }}
+                        >
+                          {isSaving ? "Saving…" : "Save"}
+                        </button>
+                      </div>
+                    </div>
+                    <textarea
+                      rows={2}
+                      placeholder="Internal scheduling note (office only — hidden from customer & tech HUD)..."
+                      value={currentDraftVal}
+                      onInput={(e) => {
+                        const val = (e.target as HTMLTextAreaElement).value;
+                        const nextDraft = {
+                          jobId: selectedJob.id,
+                          value: val,
+                          baseline: draftMatchesJob ? dispatchNotesDraft.baseline : (selectedJob.dispatch_notes || ""),
+                        };
+                        dispatchDraftRef.current = nextDraft;
+                        setDispatchNotesDraft(nextDraft);
+                      }}
+                      onBlur={() => {
+                        const snap = dispatchDraftRef.current;
+                        if (snap.jobId && snap.value !== snap.baseline) {
+                          void saveDispatchNotesForJob(snap.jobId, snap.value, snap.baseline);
+                        }
+                      }}
+                    />
+                    {dispatchNotesError && (
+                      <div style={{ fontSize: "11px", color: "var(--danger, #dc2626)" }}>{dispatchNotesError}</div>
+                    )}
+                  </div>
+                );
+              })()}
 
               <div style={{ marginBottom: "8px" }}>
                 <EntityTagsPicker

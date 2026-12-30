@@ -25,6 +25,7 @@ import type { PermissionKey } from "../../shared/permissions";
 import {
   canRoleEditField,
   resolveCoreFieldMeta,
+  type CustomFieldDefinition,
   type CustomizationBootstrap,
   type EntityType,
   type TagMatchMode,
@@ -211,18 +212,39 @@ export function useAppState(
     };
   }, []);
 
+  const normalizeBootstrap = useCallback((raw: CustomizationBootstrap): CustomizationBootstrap => {
+    const rawFields = Array.isArray(raw.customFields) ? raw.customFields : [];
+    const activeFields = rawFields.filter((f) => f && f.is_active === true);
+    const archivedFromMain = rawFields.filter((f) => f && f.is_active === false);
+    const archivedExplicit = Array.isArray(raw.archivedCustomFields)
+      ? raw.archivedCustomFields.filter((f) => f && f.is_active === false)
+      : [];
+    const archivedMap = new Map<string, CustomFieldDefinition>();
+    for (const f of [...archivedFromMain, ...archivedExplicit]) {
+      archivedMap.set(f.id, f);
+    }
+    return {
+      ...raw,
+      coreOverrides: Array.isArray(raw.coreOverrides) ? raw.coreOverrides : [],
+      customFields: activeFields,
+      archivedCustomFields: Array.from(archivedMap.values()),
+      tags: Array.isArray(raw.tags) ? raw.tags.filter((t) => t && t.is_active === true) : [],
+    };
+  }, []);
+
   const fetchCustomization = useCallback(async () => {
     try {
       const data = await api<CustomizationBootstrap>("GET", "/api/customization/bootstrap");
       if (data && Array.isArray(data.tags)) {
-        setCustomization(data);
-        void saveCachedCustomization(data);
+        const normalized = normalizeBootstrap(data);
+        setCustomization(normalized);
+        void saveCachedCustomization(normalized);
       }
     } catch {
       const cached = await loadCachedCustomization();
-      if (cached) setCustomization(cached);
+      if (cached) setCustomization(normalizeBootstrap(cached));
     }
-  }, []);
+  }, [normalizeBootstrap]);
 
   const fetchJobs = useCallback(
     async (
@@ -370,14 +392,15 @@ export function useAppState(
     if (!canAccessApi) return;
     void loadCachedCustomization().then((cached) => {
       if (cached) {
+        const normalized = normalizeBootstrap(cached);
         setCustomization((prev) =>
           prev.tags.length === 0 && prev.customFields.length === 0 && prev.coreOverrides.length === 0
-            ? cached
+            ? normalized
             : prev,
         );
       }
     });
-  }, [canAccessApi]);
+  }, [canAccessApi, normalizeBootstrap]);
 
   // Reset payer filters back to pure customer mode whenever the master toggle is OFF
   useEffect(() => {
@@ -560,7 +583,7 @@ export function useAppState(
     service_type_id?: string | null; template_id?: string | null;
     scheduled_date: string; scheduled_time?: string; duration?: number; price?: number;
     address?: string; lat?: number | null; lng?: number | null; place_id?: string;
-    notes?: string; priority?: Priority; is_recurring?: number; recurrence_interval?: string;
+    notes?: string; dispatch_notes?: string | null; priority?: Priority; is_recurring?: number; recurrence_interval?: string;
     attachment_id?: string | null;
     billing_mode?: string;
     payer_id?: string | null;
@@ -1339,9 +1362,17 @@ export function useAppState(
   const getCustomFields = useCallback(
     (entityType: EntityType) =>
       customization.customFields
-        .filter((f) => f.entity_type === entityType && f.is_active)
+        .filter((f) => f.entity_type === entityType && f.is_active === true)
         .sort((a, b) => a.sort_order - b.sort_order),
     [customization.customFields],
+  );
+
+  const getArchivedCustomFields = useCallback(
+    (entityType: EntityType) =>
+      (customization.archivedCustomFields || [])
+        .filter((f) => f.entity_type === entityType && f.is_active === false)
+        .sort((a, b) => a.sort_order - b.sort_order),
+    [customization.archivedCustomFields],
   );
 
   const getAllowedTags = useCallback(
@@ -1459,7 +1490,7 @@ export function useAppState(
     navigate, isAgent, stats, workspace, refreshWorkspace: fetchWorkspace,
     authStatus, hasPermission, canAdminDelete, openAuthModal, openAdminPinModal,
     customization, refreshCustomization: fetchCustomization,
-    getCoreFieldMeta, canEditCoreField, canEditCustomField, getCustomFields, getAllowedTags, assignEntityTag, removeEntityTag,
+    getCoreFieldMeta, canEditCoreField, canEditCustomField, getCustomFields, getArchivedCustomFields, getAllowedTags, assignEntityTag, removeEntityTag,
     jobs: effectiveJobs, jobsPag, setJobsPage, jobsSearch, setJobsSearch, jobsStatusFilter, setJobsStatusFilter,
     jobsSlaFilter, setJobsSlaFilter,
     jobsTagFilter, setJobsTagFilter, jobsTagMatch, setJobsTagMatch, refreshJobs,

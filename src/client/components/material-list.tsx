@@ -665,14 +665,14 @@ export function MaterialList() {
 
   return (
     <div class="page">
-      <div class="page-header flex-col items-stretch lg:flex-row lg:items-center gap-3">
-        <div class="min-w-0 flex-1">
+      <div class="page-header inv-page-header">
+        <div class="inv-header-copy">
           <h1>Inventory &amp; Serialized Parts</h1>
           <p class="text-muted">
             Cataloged by actual Manufacturer Part Number (MPN) with expandable <span class="mono-num">P-xxxx</span> physical units, distributor invoice provenance, job Parts Boxes (<span class="mono-num">BO-xxxx</span>), and vendor RMAs.
           </p>
         </div>
-        <div class="page-header-right flex-wrap">
+        <div class="page-header-right inv-header-actions">
           <button type="button" class="btn" onClick={() => navigate("/parts-queue")}>
             <ClipboardList size={15} /> POs &amp; Parts Queue
           </button>
@@ -1537,7 +1537,7 @@ export function MaterialList() {
                               <td class="tabular-nums">
                                 <div class="text-bold">{formatUsd(Number(m.retail_price ?? 0))}</div>
                                 {m.needs_pricing ? (
-                                  <div class="text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                                  <div class="inv-no-msrp-tag">
                                     No MSRP
                                   </div>
                                 ) : m.pricing_mode === "custom_markup" ? (
@@ -1734,8 +1734,8 @@ export function MaterialList() {
                                     />
                                   </div>
                                 )}
-                                <div class="unit-ledger-toolbar flex-wrap gap-2">
-                                  <div class="unit-ledger-tabs flex-wrap">
+                                <div class="unit-ledger-toolbar inv-toolbar-wrap">
+                                  <div class="unit-ledger-tabs inv-unit-tabs-wrap">
                                     {(
                                       [
                                         ["in_transit", `In Transit (${unitList.filter((u) => u.status === "in_transit").length})`],
@@ -1847,7 +1847,7 @@ export function MaterialList() {
                                               {formatUnitStatusLabel(u.status)}
                                             </span>
                                             {u.status === "in_transit" && u.expected_eta && (
-                                              <div class="mono-num text-amber-700 dark:text-amber-300" style={{ fontSize: "11px" }}>
+                                              <div class="mono-num inv-eta-warn">
                                                 ETA {u.expected_eta}
                                               </div>
                                             )}
@@ -1971,17 +1971,17 @@ export function MaterialList() {
                       <div class="mono-num" style={{ fontSize: 12 }}>
                         Customer {formatUsd(Number(m.retail_price ?? 0))}
                         {m.needs_pricing ? (
-                          <span class="ml-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                          <span class="inv-inline-gap inv-no-msrp-tag">
                             · No MSRP
                           </span>
                         ) : m.pricing_mode === "custom_price" ? (
-                          <span class="text-muted ml-1" style={{ fontSize: 11 }}>· Custom</span>
+                          <span class="text-muted inv-inline-gap inv-inline-meta">· Custom</span>
                         ) : m.pricing_mode === "custom_markup" ? (
-                          <span class="text-muted ml-1" style={{ fontSize: 11 }}>
+                          <span class="text-muted inv-inline-gap inv-inline-meta">
                             · {canViewCosts && m.markup_pct != null ? `+${Number(m.markup_pct).toFixed(0)}%` : "Custom"}
                           </span>
                         ) : (
-                          <span class="text-muted ml-1" style={{ fontSize: 11 }}>· MSRP</span>
+                          <span class="text-muted inv-inline-gap inv-inline-meta">· MSRP</span>
                         )}
                       </div>
                       {m.list_price != null && m.list_price > 0 && (
@@ -2041,7 +2041,7 @@ export function MaterialList() {
                               borderBottom: "1px solid var(--border)",
                             }}
                           >
-                            <div class="min-w-0">
+                            <div class="inv-min-w-0">
                               <button
                                 type="button"
                                 class="link-btn mono-num text-bold"

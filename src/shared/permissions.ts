@@ -167,13 +167,13 @@ export const PERMISSIONS_CATALOG: readonly PermissionDefinition[] = [
     key: "action.fleet.manage_vans",
     group: "action",
     label: "Manage Vans (Add, Edit & Remove)",
-    description: "Add, edit, assign technicians or warehouses to, archive/restore, and remove service vans in Team & Fleet and Materials & Vans.",
+    description: "Add, edit, assign technicians or warehouses to, archive/restore, and remove service vans in Team & Fleet and Inventory.",
   },
   {
     key: "action.fleet.manage_warehouses",
     group: "action",
     label: "Manage Warehouses (Add, Edit & Remove)",
-    description: "Add, edit, archive/restore, and remove warehouse locations in Team & Fleet and Materials & Vans.",
+    description: "Add, edit, archive/restore, and remove warehouse locations in Team & Fleet and Inventory.",
   },
   {
     key: "action.dispatch.view_live_location",

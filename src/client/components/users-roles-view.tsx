@@ -1089,7 +1089,7 @@ export function UsersRolesView({
                       {formatRelativeDate(u.last_login_at)}
                     </td>
                     <td>
-                      <div class="action-btns justify-end">
+                      <div class="action-btns action-btns-end">
                         <button
                           type="button"
                           class="btn btn-sm"

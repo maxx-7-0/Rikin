@@ -717,14 +717,14 @@ export function AccountingSettingsTab({
                           )}
                         </td>
                         <td style={{ whiteSpace: "nowrap" }}>{formatTimestamp(row.last_synced_at)}</td>
-                        <td class={cleanErr ? "text-danger accounting-details-cell whitespace-normal break-words" : "text-muted accounting-details-cell whitespace-normal"}>
+                        <td class={cleanErr ? "text-danger accounting-details-cell" : "text-muted accounting-details-cell"}>
                           {cleanErr ? (
                             <div class="accounting-error-cell-inner">
                               <span
                                 class={
                                   isLongErr
-                                    ? "accounting-error-preview break-words whitespace-normal"
-                                    : "accounting-error-full break-words whitespace-normal"
+                                    ? "accounting-error-preview"
+                                    : "accounting-error-full"
                                 }
                                 title={cleanErr}
                               >
@@ -751,10 +751,10 @@ export function AccountingSettingsTab({
                       </tr>
                       {isExpanded && cleanErr && (
                         <tr key={`${row.id}-detail`} class="accounting-error-detail-row">
-                          <td colSpan={6} class="whitespace-normal break-words">
+                          <td colSpan={6} class="accounting-error-detail-cell">
                             <div class="accounting-error-detail-box">
                               <strong class="accounting-error-detail-label">Full Error Message</strong>
-                              <p class="accounting-error-detail-text break-words whitespace-normal">{cleanErr}</p>
+                              <p class="accounting-error-detail-text">{cleanErr}</p>
                             </div>
                           </td>
                         </tr>

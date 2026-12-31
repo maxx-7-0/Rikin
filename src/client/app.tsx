@@ -1045,7 +1045,7 @@ export function App() {
               bottom: "16px",
               right: "16px",
               maxWidth: "440px",
-              zIndex: 1200,
+              zIndex: "var(--z-floating-pill)",
               boxShadow: "0 10px 28px rgba(0,0,0,0.22)",
               display: "flex",
               flexDirection: "column",

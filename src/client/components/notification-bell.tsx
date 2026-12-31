@@ -306,8 +306,8 @@ export function NotificationBell({
         type="button"
         class={
           variant === "mobile"
-            ? "mobile-topbar-btn relative"
-            : `btn-icon relative shrink-0 ${collapsed ? "sidebar-bell-collapsed" : ""}`
+            ? "mobile-topbar-btn notif-trigger"
+            : `btn-icon notif-trigger${collapsed ? " sidebar-bell-collapsed" : ""}`
         }
         aria-label={
           state.unreadCount > 0 ? `Notifications (${state.unreadCount} unread)` : "Notifications"
@@ -320,29 +320,14 @@ export function NotificationBell({
         <Bell size={variant === "mobile" ? 18 : 16} />
         {state.unreadCount > 0 && (
           <span
-            class="tabular-nums pointer-events-none"
-            style={{
-              position: "absolute",
-              top: variant === "mobile" ? "3px" : "-3px",
-              right: variant === "mobile" ? "2px" : "-3px",
-              minWidth: "16px",
-              height: "16px",
-              padding: "0 4px",
-              borderRadius: "999px",
-              background: "#dc2626",
-              color: "#ffffff",
-              fontSize: "10px",
-              fontWeight: 700,
-              lineHeight: "16px",
-              textAlign: "center",
-            }}
+            class={`notif-badge tabular-nums${variant === "mobile" ? " is-mobile" : ""}`}
           >
             {badgeLabel}
           </span>
         )}
       </button>
 
-      {/* Safeguard #2: Fixed portal popover at z-50+ so sidebar overflow never clips it */}
+      {/* Fixed portal popover stacked above Leaflet controls via --z-header-dropdown */}
       {open &&
         typeof document !== "undefined" &&
         createPortal(
@@ -350,32 +335,31 @@ export function NotificationBell({
             ref={popoverRef}
             role="dialog"
             aria-label="Notifications Inbox"
-            class="fixed z-50 flex flex-col overflow-hidden rounded-xl border border-slate-200 bg-white text-slate-900 shadow-2xl dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100"
+            class="notif-popover"
             style={{
               top: `${pos.top}px`,
               left: `${pos.left}px`,
               width: `${pos.width}px`,
-              maxHeight: "min(460px, calc(100vh - 24px))",
-              zIndex: 1200,
+              zIndex: "var(--z-header-dropdown)",
             }}
           >
-            <div class="flex items-center justify-between gap-2 border-b border-slate-200 px-3.5 py-2.5 dark:border-slate-800">
-              <div class="flex items-center gap-2 min-w-0">
-                <Bell size={15} class="shrink-0 text-slate-600 dark:text-slate-300" />
-                <span class="text-sm font-semibold truncate">Notifications</span>
+            <div class="notif-popover-head">
+              <div class="notif-popover-title-wrap">
+                <Bell size={15} class="notif-popover-icon" />
+                <span class="notif-popover-title">Notifications</span>
                 {state.unreadCount > 0 && (
-                  <span class="text-xs font-medium text-slate-500 tabular-nums dark:text-slate-400">
+                  <span class="notif-popover-unread-count tabular-nums">
                     · {state.unreadCount} unread
                   </span>
                 )}
               </div>
-              <div class="flex items-center gap-1 shrink-0">
+              <div class="notif-popover-actions">
                 {state.unreadCount > 0 && (
                   <button
                     type="button"
                     disabled={busyAll}
                     onClick={() => void handleMarkAllRead()}
-                    class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white whitespace-nowrap"
+                    class="notif-mark-all-btn"
                   >
                     <CheckCheck size={13} />
                     Mark all read
@@ -385,25 +369,25 @@ export function NotificationBell({
                   type="button"
                   aria-label="Close notifications"
                   onClick={() => setOpen(false)}
-                  class="rounded-md p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
+                  class="notif-close-btn"
                 >
                   <X size={15} />
                 </button>
               </div>
             </div>
 
-            <div class="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+            <div class="notif-popover-body">
               {state.loading && state.notifications.length === 0 ? (
-                <div class="flex items-center justify-center gap-2 py-8 text-xs text-slate-500 dark:text-slate-400">
-                  <Loader2 size={15} class="animate-spin" />
+                <div class="notif-state-loading">
+                  <Loader2 size={15} class="spin" />
                   Loading notifications...
                 </div>
               ) : state.error && state.notifications.length === 0 ? (
-                <div class="px-4 py-6 text-center text-xs text-red-600 dark:text-red-400">{state.error}</div>
+                <div class="notif-state-error">{state.error}</div>
               ) : state.notifications.length === 0 ? (
-                <div class="px-4 py-8 text-center">
-                  <p class="text-sm font-medium text-slate-700 dark:text-slate-200">All caught up</p>
-                  <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                <div class="notif-state-empty">
+                  <p class="notif-state-empty-title">All caught up</p>
+                  <p class="notif-state-empty-sub">
                     Part Received alerts for your jobs will appear here.
                   </p>
                 </div>
@@ -422,44 +406,42 @@ export function NotificationBell({
                           handleRowClick(n);
                         }
                       }}
-                      class={`w-full cursor-pointer px-3.5 py-2.5 text-left transition-colors hover:bg-slate-50 dark:hover:bg-slate-800/70 ${
-                        isUnread ? "bg-slate-50/90 dark:bg-slate-800/40" : ""
-                      }`}
+                      class={`notif-item${isUnread ? " is-unread" : ""}`}
                     >
-                      <div class="flex items-start justify-between gap-2">
-                        <div class="min-w-0 flex-1">
-                          <div class="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs">
+                      <div class="notif-item-row">
+                        <div class="notif-item-main">
+                          <div class="notif-item-head">
                             {n.job_identifier && (
-                              <span class="font-mono font-semibold text-slate-900 tabular-nums dark:text-white">
+                              <span class="notif-item-job tabular-nums">
                                 {n.job_identifier}
                               </span>
                             )}
                             {n.customer_name && (
                               <>
-                                <span class="text-slate-400">·</span>
-                                <span class="font-medium text-slate-700 truncate dark:text-slate-200">
+                                <span class="notif-item-dot">·</span>
+                                <span class="notif-item-customer">
                                   {n.customer_name}
                                 </span>
                               </>
                             )}
                             {isUnread && (
-                              <span class="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                              <span class="notif-new-badge">
                                 · New
                               </span>
                             )}
                           </div>
-                          <p class="mt-0.5 text-xs leading-snug text-slate-600 dark:text-slate-300">
+                          <p class="notif-item-msg">
                             {n.message}
                           </p>
-                          <div class="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400">
+                          <div class="notif-item-meta">
                             {n.mpn && (
-                              <span class="font-mono tabular-nums">MPN {n.mpn}</span>
+                              <span class="mono-num tabular-nums">MPN {n.mpn}</span>
                             )}
                             {n.box_code && (
                               <button
                                 type="button"
                                 onClick={(e) => handleBoxLinkClick(e, n)}
-                                class="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[11px] font-semibold text-slate-700 hover:border-slate-300 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700 tabular-nums"
+                                class="notif-box-chip tabular-nums"
                                 title={`Open Parts Box ${n.box_code}`}
                               >
                                 <Box size={11} />
@@ -467,7 +449,7 @@ export function NotificationBell({
                                 <ExternalLink size={10} />
                               </button>
                             )}
-                            <span class="ml-auto tabular-nums">{formatNotifTime(n.created_at)}</span>
+                            <span class="notif-item-time tabular-nums">{formatNotifTime(n.created_at)}</span>
                           </div>
                         </div>
                       </div>

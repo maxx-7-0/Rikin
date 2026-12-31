@@ -1370,12 +1370,86 @@ export interface CustomerCreditRecord {
   created_at: string;
 }
 
+export type GlobalSearchScope = "all" | "jobs" | "customers" | "assets" | "quotes" | "invoices" | "materials";
+
+export interface GlobalSearchCounts {
+  jobs: number;
+  customers: number;
+  assets: number;
+  quotes: number;
+  invoices: number;
+  materials: number;
+}
+
 export interface GlobalSearchResults {
-  jobs: Array<{ id: string; identifier: string; status: string; scheduled_date: string; address: string; customer_name?: string; service_type_name?: string }>;
-  customers: Array<{ id: string; name: string; phone: string; email: string; address: string; city: string }>;
-  assets: Array<{ id: string; name: string; serial_number: string; manufacturer: string; model: string; status: string; customer_name?: string; site_name?: string }>;
-  quotes: Array<{ id: string; identifier: string; title: string; status: string; customer_name?: string }>;
-  invoices: Array<{ id: string; identifier: string; status: string; total: number; due_date: string; customer_name?: string }>;
+  jobs: Array<{
+    id: string;
+    identifier: string;
+    status: string;
+    scheduled_date: string;
+    address: string;
+    warranty_claim_number?: string;
+    approval_number?: string;
+    customer_name?: string;
+    service_type_name?: string;
+    matchedField?: string;
+    matchedValue?: string;
+  }>;
+  customers: Array<{
+    id: string;
+    name: string;
+    phone: string;
+    email: string;
+    address: string;
+    city: string;
+    matchedField?: string;
+    matchedValue?: string;
+  }>;
+  assets: Array<{
+    id: string;
+    name: string;
+    serial_number: string;
+    manufacturer: string;
+    model: string;
+    status: string;
+    customer_name?: string;
+    site_name?: string;
+    matchedField?: string;
+    matchedValue?: string;
+  }>;
+  quotes: Array<{
+    id: string;
+    identifier: string;
+    title: string;
+    status: string;
+    customer_name?: string;
+    matchedField?: string;
+    matchedValue?: string;
+  }>;
+  invoices: Array<{
+    id: string;
+    identifier: string;
+    status: string;
+    total: number;
+    due_date: string;
+    customer_name?: string;
+    matchedField?: string;
+    matchedValue?: string;
+  }>;
+  materials?: Array<{
+    id: string;
+    name: string;
+    sku: string;
+    part_number: string;
+    part_code?: string;
+    supplier?: string;
+    in_stock: number;
+    unit: string;
+    retail_price?: number;
+    matchedField?: string;
+    matchedValue?: string;
+  }>;
+  counts?: GlobalSearchCounts;
 }
 
 export interface Stats {

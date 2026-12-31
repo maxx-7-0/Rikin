@@ -110,6 +110,8 @@ export async function ensureFsmMigrations(): Promise<void> {
     await ensureColumn("jobs", "warranty_claim_number", "TEXT NOT NULL DEFAULT ''");
     await ensureColumn("jobs", "approval_number", "TEXT NOT NULL DEFAULT ''");
     await run("CREATE INDEX IF NOT EXISTS idx_jobs_warranty_claim ON jobs(warranty_claim_number)");
+    await run("CREATE INDEX IF NOT EXISTS idx_jobs_approval_number ON jobs(approval_number)");
+    await run("CREATE INDEX IF NOT EXISTS idx_assets_serial_number ON assets(serial_number)");
 
     // Barcode/SKU lookup column on materials
     await ensureColumn("materials", "sku", "TEXT DEFAULT ''");

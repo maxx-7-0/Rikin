@@ -17,8 +17,10 @@ import {
   Loader2,
   Lock,
   MapPin,
+  Maximize2,
   MessageSquare,
   MessageSquareWarning,
+  Minimize2,
   Navigation,
   Package,
   Phone,
@@ -152,7 +154,22 @@ export function DispatchBoard() {
   mapScopeStateRef.current = { mode: mapDateMode, from: mapDateFrom, to: mapDateTo };
   const [selectedStatuses, setSelectedStatuses] = useState<string[]>([]);
   const [openFilterMenu, setOpenFilterMenu] = useState<"date" | "status" | "tech" | null>(null);
+  const [mapExpanded, setMapExpanded] = useState<boolean>(() => {
+    try {
+      return window.sessionStorage.getItem("rikin_dispatch_map_expanded") === "1";
+    } catch {
+      return false;
+    }
+  });
   const filterBarRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    try {
+      window.sessionStorage.setItem("rikin_dispatch_map_expanded", mapExpanded ? "1" : "0");
+    } catch {
+      // Ignore storage quota / private mode errors
+    }
+  }, [mapExpanded]);
   const [tagFilterIds, setTagFilterIds] = useState<string[]>([]);
   const [tagMatchMode, setTagMatchMode] = useState<TagMatchMode>("any");
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
@@ -1015,7 +1032,7 @@ export function DispatchBoard() {
   const unpinnedCount = activeMapSourceJobs.filter((j) => (j.lat == null || j.lng == null) && j.address?.trim()).length;
 
   return (
-    <div class="dispatch-page">
+    <div class={`dispatch-page${mapExpanded ? " is-map-expanded" : ""}`}>
       <div class="dispatch-header">
         <div class="dispatch-header-left">
           <h1>Dispatch Board</h1>
@@ -1184,8 +1201,8 @@ export function DispatchBoard() {
       )}
 
       {/* Split-screen workspace: Gantt Timeline + Live Interactive Map */}
-      <div class="dispatch-split">
-        {/* LEFT: Drag-and-Drop Technician Timeline */}
+      <div class={`dispatch-split${mapExpanded ? " is-map-expanded" : ""}`}>
+        {/* LEFT (or BELOW when map expanded): Drag-and-Drop Technician Timeline */}
         <div class="dispatch-timeline-pane" data-tour="dispatch-board-lanes">
           {/* Unassigned Queue Lane */}
           <div
@@ -1791,6 +1808,21 @@ export function DispatchBoard() {
                   Reset
                 </button>
               )}
+              <button
+                type="button"
+                class={`btn btn-sm dispatch-map-expand-btn${mapExpanded ? " is-active" : ""}`}
+                aria-pressed={mapExpanded}
+                aria-label={mapExpanded ? "Return to split view" : "Expand map across workspace"}
+                title={
+                  mapExpanded
+                    ? "Return to side-by-side split view"
+                    : "Expand map across workspace (moves dispatch timeline below)"
+                }
+                onClick={() => setMapExpanded((prev) => !prev)}
+              >
+                {mapExpanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+                <span>{mapExpanded ? "Split View" : "Expand Map"}</span>
+              </button>
             </div>
           </div>
 

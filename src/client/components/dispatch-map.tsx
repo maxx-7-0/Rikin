@@ -258,6 +258,26 @@ export function DispatchMap({
     };
   }, [engine]);
 
+  // Repaint Leaflet tiles cleanly whenever the map container expands, collapses, or resizes
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let rafId = 0;
+    const observer = new ResizeObserver(() => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(() => {
+        if (lMapRef.current) {
+          lMapRef.current.invalidateSize({ animate: false });
+        }
+      });
+    });
+    observer.observe(el);
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      observer.disconnect();
+    };
+  }, [engine]);
+
   const syncGoogleMap = () => {
     const map = gMapRef.current;
     const markerLib = gMarkerLibRef.current;

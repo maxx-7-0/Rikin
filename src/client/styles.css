@@ -1479,12 +1479,34 @@ button.stat-card:hover { background: var(--surface-sunken); box-shadow: var(--sh
   font-weight: 500;
 }
 
+.dispatch-page.is-map-expanded {
+  height: auto;
+  min-height: calc(100dvh - 8px);
+}
+
 .dispatch-split {
   display: grid;
   grid-template-columns: minmax(0, 1.3fr) minmax(340px, 0.9fr);
   gap: 14px;
   flex: 1;
   min-height: 0;
+}
+
+.dispatch-split.is-map-expanded {
+  grid-template-columns: 1fr;
+  flex: 0 0 auto;
+}
+
+.dispatch-split.is-map-expanded .dispatch-map-pane {
+  order: -1;
+  height: clamp(540px, calc(100dvh - 220px), 840px);
+  min-height: 540px;
+}
+
+.dispatch-split.is-map-expanded .dispatch-timeline-pane {
+  order: 1;
+  min-height: 360px;
+  overflow: visible;
 }
 
 .dispatch-timeline-pane {
@@ -1891,6 +1913,23 @@ button.stat-card:hover { background: var(--surface-sunken); box-shadow: var(--sh
   font-weight: 600;
   padding: 2px 4px;
   white-space: nowrap;
+}
+.dispatch-map-expand-btn {
+  min-height: 30px;
+  padding: 4px 9px;
+  font-size: 12px;
+  font-weight: 600;
+  gap: 5px;
+  white-space: nowrap;
+}
+.dispatch-map-expand-btn.is-active {
+  background: var(--accent-tint, var(--info-tint));
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.dispatch-map-expand-btn.is-active:hover {
+  background: var(--accent-tint, var(--info-tint));
+  border-color: var(--accent-hover);
 }
 .dispatch-map-stage {
   position: relative;
@@ -2753,6 +2792,9 @@ button.stat-card:hover { background: var(--surface-sunken); box-shadow: var(--sh
   .dispatch-page { height: auto; }
   .dispatch-split { grid-template-columns: 1fr; }
   .dispatch-map-pane, .dispatch-map-wrap, .dispatch-map-canvas { min-height: 380px; height: 380px; }
+  .dispatch-split.is-map-expanded .dispatch-map-pane { height: clamp(460px, 72dvh, 720px); min-height: 460px; }
+  .dispatch-split.is-map-expanded .dispatch-map-wrap,
+  .dispatch-split.is-map-expanded .dispatch-map-canvas { height: 100%; min-height: 400px; }
   .field-active-layout { grid-template-columns: 1fr; }
 }
 @media (max-width: 640px) {

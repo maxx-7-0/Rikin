@@ -29,7 +29,7 @@ import {
   sanitizeNullablePositivePrice,
 } from "./lib/inventory-pricing.js";
 import { ensureAiSchema } from "./lib/ai-provider.js";
-import { canViewWholesaleCosts, checkPermission, redactWholesaleFields } from "./middleware/permissions.js";
+import { canViewWholesaleCosts, checkPermission, getSessionFromContext, redactWholesaleFields } from "./middleware/permissions.js";
 import { ensureCustomizationSchema, getEntityTagsMap } from "./fsm-customization.js";
 import { parseCustomFieldsJson } from "../shared/field-rules.js";
 import { isFieldScopedSession } from "../shared/permissions.js";
@@ -4648,8 +4648,154 @@ fsmSuiteApp.openapi(
 );
 
 // ════════════════════════════════════════════════════════════════════
-// 12. GLOBAL SEARCH ACROSS JOBS, CUSTOMERS, ASSETS, QUOTES & INVOICES
+// 12. GLOBAL SEARCH WORKSPACE (JOBS, CUSTOMERS, ASSETS, QUOTES, INVOICES & MATERIALS)
 // ════════════════════════════════════════════════════════════════════
+
+const SEARCH_SCOPES = ["all", "jobs", "customers", "assets", "quotes", "invoices", "materials"] as const;
+type SearchScope = (typeof SEARCH_SCOPES)[number];
+
+const STANDARD_SEARCH_FIELDS = new Set([
+  "any",
+  "identifier",
+  "warranty_claim_number",
+  "approval_number",
+  "serial_number",
+  "model_number",
+  "phone",
+  "email",
+  "address",
+]);
+
+const SAFE_CUSTOM_FIELD_KEY_RE = /^[A-Za-z0-9_.-]{1,80}$/;
+
+function escapeSearchLike(raw: string): string {
+  return raw.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_");
+}
+
+function normalizeSearchCode(raw: string): string {
+  return raw.toLowerCase().replace(/[\s\-()./]+/g, "");
+}
+
+function sqlNorm(expr: string): string {
+  return `LOWER(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(${expr}, ''), ' ', ''), '-', ''), '(', ''), ')', ''), '.', ''), '/', ''))`;
+}
+
+function truncateMatchValue(val: unknown, maxLen = 80): string {
+  const str = String(val ?? "").replace(/\s+/g, " ").trim();
+  if (str.length <= maxLen) return str;
+  return `${str.slice(0, maxLen - 1)}…`;
+}
+
+function matchesTextOrCode(
+  rawValue: unknown,
+  qLower: string,
+  normQ: string,
+  useNormalized: boolean,
+): boolean {
+  const str = String(rawValue ?? "").trim();
+  if (!str) return false;
+  if (!qLower) return true;
+  if (str.toLowerCase().includes(qLower)) return true;
+  if (useNormalized && normQ.length >= 2 && normalizeSearchCode(str).includes(normQ)) return true;
+  return false;
+}
+
+function parseSafeCustomFields(raw: unknown): Record<string, unknown> {
+  if (typeof raw !== "string" || !raw.trim()) return {};
+  try {
+    return parseCustomFieldsJson(raw);
+  } catch {
+    return {};
+  }
+}
+
+function findCustomFieldMatch(
+  rawJson: unknown,
+  qLower: string,
+  normQ: string,
+  customKeyFilter: string | null,
+  labelMap: Map<string, string>,
+): { matchedField: string; matchedValue: string } | null {
+  const cf = parseSafeCustomFields(rawJson);
+  const entries = customKeyFilter
+    ? (Object.prototype.hasOwnProperty.call(cf, customKeyFilter) ? [[customKeyFilter, cf[customKeyFilter]] as const] : [])
+    : Object.entries(cf);
+
+  for (const [key, val] of entries) {
+    if (val === null || val === undefined || typeof val === "object") continue;
+    const text = String(val).trim();
+    if (!text) continue;
+    if (!qLower || matchesTextOrCode(text, qLower, normQ, true)) {
+      const label = labelMap.get(key) || key;
+      return {
+        matchedField: `Custom: ${label}`,
+        matchedValue: truncateMatchValue(text),
+      };
+    }
+  }
+  return null;
+}
+
+function buildTextPredicate(
+  expr: string,
+  likePattern: string,
+  normPattern: string | null,
+  useNormalized: boolean,
+): { sql: string; params: unknown[] } {
+  if (useNormalized && normPattern) {
+    return {
+      sql: `(LOWER(COALESCE(${expr}, '')) LIKE ? ESCAPE '\\' OR ${sqlNorm(expr)} LIKE ? ESCAPE '\\')`,
+      params: [likePattern, normPattern],
+    };
+  }
+  return {
+    sql: `LOWER(COALESCE(${expr}, '')) LIKE ? ESCAPE '\\'`,
+    params: [likePattern],
+  };
+}
+
+function buildAnyCustomFieldPredicate(
+  colExpr: string,
+  likePattern: string,
+  normPattern: string | null,
+): { sql: string; params: unknown[] } {
+  if (normPattern) {
+    return {
+      sql: `(json_valid(COALESCE(${colExpr}, '')) = 1 AND EXISTS (SELECT 1 FROM json_each(${colExpr}) je WHERE je.type IN ('text', 'integer', 'real') AND (LOWER(CAST(je.value AS TEXT)) LIKE ? ESCAPE '\\' OR ${sqlNorm("CAST(je.value AS TEXT)")} LIKE ? ESCAPE '\\')))`,
+      params: [likePattern, normPattern],
+    };
+  }
+  return {
+    sql: `(json_valid(COALESCE(${colExpr}, '')) = 1 AND EXISTS (SELECT 1 FROM json_each(${colExpr}) je WHERE je.type IN ('text', 'integer', 'real') AND LOWER(CAST(je.value AS TEXT)) LIKE ? ESCAPE '\\'))`,
+    params: [likePattern],
+  };
+}
+
+function buildSpecificCustomFieldPredicate(
+  colExpr: string,
+  customKey: string,
+  qLower: string,
+  likePattern: string,
+  normPattern: string | null,
+): { sql: string; params: unknown[] } {
+  const jsonPath = `$."${customKey}"`;
+  if (!qLower) {
+    return {
+      sql: `(json_valid(COALESCE(${colExpr}, '')) = 1 AND TRIM(CAST(COALESCE(json_extract(${colExpr}, ?), '') AS TEXT)) != '')`,
+      params: [jsonPath],
+    };
+  }
+  if (normPattern) {
+    return {
+      sql: `(json_valid(COALESCE(${colExpr}, '')) = 1 AND (LOWER(CAST(COALESCE(json_extract(${colExpr}, ?), '') AS TEXT)) LIKE ? ESCAPE '\\' OR ${sqlNorm(`CAST(COALESCE(json_extract(${colExpr}, ?), '') AS TEXT)`)} LIKE ? ESCAPE '\\'))`,
+      params: [jsonPath, likePattern, jsonPath, normPattern],
+    };
+  }
+  return {
+    sql: `(json_valid(COALESCE(${colExpr}, '')) = 1 AND LOWER(CAST(COALESCE(json_extract(${colExpr}, ?), '') AS TEXT)) LIKE ? ESCAPE '\\')`,
+    params: [jsonPath, likePattern],
+  };
+}
 
 fsmSuiteApp.openapi(
   createRoute({
@@ -4657,67 +4803,1006 @@ fsmSuiteApp.openapi(
     path: "/api/search",
     request: {
       query: z.object({
-        q: z.string().trim().min(2).max(120),
+        q: z.string().trim().max(120).optional().default(""),
+        scope: z.enum(SEARCH_SCOPES).optional().default("all"),
+        field: z.string().trim().max(100).optional().default("any"),
+        status: z.string().trim().max(60).optional().default(""),
+        serviceTypeId: z.string().trim().max(80).optional().default(""),
+        dispatchSource: z.string().trim().max(120).optional().default(""),
+        techId: z.string().trim().max(80).optional().default(""),
+        dateFrom: z.string().trim().max(32).optional().default(""),
+        dateTo: z.string().trim().max(32).optional().default(""),
+        limit: z.coerce.number().int().min(1).max(50).optional().default(12),
       }),
     },
     responses: {
-      200: { description: "Grouped operational search results", content: json(z.any()) },
+      200: { description: "Grouped operational search results with match-reason metadata and counts", content: json(z.any()) },
+      400: { description: "Invalid search parameters", content: json(ErrorSchema) },
     },
   }),
   async (c) => {
-    const { q } = c.req.valid("query");
-    const like = `%${q}%`;
+    await ensureCustomizationSchema();
+    const params = c.req.valid("query");
+    const q = params.q.trim();
+    const scope: SearchScope = params.scope;
+    const rawField = params.field || "any";
 
-    const [jobs, customers, assets, quotes, invoices] = await Promise.all([
-      query<Record<string, unknown>>(
-        `SELECT j.id, j.identifier, j.status, j.scheduled_date, j.address, c.name AS customer_name, st.name AS service_type_name
-         FROM jobs j
-         LEFT JOIN customers c ON c.id = j.customer_id
-         LEFT JOIN service_types st ON st.id = j.service_type_id
-         WHERE j.identifier LIKE ? OR c.name LIKE ? OR j.address LIKE ? OR j.notes LIKE ?
-         ORDER BY j.scheduled_date DESC
-         LIMIT 6`,
-        [like, like, like, like],
-      ),
-      query<Record<string, unknown>>(
-        `SELECT id, name, phone, email, address, city
+    let customKey: string | null = null;
+    if (rawField.startsWith("custom:")) {
+      const candidate = rawField.slice("custom:".length).trim();
+      if (!SAFE_CUSTOM_FIELD_KEY_RE.test(candidate)) {
+        return c.json({ error: "Invalid custom field key" }, 400);
+      }
+      customKey = candidate;
+    } else if (!STANDARD_SEARCH_FIELDS.has(rawField)) {
+      return c.json({ error: "Invalid search field target" }, 400);
+    }
+
+    const hasTicketFilters = Boolean(
+      params.status || params.serviceTypeId || params.dispatchSource || params.techId || params.dateFrom || params.dateTo,
+    );
+    const hasStructuredFilter = hasTicketFilters || rawField !== "any";
+
+    if (q.length === 0 && !hasStructuredFilter) {
+      return c.json({ error: "Enter at least 2 characters or apply a filter." }, 400);
+    }
+    if (q.length === 1 && !hasStructuredFilter) {
+      return c.json({ error: "Enter at least 2 characters or apply a filter." }, 400);
+    }
+
+    const session = await getSessionFromContext(c);
+    const allowCosts = await canViewWholesaleCosts(c);
+    const isAdminOrUnscoped = !session || session.isSystemAdmin;
+    const perms = session?.effectivePermissions;
+
+    const canReadJobs = isAdminOrUnscoped || Boolean(perms?.["tab.jobs"] || perms?.["tab.dispatch"]);
+    const canReadCustomers = isAdminOrUnscoped || Boolean(perms?.["tab.customers"]);
+    const canReadAssets = isAdminOrUnscoped || Boolean(perms?.["tab.customers"] || perms?.["tab.jobs"]);
+    const canReadQuotes = isAdminOrUnscoped || Boolean(perms?.["tab.jobs"] || perms?.["action.quotes.create_send"]);
+    const canReadInvoices = isAdminOrUnscoped || Boolean(perms?.["tab.jobs"] || perms?.["action.payments.collect"]);
+    const canReadMaterials =
+      isAdminOrUnscoped || Boolean(perms?.["tab.inventory"] || perms?.["tab.boxes"] || perms?.["tab.rmas"]);
+    const fieldScopedTechId = session && isFieldScopedSession(session) ? session.technicianId : null;
+
+    const qLower = q.toLowerCase();
+    const escapedLike = `%${escapeSearchLike(qLower)}%`;
+    const normQ = normalizeSearchCode(q);
+    const normLike = normQ.length >= 2 ? `%${escapeSearchLike(normQ)}%` : null;
+
+    // Load custom field display labels for match-reason badges
+    const cfDefs = await query<{ entity_type: string; field_key: string; display_label: string }>(
+      "SELECT entity_type, field_key, display_label FROM custom_field_definitions",
+    ).catch(() => []);
+    const labelMaps: Record<string, Map<string, string>> = {
+      job: new Map(),
+      customer: new Map(),
+      asset: new Map(),
+      material: new Map(),
+    };
+    for (const def of cfDefs) {
+      if (labelMaps[def.entity_type]) {
+        labelMaps[def.entity_type].set(def.field_key, def.display_label || def.field_key);
+      }
+    }
+
+    const combineOr = (clauses: Array<{ sql: string; params: unknown[] }>) => ({
+      sql: `(${clauses.map((cl) => cl.sql).join(" OR ")})`,
+      params: clauses.flatMap((cl) => cl.params),
+    });
+
+    // ── 1. JOBS ───────────────────────────────────────────────────────
+    const runJobsSearch = async () => {
+      if (!canReadJobs) return { count: 0, rows: [] as Record<string, unknown>[] };
+
+      const whereParts: string[] = [];
+      const whereParams: unknown[] = [];
+
+      if (fieldScopedTechId) {
+        whereParts.push("j.technician_id = ?");
+        whereParams.push(fieldScopedTechId);
+      }
+      if (params.status) {
+        whereParts.push("LOWER(j.status) = LOWER(?)");
+        whereParams.push(params.status);
+      }
+      if (params.serviceTypeId) {
+        whereParts.push("j.service_type_id = ?");
+        whereParams.push(params.serviceTypeId);
+      }
+      if (params.techId) {
+        whereParts.push("j.technician_id = ?");
+        whereParams.push(params.techId);
+      }
+      if (params.dispatchSource) {
+        whereParts.push(
+          `(json_valid(COALESCE(j.custom_fields, '')) = 1 AND (LOWER(TRIM(CAST(COALESCE(json_extract(j.custom_fields, '$.dispatch_source'), '') AS TEXT))) = LOWER(?) OR LOWER(TRIM(CAST(COALESCE(json_extract(j.custom_fields, '$.cf_dispatch_source'), '') AS TEXT))) = LOWER(?)))`,
+        );
+        whereParams.push(params.dispatchSource, params.dispatchSource);
+      }
+      const effectiveDateExpr = "substr(COALESCE(NULLIF(j.scheduled_date, ''), j.created_at), 1, 10)";
+      if (params.dateFrom) {
+        whereParts.push(`${effectiveDateExpr} >= ?`);
+        whereParams.push(params.dateFrom);
+      }
+      if (params.dateTo) {
+        whereParts.push(`${effectiveDateExpr} <= ?`);
+        whereParams.push(params.dateTo);
+      }
+
+      // Field / text matching
+      if (customKey) {
+        const pred = buildSpecificCustomFieldPredicate("j.custom_fields", customKey, qLower, escapedLike, normLike);
+        whereParts.push(pred.sql);
+        whereParams.push(...pred.params);
+      } else if (rawField !== "any") {
+        const orList: Array<{ sql: string; params: unknown[] }> = [];
+        if (!qLower) {
+          switch (rawField) {
+            case "identifier":
+              orList.push({ sql: "TRIM(COALESCE(j.identifier, '')) != ''", params: [] });
+              break;
+            case "warranty_claim_number":
+              orList.push({ sql: "TRIM(COALESCE(j.warranty_claim_number, '')) != ''", params: [] });
+              break;
+            case "approval_number":
+              orList.push({ sql: "TRIM(COALESCE(j.approval_number, '')) != ''", params: [] });
+              break;
+            case "serial_number":
+              orList.push({ sql: "TRIM(COALESCE(j.serial_number, '')) != ''", params: [] });
+              orList.push({ sql: "TRIM(COALESCE(a.serial_number, '')) != ''", params: [] });
+              break;
+            case "model_number":
+              orList.push({ sql: "TRIM(COALESCE(j.model_number, '')) != ''", params: [] });
+              orList.push({ sql: "TRIM(COALESCE(a.model, '')) != ''", params: [] });
+              break;
+            case "phone":
+              orList.push({ sql: "TRIM(COALESCE(c.phone, '')) != ''", params: [] });
+              break;
+            case "email":
+              orList.push({ sql: "TRIM(COALESCE(c.email, '')) != ''", params: [] });
+              break;
+            case "address":
+              orList.push({ sql: "TRIM(COALESCE(j.address, '')) != ''", params: [] });
+              orList.push({ sql: "TRIM(COALESCE(c.address, '')) != ''", params: [] });
+              break;
+          }
+        } else {
+          switch (rawField) {
+            case "identifier":
+              orList.push(buildTextPredicate("j.identifier", escapedLike, normLike, true));
+              break;
+            case "warranty_claim_number":
+              orList.push(buildTextPredicate("j.warranty_claim_number", escapedLike, normLike, true));
+              break;
+            case "approval_number":
+              orList.push(buildTextPredicate("j.approval_number", escapedLike, normLike, true));
+              break;
+            case "serial_number":
+              orList.push(buildTextPredicate("j.serial_number", escapedLike, normLike, true));
+              orList.push(buildTextPredicate("a.serial_number", escapedLike, normLike, true));
+              break;
+            case "model_number":
+              orList.push(buildTextPredicate("j.model_number", escapedLike, normLike, true));
+              orList.push(buildTextPredicate("a.model", escapedLike, normLike, true));
+              break;
+            case "phone":
+              orList.push(buildTextPredicate("c.phone", escapedLike, normLike, true));
+              break;
+            case "email":
+              orList.push(buildTextPredicate("c.email", escapedLike, null, false));
+              break;
+            case "address":
+              orList.push(buildTextPredicate("j.address", escapedLike, null, false));
+              orList.push(buildTextPredicate("c.address", escapedLike, null, false));
+              orList.push(buildTextPredicate("c.city", escapedLike, null, false));
+              break;
+          }
+        }
+        if (orList.length > 0) {
+          const combined = combineOr(orList);
+          whereParts.push(combined.sql);
+          whereParams.push(...combined.params);
+        }
+      } else if (qLower) {
+        const orList: Array<{ sql: string; params: unknown[] }> = [
+          buildTextPredicate("j.identifier", escapedLike, normLike, true),
+          buildTextPredicate("j.warranty_claim_number", escapedLike, normLike, true),
+          buildTextPredicate("j.approval_number", escapedLike, normLike, true),
+          buildTextPredicate("j.serial_number", escapedLike, normLike, true),
+          buildTextPredicate("j.model_number", escapedLike, normLike, true),
+          buildTextPredicate("j.address", escapedLike, null, false),
+          buildTextPredicate("j.notes", escapedLike, null, false),
+          buildTextPredicate("j.completion_notes", escapedLike, null, false),
+          buildTextPredicate("j.status", escapedLike, null, false),
+          buildTextPredicate("st.name", escapedLike, null, false),
+          buildTextPredicate("c.name", escapedLike, null, false),
+          buildTextPredicate("c.phone", escapedLike, normLike, true),
+          buildTextPredicate("c.email", escapedLike, null, false),
+          buildTextPredicate("c.address", escapedLike, null, false),
+          buildTextPredicate("a.serial_number", escapedLike, normLike, true),
+          buildTextPredicate("a.model", escapedLike, normLike, true),
+          buildTextPredicate("a.manufacturer", escapedLike, null, false),
+          buildTextPredicate("a.name", escapedLike, null, false),
+          buildAnyCustomFieldPredicate("j.custom_fields", escapedLike, normLike),
+        ];
+        const combined = combineOr(orList);
+        whereParts.push(combined.sql);
+        whereParams.push(...combined.params);
+      }
+
+      const fromJoin = `
+        FROM jobs j
+        LEFT JOIN customers c ON c.id = j.customer_id
+        LEFT JOIN service_types st ON st.id = j.service_type_id
+        LEFT JOIN assets a ON a.id = j.asset_id
+      `;
+      const whereSql = whereParts.length > 0 ? `WHERE ${whereParts.join(" AND ")}` : "";
+
+      const countRow = await get<{ cnt: number }>(`SELECT COUNT(*) AS cnt ${fromJoin} ${whereSql}`, whereParams);
+      const count = Number(countRow?.cnt || 0);
+      if (count === 0 || (scope !== "all" && scope !== "jobs")) {
+        return { count, rows: [] as Record<string, unknown>[] };
+      }
+
+      const rawRows = await query<Record<string, unknown>>(
+        `SELECT j.id, j.identifier, j.status, j.scheduled_date, j.created_at, j.address,
+                j.warranty_claim_number, j.approval_number, j.serial_number AS job_serial_number,
+                j.model_number AS job_model_number, j.notes, j.completion_notes, j.custom_fields,
+                c.name AS customer_name, c.phone AS customer_phone, c.email AS customer_email,
+                c.address AS customer_address, c.city AS customer_city,
+                st.name AS service_type_name,
+                a.serial_number AS asset_serial_number, a.model AS asset_model,
+                a.manufacturer AS asset_manufacturer, a.name AS asset_name
+         ${fromJoin}
+         ${whereSql}
+         ORDER BY ${effectiveDateExpr} DESC, j.created_at DESC
+         LIMIT ?`,
+        [...whereParams, params.limit],
+      );
+
+      const rows = rawRows.map((r) => {
+        let matchedField: string | undefined;
+        let matchedValue: string | undefined;
+
+        const pick = (label: string, val: unknown, useNorm = false): boolean => {
+          if (matchesTextOrCode(val, qLower, normQ, useNorm)) {
+            matchedField = label;
+            matchedValue = truncateMatchValue(val);
+            return true;
+          }
+          return false;
+        };
+
+        if (customKey) {
+          const cfHit = findCustomFieldMatch(r.custom_fields, qLower, normQ, customKey, labelMaps.job);
+          if (cfHit) {
+            matchedField = cfHit.matchedField;
+            matchedValue = cfHit.matchedValue;
+          }
+        } else if (rawField !== "any") {
+          switch (rawField) {
+            case "identifier":
+              pick("Ticket #", r.identifier, true);
+              break;
+            case "warranty_claim_number":
+              pick("Warranty #", r.warranty_claim_number, true);
+              break;
+            case "approval_number":
+              pick("Approval #", r.approval_number, true);
+              break;
+            case "serial_number":
+              pick("Serial #", r.asset_serial_number, true) || pick("Serial #", r.job_serial_number, true);
+              break;
+            case "model_number":
+              pick("Model #", r.asset_model, true) || pick("Model #", r.job_model_number, true);
+              break;
+            case "phone":
+              pick("Customer Phone", r.customer_phone, true);
+              break;
+            case "email":
+              pick("Customer Email", r.customer_email, false);
+              break;
+            case "address":
+              pick("Address", r.address, false) || pick("Customer Address", r.customer_address, false) || pick("City", r.customer_city, false);
+              break;
+          }
+        } else if (qLower) {
+          pick("Ticket #", r.identifier, true) ||
+            pick("Warranty #", r.warranty_claim_number, true) ||
+            pick("Approval #", r.approval_number, true) ||
+            pick("Serial #", r.asset_serial_number, true) ||
+            pick("Serial #", r.job_serial_number, true) ||
+            pick("Model #", r.asset_model, true) ||
+            pick("Model #", r.job_model_number, true) ||
+            pick("Customer", r.customer_name, false) ||
+            pick("Customer Phone", r.customer_phone, true) ||
+            pick("Customer Email", r.customer_email, false) ||
+            pick("Service Type", r.service_type_name, false) ||
+            pick("Equipment", r.asset_name, false) ||
+            pick("Manufacturer", r.asset_manufacturer, false) ||
+            pick("Address", r.address, false) ||
+            pick("Customer Address", r.customer_address, false) ||
+            (() => {
+              const cfHit = findCustomFieldMatch(r.custom_fields, qLower, normQ, null, labelMaps.job);
+              if (cfHit) {
+                matchedField = cfHit.matchedField;
+                matchedValue = cfHit.matchedValue;
+                return true;
+              }
+              return false;
+            })() ||
+            pick("Notes", r.notes, false) ||
+            pick("Completion Notes", r.completion_notes, false) ||
+            pick("Status", r.status, false);
+        } else if (params.dispatchSource) {
+          matchedField = "Dispatch Source";
+          matchedValue = truncateMatchValue(params.dispatchSource);
+        } else if (params.status) {
+          matchedField = "Status";
+          matchedValue = truncateMatchValue(r.status);
+        }
+
+        return {
+          id: r.id,
+          identifier: r.identifier,
+          status: r.status,
+          scheduled_date: r.scheduled_date,
+          address: r.address,
+          warranty_claim_number: r.warranty_claim_number || "",
+          approval_number: r.approval_number || "",
+          customer_name: r.customer_name || "",
+          service_type_name: r.service_type_name || "",
+          ...(matchedField ? { matchedField, matchedValue } : {}),
+        };
+      });
+
+      return { count, rows };
+    };
+
+    // ── 2. CUSTOMERS ──────────────────────────────────────────────────
+    const runCustomersSearch = async () => {
+      if (!canReadCustomers || hasTicketFilters) return { count: 0, rows: [] as Record<string, unknown>[] };
+      if (
+        !customKey &&
+        rawField !== "any" &&
+        rawField !== "phone" &&
+        rawField !== "email" &&
+        rawField !== "address"
+      ) {
+        return { count: 0, rows: [] as Record<string, unknown>[] };
+      }
+
+      const whereParts: string[] = [];
+      const whereParams: unknown[] = [];
+
+      if (customKey) {
+        const pred = buildSpecificCustomFieldPredicate("custom_fields", customKey, qLower, escapedLike, normLike);
+        whereParts.push(pred.sql);
+        whereParams.push(...pred.params);
+      } else if (rawField !== "any") {
+        const orList: Array<{ sql: string; params: unknown[] }> = [];
+        if (!qLower) {
+          if (rawField === "phone") orList.push({ sql: "TRIM(COALESCE(phone, '')) != ''", params: [] });
+          if (rawField === "email") orList.push({ sql: "TRIM(COALESCE(email, '')) != ''", params: [] });
+          if (rawField === "address") {
+            orList.push({ sql: "TRIM(COALESCE(address, '')) != ''", params: [] });
+            orList.push({ sql: "TRIM(COALESCE(city, '')) != ''", params: [] });
+          }
+        } else {
+          if (rawField === "phone") orList.push(buildTextPredicate("phone", escapedLike, normLike, true));
+          if (rawField === "email") orList.push(buildTextPredicate("email", escapedLike, null, false));
+          if (rawField === "address") {
+            orList.push(buildTextPredicate("address", escapedLike, null, false));
+            orList.push(buildTextPredicate("city", escapedLike, null, false));
+            orList.push(buildTextPredicate("state", escapedLike, null, false));
+            orList.push(buildTextPredicate("zip", escapedLike, normLike, true));
+          }
+        }
+        const combined = combineOr(orList);
+        whereParts.push(combined.sql);
+        whereParams.push(...combined.params);
+      } else if (qLower) {
+        const combined = combineOr([
+          buildTextPredicate("name", escapedLike, null, false),
+          buildTextPredicate("phone", escapedLike, normLike, true),
+          buildTextPredicate("email", escapedLike, null, false),
+          buildTextPredicate("address", escapedLike, null, false),
+          buildTextPredicate("city", escapedLike, null, false),
+          buildTextPredicate("state", escapedLike, null, false),
+          buildTextPredicate("zip", escapedLike, normLike, true),
+          buildTextPredicate("notes", escapedLike, null, false),
+          buildAnyCustomFieldPredicate("custom_fields", escapedLike, normLike),
+        ]);
+        whereParts.push(combined.sql);
+        whereParams.push(...combined.params);
+      }
+
+      const whereSql = whereParts.length > 0 ? `WHERE ${whereParts.join(" AND ")}` : "";
+      const countRow = await get<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM customers ${whereSql}`, whereParams);
+      const count = Number(countRow?.cnt || 0);
+      if (count === 0 || (scope !== "all" && scope !== "customers")) {
+        return { count, rows: [] as Record<string, unknown>[] };
+      }
+
+      const rawRows = await query<Record<string, unknown>>(
+        `SELECT id, name, phone, email, address, city, state, zip, notes, custom_fields
          FROM customers
-         WHERE name LIKE ? OR phone LIKE ? OR email LIKE ? OR address LIKE ? OR city LIKE ?
+         ${whereSql}
          ORDER BY name ASC
-         LIMIT 6`,
-        [like, like, like, like, like],
-      ),
-      query<Record<string, unknown>>(
-        `SELECT a.id, a.name, a.serial_number, a.manufacturer, a.model, a.status, c.name AS customer_name, s.name AS site_name
-         FROM assets a
-         LEFT JOIN customers c ON c.id = a.customer_id
-         LEFT JOIN sites s ON s.id = a.site_id
-         WHERE a.name LIKE ? OR a.serial_number LIKE ? OR a.manufacturer LIKE ? OR a.model LIKE ? OR c.name LIKE ?
+         LIMIT ?`,
+        [...whereParams, params.limit],
+      );
+
+      const rows = rawRows.map((r) => {
+        let matchedField: string | undefined;
+        let matchedValue: string | undefined;
+        const pick = (label: string, val: unknown, useNorm = false): boolean => {
+          if (matchesTextOrCode(val, qLower, normQ, useNorm)) {
+            matchedField = label;
+            matchedValue = truncateMatchValue(val);
+            return true;
+          }
+          return false;
+        };
+
+        if (customKey) {
+          const cfHit = findCustomFieldMatch(r.custom_fields, qLower, normQ, customKey, labelMaps.customer);
+          if (cfHit) {
+            matchedField = cfHit.matchedField;
+            matchedValue = cfHit.matchedValue;
+          }
+        } else if (rawField === "phone") {
+          pick("Phone", r.phone, true);
+        } else if (rawField === "email") {
+          pick("Email", r.email, false);
+        } else if (rawField === "address") {
+          pick("Address", r.address, false) || pick("City", r.city, false) || pick("State", r.state, false) || pick("ZIP", r.zip, true);
+        } else if (qLower) {
+          pick("Name", r.name, false) ||
+            pick("Phone", r.phone, true) ||
+            pick("Email", r.email, false) ||
+            pick("Address", r.address, false) ||
+            pick("City", r.city, false) ||
+            pick("State", r.state, false) ||
+            pick("ZIP", r.zip, true) ||
+            (() => {
+              const cfHit = findCustomFieldMatch(r.custom_fields, qLower, normQ, null, labelMaps.customer);
+              if (cfHit) {
+                matchedField = cfHit.matchedField;
+                matchedValue = cfHit.matchedValue;
+                return true;
+              }
+              return false;
+            })() ||
+            pick("Notes", r.notes, false);
+        }
+
+        return {
+          id: r.id,
+          name: r.name,
+          phone: r.phone || "",
+          email: r.email || "",
+          address: r.address || "",
+          city: r.city || "",
+          ...(matchedField ? { matchedField, matchedValue } : {}),
+        };
+      });
+
+      return { count, rows };
+    };
+
+    // ── 3. ASSETS ─────────────────────────────────────────────────────
+    const runAssetsSearch = async () => {
+      if (!canReadAssets || hasTicketFilters) return { count: 0, rows: [] as Record<string, unknown>[] };
+      if (
+        !customKey &&
+        rawField !== "any" &&
+        rawField !== "serial_number" &&
+        rawField !== "model_number" &&
+        rawField !== "address"
+      ) {
+        return { count: 0, rows: [] as Record<string, unknown>[] };
+      }
+
+      const whereParts: string[] = [];
+      const whereParams: unknown[] = [];
+
+      if (customKey) {
+        const pred = buildSpecificCustomFieldPredicate("a.custom_fields", customKey, qLower, escapedLike, normLike);
+        whereParts.push(pred.sql);
+        whereParams.push(...pred.params);
+      } else if (rawField !== "any") {
+        const orList: Array<{ sql: string; params: unknown[] }> = [];
+        if (!qLower) {
+          if (rawField === "serial_number") orList.push({ sql: "TRIM(COALESCE(a.serial_number, '')) != ''", params: [] });
+          if (rawField === "model_number") orList.push({ sql: "TRIM(COALESCE(a.model, '')) != ''", params: [] });
+          if (rawField === "address") {
+            orList.push({ sql: "TRIM(COALESCE(s.address, '')) != ''", params: [] });
+            orList.push({ sql: "TRIM(COALESCE(s.name, '')) != ''", params: [] });
+          }
+        } else {
+          if (rawField === "serial_number") orList.push(buildTextPredicate("a.serial_number", escapedLike, normLike, true));
+          if (rawField === "model_number") orList.push(buildTextPredicate("a.model", escapedLike, normLike, true));
+          if (rawField === "address") {
+            orList.push(buildTextPredicate("s.address", escapedLike, null, false));
+            orList.push(buildTextPredicate("s.name", escapedLike, null, false));
+          }
+        }
+        const combined = combineOr(orList);
+        whereParts.push(combined.sql);
+        whereParams.push(...combined.params);
+      } else if (qLower) {
+        const combined = combineOr([
+          buildTextPredicate("a.name", escapedLike, null, false),
+          buildTextPredicate("a.serial_number", escapedLike, normLike, true),
+          buildTextPredicate("a.manufacturer", escapedLike, null, false),
+          buildTextPredicate("a.model", escapedLike, normLike, true),
+          buildTextPredicate("a.status", escapedLike, null, false),
+          buildTextPredicate("a.notes", escapedLike, null, false),
+          buildTextPredicate("c.name", escapedLike, null, false),
+          buildTextPredicate("s.name", escapedLike, null, false),
+          buildTextPredicate("s.address", escapedLike, null, false),
+          buildAnyCustomFieldPredicate("a.custom_fields", escapedLike, normLike),
+        ]);
+        whereParts.push(combined.sql);
+        whereParams.push(...combined.params);
+      }
+
+      const fromJoin = `
+        FROM assets a
+        LEFT JOIN customers c ON c.id = a.customer_id
+        LEFT JOIN sites s ON s.id = a.site_id
+      `;
+      const whereSql = whereParts.length > 0 ? `WHERE ${whereParts.join(" AND ")}` : "";
+      const countRow = await get<{ cnt: number }>(`SELECT COUNT(*) AS cnt ${fromJoin} ${whereSql}`, whereParams);
+      const count = Number(countRow?.cnt || 0);
+      if (count === 0 || (scope !== "all" && scope !== "assets")) {
+        return { count, rows: [] as Record<string, unknown>[] };
+      }
+
+      const rawRows = await query<Record<string, unknown>>(
+        `SELECT a.id, a.name, a.serial_number, a.manufacturer, a.model, a.status, a.notes, a.custom_fields,
+                c.name AS customer_name, s.name AS site_name, s.address AS site_address
+         ${fromJoin}
+         ${whereSql}
          ORDER BY a.name ASC
-         LIMIT 6`,
-        [like, like, like, like, like],
-      ),
-      query<Record<string, unknown>>(
-        `SELECT q.id, q.identifier, q.title, q.status, c.name AS customer_name
-         FROM quotes q
-         LEFT JOIN customers c ON c.id = q.customer_id
-         WHERE q.identifier LIKE ? OR q.title LIKE ? OR c.name LIKE ?
+         LIMIT ?`,
+        [...whereParams, params.limit],
+      );
+
+      const rows = rawRows.map((r) => {
+        let matchedField: string | undefined;
+        let matchedValue: string | undefined;
+        const pick = (label: string, val: unknown, useNorm = false): boolean => {
+          if (matchesTextOrCode(val, qLower, normQ, useNorm)) {
+            matchedField = label;
+            matchedValue = truncateMatchValue(val);
+            return true;
+          }
+          return false;
+        };
+
+        if (customKey) {
+          const cfHit = findCustomFieldMatch(r.custom_fields, qLower, normQ, customKey, labelMaps.asset);
+          if (cfHit) {
+            matchedField = cfHit.matchedField;
+            matchedValue = cfHit.matchedValue;
+          }
+        } else if (rawField === "serial_number") {
+          pick("Serial #", r.serial_number, true);
+        } else if (rawField === "model_number") {
+          pick("Model #", r.model, true);
+        } else if (rawField === "address") {
+          pick("Site Address", r.site_address, false) || pick("Site", r.site_name, false);
+        } else if (qLower) {
+          pick("Serial #", r.serial_number, true) ||
+            pick("Model #", r.model, true) ||
+            pick("Equipment", r.name, false) ||
+            pick("Manufacturer", r.manufacturer, false) ||
+            pick("Customer", r.customer_name, false) ||
+            pick("Site", r.site_name, false) ||
+            pick("Site Address", r.site_address, false) ||
+            (() => {
+              const cfHit = findCustomFieldMatch(r.custom_fields, qLower, normQ, null, labelMaps.asset);
+              if (cfHit) {
+                matchedField = cfHit.matchedField;
+                matchedValue = cfHit.matchedValue;
+                return true;
+              }
+              return false;
+            })() ||
+            pick("Notes", r.notes, false) ||
+            pick("Status", r.status, false);
+        }
+
+        return {
+          id: r.id,
+          name: r.name,
+          serial_number: r.serial_number || "",
+          manufacturer: r.manufacturer || "",
+          model: r.model || "",
+          status: r.status,
+          customer_name: r.customer_name || "",
+          site_name: r.site_name || "",
+          ...(matchedField ? { matchedField, matchedValue } : {}),
+        };
+      });
+
+      return { count, rows };
+    };
+
+    // ── 4. QUOTES ─────────────────────────────────────────────────────
+    const runQuotesSearch = async () => {
+      if (!canReadQuotes || hasTicketFilters) return { count: 0, rows: [] as Record<string, unknown>[] };
+      if (
+        customKey ||
+        (rawField !== "any" &&
+          rawField !== "identifier" &&
+          rawField !== "warranty_claim_number" &&
+          rawField !== "approval_number")
+      ) {
+        return { count: 0, rows: [] as Record<string, unknown>[] };
+      }
+
+      const whereParts: string[] = [];
+      const whereParams: unknown[] = [];
+
+      if (rawField !== "any") {
+        const orList: Array<{ sql: string; params: unknown[] }> = [];
+        if (!qLower) {
+          if (rawField === "identifier") orList.push({ sql: "TRIM(COALESCE(q.identifier, '')) != ''", params: [] });
+          if (rawField === "warranty_claim_number") orList.push({ sql: "TRIM(COALESCE(j.warranty_claim_number, '')) != ''", params: [] });
+          if (rawField === "approval_number") orList.push({ sql: "TRIM(COALESCE(j.approval_number, '')) != ''", params: [] });
+        } else {
+          if (rawField === "identifier") {
+            orList.push(buildTextPredicate("q.identifier", escapedLike, normLike, true));
+            orList.push(buildTextPredicate("j.identifier", escapedLike, normLike, true));
+          }
+          if (rawField === "warranty_claim_number") {
+            orList.push(buildTextPredicate("j.warranty_claim_number", escapedLike, normLike, true));
+          }
+          if (rawField === "approval_number") {
+            orList.push(buildTextPredicate("j.approval_number", escapedLike, normLike, true));
+          }
+        }
+        const combined = combineOr(orList);
+        whereParts.push(combined.sql);
+        whereParams.push(...combined.params);
+      } else if (qLower) {
+        const combined = combineOr([
+          buildTextPredicate("q.identifier", escapedLike, normLike, true),
+          buildTextPredicate("q.title", escapedLike, null, false),
+          buildTextPredicate("c.name", escapedLike, null, false),
+          buildTextPredicate("j.identifier", escapedLike, normLike, true),
+          buildTextPredicate("j.warranty_claim_number", escapedLike, normLike, true),
+          buildTextPredicate("j.approval_number", escapedLike, normLike, true),
+        ]);
+        whereParts.push(combined.sql);
+        whereParams.push(...combined.params);
+      }
+
+      const fromJoin = `
+        FROM quotes q
+        LEFT JOIN customers c ON c.id = q.customer_id
+        LEFT JOIN jobs j ON j.id = q.job_id
+      `;
+      const whereSql = whereParts.length > 0 ? `WHERE ${whereParts.join(" AND ")}` : "";
+      const countRow = await get<{ cnt: number }>(`SELECT COUNT(*) AS cnt ${fromJoin} ${whereSql}`, whereParams);
+      const count = Number(countRow?.cnt || 0);
+      if (count === 0 || (scope !== "all" && scope !== "quotes")) {
+        return { count, rows: [] as Record<string, unknown>[] };
+      }
+
+      const rawRows = await query<Record<string, unknown>>(
+        `SELECT q.id, q.identifier, q.title, q.status, c.name AS customer_name,
+                j.identifier AS job_identifier, j.warranty_claim_number AS job_warranty_claim_number,
+                j.approval_number AS job_approval_number
+         ${fromJoin}
+         ${whereSql}
          ORDER BY q.created_at DESC
-         LIMIT 5`,
-        [like, like, like],
-      ),
-      query<Record<string, unknown>>(
-        `SELECT i.id, i.identifier, i.status, i.total, i.due_date, c.name AS customer_name
-         FROM invoices i
-         LEFT JOIN customers c ON c.id = i.customer_id
-         WHERE i.identifier LIKE ? OR c.name LIKE ?
+         LIMIT ?`,
+        [...whereParams, params.limit],
+      );
+
+      const rows = rawRows.map((r) => {
+        let matchedField: string | undefined;
+        let matchedValue: string | undefined;
+        const pick = (label: string, val: unknown, useNorm = false): boolean => {
+          if (matchesTextOrCode(val, qLower, normQ, useNorm)) {
+            matchedField = label;
+            matchedValue = truncateMatchValue(val);
+            return true;
+          }
+          return false;
+        };
+
+        if (rawField === "warranty_claim_number") {
+          pick("Job Warranty #", r.job_warranty_claim_number, true);
+        } else if (rawField === "approval_number") {
+          pick("Job Approval #", r.job_approval_number, true);
+        } else if (rawField === "identifier") {
+          pick("Quote #", r.identifier, true) || pick("Ticket #", r.job_identifier, true);
+        } else if (qLower) {
+          pick("Quote #", r.identifier, true) ||
+            pick("Job Warranty #", r.job_warranty_claim_number, true) ||
+            pick("Job Approval #", r.job_approval_number, true) ||
+            pick("Ticket #", r.job_identifier, true) ||
+            pick("Title", r.title, false) ||
+            pick("Customer", r.customer_name, false);
+        }
+
+        return {
+          id: r.id,
+          identifier: r.identifier,
+          title: r.title,
+          status: r.status,
+          customer_name: r.customer_name || "",
+          ...(matchedField ? { matchedField, matchedValue } : {}),
+        };
+      });
+
+      return { count, rows };
+    };
+
+    // ── 5. INVOICES ───────────────────────────────────────────────────
+    const runInvoicesSearch = async () => {
+      if (!canReadInvoices || hasTicketFilters) return { count: 0, rows: [] as Record<string, unknown>[] };
+      if (
+        customKey ||
+        (rawField !== "any" &&
+          rawField !== "identifier" &&
+          rawField !== "warranty_claim_number" &&
+          rawField !== "approval_number")
+      ) {
+        return { count: 0, rows: [] as Record<string, unknown>[] };
+      }
+
+      const whereParts: string[] = [];
+      const whereParams: unknown[] = [];
+
+      if (rawField !== "any") {
+        const orList: Array<{ sql: string; params: unknown[] }> = [];
+        if (!qLower) {
+          if (rawField === "identifier") orList.push({ sql: "TRIM(COALESCE(i.identifier, '')) != ''", params: [] });
+          if (rawField === "warranty_claim_number") orList.push({ sql: "TRIM(COALESCE(j.warranty_claim_number, '')) != ''", params: [] });
+          if (rawField === "approval_number") orList.push({ sql: "TRIM(COALESCE(j.approval_number, '')) != ''", params: [] });
+        } else {
+          if (rawField === "identifier") {
+            orList.push(buildTextPredicate("i.identifier", escapedLike, normLike, true));
+            orList.push(buildTextPredicate("j.identifier", escapedLike, normLike, true));
+          }
+          if (rawField === "warranty_claim_number") {
+            orList.push(buildTextPredicate("j.warranty_claim_number", escapedLike, normLike, true));
+          }
+          if (rawField === "approval_number") {
+            orList.push(buildTextPredicate("j.approval_number", escapedLike, normLike, true));
+          }
+        }
+        const combined = combineOr(orList);
+        whereParts.push(combined.sql);
+        whereParams.push(...combined.params);
+      } else if (qLower) {
+        const combined = combineOr([
+          buildTextPredicate("i.identifier", escapedLike, normLike, true),
+          buildTextPredicate("c.name", escapedLike, null, false),
+          buildTextPredicate("j.identifier", escapedLike, normLike, true),
+          buildTextPredicate("j.warranty_claim_number", escapedLike, normLike, true),
+          buildTextPredicate("j.approval_number", escapedLike, normLike, true),
+        ]);
+        whereParts.push(combined.sql);
+        whereParams.push(...combined.params);
+      }
+
+      const fromJoin = `
+        FROM invoices i
+        LEFT JOIN customers c ON c.id = i.customer_id
+        LEFT JOIN jobs j ON j.id = i.job_id
+      `;
+      const whereSql = whereParts.length > 0 ? `WHERE ${whereParts.join(" AND ")}` : "";
+      const countRow = await get<{ cnt: number }>(`SELECT COUNT(*) AS cnt ${fromJoin} ${whereSql}`, whereParams);
+      const count = Number(countRow?.cnt || 0);
+      if (count === 0 || (scope !== "all" && scope !== "invoices")) {
+        return { count, rows: [] as Record<string, unknown>[] };
+      }
+
+      const rawRows = await query<Record<string, unknown>>(
+        `SELECT i.id, i.identifier, i.status, i.total, i.due_date, c.name AS customer_name,
+                j.identifier AS job_identifier, j.warranty_claim_number AS job_warranty_claim_number,
+                j.approval_number AS job_approval_number
+         ${fromJoin}
+         ${whereSql}
          ORDER BY i.created_at DESC
-         LIMIT 5`,
-        [like, like],
-      ),
+         LIMIT ?`,
+        [...whereParams, params.limit],
+      );
+
+      const rows = rawRows.map((r) => {
+        let matchedField: string | undefined;
+        let matchedValue: string | undefined;
+        const pick = (label: string, val: unknown, useNorm = false): boolean => {
+          if (matchesTextOrCode(val, qLower, normQ, useNorm)) {
+            matchedField = label;
+            matchedValue = truncateMatchValue(val);
+            return true;
+          }
+          return false;
+        };
+
+        if (rawField === "warranty_claim_number") {
+          pick("Job Warranty #", r.job_warranty_claim_number, true);
+        } else if (rawField === "approval_number") {
+          pick("Job Approval #", r.job_approval_number, true);
+        } else if (rawField === "identifier") {
+          pick("Invoice #", r.identifier, true) || pick("Ticket #", r.job_identifier, true);
+        } else if (qLower) {
+          pick("Invoice #", r.identifier, true) ||
+            pick("Job Warranty #", r.job_warranty_claim_number, true) ||
+            pick("Job Approval #", r.job_approval_number, true) ||
+            pick("Ticket #", r.job_identifier, true) ||
+            pick("Customer", r.customer_name, false);
+        }
+
+        return {
+          id: r.id,
+          identifier: r.identifier,
+          status: r.status,
+          total: r.total,
+          due_date: r.due_date || "",
+          customer_name: r.customer_name || "",
+          ...(matchedField ? { matchedField, matchedValue } : {}),
+        };
+      });
+
+      return { count, rows };
+    };
+
+    // ── 6. MATERIALS ──────────────────────────────────────────────────
+    const runMaterialsSearch = async () => {
+      if (!canReadMaterials || hasTicketFilters) return { count: 0, rows: [] as Record<string, unknown>[] };
+      if (!customKey && rawField !== "any" && rawField !== "identifier" && rawField !== "model_number") {
+        return { count: 0, rows: [] as Record<string, unknown>[] };
+      }
+
+      const whereParts: string[] = [];
+      const whereParams: unknown[] = [];
+
+      if (customKey) {
+        const pred = buildSpecificCustomFieldPredicate("custom_fields", customKey, qLower, escapedLike, normLike);
+        whereParts.push(pred.sql);
+        whereParams.push(...pred.params);
+      } else if (rawField !== "any") {
+        const orList: Array<{ sql: string; params: unknown[] }> = [];
+        if (!qLower) {
+          orList.push({ sql: "TRIM(COALESCE(sku, '')) != ''", params: [] });
+          orList.push({ sql: "TRIM(COALESCE(part_number, '')) != ''", params: [] });
+          orList.push({ sql: "TRIM(COALESCE(part_code, '')) != ''", params: [] });
+        } else {
+          orList.push(buildTextPredicate("sku", escapedLike, normLike, true));
+          orList.push(buildTextPredicate("part_number", escapedLike, normLike, true));
+          orList.push(buildTextPredicate("part_code", escapedLike, normLike, true));
+          orList.push(buildTextPredicate("alternate_mpns", escapedLike, normLike, true));
+        }
+        const combined = combineOr(orList);
+        whereParts.push(combined.sql);
+        whereParams.push(...combined.params);
+      } else if (qLower) {
+        const combined = combineOr([
+          buildTextPredicate("name", escapedLike, null, false),
+          buildTextPredicate("sku", escapedLike, normLike, true),
+          buildTextPredicate("part_number", escapedLike, normLike, true),
+          buildTextPredicate("part_code", escapedLike, normLike, true),
+          buildTextPredicate("alternate_mpns", escapedLike, normLike, true),
+          buildTextPredicate("supplier", escapedLike, null, false),
+          buildAnyCustomFieldPredicate("custom_fields", escapedLike, normLike),
+        ]);
+        whereParts.push(combined.sql);
+        whereParams.push(...combined.params);
+      }
+
+      const whereSql = whereParts.length > 0 ? `WHERE ${whereParts.join(" AND ")}` : "";
+      const countRow = await get<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM materials ${whereSql}`, whereParams);
+      const count = Number(countRow?.cnt || 0);
+      if (count === 0 || (scope !== "all" && scope !== "materials")) {
+        return { count, rows: [] as Record<string, unknown>[] };
+      }
+
+      const rawRows = await query<Record<string, unknown>>(
+        `SELECT id, name, sku, part_number, part_code, alternate_mpns, supplier, in_stock, unit,
+                retail_price, unit_cost, markup_pct, custom_fields
+         FROM materials
+         ${whereSql}
+         ORDER BY name ASC
+         LIMIT ?`,
+        [...whereParams, params.limit],
+      );
+
+      const rows = rawRows.map((r) => {
+        let matchedField: string | undefined;
+        let matchedValue: string | undefined;
+        const pick = (label: string, val: unknown, useNorm = false): boolean => {
+          if (matchesTextOrCode(val, qLower, normQ, useNorm)) {
+            matchedField = label;
+            matchedValue = truncateMatchValue(val);
+            return true;
+          }
+          return false;
+        };
+
+        if (customKey) {
+          const cfHit = findCustomFieldMatch(r.custom_fields, qLower, normQ, customKey, labelMaps.material);
+          if (cfHit) {
+            matchedField = cfHit.matchedField;
+            matchedValue = cfHit.matchedValue;
+          }
+        } else if (rawField !== "any") {
+          pick("Part #", r.part_number, true) ||
+            pick("SKU", r.sku, true) ||
+            pick("Part Code", r.part_code, true) ||
+            pick("Alt MPN", r.alternate_mpns, true);
+        } else if (qLower) {
+          pick("Part #", r.part_number, true) ||
+            pick("SKU", r.sku, true) ||
+            pick("Part Code", r.part_code, true) ||
+            pick("Alt MPN", r.alternate_mpns, true) ||
+            pick("Part Name", r.name, false) ||
+            pick("Supplier", r.supplier, false) ||
+            (() => {
+              const cfHit = findCustomFieldMatch(r.custom_fields, qLower, normQ, null, labelMaps.material);
+              if (cfHit) {
+                matchedField = cfHit.matchedField;
+                matchedValue = cfHit.matchedValue;
+                return true;
+              }
+              return false;
+            })();
+        }
+
+        return {
+          id: r.id,
+          name: r.name,
+          sku: r.sku || "",
+          part_number: r.part_number || "",
+          part_code: r.part_code || "",
+          supplier: r.supplier || "",
+          in_stock: Number(r.in_stock || 0),
+          unit: r.unit || "ea",
+          retail_price: Number(r.retail_price || 0),
+          unit_cost: Number(r.unit_cost || 0),
+          markup_pct: r.markup_pct ?? null,
+          ...(matchedField ? { matchedField, matchedValue } : {}),
+        };
+      });
+
+      return { count, rows };
+    };
+
+    const [jobsRes, customersRes, assetsRes, quotesRes, invoicesRes, materialsRes] = await Promise.all([
+      runJobsSearch(),
+      runCustomersSearch(),
+      runAssetsSearch(),
+      runQuotesSearch(),
+      runInvoicesSearch(),
+      runMaterialsSearch(),
     ]);
 
-    return c.json({ jobs, customers, assets, quotes, invoices }, 200);
+    const payload = {
+      jobs: jobsRes.rows,
+      customers: customersRes.rows,
+      assets: assetsRes.rows,
+      quotes: quotesRes.rows,
+      invoices: invoicesRes.rows,
+      materials: materialsRes.rows,
+      counts: {
+        jobs: jobsRes.count,
+        customers: customersRes.count,
+        assets: assetsRes.count,
+        quotes: quotesRes.count,
+        invoices: invoicesRes.count,
+        materials: materialsRes.count,
+      },
+    };
+
+    return c.json(redactWholesaleFields(payload, allowCosts), 200);
   },
 );
 

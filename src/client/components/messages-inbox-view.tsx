@@ -234,7 +234,7 @@ export function MessagesInboxView({ initialJobId }: { initialJobId?: string | nu
                         <span class="comms-thread-aud">
                           {t.last_audience === "internal" ? <Lock size={11} /> : <MessageSquare size={11} />}
                         </span>
-                        <span class="truncate">
+                        <span class="comms-thread-preview-text">
                           {t.last_sender_name}: {t.last_message_body}
                         </span>
                       </div>
@@ -378,7 +378,7 @@ export function MessagesInboxView({ initialJobId }: { initialJobId?: string | nu
                 <tbody>
                   {outbound.map((row) => (
                     <tr key={row.id}>
-                      <td class="tabular-nums whitespace-nowrap">{formatCompactTime(row.created_at)}</td>
+                      <td class="tabular-nums comms-cell-nowrap">{formatCompactTime(row.created_at)}</td>
                       <td>
                         <div>
                           {row.job_id && row.job_identifier ? (
@@ -397,7 +397,7 @@ export function MessagesInboxView({ initialJobId }: { initialJobId?: string | nu
                           {row.customer_name || "Customer"}
                         </div>
                       </td>
-                      <td class="whitespace-nowrap">
+                      <td class="comms-cell-nowrap">
                         {row.channel === "sms" ? (
                           <span>
                             <Smartphone size={12} style={{ verticalAlign: "-1px" }} /> SMS
@@ -422,7 +422,7 @@ export function MessagesInboxView({ initialJobId }: { initialJobId?: string | nu
                           </div>
                         )}
                       </td>
-                      <td class="whitespace-nowrap">
+                      <td class="comms-cell-nowrap">
                         <span class={`comms-status-text is-${row.status}`}>
                           {row.status === "sent"
                             ? "Sent"
@@ -441,7 +441,7 @@ export function MessagesInboxView({ initialJobId }: { initialJobId?: string | nu
                           </span>
                         )}
                       </td>
-                      <td class="text-right whitespace-nowrap">
+                      <td class="text-right comms-cell-nowrap">
                         {canSendCustomer && (row.channel === "sms" || row.channel === "email") && (
                           <button
                             type="button"

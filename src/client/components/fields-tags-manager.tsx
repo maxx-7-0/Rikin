@@ -1936,7 +1936,7 @@ export function FieldsTagsManager({
                 const affectedCount = data.fieldUsageCounts[deleteTargetField.id] ?? 0;
                 return (
                   <div
-                    class="rounded-lg border p-3 text-sm"
+                    class="ftm-delete-impact-box"
                     style={{
                       background: "color-mix(in srgb, var(--danger) 8%, var(--surface))",
                       borderColor: "color-mix(in srgb, var(--danger) 30%, var(--border))",

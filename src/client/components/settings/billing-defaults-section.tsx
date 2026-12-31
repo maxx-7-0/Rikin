@@ -459,13 +459,12 @@ export function BillingDefaultsSection({
         </div>
 
         <form
-          class="flex flex-wrap items-center gap-2 w-full min-w-0 mb-3.5"
+          class="tax-zone-add-row"
           onSubmit={(e) => void handleAddTaxZone(e)}
         >
           <input
             type="text"
-            class="min-w-0 flex-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-sm text-slate-900 dark:text-slate-100"
-            style={{ minWidth: "180px" }}
+            class="tax-zone-name-input"
             placeholder="Zone name (e.g. City of Austin, Tax Exempt)"
             maxLength={80}
             value={newZoneName}
@@ -476,12 +475,12 @@ export function BillingDefaultsSection({
             step="0.01"
             min="0"
             max="30"
-            class="mono-num w-28 shrink-0 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-sm text-slate-900 dark:text-slate-100"
+            class="mono-num tax-zone-rate-input"
             placeholder="Rate %"
             value={newZoneRate}
             onInput={(e) => setNewZoneRate((e.target as HTMLInputElement).value)}
           />
-          <label class="checkbox-label shrink-0" style={{ whiteSpace: "nowrap", fontSize: 13 }}>
+          <label class="checkbox-label tax-zone-default-check">
             <input
               type="checkbox"
               checked={newZoneDefault}
@@ -491,7 +490,7 @@ export function BillingDefaultsSection({
           </label>
           <button
             type="submit"
-            class="btn btn-sm btn-primary shrink-0 whitespace-nowrap"
+            class="btn btn-sm btn-primary tax-zone-submit-btn"
             disabled={savingZone || !newZoneName.trim() || newZoneRate === ""}
           >
             <Plus size={14} /> Add Zone

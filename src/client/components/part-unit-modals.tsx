@@ -932,18 +932,18 @@ export function PartUnitDetailModal({
                 )}
               </div>
 
-              <div class="modal-footer flex-wrap gap-2">
+              <div class="modal-footer modal-footer-wrap">
                 {unit.attachment_id && (
                   <button
                     type="button"
-                    class="btn max-w-full"
+                    class="btn pum-invoice-btn"
                     title={unit.attachment_filename || "PDF"}
                     onClick={() => setPreviewInvoice(true)}
                   >
-                    <FileText size={14} class="shrink-0" />
-                    <span class="inline-flex items-center gap-1 min-w-0">
+                    <FileText size={14} class="pum-invoice-icon" />
+                    <span class="pum-invoice-btn-text">
                       <span>View Invoice (</span>
-                      <span class="inline-block max-w-[180px] truncate align-bottom">
+                      <span class="pum-invoice-filename">
                         {unit.attachment_filename || "PDF"}
                       </span>
                       <span>)</span>

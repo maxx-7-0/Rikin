@@ -678,9 +678,9 @@ export function PartsBoxesPanel({
       </div>
 
       {boxFilterCode.trim() && (
-        <div class="mb-3 flex items-center justify-between gap-2 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 px-3 py-2 text-xs text-blue-900 dark:text-blue-100">
+        <div class="parts-box-filter-banner">
           <span>
-            Showing Parts Box matching <strong class="font-mono">{boxFilterCode}</strong>
+            Showing Parts Box matching <strong class="mono-num">{boxFilterCode}</strong>
           </span>
           <button
             type="button"
@@ -709,7 +709,7 @@ export function PartsBoxesPanel({
             return (
               <div
                 key={box.id}
-                class={`parts-box-card${isHighlighted ? " ring-2 ring-blue-500 border-blue-400" : ""}`}
+                class={`parts-box-card${isHighlighted ? " is-highlighted" : ""}`}
               >
                 <div class="parts-box-card-head">
                   <div>

@@ -48,7 +48,7 @@ export function PortalModal({
       class="modal-overlay portal-modal-overlay"
       role="presentation"
       data-testid={testId ? `${testId}-backdrop` : undefined}
-      style={{ zIndex: 1400 }}
+      style={{ zIndex: "var(--z-modal-portal)" }}
       onClick={() => {
         if (!busy) onClose();
       }}

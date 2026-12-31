@@ -101,33 +101,21 @@ interface ConfirmSummaryResult {
 function tierBadgeInfo(tier: 1 | 2 | 3 | 4): { label: string; cls: string } {
   switch (tier) {
     case 1:
-      return {
-        label: "Tier 1 · Exact Match",
-        cls: "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800",
-      };
+      return { label: "Tier 1 · Exact Match", cls: "is-tier-1" };
     case 2:
-      return {
-        label: "Tier 2 · MPN + Vendor",
-        cls: "bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/50 dark:text-sky-300 dark:border-sky-800",
-      };
+      return { label: "Tier 2 · MPN + Vendor", cls: "is-tier-2" };
     case 3:
-      return {
-        label: "Tier 3 · Open Queue MPN",
-        cls: "bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800",
-      };
+      return { label: "Tier 3 · Open Queue MPN", cls: "is-tier-3" };
     default:
-      return {
-        label: "Tier 4 · Shelf Stock",
-        cls: "bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700",
-      };
+      return { label: "Tier 4 · Shelf Stock", cls: "is-tier-4" };
   }
 }
 
 function urgencyTagClass(urgency: string): string {
   const u = (urgency || "normal").toLowerCase();
-  if (u === "urgent") return "text-red-700 dark:text-red-400 font-semibold";
-  if (u === "high") return "text-amber-700 dark:text-amber-400 font-semibold";
-  return "text-slate-500 dark:text-slate-400";
+  if (u === "urgent") return "mcs-urgency is-urgent";
+  if (u === "high") return "mcs-urgency is-high";
+  return "mcs-urgency is-normal";
 }
 
 function buildReassignedAllocations(
@@ -694,8 +682,8 @@ export function MatchConfirmSheet({
 
   const content = (
     <div
-      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-3 sm:p-5"
-      style={{ zIndex: 1100 }}
+      class="mcs-overlay"
+      style={{ zIndex: "var(--z-modal-elevated)" }}
       onClick={(e) => {
         if (e.target === e.currentTarget && !confirming && !parsing) onClose();
       }}
@@ -704,13 +692,13 @@ export function MatchConfirmSheet({
         role="dialog"
         aria-modal="true"
         aria-label={titleText}
-        class="flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white text-slate-900 shadow-2xl dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100"
+        class="mcs-dialog"
       >
         {/* Header */}
-        <div class="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
-          <div class="min-w-0">
-            <h2 class="text-base font-bold tracking-tight text-slate-900 dark:text-white">{titleText}</h2>
-            <p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+        <div class="mcs-header">
+          <div class="mcs-header-copy">
+            <h2 class="mcs-title">{titleText}</h2>
+            <p class="mcs-subtitle">
               {step === "done"
                 ? "All units are committed to job Parts Boxes and Main Warehouse stock. Print QR stickers inline below."
                 : step === "review"
@@ -723,33 +711,33 @@ export function MatchConfirmSheet({
             disabled={confirming || parsing}
             onClick={onClose}
             aria-label="Close receiving sheet"
-            class="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
+            class="mcs-close-btn"
           >
             <X size={18} />
           </button>
         </div>
 
         {/* Body */}
-        <div class="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+        <div class="mcs-body">
           {sheetError && (
             <div
               role="alert"
-              class="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800 dark:border-red-900/70 dark:bg-red-950/40 dark:text-red-200"
+              class="mcs-alert is-danger"
             >
-              <AlertTriangle size={15} class="mt-0.5 shrink-0" />
-              <span class="flex-1">{sheetError}</span>
+              <AlertTriangle size={15} class="mcs-alert-icon" />
+              <span class="mcs-alert-text">{sheetError}</span>
             </div>
           )}
 
           {parseNotice && step !== "done" && (
-            <div class="flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-700 dark:border-slate-800 dark:bg-slate-800/60 dark:text-slate-200">
-              <FileText size={15} class="mt-0.5 shrink-0 text-slate-500" />
-              <span class="flex-1">{parseNotice}</span>
+            <div class="mcs-notice">
+              <FileText size={15} class="mcs-notice-icon" />
+              <span class="mcs-alert-text">{parseNotice}</span>
               {attachment && (
                 <button
                   type="button"
                   onClick={() => setPreviewAttachment(true)}
-                  class="shrink-0 font-medium text-sky-700 hover:underline dark:text-sky-400"
+                  class="mcs-link-btn"
                 >
                   Preview PDF
                 </button>
@@ -762,11 +750,7 @@ export function MatchConfirmSheet({
             <>
               {mode === "invoice_upload" && (
                 <div
-                  class={`rounded-xl border-2 border-dashed p-5 text-center transition-colors ${
-                    dragOver
-                      ? "border-sky-500 bg-sky-50/70 dark:bg-sky-950/30"
-                      : "border-slate-300 bg-slate-50/70 dark:border-slate-700 dark:bg-slate-800/40"
-                  }`}
+                  class={`mcs-dropzone${dragOver ? " is-dragover" : ""}`}
                   onDragOver={(e) => {
                     e.preventDefault();
                     setDragOver(true);
@@ -783,30 +767,30 @@ export function MatchConfirmSheet({
                     ref={fileInputRef}
                     type="file"
                     accept="application/pdf,image/png,image/jpeg,image/webp"
-                    class="hidden"
+                    class="mcs-hidden-input"
                     onChange={(e) => {
                       const f = (e.target as HTMLInputElement).files?.[0];
                       if (f) void handleInvoiceFile(f);
                     }}
                   />
                   {parsing ? (
-                    <div class="flex flex-col items-center gap-2 py-2">
-                      <Loader2 size={24} class="animate-spin text-sky-600" />
-                      <div class="text-sm font-medium">Parsing supplier invoice and matching open jobs…</div>
+                    <div class="mcs-dropzone-state">
+                      <Loader2 size={24} class="spin mcs-accent-icon" />
+                      <div class="mcs-dropzone-title">Parsing supplier invoice and matching open jobs…</div>
                     </div>
                   ) : (
-                    <div class="flex flex-col items-center gap-2">
-                      <FileUp size={24} class="text-slate-500 dark:text-slate-400" />
-                      <div class="text-sm font-semibold text-slate-800 dark:text-slate-100">
+                    <div class="mcs-dropzone-state">
+                      <FileUp size={24} class="mcs-muted-icon" />
+                      <div class="mcs-dropzone-title">
                         Drop a supplier invoice PDF or photo here
                       </div>
-                      <p class="text-xs text-slate-500 dark:text-slate-400">
+                      <p class="mcs-dropzone-sub">
                         Automatically extracts distributor, invoice #, MPNs, and quantities, then runs 4-tier job matching.
                       </p>
                       <button
                         type="button"
                         onClick={() => fileInputRef.current?.click()}
-                        class="mt-1 inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
+                        class="mcs-btn mcs-btn-secondary"
                       >
                         <FileUp size={14} /> Choose PDF or Image
                       </button>
@@ -816,9 +800,9 @@ export function MatchConfirmSheet({
               )}
 
               {/* Provenance Header Fields */}
-              <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div class="mcs-provenance-grid is-cols-3">
                 <div>
-                  <label class="mb-1 block text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  <label class="mcs-field-label">
                     Distributor / Vendor
                   </label>
                   <input
@@ -826,11 +810,11 @@ export function MatchConfirmSheet({
                     value={distributorName}
                     placeholder="e.g. V&V Pleasant Hills"
                     onInput={(e) => setDistributorName((e.target as HTMLInputElement).value)}
-                    class="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    class="mcs-input"
                   />
                 </div>
                 <div>
-                  <label class="mb-1 block text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  <label class="mcs-field-label">
                     Supplier Invoice / PO #
                   </label>
                   <input
@@ -838,17 +822,17 @@ export function MatchConfirmSheet({
                     value={distributorInvoice}
                     placeholder="e.g. INV-88412"
                     onInput={(e) => setDistributorInvoice((e.target as HTMLInputElement).value)}
-                    class="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    class="mcs-input mcs-input-mono"
                   />
                 </div>
                 <div>
-                  <label class="mb-1 block text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  <label class="mcs-field-label">
                     Surplus Warehouse Location
                   </label>
                   <select
                     value={warehouseId}
                     onChange={(e) => setWarehouseId((e.target as HTMLSelectElement).value)}
-                    class="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    class="mcs-input"
                   >
                     {locations.map((loc) => (
                       <option key={loc.id} value={loc.id}>
@@ -860,15 +844,15 @@ export function MatchConfirmSheet({
               </div>
 
               {/* Manual / Editable Incoming Lines */}
-              <div class="space-y-2.5">
-                <div class="flex items-center justify-between">
-                  <span class="text-xs font-semibold text-slate-700 dark:text-slate-200">
+              <div class="mcs-stack-sm">
+                <div class="mcs-section-head">
+                  <span class="mcs-section-title">
                     Incoming Line Items ({lines.length})
                   </span>
                   <button
                     type="button"
                     onClick={addDraftLine}
-                    class="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                    class="mcs-btn mcs-btn-subtle"
                   >
                     <Plus size={13} /> Add Line
                   </button>
@@ -877,10 +861,10 @@ export function MatchConfirmSheet({
                 {lines.map((line, idx) => (
                   <div
                     key={line.line_id}
-                    class="grid grid-cols-1 gap-2 rounded-lg border border-slate-200 bg-slate-50/50 p-3 dark:border-slate-800 dark:bg-slate-950/40 sm:grid-cols-12"
+                    class={`mcs-entry-line-grid${canViewCosts ? " has-costs" : ""}`}
                   >
-                    <div class="sm:col-span-3">
-                      <label class="mb-1 block text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    <div class="mcs-col-catalog">
+                      <label class="mcs-field-label-sm">
                         Catalog Part (optional)
                       </label>
                       <select
@@ -888,7 +872,7 @@ export function MatchConfirmSheet({
                         onChange={(e) =>
                           handleSelectMaterialOnEntry(line.line_id, (e.target as HTMLSelectElement).value)
                         }
-                        class="w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                        class="mcs-input mcs-input-sm"
                       >
                         <option value="">— Match / Create by MPN —</option>
                         {materials.map((m) => (
@@ -899,8 +883,8 @@ export function MatchConfirmSheet({
                         ))}
                       </select>
                     </div>
-                    <div class="sm:col-span-3">
-                      <label class="mb-1 block text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    <div class="mcs-col-mpn">
+                      <label class="mcs-field-label-sm">
                         OEM Part # (MPN) *
                       </label>
                       <input
@@ -910,11 +894,11 @@ export function MatchConfirmSheet({
                         onInput={(e) =>
                           updateDraftLine(line.line_id, { mpn: (e.target as HTMLInputElement).value })
                         }
-                        class="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                        class="mcs-input mcs-input-sm mcs-input-mono"
                       />
                     </div>
-                    <div class={canViewCosts ? "sm:col-span-2" : "sm:col-span-3"}>
-                      <label class="mb-1 block text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    <div class="mcs-col-desc">
+                      <label class="mcs-field-label-sm">
                         Description
                       </label>
                       <input
@@ -924,11 +908,11 @@ export function MatchConfirmSheet({
                         onInput={(e) =>
                           updateDraftLine(line.line_id, { description: (e.target as HTMLInputElement).value })
                         }
-                        class="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                        class="mcs-input mcs-input-sm"
                       />
                     </div>
-                    <div class="sm:col-span-1">
-                      <label class="mb-1 block text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    <div class="mcs-col-qty">
+                      <label class="mcs-field-label-sm">
                         Qty
                       </label>
                       <input
@@ -939,11 +923,11 @@ export function MatchConfirmSheet({
                         onInput={(e) =>
                           updateDraftLine(line.line_id, { quantity: (e.target as HTMLInputElement).value })
                         }
-                        class="w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs tabular-nums text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                        class="mcs-input mcs-input-sm tabular-nums"
                       />
                     </div>
-                    <div class={canViewCosts ? "sm:col-span-1" : "sm:col-span-2"}>
-                      <label class="mb-1 block text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    <div class="mcs-col-msrp">
+                      <label class="mcs-field-label-sm">
                         MSRP ($)
                       </label>
                       <input
@@ -955,12 +939,12 @@ export function MatchConfirmSheet({
                         onInput={(e) =>
                           updateDraftLine(line.line_id, { list_price: (e.target as HTMLInputElement).value })
                         }
-                        class="w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs tabular-nums text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                        class="mcs-input mcs-input-sm tabular-nums"
                       />
                     </div>
                     {canViewCosts && (
-                      <div class="sm:col-span-1">
-                        <label class="mb-1 block text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      <div class="mcs-col-cost">
+                        <label class="mcs-field-label-sm">
                           Wholesale
                         </label>
                         <input
@@ -972,17 +956,17 @@ export function MatchConfirmSheet({
                           onInput={(e) =>
                             updateDraftLine(line.line_id, { unit_cost: (e.target as HTMLInputElement).value })
                           }
-                          class="w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs tabular-nums text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                          class="mcs-input mcs-input-sm tabular-nums"
                         />
                       </div>
                     )}
-                    <div class="flex items-end justify-end sm:col-span-1">
+                    <div class="mcs-col-remove">
                       {lines.length > 1 && (
                         <button
                           type="button"
                           onClick={() => removeDraftLine(line.line_id)}
                           aria-label="Remove line"
-                          class="rounded-md p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40"
+                          class="mcs-trash-btn"
                         >
                           <Trash2 size={14} />
                         </button>
@@ -998,44 +982,44 @@ export function MatchConfirmSheet({
           {step === "review" && (
             <>
               {matching ? (
-                <div class="flex flex-col items-center justify-center gap-2 py-12 text-slate-600 dark:text-slate-300">
-                  <Loader2 size={26} class="animate-spin text-sky-600" />
-                  <p class="text-sm font-medium">Running 4-tier auto-match against open Parts Queue…</p>
+                <div class="mcs-loading-state">
+                  <Loader2 size={26} class="spin mcs-accent-icon" />
+                  <p class="mcs-dropzone-title">Running 4-tier auto-match against open Parts Queue…</p>
                 </div>
               ) : (
                 <>
                   {/* Compact Provenance Summary Bar */}
-                  <div class="grid grid-cols-1 gap-3 rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/40 sm:grid-cols-4">
+                  <div class="mcs-provenance-grid is-cols-4 is-panel">
                     <div>
-                      <label class="mb-1 block text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      <label class="mcs-field-label-sm">
                         Distributor
                       </label>
                       <input
                         type="text"
                         value={distributorName}
                         onInput={(e) => setDistributorName((e.target as HTMLInputElement).value)}
-                        class="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                        class="mcs-input mcs-input-sm"
                       />
                     </div>
                     <div>
-                      <label class="mb-1 block text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      <label class="mcs-field-label-sm">
                         Supplier Invoice #
                       </label>
                       <input
                         type="text"
                         value={distributorInvoice}
                         onInput={(e) => setDistributorInvoice((e.target as HTMLInputElement).value)}
-                        class="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                        class="mcs-input mcs-input-sm mcs-input-mono"
                       />
                     </div>
                     <div>
-                      <label class="mb-1 block text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      <label class="mcs-field-label-sm">
                         Surplus Warehouse
                       </label>
                       <select
                         value={warehouseId}
                         onChange={(e) => setWarehouseId((e.target as HTMLSelectElement).value)}
-                        class="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                        class="mcs-input mcs-input-sm"
                       >
                         {locations.map((loc) => (
                           <option key={loc.id} value={loc.id}>
@@ -1044,11 +1028,11 @@ export function MatchConfirmSheet({
                         ))}
                       </select>
                     </div>
-                    <div class="flex items-end justify-end gap-2">
+                    <div class="mcs-provenance-actions">
                       <button
                         type="button"
                         onClick={() => void runMatchIncoming(lines)}
-                        class="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                        class="mcs-btn mcs-btn-secondary mcs-btn-compact"
                       >
                         <RefreshCw size={12} /> Re-Match
                       </button>
@@ -1056,7 +1040,7 @@ export function MatchConfirmSheet({
                         <button
                           type="button"
                           onClick={() => setPreviewAttachment(true)}
-                          class="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          class="mcs-btn mcs-btn-secondary mcs-btn-compact"
                         >
                           <FileText size={12} /> PDF
                         </button>
@@ -1068,17 +1052,17 @@ export function MatchConfirmSheet({
                   {hasAnyDuplicate && (
                     <div
                       role="alert"
-                      class="rounded-lg border border-red-300 bg-red-50 p-3.5 text-xs text-red-900 dark:border-red-800 dark:bg-red-950/40 dark:text-red-100"
+                      class="mcs-dup-banner"
                     >
-                      <div class="flex items-start gap-2">
-                        <AlertTriangle size={16} class="mt-0.5 shrink-0 text-red-600 dark:text-red-400" />
-                        <div class="flex-1 space-y-2">
-                          <div class="font-semibold">Duplicate Invoice Guard Triggered</div>
-                          <p class="leading-relaxed">
+                      <div class="mcs-dup-banner-row">
+                        <AlertTriangle size={16} class="mcs-dup-icon" />
+                        <div class="mcs-dup-content">
+                          <div class="mcs-dup-title">Duplicate Invoice Guard Triggered</div>
+                          <p class="mcs-dup-body">
                             {duplicateAlertBanner ||
                               "At least one line matches an invoice that already has physically received units on file."}
                           </p>
-                          <label class="inline-flex items-center gap-2 font-medium cursor-pointer">
+                          <label class="mcs-dup-check">
                             <input
                               type="checkbox"
                               checked={allowDuplicateOverride}
@@ -1094,7 +1078,7 @@ export function MatchConfirmSheet({
                   )}
 
                   {/* Per-Line Matched Cards */}
-                  <div class="space-y-3">
+                  <div class="mcs-stack-md">
                     {lines.map((line) => {
                       const ml = line.matched;
                       const tier = ml?.match_tier ?? 4;
@@ -1107,36 +1091,36 @@ export function MatchConfirmSheet({
                       return (
                         <div
                           key={line.line_id}
-                          class={`rounded-xl border p-3.5 transition-colors ${
+                          class={`mcs-line-card${
                             isRejected
-                              ? "border-red-200 bg-red-50/40 dark:border-red-900/60 dark:bg-red-950/20"
+                              ? " is-rejected"
                               : ml?.has_collision
-                                ? "border-amber-300 bg-amber-50/30 dark:border-amber-800/80 dark:bg-amber-950/15"
-                                : "border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900"
+                                ? " is-collision"
+                                : ""
                           }`}
                         >
                           {/* Top Row: MPN + Description + Tier + Qty/Cost */}
-                          <div class="flex flex-wrap items-start justify-between gap-3">
-                            <div class="min-w-0 flex-1">
-                              <div class="flex flex-wrap items-center gap-2">
-                                <span class="font-mono text-sm font-bold text-slate-900 tabular-nums dark:text-white">
+                          <div class="mcs-line-top">
+                            <div class="mcs-line-info">
+                              <div class="mcs-line-badges">
+                                <span class="mcs-mpn-code tabular-nums">
                                   {line.mpn || "No MPN"}
                                 </span>
                                 {line.scanned_unit_code && (
-                                  <span class="rounded border border-sky-200 bg-sky-50 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-sky-700 dark:border-sky-800 dark:bg-sky-950/50 dark:text-sky-300 tabular-nums">
+                                  <span class="mcs-tag is-info tabular-nums">
                                     Scanned {line.scanned_unit_code}
                                   </span>
                                 )}
-                                <span class={`rounded border px-2 py-0.5 text-[11px] font-medium ${badge.cls}`}>
+                                <span class={`mcs-tier-badge ${badge.cls}`}>
                                   {badge.label}
                                 </span>
                                 {ml?.duplicate_warning && !isRejected && (
-                                  <span class="rounded border border-red-200 bg-red-50 px-2 py-0.5 text-[11px] font-semibold text-red-700 dark:border-red-800 dark:bg-red-950/50 dark:text-red-300">
+                                  <span class="mcs-tag is-danger">
                                     Duplicate Invoice
                                   </span>
                                 )}
                                 {isRejected && (
-                                  <span class="rounded border border-red-300 bg-red-100 px-2 py-0.5 text-[11px] font-semibold text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200">
+                                  <span class="mcs-tag is-danger-strong">
                                     Rejected to RMA{" "}
                                     {line.rejectedRma?.unitCodes.length
                                       ? `(${line.rejectedRma.unitCodes.join(", ")})`
@@ -1144,15 +1128,15 @@ export function MatchConfirmSheet({
                                   </span>
                                 )}
                               </div>
-                              <div class="mt-0.5 text-xs text-slate-600 dark:text-slate-300">
+                              <div class="mcs-line-desc">
                                 {line.description || ml?.catalog_material?.name || "New catalog part"}
                               </div>
                             </div>
 
                             {!isRejected && (
-                              <div class="flex flex-wrap items-center gap-2 shrink-0">
-                                <div class="flex items-center gap-1.5 text-xs">
-                                  <span class="text-slate-500 dark:text-slate-400">Qty</span>
+                              <div class="mcs-line-controls">
+                                <div class="mcs-inline-field">
+                                  <span class="mcs-inline-field-label">Qty</span>
                                   <input
                                     type="number"
                                     min="1"
@@ -1167,11 +1151,11 @@ export function MatchConfirmSheet({
                                       );
                                       updateDraftLine(line.line_id, { quantity: val, allocations: nextAllocs });
                                     }}
-                                    class="w-16 rounded-md border border-slate-300 bg-white px-2 py-1 text-right text-xs font-semibold tabular-nums dark:border-slate-700 dark:bg-slate-950"
+                                    class="mcs-input mcs-input-xs mcs-w-qty text-right tabular-nums"
                                   />
                                 </div>
-                                <div class="flex items-center gap-1.5 text-xs">
-                                  <span class="text-slate-500 dark:text-slate-400">MSRP $</span>
+                                <div class="mcs-inline-field">
+                                  <span class="mcs-inline-field-label">MSRP $</span>
                                   <input
                                     type="number"
                                     min="0"
@@ -1183,19 +1167,19 @@ export function MatchConfirmSheet({
                                         list_price: (e.target as HTMLInputElement).value,
                                       })
                                     }
-                                    class="w-20 rounded-md border border-slate-300 bg-white px-2 py-1 text-right text-xs tabular-nums dark:border-slate-700 dark:bg-slate-950"
+                                    class="mcs-input mcs-input-xs mcs-w-price text-right tabular-nums"
                                   />
                                 </div>
                                 {!(parseFloat(line.list_price) > 0) &&
                                   ml?.catalog_material?.pricing_mode !== "custom_price" &&
                                   ml?.catalog_material?.pricing_mode !== "custom_markup" && (
-                                    <span class="rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300">
+                                    <span class="mcs-tag is-warn">
                                       No MSRP
                                     </span>
                                   )}
                                 {canViewCosts && (
-                                  <div class="flex items-center gap-1.5 text-xs">
-                                    <span class="text-slate-500 dark:text-slate-400">Wholesale $</span>
+                                  <div class="mcs-inline-field">
+                                    <span class="mcs-inline-field-label">Wholesale $</span>
                                     <input
                                       type="number"
                                       min="0"
@@ -1207,7 +1191,7 @@ export function MatchConfirmSheet({
                                           unit_cost: (e.target as HTMLInputElement).value,
                                         })
                                       }
-                                      class="w-20 rounded-md border border-slate-300 bg-white px-2 py-1 text-right text-xs tabular-nums dark:border-slate-700 dark:bg-slate-950"
+                                      class="mcs-input mcs-input-xs mcs-w-price text-right tabular-nums"
                                     />
                                   </div>
                                 )}
@@ -1217,46 +1201,46 @@ export function MatchConfirmSheet({
 
                           {/* Rejected RMA Confirmation Note */}
                           {isRejected ? (
-                            <p class="mt-2 text-xs text-red-700 dark:text-red-300">
+                            <p class="mcs-rejected-note">
                               Logged to Distributor RMAs ({line.rejectedRma?.reason}). Waiting Parts Queue demand stays open for reorder; remaining good lines below can still be confirmed.
                             </p>
                           ) : (
                             <>
                               {/* Proposed Allocation Splits */}
-                              <div class="mt-3 space-y-1.5">
+                              <div class="mcs-alloc-list">
                                 {line.allocations.map((alloc, aIdx) => (
                                   <div
                                     key={`${line.line_id}-alloc-${aIdx}`}
-                                    class="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs dark:border-slate-800 dark:bg-slate-950/60"
+                                    class="mcs-alloc-row"
                                   >
-                                    <span class="font-mono font-bold tabular-nums text-slate-900 dark:text-white">
+                                    <span class="mcs-alloc-qty tabular-nums">
                                       {alloc.quantity}×
                                     </span>
-                                    <ArrowRight size={12} class="text-slate-400" />
+                                    <ArrowRight size={12} class="mcs-alloc-arrow" />
                                     {alloc.destination === "job_box" ? (
-                                      <span class="inline-flex items-center gap-1.5 font-semibold text-emerald-700 dark:text-emerald-400">
+                                      <span class="mcs-alloc-dest is-job">
                                         <Box size={13} />
-                                        <span class="font-mono tabular-nums">{alloc.job_identifier || "Job"}</span>
+                                        <span class="mono-num tabular-nums">{alloc.job_identifier || "Job"}</span>
                                         {alloc.customer_name ? ` (${alloc.customer_name})` : ""} · BO-xxxx Parts Box
                                       </span>
                                     ) : (
-                                      <span class="inline-flex items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-200">
+                                      <span class="mcs-alloc-dest is-warehouse">
                                         <Warehouse size={13} />
                                         Main Warehouse Shelf Stock
                                       </span>
                                     )}
-                                    <span class="text-slate-500 dark:text-slate-400">· {alloc.match_reason}</span>
+                                    <span class="mcs-alloc-reason">· {alloc.match_reason}</span>
                                   </div>
                                 ))}
                               </div>
 
                               {/* Collision / Reassignment Selector */}
                               {ml && ml.candidates.length > 0 && (
-                                <div class="mt-3 rounded-lg border border-slate-200 bg-slate-50/70 p-2.5 dark:border-slate-800 dark:bg-slate-950/40">
-                                  <div class="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-                                    <span class="font-semibold text-slate-700 dark:text-slate-200">
+                                <div class="mcs-collision-box">
+                                  <div class="mcs-collision-head">
+                                    <span class="mcs-collision-title">
                                       {ml.has_collision ? (
-                                        <span class="inline-flex items-center gap-1.5 text-amber-700 dark:text-amber-400">
+                                        <span class="mcs-collision-warn">
                                           <AlertTriangle size={13} />
                                           Multi-Job Collision ({ml.candidates.length} waiting jobs, total need{" "}
                                           <span class="tabular-nums">{ml.total_open_demand}</span>) — Ranked Urgency → FIFO
@@ -1266,7 +1250,7 @@ export function MatchConfirmSheet({
                                       )}
                                     </span>
                                   </div>
-                                  <div class="flex flex-wrap gap-1.5">
+                                  <div class="mcs-candidate-list">
                                     {ml.candidates.map((cand) => {
                                       const active = selectedPrimaryReqId === cand.part_request_id;
                                       return (
@@ -1278,19 +1262,15 @@ export function MatchConfirmSheet({
                                               allocations: buildReassignedAllocations(line, cand.part_request_id),
                                             })
                                           }
-                                          class={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs transition-colors ${
-                                            active
-                                              ? "border-slate-900 bg-slate-900 text-white dark:border-white dark:bg-white dark:text-slate-900"
-                                              : "border-slate-200 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-                                          }`}
+                                          class={`mcs-candidate-btn${active ? " is-active" : ""}`}
                                         >
-                                          <span class="font-mono font-semibold tabular-nums">{cand.job_identifier}</span>
+                                          <span class="mcs-candidate-job tabular-nums">{cand.job_identifier}</span>
                                           <span>· {cand.customer_name || "Customer"}</span>
                                           <span class="tabular-nums">
                                             (need {cand.remaining_qty}
                                             {cand.received_qty > 0 ? ` of ${cand.quantity}` : ""})
                                           </span>
-                                          <span class={active ? "opacity-85" : urgencyTagClass(cand.urgency)}>
+                                          <span class={active ? "mcs-urgency is-active" : urgencyTagClass(cand.urgency)}>
                                             · {cand.urgency}
                                           </span>
                                         </button>
@@ -1303,11 +1283,7 @@ export function MatchConfirmSheet({
                                           allocations: buildReassignedAllocations(line, null),
                                         })
                                       }
-                                      class={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs transition-colors ${
-                                        !selectedPrimaryReqId
-                                          ? "border-slate-900 bg-slate-900 text-white dark:border-white dark:bg-white dark:text-slate-900"
-                                          : "border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
-                                      }`}
+                                      class={`mcs-candidate-btn${!selectedPrimaryReqId ? " is-active" : ""}`}
                                     >
                                       <Warehouse size={12} /> Main Warehouse Stock
                                     </button>
@@ -1317,9 +1293,9 @@ export function MatchConfirmSheet({
 
                               {/* Per-Line Reject to Distributor RMA Action */}
                               {canManageRmas && (
-                                <div class="mt-2.5 flex flex-col gap-2">
+                                <div class="mcs-rma-wrap">
                                   {!isRmaOpen ? (
-                                    <div class="flex justify-end">
+                                    <div class="mcs-rma-trigger-row">
                                       <button
                                         type="button"
                                         onClick={() => {
@@ -1327,26 +1303,26 @@ export function MatchConfirmSheet({
                                           setRmaReason("Damaged / Wrong Part on Arrival");
                                           setRmaNumber("");
                                         }}
-                                        class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-red-700 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40"
+                                        class="mcs-btn-danger-ghost"
                                       >
                                         <RotateCcw size={12} /> Reject to Distributor RMA
                                       </button>
                                     </div>
                                   ) : (
-                                    <div class="flex flex-wrap items-end gap-2 rounded-lg border border-red-200 bg-red-50/70 p-2.5 dark:border-red-900/60 dark:bg-red-950/30">
-                                      <div class="min-w-[180px] flex-1">
-                                        <label class="mb-1 block text-[11px] font-semibold text-red-800 dark:text-red-200">
+                                    <div class="mcs-rma-panel">
+                                      <div class="mcs-rma-reason-field">
+                                        <label class="mcs-rma-label">
                                           RMA Rejection Reason
                                         </label>
                                         <input
                                           type="text"
                                           value={rmaReason}
                                           onInput={(e) => setRmaReason((e.target as HTMLInputElement).value)}
-                                          class="w-full rounded-md border border-red-300 bg-white px-2.5 py-1 text-xs text-slate-900 dark:border-red-800 dark:bg-slate-900 dark:text-slate-100"
+                                          class="mcs-input mcs-input-sm mcs-input-danger"
                                         />
                                       </div>
-                                      <div class="w-36">
-                                        <label class="mb-1 block text-[11px] font-semibold text-red-800 dark:text-red-200">
+                                      <div class="mcs-rma-num-field">
+                                        <label class="mcs-rma-label">
                                           RMA # (optional)
                                         </label>
                                         <input
@@ -1354,18 +1330,18 @@ export function MatchConfirmSheet({
                                           value={rmaNumber}
                                           placeholder="RMA-..."
                                           onInput={(e) => setRmaNumber((e.target as HTMLInputElement).value)}
-                                          class="w-full rounded-md border border-red-300 bg-white px-2.5 py-1 font-mono text-xs text-slate-900 dark:border-red-800 dark:bg-slate-900 dark:text-slate-100"
+                                          class="mcs-input mcs-input-sm mcs-input-mono mcs-input-danger"
                                         />
                                       </div>
-                                      <div class="flex items-center gap-1.5">
+                                      <div class="mcs-rma-actions">
                                         <button
                                           type="button"
                                           disabled={rmaBusyLineId === line.line_id}
                                           onClick={() => void handleRejectLineToRma(line)}
-                                          class="inline-flex items-center gap-1 rounded-md bg-red-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+                                          class="mcs-btn mcs-btn-danger mcs-btn-compact"
                                         >
                                           {rmaBusyLineId === line.line_id ? (
-                                            <Loader2 size={12} class="animate-spin" />
+                                            <Loader2 size={12} class="spin" />
                                           ) : (
                                             <RotateCcw size={12} />
                                           )}
@@ -1374,7 +1350,7 @@ export function MatchConfirmSheet({
                                         <button
                                           type="button"
                                           onClick={() => setRmaOpenLineId(null)}
-                                          class="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                                          class="mcs-btn mcs-btn-secondary mcs-btn-compact"
                                         >
                                           Cancel
                                         </button>
@@ -1396,11 +1372,11 @@ export function MatchConfirmSheet({
 
           {/* STEP 3: COMPLETION SUMMARY + INLINE PRINT QR STICKERS */}
           {step === "done" && summary && (
-            <div class="space-y-4">
-              <div class="flex items-start gap-3 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-100">
-                <CheckCircle2 size={20} class="mt-0.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                <div class="space-y-1 text-xs">
-                  <div class="text-sm font-bold">
+            <div class="mcs-stack-lg">
+              <div class="mcs-done-banner">
+                <CheckCircle2 size={20} class="mcs-done-icon" />
+                <div class="mcs-done-content">
+                  <div class="mcs-done-title">
                     {summary.units.length > 0
                       ? `Committed ${summary.units.length} serialized unit${summary.units.length === 1 ? "" : "s"}`
                       : "Supplier line items processed"}
@@ -1408,7 +1384,7 @@ export function MatchConfirmSheet({
                   {summary.boxes.length > 0 && (
                     <div>
                       Packed into Parts Box{summary.boxes.length === 1 ? "" : "es"}:{" "}
-                      <span class="font-mono font-semibold tabular-nums">
+                      <span class="mcs-mono-bold tabular-nums">
                         {summary.boxes.map((b) => b.identifier).join(", ")}
                       </span>
                     </div>
@@ -1417,7 +1393,7 @@ export function MatchConfirmSheet({
                     .filter((g) => g.transitionedToPartsReceived)
                     .map((g) => (
                       <div key={g.jobId}>
-                        Ticket <span class="font-mono font-semibold">{g.jobIdentifier}</span> automatically advanced to{" "}
+                        Ticket <span class="mcs-mono-bold">{g.jobIdentifier}</span> automatically advanced to{" "}
                         <strong>Parts Received</strong> ({g.completedParts}/{g.totalParts} parts arrived).
                       </div>
                     ))}
@@ -1425,9 +1401,9 @@ export function MatchConfirmSheet({
               </div>
 
               {summary.units.length > 0 && (
-                <div class="space-y-2">
-                  <div class="flex flex-wrap items-center justify-between gap-2">
-                    <h3 class="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                <div class="mcs-stack-xs">
+                  <div class="mcs-section-head">
+                    <h3 class="mcs-section-title">
                       Received &amp; Packed Units — Print QR Stickers
                     </h3>
                     {summary.units.length > 1 && (
@@ -1440,37 +1416,37 @@ export function MatchConfirmSheet({
                             title: `Received Batch (${summary.units.length} Units)`,
                           })
                         }
-                        class="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
+                        class="mcs-btn mcs-btn-secondary"
                       >
                         <Printer size={13} /> Print All QR Stickers ({summary.units.length})
                       </button>
                     )}
                   </div>
-                  <div class="divide-y divide-slate-200 rounded-xl border border-slate-200 dark:divide-slate-800 dark:border-slate-800">
+                  <div class="mcs-unit-list">
                     {summary.units.map((u) => (
-                      <div key={u.id} class="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs">
-                        <div class="min-w-0 flex-1">
-                          <div class="flex flex-wrap items-center gap-2">
-                            <span class="font-mono font-bold text-slate-900 tabular-nums dark:text-white">
+                      <div key={u.id} class="mcs-unit-row">
+                        <div class="mcs-unit-info">
+                          <div class="mcs-unit-meta">
+                            <span class="mcs-unit-code tabular-nums">
                               {u.unit_code}
                             </span>
-                            <span class="font-mono text-slate-600 dark:text-slate-300">{u.part_number}</span>
+                            <span class="mcs-unit-mpn">{u.part_number}</span>
                             {u.box_identifier ? (
-                              <span class="font-mono font-semibold text-emerald-700 dark:text-emerald-400">
+                              <span class="mcs-unit-box">
                                 · Box {u.box_identifier}
                               </span>
                             ) : (
-                              <span class="text-slate-500 dark:text-slate-400">· Main Warehouse Shelf</span>
+                              <span class="mcs-unit-shelf">· Main Warehouse Shelf</span>
                             )}
                             {u.promoted_from_in_transit && (
-                              <span class="text-sky-700 dark:text-sky-400">· Promoted from In Transit</span>
+                              <span class="mcs-unit-promoted">· Promoted from In Transit</span>
                             )}
                           </div>
                         </div>
                         <button
                           type="button"
                           onClick={() => setQrTarget({ kind: "unit", unit: u })}
-                          class="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700 shrink-0"
+                          class="mcs-btn mcs-btn-secondary mcs-btn-compact"
                         >
                           <QrCode size={13} /> Print QR Sticker
                         </button>
@@ -1481,11 +1457,11 @@ export function MatchConfirmSheet({
               )}
 
               {summary.rejectedLines.length > 0 && (
-                <div class="rounded-lg border border-red-200 bg-red-50/50 p-3 text-xs text-red-900 dark:border-red-900/60 dark:bg-red-950/20 dark:text-red-200">
-                  <div class="font-semibold mb-1">Rejected to Distributor RMAs ({summary.rejectedLines.length})</div>
+                <div class="mcs-rejected-summary">
+                  <div class="mcs-rejected-summary-title">Rejected to Distributor RMAs ({summary.rejectedLines.length})</div>
                   {summary.rejectedLines.map((rl, i) => (
                     <div key={i}>
-                      <span class="font-mono font-semibold">{rl.mpn}</span>{" "}
+                      <span class="mcs-mono-bold">{rl.mpn}</span>{" "}
                       {rl.unitCodes.length > 0 ? `(${rl.unitCodes.join(", ")})` : ""} — {rl.reason}
                     </div>
                   ))}
@@ -1496,13 +1472,13 @@ export function MatchConfirmSheet({
         </div>
 
         {/* Footer */}
-        <div class="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 px-5 py-3 dark:border-slate-800">
+        <div class="mcs-footer">
           {step === "entry" && (
             <>
               <button
                 type="button"
                 onClick={onClose}
-                class="rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                class="mcs-btn mcs-btn-secondary"
               >
                 Cancel
               </button>
@@ -1510,9 +1486,9 @@ export function MatchConfirmSheet({
                 type="button"
                 disabled={matching || parsing}
                 onClick={() => void runMatchIncoming(lines)}
-                class="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-white dark:text-slate-900 dark:hover:bg-slate-100"
+                class="mcs-btn mcs-btn-primary"
               >
-                {matching ? <Loader2 size={14} class="animate-spin" /> : <PackagePlus size={14} />}
+                {matching ? <Loader2 size={14} class="spin" /> : <PackagePlus size={14} />}
                 Match &amp; Review ({lines.length})
               </button>
             </>
@@ -1520,13 +1496,13 @@ export function MatchConfirmSheet({
 
           {step === "review" && (
             <>
-              <div class="flex items-center gap-2">
+              <div class="mcs-footer-left">
                 {mode !== "scanned_unit" && (
                   <button
                     type="button"
                     disabled={confirming}
                     onClick={() => setStep("entry")}
-                    class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                    class="mcs-btn mcs-btn-secondary"
                   >
                     Back to Lines
                   </button>
@@ -1535,7 +1511,7 @@ export function MatchConfirmSheet({
                   type="button"
                   disabled={confirming}
                   onClick={onClose}
-                  class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                  class="mcs-btn mcs-btn-secondary"
                 >
                   Cancel
                 </button>
@@ -1544,9 +1520,9 @@ export function MatchConfirmSheet({
                 type="button"
                 disabled={matching || confirming || (hasAnyDuplicate && !allowDuplicateOverride)}
                 onClick={() => void handleConfirmAll()}
-                class="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                class="mcs-btn mcs-btn-success"
               >
-                {confirming ? <Loader2 size={14} class="animate-spin" /> : <PackageCheck size={14} />}
+                {confirming ? <Loader2 size={14} class="spin" /> : <PackageCheck size={14} />}
                 {confirmableLines.length > 0
                   ? `Confirm & Receive ${confirmableLines.length} Line${confirmableLines.length === 1 ? "" : "s"}`
                   : "Finish RMA Summary"}
@@ -1555,11 +1531,11 @@ export function MatchConfirmSheet({
           )}
 
           {step === "done" && (
-            <div class="ml-auto">
+            <div class="mcs-footer-right">
               <button
                 type="button"
                 onClick={onClose}
-                class="rounded-lg bg-slate-900 px-4 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 dark:bg-white dark:text-slate-900 dark:hover:bg-slate-100"
+                class="mcs-btn mcs-btn-primary"
               >
                 Done
               </button>

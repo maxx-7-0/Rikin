@@ -64,6 +64,26 @@
   /* Fonts */
   --font: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Z-Index Stacking Ladder (bottom -> top) */
+  --z-sticky: 20;
+  --z-banner: 50;
+  --z-dropdown: 60;
+  --z-map-bar: 450;
+  --z-mobile-topbar: 600;
+  --z-mobile-backdrop: 880;
+  --z-mobile-sidebar: 900;
+  /* Leaflet .leaflet-control-container = 1000 */
+  --z-map-popover: 1050;
+  --z-header-dropdown: 1100;
+  --z-drawer: 1150;
+  --z-feedback-drawer: 1180;
+  --z-floating-pill: 1200;
+  --z-modal: 1300;
+  --z-modal-elevated: 1350;
+  --z-modal-portal: 1400;
+  --z-toast: 1500;
+  --z-signature-fullscreen: 9999;
 }
 
 :root[data-theme="dark"],

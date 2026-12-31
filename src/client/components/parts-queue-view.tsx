@@ -932,8 +932,8 @@ export function PartsQueueView() {
             </div>
           )}
 
-          <div class="suite-toolbar flex-wrap gap-2">
-            <div class="suite-filter-tabs flex-wrap" role="tablist">
+          <div class="suite-toolbar pq-toolbar">
+            <div class="suite-filter-tabs pq-filter-tabs" role="tablist">
               {STATUS_FILTERS.map((f) => (
                 <button
                   key={f.value || "all"}
@@ -953,11 +953,11 @@ export function PartsQueueView() {
                 type="button"
                 role="tab"
                 aria-selected={watchdogFilter === "overdue_in_transit"}
-                class={`suite-tab inline-flex items-center gap-1.5 tabular-nums${
+                class={`suite-tab pq-tab-watchdog tabular-nums${
                   watchdogFilter === "overdue_in_transit"
                     ? " active"
                     : watchdogs.overdue_in_transit_count > 0
-                      ? " border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-200"
+                      ? " is-warn"
                       : ""
                 }`}
                 onClick={() => {
@@ -971,11 +971,11 @@ export function PartsQueueView() {
                 type="button"
                 role="tab"
                 aria-selected={watchdogFilter === "ready_unscheduled"}
-                class={`suite-tab inline-flex items-center gap-1.5 tabular-nums${
+                class={`suite-tab pq-tab-watchdog tabular-nums${
                   watchdogFilter === "ready_unscheduled"
                     ? " active"
                     : watchdogs.ready_unscheduled_count > 0
-                      ? " border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-200"
+                      ? " is-ready"
                       : ""
                 }`}
                 onClick={() => {
@@ -1058,7 +1058,7 @@ export function PartsQueueView() {
                               {order.notes ? ` · ${order.notes}` : ""}
                             </div>
                             {liveStockLabel && (
-                              <div class="mt-1 inline-flex items-center gap-1 rounded border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 tabular-nums">
+                              <div class="pq-stock-pill tabular-nums">
                                 <Warehouse size={11} />
                                 <span>{liveStockLabel}</span>
                               </div>
@@ -1076,12 +1076,12 @@ export function PartsQueueView() {
                             <div class="text-muted" style={{ fontSize: "12px" }}>
                               {order.customer_name || "—"}
                             </div>
-                            <div class="flex flex-wrap items-center gap-1 mt-1">
+                            <div class="pq-job-status-row">
                               {order.job_status && (
                                 <StatusBadge status={order.job_status as "parts_pending"} />
                               )}
                               {order.ready_unscheduled && (
-                                <span class="inline-flex items-center gap-1 rounded border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 px-1.5 py-0.5 text-[10.5px] font-semibold text-emerald-800 dark:text-emerald-200">
+                                <span class="pq-ready-pill">
                                   <CalendarClock size={10} /> Ready, Unscheduled
                                 </span>
                               )}
@@ -1108,9 +1108,9 @@ export function PartsQueueView() {
                             </div>
                             {(order.eta_date || order.tracking_number) && (
                               <div
-                                class={`text-[11.5px] tabular-nums mt-0.5 ${
+                                class={`pq-eta-line tabular-nums ${
                                   order.overdue_in_transit
-                                    ? "text-red-600 dark:text-red-400 font-semibold"
+                                    ? "is-overdue"
                                     : "text-muted"
                                 }`}
                               >
@@ -1132,7 +1132,7 @@ export function PartsQueueView() {
                               {order.status === "requested" && (
                                 <button
                                   type="button"
-                                  class={`btn btn-sm${liveStockLabel ? " border-emerald-500 text-emerald-700 dark:text-emerald-300" : ""}`}
+                                  class={`btn btn-sm${liveStockLabel ? " pq-pull-btn-ready" : ""}`}
                                   disabled={busyId === order.id}
                                   onClick={() => openPullModal(order)}
                                 >
@@ -1204,18 +1204,18 @@ export function PartsQueueView() {
                         {order.invoice_pending === 1 ? " · Invoice Pending" : ""}
                       </div>
                       {liveStockLabel && (
-                        <div class="mt-1.5 inline-flex items-center gap-1 rounded border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 tabular-nums">
+                        <div class="pq-stock-pill is-mobile tabular-nums">
                           <Warehouse size={11} />
                           <span>{liveStockLabel}</span>
                         </div>
                       )}
                       {order.overdue_in_transit && (
-                        <div class="mt-1 text-[11px] font-semibold text-red-600 dark:text-red-400">
+                        <div class="pq-mobile-flag is-danger">
                           Overdue In Transit (ETA {order.eta_date})
                         </div>
                       )}
                       {order.ready_unscheduled && (
-                        <div class="mt-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                        <div class="pq-mobile-flag is-success">
                           Parts Ready — Needs Return Visit Scheduling
                         </div>
                       )}
@@ -1414,9 +1414,9 @@ export function PartsQueueView() {
         testId="parts-queue-pull-modal"
       >
         {pullOrder && pullResult ? (
-          <div class="space-y-4">
-            <div class="rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 p-3 text-sm text-emerald-900 dark:text-emerald-100">
-              <div class="flex items-center gap-2 font-semibold">
+          <div class="pq-stack-lg">
+            <div class="pq-pull-success">
+              <div class="pq-pull-success-head">
                 <CheckCircle2 size={16} />
                 <span>
                   {pullResult.mode === "transfer_to_van"
@@ -1425,9 +1425,9 @@ export function PartsQueueView() {
                 </span>
               </div>
               {pullResult.box && (
-                <div class="mt-1.5 flex flex-wrap items-center gap-2 text-xs">
+                <div class="pq-pull-box-row">
                   <span>
-                    Packed into Parts Box <strong class="font-mono">{pullResult.box.identifier}</strong>
+                    Packed into Parts Box <strong class="mono-num">{pullResult.box.identifier}</strong>
                   </span>
                   <button
                     type="button"
@@ -1446,9 +1446,9 @@ export function PartsQueueView() {
             </div>
 
             {pullResult.packedUnits.length > 0 && (
-              <div class="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-3">
-                <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
-                  <strong class="text-xs uppercase tracking-wider text-slate-600 dark:text-slate-300">
+              <div class="pq-packed-card">
+                <div class="pq-packed-head">
+                  <strong class="pq-packed-title">
                     Packed Serialized Unit{pullResult.packedUnits.length === 1 ? "" : "s"} ({pullResult.packedUnits.length})
                   </strong>
                   {pullResult.packedUnits.length > 1 && (
@@ -1467,13 +1467,13 @@ export function PartsQueueView() {
                     </button>
                   )}
                 </div>
-                <div class="divide-y divide-slate-200 dark:divide-slate-800">
+                <div class="pq-packed-list">
                   {pullResult.packedUnits.map((u) => (
-                    <div key={u.id} class="py-2 flex flex-wrap items-center justify-between gap-2">
-                      <div class="min-w-0">
-                        <span class="font-mono font-semibold text-sm">{u.unit_code}</span>
-                        {u.part_number ? <span class="text-xs text-muted font-mono"> · {u.part_number}</span> : null}
-                        {u.box_identifier ? <span class="text-xs text-muted font-mono"> · {u.box_identifier}</span> : null}
+                    <div key={u.id} class="pq-packed-row">
+                      <div class="pq-min-w-0">
+                        <span class="pq-unit-code">{u.unit_code}</span>
+                        {u.part_number ? <span class="pq-unit-meta"> · {u.part_number}</span> : null}
+                        {u.box_identifier ? <span class="pq-unit-meta"> · {u.box_identifier}</span> : null}
                       </div>
                       <button
                         type="button"
@@ -1488,7 +1488,7 @@ export function PartsQueueView() {
               </div>
             )}
 
-            <div class="modal-footer flex-wrap gap-2" style={{ padding: "10px 0 0" }}>
+            <div class="modal-footer modal-footer-wrap" style={{ padding: "10px 0 0" }}>
               <button
                 type="button"
                 class="btn btn-primary"
@@ -1504,8 +1504,8 @@ export function PartsQueueView() {
         ) : pullOrder ? (
           <form onSubmit={(e) => void handleConfirmPull(e)}>
             {pullConflictStale && (
-              <div class="mb-3 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/50 p-3 text-xs text-amber-900 dark:text-amber-100 flex flex-wrap items-center justify-between gap-2">
-                <div class="flex items-center gap-2">
+              <div class="pq-stale-banner">
+                <div class="pq-stale-banner-copy">
                   <AlertTriangle size={15} />
                   <span>
                     One or more selected P-xxxx units were just packed or claimed by another user. Refresh available units to pick the next FIFO stock.
@@ -1609,12 +1609,12 @@ export function PartsQueueView() {
 
               {/* Serialized P-xxxx FIFO Auto-Pick + Optional Manual Picker */}
               <div class="form-group full-width">
-                <div class="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 p-3">
-                  <div class="flex flex-wrap items-center justify-between gap-2 mb-1.5">
-                    <div class="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                <div class="pq-fifo-box">
+                  <div class="pq-fifo-head">
+                    <div class="pq-fifo-title">
                       Serialized Unit Selection (FIFO Auto-Pick)
                     </div>
-                    <div class="flex items-center gap-1.5">
+                    <div class="pq-fifo-actions">
                       <button
                         type="button"
                         class="btn btn-sm"
@@ -1645,17 +1645,17 @@ export function PartsQueueView() {
                   </div>
 
                   {pullUnitsLoading ? (
-                    <div class="text-xs text-muted flex items-center gap-1.5">
+                    <div class="pq-fifo-loading">
                       <Loader2 size={12} class="spin" /> Loading available unboxed P-xxxx units...
                     </div>
                   ) : unitsAtSelectedLocation.length === 0 ? (
-                    <div class="text-xs text-muted">
-                      No unboxed serialized <span class="font-mono">P-xxxx</span> units at this location (bulk catalog quantity will be deducted if available).
+                    <div class="pq-fifo-empty">
+                      No unboxed serialized <span class="mono-num">P-xxxx</span> units at this location (bulk catalog quantity will be deducted if available).
                     </div>
                   ) : !pullManualPickerOpen ? (
-                    <div class="text-xs text-slate-700 dark:text-slate-200">
+                    <div class="pq-fifo-summary">
                       Auto-selected oldest FIFO unit{autoFifoUnits.length === 1 ? "" : "s"}:{" "}
-                      <span class="font-mono font-semibold">
+                      <span class="pq-unit-code-inline">
                         {autoFifoUnits.map((u) => u.unit_code).join(", ")}
                       </span>
                       {autoFifoUnits[0]?.location_name ? (
@@ -1663,15 +1663,15 @@ export function PartsQueueView() {
                       ) : null}
                     </div>
                   ) : (
-                    <div class="mt-2 max-h-40 overflow-y-auto space-y-1.5">
+                    <div class="pq-unit-picker-list">
                       {unitsAtSelectedLocation.map((u) => {
                         const checked = pullSelectedUnitIds.includes(u.id);
                         return (
                           <label
                             key={u.id}
-                            class="flex items-center justify-between gap-2 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs cursor-pointer"
+                            class="pq-unit-picker-row"
                           >
-                            <div class="flex items-center gap-2 min-w-0">
+                            <div class="pq-unit-picker-left">
                               <input
                                 type="checkbox"
                                 checked={checked}
@@ -1681,13 +1681,13 @@ export function PartsQueueView() {
                                   );
                                 }}
                               />
-                              <span class="font-mono font-semibold">{u.unit_code}</span>
-                              <span class="text-muted truncate">
+                              <span class="pq-unit-code-inline">{u.unit_code}</span>
+                              <span class="pq-unit-picker-loc">
                                 {u.location_name || "Main Warehouse"}
                                 {u.quantity !== 1 ? ` · Qty ${u.quantity}` : ""}
                               </span>
                             </div>
-                            <span class="text-[11px] text-muted tabular-nums shrink-0">
+                            <span class="pq-unit-picker-date tabular-nums">
                               {u.received_at ? u.received_at.slice(0, 10) : "FIFO"}
                             </span>
                           </label>
@@ -1754,7 +1754,7 @@ export function PartsQueueView() {
               </div>
             </div>
 
-            <div class="modal-footer flex-wrap gap-2" style={{ padding: "14px 0 0", marginTop: "12px" }}>
+            <div class="modal-footer modal-footer-wrap" style={{ padding: "14px 0 0", marginTop: "12px" }}>
               <button type="button" class="btn" disabled={pullBusy} onClick={() => setPullOrder(null)}>
                 Cancel
               </button>

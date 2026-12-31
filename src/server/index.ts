@@ -88,7 +88,8 @@ import {
 import { parseCustomFieldsJson } from "../shared/field-rules.js";
 import { isFieldScopedSession } from "../shared/permissions.js";
 import { ensureCommsSchema, fsmCommsApp, triggerCustomerNotification } from "./fsm-comms.js";
-import { dispatchLifecycleNotification } from "./lib/notifications.js";
+import { dispatchLifecycleNotification, ensureNotificationSchema } from "./lib/notifications.js";
+import { ensureTechnicianSyncSchema } from "./lib/technician-sync.js";
 import { isTimestampNewer, mergeStaleOfflineNote } from "./lib/offline-conflict.js";
 import {
   ensureInventoryPricingSchema,
@@ -216,6 +217,11 @@ app.use("*", async (c, next) => {
     await ensureBillingPipelineSchema();
     await ensureTicketPaymentsSchema();
     await ensureInAppNotificationsSchema();
+    await ensureDispatchNotesSchema();
+    await ensureInventoryPricingSchema();
+    await ensureServiceReportSchema();
+    await ensureNotificationSchema();
+    await ensureTechnicianSyncSchema();
     startupSchemaDbRef = currentDb;
   }
 

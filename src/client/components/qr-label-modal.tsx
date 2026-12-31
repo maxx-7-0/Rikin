@@ -109,7 +109,7 @@ export function QrLabelModal({
             : `Equipment QR Tag · ${target.asset.serial_number}`;
 
   return (
-    <div class="modal-overlay" onClick={onClose}>
+    <div class="modal-overlay qr-modal-overlay" onClick={onClose}>
       <div
         class={`modal qr-modal${target.kind === "unit_batch" ? " modal-lg" : ""}`}
         onClick={(e) => e.stopPropagation()}

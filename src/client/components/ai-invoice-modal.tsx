@@ -909,7 +909,7 @@ export function AiInvoiceModal({
                               onInput={(e) => updateLine(idx, { list_price: (e.target as HTMLInputElement).value })}
                             />
                             {!hasMsrp && !isCustom && (
-                              <div class="text-[11px] text-amber-700 dark:text-amber-400" style={{ marginTop: "2px" }}>
+                              <div class="inv-no-msrp-tag" style={{ marginTop: "2px" }}>
                                 No MSRP
                               </div>
                             )}

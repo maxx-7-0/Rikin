@@ -109,6 +109,39 @@ test("GET /api/dispatch supports scope=all_open across dates while excluding com
     assert.equal(unassignedOpen.lat, 39.91);
     assert.equal(unassignedOpen.lng, -79.73);
     assert.equal(unassignedOpen.technician_id, null);
+
+    // 3. scope=date_range filters jobs inclusively by date_from..date_to (and normalizes reversed bounds)
+    const rangeRes = await fetch(
+      `${baseUrl}/api/dispatch?scope=date_range&date_from=2026-12-21&date_to=2026-12-24`,
+      { headers },
+    );
+    assert.equal(rangeRes.status, 200);
+    const rangeData = await rangeRes.json();
+    assert.equal(rangeData.scope, "date_range");
+    const rangeIds = new Set(rangeData.jobs.map((j) => j.id));
+    assert.equal(rangeIds.has(jobDayOpen), false);
+    assert.equal(rangeIds.has(jobCompleted), false);
+    assert.equal(rangeIds.has(jobCancelled), true);
+    assert.equal(rangeIds.has(jobOtherDayOpenUnassigned), true);
+
+    const reversedRangeRes = await fetch(
+      `${baseUrl}/api/dispatch?scope=date_range&date_from=2026-12-24&date_to=2026-12-21`,
+      { headers },
+    );
+    assert.equal(reversedRangeRes.status, 200);
+    const reversedRangeData = await reversedRangeRes.json();
+    assert.equal(reversedRangeData.jobs.length, 2);
+
+    // 4. scope=all_time returns all jobs across all dates & statuses
+    const allTimeRes = await fetch(`${baseUrl}/api/dispatch?scope=all_time`, { headers });
+    assert.equal(allTimeRes.status, 200);
+    const allTimeData = await allTimeRes.json();
+    assert.equal(allTimeData.scope, "all_time");
+    const allTimeIds = new Set(allTimeData.jobs.map((j) => j.id));
+    assert.equal(allTimeIds.has(jobDayOpen), true);
+    assert.equal(allTimeIds.has(jobOtherDayOpenUnassigned), true);
+    assert.equal(allTimeIds.has(jobCompleted), true);
+    assert.equal(allTimeIds.has(jobCancelled), true);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     closeLocalDatabase();

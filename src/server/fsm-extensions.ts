@@ -813,13 +813,15 @@ fsmExtensionsApp.openapi(
     request: {
       query: z.object({
         date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-        scope: z.enum(["day", "all_open"]).optional(),
+        date_from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+        date_to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+        scope: z.enum(["day", "all_open", "all_time", "date_range"]).optional(),
         tag_ids: z.string().optional(),
         tag_match: z.enum(["any", "all"]).optional(),
       }),
     },
     responses: {
-      200: { description: "Dispatch day or all-open jobs and technicians", content: json(z.any()) },
+      200: { description: "Dispatch day, date range, all-open, or all-time jobs and technicians", content: json(z.any()) },
     },
   }),
   async (c) => {
@@ -836,6 +838,23 @@ fsmExtensionsApp.openapi(
     let baseWhere = "";
     if (scope === "all_open") {
       baseWhere = "j.status NOT IN ('completed', 'cancelled')";
+    } else if (scope === "all_time") {
+      baseWhere = "1=1";
+    } else if (scope === "date_range") {
+      if (q.date_from && q.date_to) {
+        const [start, end] = q.date_from <= q.date_to ? [q.date_from, q.date_to] : [q.date_to, q.date_from];
+        baseWhere = "j.scheduled_date >= ? AND j.scheduled_date <= ?";
+        params.push(start, end);
+      } else if (q.date_from) {
+        baseWhere = "j.scheduled_date >= ?";
+        params.push(q.date_from);
+      } else if (q.date_to) {
+        baseWhere = "j.scheduled_date <= ?";
+        params.push(q.date_to);
+      } else {
+        baseWhere = "j.scheduled_date = ?";
+        params.push(date);
+      }
     } else {
       baseWhere = "j.scheduled_date = ?";
       params.push(date);
@@ -851,7 +870,7 @@ fsmExtensionsApp.openapi(
       params.push(...tagFilter.params);
     }
     const orderClause =
-      scope === "all_open"
+      scope !== "day"
         ? "ORDER BY j.technician_id IS NULL DESC, j.scheduled_date ASC, j.route_order ASC, j.scheduled_time ASC"
         : "ORDER BY j.technician_id IS NULL DESC, j.route_order ASC, j.scheduled_time ASC";
     await ensureDispatchNotesSchema();

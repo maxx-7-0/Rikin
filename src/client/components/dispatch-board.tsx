@@ -3,13 +3,16 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  Calendar,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Clock,
   Copy,
   ExternalLink,
   FileUp,
+  Filter,
   ListOrdered,
   Loader2,
   Lock,
@@ -105,29 +108,51 @@ function formatGpsFreshness(updatedAt?: string | null, nowMs = Date.now()): stri
   return `GPS ${Math.round(mins / 60)}h ago`;
 }
 
-const STATUS_OPTIONS: Array<{ value: JobStatus; label: string }> = [
-  { value: "scheduled", label: "Scheduled" },
-  { value: "confirmed", label: "Confirmed" },
-  { value: "en_route", label: "En Route" },
-  { value: "in_progress", label: "In Progress" },
-  { value: "parts_pending", label: "Parts Pending" },
-  { value: "completed", label: "Completed" },
-  { value: "cancelled", label: "Cancelled" },
+const STATUS_OPTIONS: Array<{ value: JobStatus; label: string; color: string }> = [
+  { value: "scheduled", label: "Scheduled", color: "#2563eb" },
+  { value: "confirmed", label: "Confirmed", color: "#0284c7" },
+  { value: "en_route", label: "En Route", color: "#7c3aed" },
+  { value: "in_progress", label: "In Progress", color: "#d97706" },
+  { value: "parts_pending", label: "Parts Pending", color: "#dc2626" },
+  { value: "completed", label: "Completed", color: "#16a34a" },
+  { value: "cancelled", label: "Cancelled", color: "#64748b" },
 ];
+
+const SLA_FILTER_OPTIONS: Array<{ value: "sla_overdue" | "sla_attention"; label: string; color: string }> = [
+  { value: "sla_overdue", label: "SLA Overdue", color: "#dc2626" },
+  { value: "sla_attention", label: "SLA Attention", color: "#d97706" },
+];
+
+type MapDateMode = "day" | "date_range" | "all_time";
+
+function formatShortDate(dateStr: string): string {
+  if (!dateStr) return "";
+  const d = new Date(`${dateStr}T12:00:00`);
+  if (Number.isNaN(d.getTime())) return dateStr;
+  return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
 
 export function DispatchBoard() {
   const { navigate, updateJob, hasPermission, setError } = useApp();
   const [date, setDate] = useState(() => calendarDate(new Date()));
   const [jobs, setJobs] = useState<Job[]>([]);
   const [technicians, setTechnicians] = useState<Technician[]>([]);
-  const [mapScope, setMapScope] = useState<"day" | "all_open">("day");
-  const [openMapJobs, setOpenMapJobs] = useState<Job[]>([]);
-  const [loadingOpenMap, setLoadingOpenMap] = useState(false);
+  const [mapDateMode, setMapDateMode] = useState<MapDateMode>("day");
+  const [mapDateFrom, setMapDateFrom] = useState<string>(() => calendarDate(new Date()));
+  const [mapDateTo, setMapDateTo] = useState<string>(() => calendarDate(new Date()));
+  const [scopedMapJobs, setScopedMapJobs] = useState<Job[]>([]);
+  const [loadingScopedMap, setLoadingScopedMap] = useState(false);
   const [includeUnassigned, setIncludeUnassigned] = useState(false);
   const [selectedAssigneeTechIds, setSelectedAssigneeTechIds] = useState<string[]>([]);
-  const mapScopeRef = useRef<"day" | "all_open">("day");
-  mapScopeRef.current = mapScope;
-  const [statusFilter, setStatusFilter] = useState<string>("all");
+  const mapScopeStateRef = useRef<{ mode: MapDateMode; from: string; to: string }>({
+    mode: "day",
+    from: calendarDate(new Date()),
+    to: calendarDate(new Date()),
+  });
+  mapScopeStateRef.current = { mode: mapDateMode, from: mapDateFrom, to: mapDateTo };
+  const [selectedStatuses, setSelectedStatuses] = useState<string[]>([]);
+  const [openFilterMenu, setOpenFilterMenu] = useState<"date" | "status" | "tech" | null>(null);
+  const filterBarRef = useRef<HTMLDivElement>(null);
   const [tagFilterIds, setTagFilterIds] = useState<string[]>([]);
   const [tagMatchMode, setTagMatchMode] = useState<TagMatchMode>("any");
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
@@ -291,11 +316,22 @@ export function DispatchBoard() {
   // Deduplicate lazy geocoding so existing addresses are geocoded at most once per session
   const lazyGeocodedIdsRef = useRef<Set<string>>(new Set());
 
-  const loadOpenMapJobs = useCallback(
-    async (tags: string[] = tagFilterIds, match: TagMatchMode = tagMatchMode) => {
-      setLoadingOpenMap(true);
+  const loadScopedMapJobs = useCallback(
+    async (
+      mode: MapDateMode,
+      fromDate: string,
+      toDate: string,
+      tags: string[] = tagFilterIds,
+      match: TagMatchMode = tagMatchMode,
+    ) => {
+      if (mode === "day") return;
+      setLoadingScopedMap(true);
       try {
-        const params = new URLSearchParams({ scope: "all_open" });
+        const params = new URLSearchParams({ scope: mode });
+        if (mode === "date_range") {
+          if (fromDate) params.set("date_from", fromDate);
+          if (toDate) params.set("date_to", toDate);
+        }
         if (tags.length > 0) {
           params.set("tag_ids", tags.join(","));
           params.set("tag_match", match);
@@ -305,7 +341,7 @@ export function DispatchBoard() {
           technicians: Technician[];
           can_view_live_location?: boolean;
         }>("GET", `/api/dispatch?${params}`);
-        setOpenMapJobs(data.jobs || []);
+        setScopedMapJobs(data.jobs || []);
         if (data.technicians?.length) {
           setTechnicians(data.technicians);
         }
@@ -315,7 +351,7 @@ export function DispatchBoard() {
       } catch (err) {
         setError((err as Error).message);
       } finally {
-        setLoadingOpenMap(false);
+        setLoadingScopedMap(false);
       }
     },
     [setError, tagFilterIds, tagMatchMode],
@@ -338,15 +374,16 @@ export function DispatchBoard() {
       setJobs(data.jobs || []);
       setTechnicians(data.technicians || []);
       setCanViewLiveLocationServer(Boolean(data.can_view_live_location));
-      if (mapScopeRef.current === "all_open") {
-        await loadOpenMapJobs(tags, match);
+      const scopeSnap = mapScopeStateRef.current;
+      if (scopeSnap.mode !== "day") {
+        await loadScopedMapJobs(scopeSnap.mode, scopeSnap.from, scopeSnap.to, tags, match);
       }
     } catch (err) {
       setError((err as Error).message);
     } finally {
       setLoading(false);
     }
-  }, [loadOpenMapJobs, setError, tagFilterIds, tagMatchMode]);
+  }, [loadScopedMapJobs, setError, tagFilterIds, tagMatchMode]);
 
   const loadTechTrail = useCallback(
     async (tech: Technician, forceRefresh = false) => {
@@ -400,16 +437,30 @@ export function DispatchBoard() {
   }, [date, tagFilterIds, tagMatchMode, loadDispatch]);
 
   useEffect(() => {
-    if (mapScope === "all_open") {
-      void loadOpenMapJobs(tagFilterIds, tagMatchMode);
+    if (mapDateMode === "day") {
+      setMapDateFrom(date);
+      setMapDateTo(date);
+      return;
     }
-  }, [mapScope, tagFilterIds, tagMatchMode, loadOpenMapJobs]);
-
-  // Lazily geocode up to 5 ungeocoded jobs with text addresses in the active map scope
-  const activeMapSourceJobs = mapScope === "all_open" ? openMapJobs : jobs;
+    void loadScopedMapJobs(mapDateMode, mapDateFrom, mapDateTo, tagFilterIds, tagMatchMode);
+  }, [mapDateMode, mapDateFrom, mapDateTo, date, tagFilterIds, tagMatchMode, loadScopedMapJobs]);
 
   useEffect(() => {
-    if (loading || loadingOpenMap || !navigator.onLine) return;
+    if (!openFilterMenu) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (filterBarRef.current && !filterBarRef.current.contains(e.target as Node)) {
+        setOpenFilterMenu(null);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    return () => document.removeEventListener("mousedown", onPointerDown);
+  }, [openFilterMenu]);
+
+  // Lazily geocode up to 5 ungeocoded jobs with text addresses in the active map scope
+  const activeMapSourceJobs = mapDateMode === "day" ? jobs : scopedMapJobs;
+
+  useEffect(() => {
+    if (loading || loadingScopedMap || !navigator.onLine) return;
     const candidates = activeMapSourceJobs
       .filter((j) => (j.lat == null || j.lng == null) && j.address?.trim() && !lazyGeocodedIdsRef.current.has(j.id))
       .slice(0, 5);
@@ -443,24 +494,32 @@ export function DispatchBoard() {
     return () => {
       cancelled = true;
     };
-  }, [activeMapSourceJobs, loading, loadingOpenMap, date, loadDispatch]);
+  }, [activeMapSourceJobs, loading, loadingScopedMap, date, loadDispatch]);
 
   const applyStatusFilter = useCallback(
     (list: Job[]) => {
-      if (statusFilter === "all") return list;
-      if (statusFilter === "unassigned") return list.filter((j) => !j.technician_id);
-      if (statusFilter === "sla_overdue") return list.filter((j) => j.sla_warning?.level === "overdue");
-      if (statusFilter === "sla_attention") {
-        return list.filter((j) => j.sla_warning?.level === "overdue" || j.sla_warning?.level === "due_soon");
-      }
-      return list.filter((j) => j.status === statusFilter);
+      if (selectedStatuses.length === 0) return list;
+      const set = new Set(selectedStatuses);
+      return list.filter((j) => {
+        if (set.has(j.status)) return true;
+        if (set.has("sla_overdue") && j.sla_warning?.level === "overdue") return true;
+        if (set.has("sla_attention") && (j.sla_warning?.level === "overdue" || j.sla_warning?.level === "due_soon")) {
+          return true;
+        }
+        return false;
+      });
     },
-    [statusFilter],
+    [selectedStatuses],
   );
+
+  const toggleStatusOption = (val: string) => {
+    setSelectedStatuses((prev) => (prev.includes(val) ? prev.filter((item) => item !== val) : [...prev, val]));
+  };
 
   const filteredJobs = useMemo(() => applyStatusFilter(jobs), [jobs, applyStatusFilter]);
 
   const hasAssigneeMapFilter = includeUnassigned || selectedAssigneeTechIds.length > 0;
+  const hasAnyMapFilter = mapDateMode !== "day" || selectedStatuses.length > 0 || hasAssigneeMapFilter;
 
   const mapFilteredJobs = useMemo(() => {
     const base = applyStatusFilter(activeMapSourceJobs);
@@ -489,6 +548,52 @@ export function DispatchBoard() {
     setIncludeUnassigned(false);
     setSelectedAssigneeTechIds([]);
   };
+
+  const resetAllMapFilters = () => {
+    setMapDateMode("day");
+    setMapDateFrom(date);
+    setMapDateTo(date);
+    setSelectedStatuses([]);
+    clearAssigneeMapFilters();
+    setOpenFilterMenu(null);
+  };
+
+  const dateFilterButtonLabel = useMemo(() => {
+    if (mapDateMode === "all_time") return "All Time";
+    if (mapDateMode === "date_range") {
+      if (mapDateFrom && mapDateTo) {
+        return mapDateFrom === mapDateTo
+          ? formatShortDate(mapDateFrom)
+          : `${formatShortDate(mapDateFrom)} – ${formatShortDate(mapDateTo)}`;
+      }
+      if (mapDateFrom) return `From ${formatShortDate(mapDateFrom)}`;
+      if (mapDateTo) return `Through ${formatShortDate(mapDateTo)}`;
+    }
+    return "Date Range";
+  }, [mapDateMode, mapDateFrom, mapDateTo]);
+
+  const statusFilterButtonLabel = useMemo(() => {
+    if (selectedStatuses.length === 0) return `All Statuses (${activeMapSourceJobs.length})`;
+    if (selectedStatuses.length === 1) {
+      const only = selectedStatuses[0];
+      const found =
+        STATUS_OPTIONS.find((s) => s.value === only) ||
+        SLA_FILTER_OPTIONS.find((s) => s.value === only);
+      return found ? found.label : "1 Status";
+    }
+    return `Statuses (${selectedStatuses.length})`;
+  }, [selectedStatuses, activeMapSourceJobs.length]);
+
+  const techFilterButtonLabel = useMemo(() => {
+    const selectedCount = (includeUnassigned ? 1 : 0) + selectedAssigneeTechIds.length;
+    if (selectedCount === 0) return "All Techs";
+    if (selectedCount === 1) {
+      if (includeUnassigned) return "Unassigned";
+      const onlyTech = technicians.find((t) => t.id === selectedAssigneeTechIds[0]);
+      return onlyTech?.name || "1 Tech";
+    }
+    return `Techs (${selectedCount})`;
+  }, [includeUnassigned, selectedAssigneeTechIds, technicians]);
 
   const unassignedJobs = useMemo(
     () => filteredJobs.filter((j) => !j.technician_id),
@@ -583,8 +688,8 @@ export function DispatchBoard() {
   }, [jobsByTech, technicians]);
 
   const selectedJob = useMemo(
-    () => jobs.find((j) => j.id === selectedJobId) || openMapJobs.find((j) => j.id === selectedJobId) || null,
-    [jobs, openMapJobs, selectedJobId],
+    () => jobs.find((j) => j.id === selectedJobId) || scopedMapJobs.find((j) => j.id === selectedJobId) || null,
+    [jobs, scopedMapJobs, selectedJobId],
   );
 
   const saveDispatchNotesForJob = useCallback(
@@ -603,7 +708,7 @@ export function DispatchBoard() {
         setJobs((prev) =>
           prev.map((j) => (j.id === targetJobId ? { ...j, dispatch_notes: nextValue } : j)),
         );
-        setOpenMapJobs((prev) =>
+        setScopedMapJobs((prev) =>
           prev.map((j) => (j.id === targetJobId ? { ...j, dispatch_notes: nextValue } : j)),
         );
         if (dispatchDraftRef.current.jobId === targetJobId) {
@@ -672,6 +777,11 @@ export function DispatchBoard() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
+      if (openFilterMenu) {
+        e.preventDefault();
+        setOpenFilterMenu(null);
+        return;
+      }
       if (commsDrawerJob || sequencingTech || showCreateJob || importDispatchFile || showFeedbackDrawer) {
         return;
       }
@@ -683,6 +793,7 @@ export function DispatchBoard() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    openFilterMenu,
     commsDrawerJob,
     sequencingTech,
     showCreateJob,
@@ -942,27 +1053,6 @@ export function DispatchBoard() {
         </div>
 
         <div class="dispatch-header-actions">
-          <select
-            class="filter-select"
-            aria-label="Filter dispatch status"
-            value={statusFilter}
-            onChange={(e) => setStatusFilter((e.target as HTMLSelectElement).value)}
-          >
-            <option value="all">All Statuses ({jobs.length})</option>
-            <option value="unassigned">Unassigned ({jobs.filter((j) => !j.technician_id).length})</option>
-            <option value="sla_overdue">
-              SLA Overdue ({jobs.filter((j) => j.sla_warning?.level === "overdue").length})
-            </option>
-            <option value="sla_attention">
-              SLA Attention ({jobs.filter((j) => j.sla_warning?.level === "overdue" || j.sla_warning?.level === "due_soon").length})
-            </option>
-            {STATUS_OPTIONS.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-
           {unpinnedCount > 0 && (
             <button
               type="button"
@@ -1374,61 +1464,331 @@ export function DispatchBoard() {
 
         {/* RIGHT: Live Interactive Map + Filter Bar + Quick-Action Popover */}
         <div class="dispatch-map-pane">
-          <div class="dispatch-map-filter-bar" role="region" aria-label="Map ticket filters">
-            <div class="dispatch-map-filter-primary">
-              <button
-                type="button"
-                class={`btn btn-sm dispatch-map-scope-btn${mapScope === "all_open" ? " is-active" : ""}`}
-                aria-pressed={mapScope === "all_open"}
-                onClick={() => setMapScope((prev) => (prev === "all_open" ? "day" : "all_open"))}
-                title="Show all non-completed, non-cancelled tickets across all dates on the map"
-              >
-                {loadingOpenMap && mapScope === "all_open" ? (
-                  <Loader2 size={13} class="spin" />
-                ) : (
-                  <MapPin size={13} />
+          <div class="dispatch-map-filter-bar" ref={filterBarRef} role="region" aria-label="Dispatch filters">
+            <div class="dispatch-map-filter-controls">
+              {/* 1. Date Range & All Time dropdown */}
+              <div class="dispatch-filter-dropdown">
+                <button
+                  type="button"
+                  class={`btn btn-sm dispatch-filter-trigger${mapDateMode !== "day" ? " is-active" : ""}`}
+                  aria-haspopup="dialog"
+                  aria-expanded={openFilterMenu === "date"}
+                  onClick={() => setOpenFilterMenu((prev) => (prev === "date" ? null : "date"))}
+                  title={
+                    mapDateMode === "day"
+                      ? `Showing board date (${date}). Click to select a date range or All Time.`
+                      : "Change date range or All Time filter"
+                  }
+                >
+                  {loadingScopedMap && mapDateMode !== "day" ? (
+                    <Loader2 size={13} class="spin" />
+                  ) : (
+                    <Calendar size={13} />
+                  )}
+                  <span class="dispatch-filter-trigger-label">{dateFilterButtonLabel}</span>
+                  <ChevronDown size={13} class="dispatch-filter-caret" />
+                </button>
+
+                {openFilterMenu === "date" && (
+                  <div class="dispatch-filter-menu dispatch-filter-menu-date" role="dialog" aria-label="Date range filter">
+                    <div class="dispatch-filter-menu-head">
+                      <span>Date Scope</span>
+                      {mapDateMode !== "day" && (
+                        <button
+                          type="button"
+                          class="btn-link dispatch-map-clear-btn"
+                          onClick={() => {
+                            setMapDateMode("day");
+                            setMapDateFrom(date);
+                            setMapDateTo(date);
+                          }}
+                        >
+                          Board Day
+                        </button>
+                      )}
+                    </div>
+
+                    <label class={`dispatch-filter-option${mapDateMode === "all_time" ? " is-checked" : ""}`}>
+                      <input
+                        type="checkbox"
+                        checked={mapDateMode === "all_time"}
+                        onChange={(e) => {
+                          const checked = (e.target as HTMLInputElement).checked;
+                          if (checked) {
+                            setMapDateMode("all_time");
+                          } else {
+                            const hasCustomRange =
+                              Boolean(mapDateFrom || mapDateTo) &&
+                              (mapDateFrom !== date || mapDateTo !== date);
+                            setMapDateMode(hasCustomRange ? "date_range" : "day");
+                          }
+                        }}
+                      />
+                      <span class="dispatch-filter-option-name">All Time</span>
+                    </label>
+
+                    <div class="dispatch-filter-divider" />
+                    <div class="dispatch-filter-section-label">Date Range</div>
+                    <div class="dispatch-filter-date-grid">
+                      <label class="dispatch-filter-date-field">
+                        <span>From</span>
+                        <input
+                          type="date"
+                          value={mapDateFrom}
+                          onChange={(e) => {
+                            const val = (e.target as HTMLInputElement).value;
+                            setMapDateFrom(val);
+                            if (val || mapDateTo) {
+                              setMapDateMode("date_range");
+                            } else {
+                              setMapDateMode("day");
+                            }
+                          }}
+                        />
+                      </label>
+                      <label class="dispatch-filter-date-field">
+                        <span>To</span>
+                        <input
+                          type="date"
+                          value={mapDateTo}
+                          onChange={(e) => {
+                            const val = (e.target as HTMLInputElement).value;
+                            setMapDateTo(val);
+                            if (mapDateFrom || val) {
+                              setMapDateMode("date_range");
+                            } else {
+                              setMapDateMode("day");
+                            }
+                          }}
+                        />
+                      </label>
+                    </div>
+
+                    <div class="dispatch-filter-presets">
+                      <button
+                        type="button"
+                        class="dispatch-filter-preset-btn"
+                        onClick={() => {
+                          setMapDateFrom(date);
+                          setMapDateTo(date);
+                          setMapDateMode("day");
+                        }}
+                      >
+                        Board Day
+                      </button>
+                      <button
+                        type="button"
+                        class="dispatch-filter-preset-btn"
+                        onClick={() => {
+                          setMapDateFrom(shiftDate(date, -6));
+                          setMapDateTo(date);
+                          setMapDateMode("date_range");
+                        }}
+                      >
+                        Last 7d
+                      </button>
+                      <button
+                        type="button"
+                        class="dispatch-filter-preset-btn"
+                        onClick={() => {
+                          setMapDateFrom(date);
+                          setMapDateTo(shiftDate(date, 6));
+                          setMapDateMode("date_range");
+                        }}
+                      >
+                        Next 7d
+                      </button>
+                      <button
+                        type="button"
+                        class="dispatch-filter-preset-btn"
+                        onClick={() => {
+                          setMapDateFrom(date);
+                          setMapDateTo(shiftDate(date, 29));
+                          setMapDateMode("date_range");
+                        }}
+                      >
+                        Next 30d
+                      </button>
+                    </div>
+                  </div>
                 )}
-                <span>All Open</span>
-              </button>
-              <span class="dispatch-map-pin-summary tabular-nums">
-                {mapPinnedCount} pin{mapPinnedCount === 1 ? "" : "s"}
-                {mapFilteredJobs.length !== mapPinnedCount ? ` / ${mapFilteredJobs.length} open` : ""}
-              </span>
+              </div>
+
+              {/* 2. Statuses multi-select checkbox dropdown */}
+              <div class="dispatch-filter-dropdown">
+                <button
+                  type="button"
+                  class={`btn btn-sm dispatch-filter-trigger${selectedStatuses.length > 0 ? " is-active" : ""}`}
+                  aria-haspopup="dialog"
+                  aria-expanded={openFilterMenu === "status"}
+                  onClick={() => setOpenFilterMenu((prev) => (prev === "status" ? null : "status"))}
+                  title="Filter tickets by one or more statuses"
+                >
+                  <Filter size={13} />
+                  <span class="dispatch-filter-trigger-label">{statusFilterButtonLabel}</span>
+                  <ChevronDown size={13} class="dispatch-filter-caret" />
+                </button>
+
+                {openFilterMenu === "status" && (
+                  <div class="dispatch-filter-menu" role="dialog" aria-label="Status filters">
+                    <div class="dispatch-filter-menu-head">
+                      <span>Statuses</span>
+                      {selectedStatuses.length > 0 && (
+                        <button
+                          type="button"
+                          class="btn-link dispatch-map-clear-btn"
+                          onClick={() => setSelectedStatuses([])}
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+
+                    {STATUS_OPTIONS.map((opt) => {
+                      const checked = selectedStatuses.includes(opt.value);
+                      const count = activeMapSourceJobs.filter((j) => j.status === opt.value).length;
+                      return (
+                        <label key={opt.value} class={`dispatch-filter-option${checked ? " is-checked" : ""}`}>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleStatusOption(opt.value)}
+                          />
+                          <span class="dispatch-map-check-dot" style={{ background: opt.color }} />
+                          <span class="dispatch-filter-option-name">{opt.label}</span>
+                          <span class="dispatch-filter-option-count tabular-nums">{count}</span>
+                        </label>
+                      );
+                    })}
+
+                    <div class="dispatch-filter-divider" />
+                    <div class="dispatch-filter-section-label">SLA Alerts</div>
+                    {SLA_FILTER_OPTIONS.map((opt) => {
+                      const checked = selectedStatuses.includes(opt.value);
+                      const count = activeMapSourceJobs.filter((j) =>
+                        opt.value === "sla_overdue"
+                          ? j.sla_warning?.level === "overdue"
+                          : j.sla_warning?.level === "overdue" || j.sla_warning?.level === "due_soon",
+                      ).length;
+                      return (
+                        <label key={opt.value} class={`dispatch-filter-option${checked ? " is-checked" : ""}`}>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleStatusOption(opt.value)}
+                          />
+                          <span class="dispatch-map-check-dot" style={{ background: opt.color }} />
+                          <span class="dispatch-filter-option-name">{opt.label}</span>
+                          <span class="dispatch-filter-option-count tabular-nums">{count}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* 3. Techs & Unassigned multi-select checkbox dropdown */}
+              <div class="dispatch-filter-dropdown">
+                <button
+                  type="button"
+                  class={`btn btn-sm dispatch-filter-trigger${hasAssigneeMapFilter ? " is-active" : ""}`}
+                  aria-haspopup="dialog"
+                  aria-expanded={openFilterMenu === "tech"}
+                  onClick={() => setOpenFilterMenu((prev) => (prev === "tech" ? null : "tech"))}
+                  title="Filter map pins by Unassigned and/or one or more technicians"
+                >
+                  <Users size={13} />
+                  <span class="dispatch-filter-trigger-label">{techFilterButtonLabel}</span>
+                  <ChevronDown size={13} class="dispatch-filter-caret" />
+                </button>
+
+                {openFilterMenu === "tech" && (
+                  <div class="dispatch-filter-menu is-align-right" role="dialog" aria-label="Technician filters">
+                    <div class="dispatch-filter-menu-head">
+                      <span>Technicians</span>
+                      <div class="dispatch-filter-menu-actions">
+                        {technicians.length > 0 && (
+                          <button
+                            type="button"
+                            class="btn-link dispatch-map-clear-btn"
+                            onClick={() => {
+                              setIncludeUnassigned(true);
+                              setSelectedAssigneeTechIds(technicians.map((t) => t.id));
+                            }}
+                          >
+                            All
+                          </button>
+                        )}
+                        {hasAssigneeMapFilter && (
+                          <button
+                            type="button"
+                            class="btn-link dispatch-map-clear-btn"
+                            onClick={clearAssigneeMapFilters}
+                          >
+                            Clear
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <label class={`dispatch-filter-option${includeUnassigned ? " is-checked" : ""}`}>
+                      <input
+                        type="checkbox"
+                        checked={includeUnassigned}
+                        onChange={(e) => setIncludeUnassigned((e.target as HTMLInputElement).checked)}
+                      />
+                      <span class="dispatch-map-check-dot" style={{ background: "#64748b" }} />
+                      <span class="dispatch-filter-option-name">Unassigned</span>
+                      <span class="dispatch-filter-option-count tabular-nums">
+                        {activeMapSourceJobs.filter((j) => !j.technician_id).length}
+                      </span>
+                    </label>
+
+                    <div class="dispatch-filter-divider" />
+
+                    {technicians.length === 0 ? (
+                      <div class="dispatch-filter-empty">No active technicians</div>
+                    ) : (
+                      technicians.map((tech) => {
+                        const checked = selectedAssigneeTechIds.includes(tech.id);
+                        const techCount = activeMapSourceJobs.filter(
+                          (j) =>
+                            j.technician_id === tech.id ||
+                            j.helper_technicians?.some((h) => h.id === tech.id),
+                        ).length;
+                        return (
+                          <label key={tech.id} class={`dispatch-filter-option${checked ? " is-checked" : ""}`}>
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleAssigneeTech(tech.id)}
+                            />
+                            <span class="dispatch-map-check-dot" style={{ background: tech.color || "#2563eb" }} />
+                            <span class="dispatch-filter-option-name">{tech.name}</span>
+                            <span class="dispatch-filter-option-count tabular-nums">{techCount}</span>
+                          </label>
+                        );
+                      })
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
 
-            <div class="dispatch-map-assignee-checks">
-              <label class={`dispatch-map-check${includeUnassigned ? " is-checked" : ""}`}>
-                <input
-                  type="checkbox"
-                  checked={includeUnassigned}
-                  onChange={(e) => setIncludeUnassigned((e.target as HTMLInputElement).checked)}
-                />
-                <span class="dispatch-map-check-dot" style={{ background: "#64748b" }} />
-                <span>Unassigned</span>
-              </label>
-
-              {technicians.map((tech) => {
-                const checked = selectedAssigneeTechIds.includes(tech.id);
-                return (
-                  <label key={tech.id} class={`dispatch-map-check${checked ? " is-checked" : ""}`}>
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() => toggleAssigneeTech(tech.id)}
-                    />
-                    <span class="dispatch-map-check-dot" style={{ background: tech.color || "#2563eb" }} />
-                    <span>{tech.name}</span>
-                  </label>
-                );
-              })}
-
-              {hasAssigneeMapFilter && (
+            <div class="dispatch-map-filter-meta">
+              <span class="dispatch-map-pin-summary tabular-nums">
+                {mapPinnedCount} pin{mapPinnedCount === 1 ? "" : "s"}
+                {mapFilteredJobs.length !== mapPinnedCount
+                  ? ` / ${mapFilteredJobs.length} job${mapFilteredJobs.length === 1 ? "" : "s"}`
+                  : ""}
+              </span>
+              {hasAnyMapFilter && (
                 <button
                   type="button"
                   class="btn-link dispatch-map-clear-btn"
-                  onClick={clearAssigneeMapFilters}
+                  onClick={resetAllMapFilters}
                 >
-                  Show All
+                  Reset
                 </button>
               )}
             </div>
@@ -1438,7 +1798,7 @@ export function DispatchBoard() {
             <DispatchMap
               jobs={mapFilteredJobs}
               selectedJobId={selectedJobId}
-              routeOverlays={mapScope === "day" ? routeOverlays : []}
+              routeOverlays={mapDateMode === "day" ? routeOverlays : []}
               onSelectJob={(job) => {
                 if (job.id !== selectedJobId) flushDispatchNotesDraft();
                 setSelectedTechId(null);

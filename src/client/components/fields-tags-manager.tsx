@@ -150,8 +150,7 @@ export function FieldsTagsManager({
 }: {
   onBanner?: (msg: string) => void;
 }) {
-  const { customization, setError, refreshCustomization, workspace } = useApp();
-  const warrantyBillingEnabled = Boolean(workspace.warranty_billing_enabled);
+  const { customization, setError, refreshCustomization } = useApp();
   const [subTab, setSubTab] = useState<"fields" | "tags">("fields");
   const [entityType, setEntityType] = useState<EntityType>("job");
   const [loading, setLoading] = useState(true);
@@ -235,18 +234,11 @@ export function FieldsTagsManager({
     [data.roles, customization.roles],
   );
 
-  // Rebuild core field drafts whenever entityType, server overrides, or warranty toggle change
+  // Rebuild core field drafts whenever entityType or server overrides change
   useEffect(() => {
     setOpenCoreRoleKey(null);
     setOpenCoreOptionsKey(null);
-    const specs = (CORE_FIELD_REGISTRY[entityType] || []).filter(
-      (spec) =>
-        !(
-          entityType === "job" &&
-          !warrantyBillingEnabled &&
-          (spec.field_key === "warranty_claim_number" || spec.field_key === "approval_number")
-        ),
-    );
+    const specs = CORE_FIELD_REGISTRY[entityType] || [];
     const next: Record<string, CoreDraft> = {};
     for (const spec of specs) {
       const ov = data.coreOverrides.find(
@@ -271,7 +263,7 @@ export function FieldsTagsManager({
       };
     }
     setCoreDrafts(next);
-  }, [entityType, data.coreOverrides, warrantyBillingEnabled]);
+  }, [entityType, data.coreOverrides]);
 
   const entityCustomFields = useMemo(
     () =>
@@ -736,14 +728,7 @@ export function FieldsTagsManager({
   const otherCustomFieldsForRules = entityCustomFields.filter(
     (f) => f.is_active && f.id !== fieldForm.id,
   );
-  const coreSpecsForEntity = (CORE_FIELD_REGISTRY[entityType] || []).filter(
-    (spec) =>
-      !(
-        entityType === "job" &&
-        !warrantyBillingEnabled &&
-        (spec.field_key === "warranty_claim_number" || spec.field_key === "approval_number")
-      ),
-  );
+  const coreSpecsForEntity = CORE_FIELD_REGISTRY[entityType] || [];
 
   return (
     <div class="customization-manager">

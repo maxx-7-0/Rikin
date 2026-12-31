@@ -1634,17 +1634,11 @@ fsmSuiteApp.openapi(
   }),
   async (c) => {
     const { customer_id, job_id } = c.req.valid("json");
-    const cust = await get<{ id: string; customer_kind?: string }>(
-      "SELECT id, COALESCE(customer_kind, 'customer') AS customer_kind FROM customers WHERE id = ?",
+    const cust = await get<{ id: string }>(
+      "SELECT id FROM customers WHERE id = ?",
       [customer_id],
     );
     if (!cust) return c.json({ error: "Customer not found." }, 404) as never;
-    if (String(cust.customer_kind || "customer").toLowerCase() === "billing_payer") {
-      return c.json(
-        { error: "Customer Portal links cannot be generated for third-party corporate billing payers." },
-        400,
-      ) as never;
-    }
     const token = await getOrCreatePortalToken(customer_id, job_id ?? null);
     return c.json({ token, portal_url: `/portal/${token}` }, 201);
   },
@@ -1777,7 +1771,6 @@ fsmSuiteApp.get("/api/portal/:token", async (c) => {
     `SELECT id, identifier, status, subtotal, tax_rate, tax_amount, total, notes, due_date, paid_date, created_at
      FROM invoices
      WHERE customer_id = ?
-       AND COALESCE(bill_to_type, 'customer') = 'customer'
        AND status NOT IN ('draft', 'cancelled')
      ORDER BY created_at DESC LIMIT 15`,
     [link.customer_id],
@@ -2153,7 +2146,6 @@ fsmSuiteApp.openapi(
               ])
               .optional(),
             browser_title_suffix: z.string().trim().max(80).optional(),
-            warranty_billing_enabled: z.boolean().optional(),
           }),
         ),
       },
@@ -2265,9 +2257,6 @@ fsmSuiteApp.openapi(
     }
     if (b.brand_accent_color !== undefined) await upsertSetting("brand_accent_color", b.brand_accent_color.toLowerCase());
     if (b.browser_title_suffix !== undefined) await upsertSetting("browser_title_suffix", b.browser_title_suffix);
-    if (b.warranty_billing_enabled !== undefined) {
-      await upsertSetting("warranty_billing_enabled", b.warranty_billing_enabled ? "1" : "0");
-    }
     if (b.job_prefix !== undefined) await upsertMeta("identifier_prefix", b.job_prefix);
     if (b.invoice_prefix !== undefined) await upsertMeta("invoice_prefix", b.invoice_prefix);
     if (b.quote_prefix !== undefined) await upsertMeta("quote_prefix", b.quote_prefix);
@@ -4569,18 +4558,11 @@ fsmSuiteApp.openapi(
     if (errorResponse) return errorResponse as never;
     await ensureTicketPaymentsSchema();
     const { id } = c.req.valid("param");
-    const inv = await get<{ id: string; job_id: string | null; status: string; bill_to_type?: string }>(
-      "SELECT id, job_id, status, COALESCE(bill_to_type, 'customer') AS bill_to_type FROM invoices WHERE id = ?",
+    const inv = await get<{ id: string; job_id: string | null; status: string }>(
+      "SELECT id, job_id, status FROM invoices WHERE id = ?",
       [id],
     );
     if (!inv) return c.json({ error: "Invoice not found" }, 404);
-    const isPayerInvoice = String(inv.bill_to_type || "customer").toLowerCase() === "payer";
-    if (isPayerInvoice && isFieldScopedSession(session)) {
-      return c.json(
-        { error: "Technicians cannot record payments on third-party payer invoices." },
-        403,
-      ) as never;
-    }
     if (inv.status === "draft" || inv.status === "cancelled") {
       return c.json(
         { error: "Payments cannot be recorded on Draft or Cancelled invoices. Issue the invoice first." },
@@ -4627,17 +4609,12 @@ fsmSuiteApp.openapi(
     }
     const summary = await reconcileInvoiceBalance(id, paidDate);
     if (summary?.status === "paid") {
-      if (isPayerInvoice) {
-        await run("UPDATE invoices SET auth_status = 'paid', updated_at = datetime('now') WHERE id = ?", [id]);
-      }
       triggerPaidInvoiceSync(id);
-      if (!isPayerInvoice) {
-        await scheduleReviewRequestForInvoice({
-          invoiceId: id,
-          triggerEvent: "invoice_paid",
-          origin: resolveRequestPublicOrigin(c),
-        });
-      }
+      await scheduleReviewRequestForInvoice({
+        invoiceId: id,
+        triggerEvent: "invoice_paid",
+        origin: resolveRequestPublicOrigin(c),
+      });
     }
     return c.json({ payment, ...summary }, 201);
   },
@@ -4923,8 +4900,7 @@ fsmSuiteApp.post("/api/portal/:token/invoices/:invoiceId/checkout", async (c) =>
     `SELECT id, identifier, status, total, customer_id, job_id
      FROM invoices
      WHERE id = ?
-       AND customer_id = ?
-       AND COALESCE(bill_to_type, 'customer') = 'customer'`,
+       AND customer_id = ?`,
     [invoiceId, link.customer_id],
   );
   if (!inv || inv.status === "cancelled" || inv.status === "draft") {

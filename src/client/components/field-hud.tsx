@@ -161,7 +161,6 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
   const { isOffline, readOnly, canEditOffline } = useConnectivity();
   const editDisabled = readOnly && !canEditOffline;
   const canEditCompletionNotes = canEditCoreField("job", "completion_notes");
-  const warrantyBillingEnabled = Boolean(workspace?.warranty_billing_enabled);
   const warrantyMeta = getCoreFieldMeta("job", "warranty_claim_number");
   const approvalMeta = getCoreFieldMeta("job", "approval_number");
 
@@ -1739,7 +1738,7 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
               />
 
               <div class="field-custom-fields-wrap">
-                {warrantyBillingEnabled && (!warrantyMeta.is_hidden || !approvalMeta.is_hidden) && (
+                {(!warrantyMeta.is_hidden || !approvalMeta.is_hidden) && (
                   <div class="dynamic-fields-section" style={{ marginBottom: "14px" }} data-testid="field-hud-warranty-fields">
                     <div class="dynamic-fields-heading">Warranty / Claim Info</div>
                     <div
@@ -1860,8 +1859,8 @@ export function FieldHud({ jobId }: { jobId: string | null }) {
                     warranty_claim_number: warrantyClaimDraft.trim(),
                     approval_number: approvalNumberDraft.trim(),
                   }}
-                  hasNativeWarrantyNumber={warrantyBillingEnabled && !warrantyMeta.is_hidden}
-                  hasNativeApprovalNumber={warrantyBillingEnabled && !approvalMeta.is_hidden}
+                  hasNativeWarrantyNumber={!warrantyMeta.is_hidden}
+                  hasNativeApprovalNumber={!approvalMeta.is_hidden}
                   assignedTags={activeJob.tags || []}
                   readOnly={editDisabled}
                   title="Job Custom Fields"

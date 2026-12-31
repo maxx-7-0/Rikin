@@ -15,22 +15,12 @@ export function CustomerList() {
   const {
     customers, customersPag, setCustomersPage, customersSearch, setCustomersSearch,
     customersTagFilter, setCustomersTagFilter, customersTagMatch, setCustomersTagMatch,
-    customersKindFilter, setCustomersKindFilter,
-    workspace, authStatus,
     navigate, deleteCustomer, isAgent, liveDataLoaded,
   } = useApp();
   const { readOnly } = useConnectivity();
   const [showCreate, setShowCreate] = useState(false);
   const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
   const hasActiveFilters = Boolean(customersSearch || customersTagFilter.length > 0);
-  const isAdminOrDispatcher =
-    !authStatus.rbacEnabled ||
-    Boolean(authStatus.user?.isSystemAdmin) ||
-    authStatus.user?.role === "admin" ||
-    authStatus.user?.role === "dispatcher" ||
-    Boolean(authStatus.user?.effectivePermissions?.["action.jobs.assign_dispatch"]);
-  const showPayerKindTabs = Boolean(workspace.warranty_billing_enabled) && isAdminOrDispatcher;
-  const viewingPayers = showPayerKindTabs && customersKindFilter === "billing_payer";
 
   if (isOfflineReadUnavailable(liveDataLoaded, readOnly)) {
     return (
@@ -56,33 +46,11 @@ export function CustomerList() {
       </div>
 
       <div class="toolbar" style={{ flexWrap: "wrap", gap: "10px" }}>
-        {showPayerKindTabs && (
-          <div class="filter-group" role="tablist" aria-label="Customer account kind">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={customersKindFilter === "customer"}
-              class={`filter-btn ${customersKindFilter === "customer" ? "active" : ""}`}
-              onClick={() => setCustomersKindFilter("customer")}
-            >
-              Customers
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={customersKindFilter === "billing_payer"}
-              class={`filter-btn ${customersKindFilter === "billing_payer" ? "active" : ""}`}
-              onClick={() => setCustomersKindFilter("billing_payer")}
-            >
-              Billing Payers
-            </button>
-          </div>
-        )}
         <div class="search-box">
           <Search size={14} class="search-icon" />
           <input
             type="text"
-            placeholder={viewingPayers ? "Search billing payers..." : "Search customers..."}
+            placeholder="Search customers..."
             value={customersSearch}
             onInput={(e) => setCustomersSearch((e.target as HTMLInputElement).value)}
           />
@@ -101,12 +69,8 @@ export function CustomerList() {
         <div class="empty-state">
           <p>
             {hasActiveFilters
-              ? viewingPayers
-                ? "No billing payers match your current filters."
-                : "No customers match your current filters."
-              : viewingPayers
-                ? "No billing payer accounts yet. Configure Payer Profiles in Settings to create corporate warranty payers."
-                : "Add a customer to start scheduling service."}
+              ? "No customers match your current filters."
+              : "Add a customer to start scheduling service."}
           </p>
           <button
             class="btn"
@@ -114,18 +78,12 @@ export function CustomerList() {
               if (hasActiveFilters) {
                 setCustomersSearch("");
                 setCustomersTagFilter([]);
-              } else if (viewingPayers) {
-                navigate("/settings/billing/payers");
               } else {
                 setShowCreate(true);
               }
             }}
           >
-            {hasActiveFilters
-              ? "Clear filters"
-              : viewingPayers
-                ? "Open Payers & Warranties Settings"
-                : "Add your first customer"}
+            {hasActiveFilters ? "Clear filters" : "Add your first customer"}
           </button>
         </div>
       ) : (

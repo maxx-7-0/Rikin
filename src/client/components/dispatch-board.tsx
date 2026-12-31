@@ -116,7 +116,7 @@ const STATUS_OPTIONS: Array<{ value: JobStatus; label: string }> = [
 ];
 
 export function DispatchBoard() {
-  const { navigate, updateJob, hasPermission, setError, workspace } = useApp();
+  const { navigate, updateJob, hasPermission, setError } = useApp();
   const [date, setDate] = useState(() => calendarDate(new Date()));
   const [jobs, setJobs] = useState<Job[]>([]);
   const [technicians, setTechnicians] = useState<Technician[]>([]);
@@ -173,7 +173,6 @@ export function DispatchBoard() {
   const canAssignDispatch = hasPermission("action.jobs.assign_dispatch");
   const canViewLiveLocation = canViewLiveLocationServer && hasPermission("action.dispatch.view_live_location");
   const canManageDispatchNotes = hasPermission("action.jobs.dispatch_notes");
-  const warrantyBillingEnabled = Boolean(workspace.warranty_billing_enabled);
 
   // Guardrail #2: bind dispatch notes draft to captured jobId + dirty baseline so blur/switch never overwrites another job
   const [dispatchNotesDraft, setDispatchNotesDraft] = useState<{ jobId: string; value: string; baseline: string }>({
@@ -1541,7 +1540,7 @@ export function DispatchBoard() {
                   selectedJob.asset_model ? `Model ${selectedJob.asset_model}` : "",
                 ].filter((s) => Boolean(s && String(s).trim()));
                 const warrantyNum =
-                  warrantyBillingEnabled && selectedJob.warranty_claim_number
+                  selectedJob.warranty_claim_number
                     ? String(selectedJob.warranty_claim_number).trim()
                     : "";
                 const phone = (selectedJob.customer_phone || "").trim();

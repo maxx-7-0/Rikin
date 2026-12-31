@@ -49,7 +49,6 @@ export function InvoiceEditorPanel({
   const isDraft = invoice.status === "draft";
   const isCancelled = invoice.status === "cancelled";
   const isPaid = invoice.status === "paid";
-  const isPayerInvoice = invoice.bill_to_type === "payer";
 
   const perms = authStatus.user?.effectivePermissions;
   const isSystemAdmin = Boolean(authStatus.user?.isSystemAdmin || authStatus.user?.role === "admin");
@@ -300,15 +299,15 @@ export function InvoiceEditorPanel({
     }
   };
 
-  const handleIssueInvoice = async (mode: "send" | "collect" | "payer_ar") => {
+  const handleIssueInvoice = async (mode: "send" | "collect") => {
     setIssuing(true);
     try {
       const res = await api<{ invoice: Invoice }>("POST", `/api/invoices/${invoice.id}/issue`, {
-        send_notification: mode === "send" && !isPayerInvoice,
+        send_notification: mode === "send",
       });
       if (res.invoice) {
         onInvoiceUpdated(res.invoice);
-        if (mode === "collect" && !isPayerInvoice) {
+        if (mode === "collect") {
           if (onIssueAndCollect) onIssueAndCollect(res.invoice);
           else if (onRequestCollectPayment) onRequestCollectPayment(res.invoice);
         }
@@ -423,15 +422,9 @@ export function InvoiceEditorPanel({
       {isDraft ? (
         <div class="draft-notice-bar no-print">
           <div class="draft-notice-copy">
-            <strong>
-              {isPayerInvoice
-                ? "Draft Warranty Payer Claim (A/R) — Internal Only"
-                : "Draft Invoice — Hidden from Customer Portal"}
-            </strong>
+            <strong>Draft Invoice — Hidden from Customer Portal</strong>
             <span class="text-muted">
-              {isPayerInvoice
-                ? "Review claim line items before marking submitted to A/R aging and Bigcapital. Marking submitted never emails the payer."
-                : "Review line items, adjust pricing, or apply a diagnostic fee credit before issuing."}
+              Review line items, adjust pricing, or apply a diagnostic fee credit before issuing.
             </span>
             {compact && (
               <label class="draft-compact-due-row">
@@ -447,17 +440,6 @@ export function InvoiceEditorPanel({
             )}
           </div>
           <div class="draft-notice-actions">
-            {isPayerInvoice ? (
-              <button
-                type="button"
-                class="btn btn-sm btn-primary"
-                disabled={issuing || lines.length === 0}
-                onClick={() => void handleIssueInvoice("payer_ar")}
-              >
-                <Check size={14} /> {issuing ? "Submitting..." : "Mark Claim Submitted (A/R)"}
-              </button>
-            ) : (
-              <>
                 {canApplyFeeCredit && (
                   <button type="button" class="btn btn-sm" onClick={openFeeCreditModal}>
                     <Receipt size={14} /> Apply Fee / Credit
@@ -481,8 +463,6 @@ export function InvoiceEditorPanel({
                 >
                   <CreditCard size={14} /> {issuing ? "Issuing..." : "Issue & Collect"}
                 </button>
-              </>
-            )}
             {canDeleteDraft && !invoice.has_succeeded_payments && !hasAnyPayment && (
               <button
                 type="button"
@@ -504,9 +484,7 @@ export function InvoiceEditorPanel({
               </span>
             ) : (
               <span class="text-muted">
-                {isPayerInvoice
-                  ? "Claim submitted to A/R aging. Line items are locked."
-                  : "Line items are locked on issued invoices."}
+                Line items are locked on issued invoices.
               </span>
             )}
           </div>
@@ -518,9 +496,7 @@ export function InvoiceEditorPanel({
                 onClick={() => onRequestCollectPayment(invoice)}
               >
                 <CreditCard size={14} />{" "}
-                {isPayerInvoice
-                  ? `Record ACH / Check (${formatCurrency(computedBalance, cur)})`
-                  : `Collect ${formatCurrency(computedBalance, cur)}`}
+                Collect {formatCurrency(computedBalance, cur)}
               </button>
             )}
             {isAdminOrDispatcher && !isCancelled && !hasAnyPayment && (
@@ -533,7 +509,7 @@ export function InvoiceEditorPanel({
                 <RotateCcw size={14} /> {reopening ? "Reopening..." : "Reopen to Draft"}
               </button>
             )}
-            {!isPayerInvoice && isAdminOrDispatcher && (isPaid || isCancelled) && hasAnyPayment && !invoice.is_demo && (
+            {isAdminOrDispatcher && (isPaid || isCancelled) && hasAnyPayment && !invoice.is_demo && (
               <button
                 type="button"
                 class="btn btn-sm"
@@ -1115,9 +1091,7 @@ export function InvoiceEditorPanel({
       >
         <div class="form-stack">
           <p class="text-muted" style={{ margin: 0, fontSize: 13 }}>
-            {isPayerInvoice
-              ? "Cancelling removes this warranty payer claim from A/R aging and Balances Due."
-              : "Cancelling hides this invoice from the Customer Portal and excludes it from Balances Due."}
+            Cancelling hides this invoice from the Customer Portal and excludes it from Balances Due.
           </p>
           <div class="form-field">
             <label>Reason for Cancellation (required)</label>

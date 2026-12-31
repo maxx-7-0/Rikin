@@ -27,7 +27,6 @@ import {
   reconcileUnifiedInvoiceBalance,
 } from "../lib/ticket-payments-ledger.js";
 import { emitRealtimeEvent } from "../lib/realtime-bus.js";
-import { triggerPayerInvoiceSync } from "../services/bigcapitalSync.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -613,28 +612,17 @@ billingPipelineApp.post("/api/invoices/:id/issue", async (c) => {
     identifier: string;
     customer_id: string;
     job_id: string | null;
-    bill_to_type?: string;
-    auth_status?: string;
     status: string;
     total: number;
     due_date: string;
-    job_billing_mode?: string;
   }>(
     `SELECT i.id, i.identifier, i.customer_id, i.job_id,
-            COALESCE(i.bill_to_type, 'customer') AS bill_to_type,
-            COALESCE(i.auth_status, 'pending_estimate') AS auth_status,
-            i.status, i.total, i.due_date,
-            COALESCE(j.billing_mode, 'cod') AS job_billing_mode
+            i.status, i.total, i.due_date
      FROM invoices i
-     LEFT JOIN jobs j ON j.id = i.job_id
      WHERE i.id = ?`,
     [invoiceId],
   );
   if (!inv) return c.json({ error: "Invoice not found." }, 404);
-  const isPayerInvoice = String(inv.bill_to_type || "customer").toLowerCase() === "payer";
-  if (isPayerInvoice && !isAdminOrDispatcher(session, isAgentBypassRequest(c))) {
-    return c.json({ error: "Only Admins and Dispatchers can issue or submit third-party payer invoices." }, 403);
-  }
   if (inv.status === "cancelled") {
     return c.json({ error: "Cancelled invoices cannot be issued." }, 400);
   }
@@ -649,20 +637,7 @@ billingPipelineApp.post("/api/invoices/:id/issue", async (c) => {
   const wasDraft = inv.status === "draft";
   if (wasDraft) {
     const nextStatus = refreshed?.due_date && refreshed.due_date < todayIso ? "overdue" : "sent";
-    if (isPayerInvoice) {
-      await run(
-        `UPDATE invoices
-         SET status = ?,
-             auth_status = CASE WHEN auth_status IN ('claim_submitted', 'paid') THEN auth_status ELSE 'claim_submitted' END,
-             submitted_at = CASE WHEN COALESCE(submitted_at, '') = '' THEN datetime('now') ELSE submitted_at END,
-             updated_at = datetime('now')
-         WHERE id = ?`,
-        [nextStatus, invoiceId],
-      );
-      triggerPayerInvoiceSync(invoiceId);
-    } else {
-      await run("UPDATE invoices SET status = ?, updated_at = datetime('now') WHERE id = ?", [nextStatus, invoiceId]);
-    }
+    await run("UPDATE invoices SET status = ?, updated_at = datetime('now') WHERE id = ?", [nextStatus, invoiceId]);
   }
 
   if (inv.job_id) {
@@ -670,12 +645,9 @@ billingPipelineApp.post("/api/invoices/:id/issue", async (c) => {
     void emitRealtimeEvent({ type: "ticket.updated", id: inv.job_id });
   }
 
-  // Zero outbound communications on bill_to_type = 'payer', and suppress $0.00 customer invoice emails on non-COD tickets
   const effectiveTotal = Number(refreshed?.total ?? inv.total ?? 0);
-  const suppressZeroCustomerEmail =
-    effectiveTotal <= 0.005 && String(inv.job_billing_mode || "cod").toLowerCase() !== "cod";
   const sendNotification = Boolean(body.send_notification);
-  if (wasDraft && inv.job_id && !isPayerInvoice && !suppressZeroCustomerEmail) {
+  if (wasDraft && inv.job_id) {
     const ws = await getWorkspaceSettings();
     const cur = ws.currency_symbol || "$";
     const reqOrigin = new URL(c.req.url).origin;

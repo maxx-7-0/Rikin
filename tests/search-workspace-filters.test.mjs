@@ -95,12 +95,12 @@ test("Search Workspace: warranty #, approval #, serial/model #, custom fields, f
     );
     await run(
       `INSERT OR IGNORE INTO custom_field_definitions (id, entity_type, field_key, display_label, field_type, is_active, sort_order)
-       VALUES (?, 'asset', 'cf_refrigerant', 'Refrigerant', 'text', 1, 1)`,
+       VALUES (?, 'equipment', 'cf_refrigerant', 'Refrigerant', 'text', 1, 1)`,
       [randomUUID()],
     );
     await run(
       `INSERT OR IGNORE INTO custom_field_definitions (id, entity_type, field_key, display_label, field_type, is_active, sort_order)
-       VALUES (?, 'material', 'cf_bin_loc', 'Shelf Bin', 'text', 1, 1)`,
+       VALUES (?, 'inventory', 'cf_bin_loc', 'Shelf Bin', 'text', 1, 1)`,
       [randomUUID()],
     );
 
@@ -311,6 +311,175 @@ test("Search Workspace: warranty #, approval #, serial/model #, custom fields, f
     assert.equal(qHit.matchedField, "Job Warranty #");
     assert.ok(iHit, "Invoice must match via parent job warranty #");
     assert.equal(iHit.matchedField, "Job Warranty #");
+
+    // 11. Field-scoped technician RBAC isolation across jobs, customers, assets, quotes, invoices & counts
+    const techAId = randomUUID();
+    const techBId = randomUUID();
+    await run(`INSERT INTO technicians (id, name, color) VALUES (?, 'Field Tech A', '#2563eb')`, [techAId]);
+    await run(`INSERT INTO technicians (id, name, color) VALUES (?, 'Field Tech B', '#dc2626')`, [techBId]);
+
+    const techAUserId = randomUUID();
+    await run(
+      `INSERT INTO users (id, display_name, email, username, password_hash, role_id, technician_id, is_active)
+       VALUES (?, 'Field Tech A', 'techa@rikin.test', 'fieldtecha', 'x', ?, ?, 1)`,
+      [techAUserId, techRole.id, techAId],
+    );
+    const techASess = await createUserSession({
+      userId: techAUserId,
+      ipAddress: "127.0.0.1",
+      userAgent: "test-tech-a",
+    });
+    const techAToken = techASess.rawToken;
+
+    // Seed Tech A's own customer, site, asset, job, quote, invoice
+    const custAId = randomUUID();
+    await run(
+      `INSERT INTO customers (id, name, email, phone, address) VALUES (?, 'TechA Customer', 'custa@example.com', '555-111-2222', '10 Alpha Way')`,
+      [custAId],
+    );
+    const siteAId = randomUUID();
+    await run(`INSERT INTO sites (id, customer_id, name, address) VALUES (?, ?, 'Alpha Site', '10 Alpha Way')`, [siteAId, custAId]);
+    const assetAId = randomUUID();
+    await run(
+      `INSERT INTO assets (id, customer_id, site_id, name, serial_number, manufacturer, model, status)
+       VALUES (?, ?, ?, 'Alpha Unit', 'SN-ALPHA-100', 'Carrier', 'MOD-ALPHA', 'in_service')`,
+      [assetAId, custAId, siteAId],
+    );
+    const jobAId = randomUUID();
+    await run(
+      `INSERT INTO jobs (id, identifier, customer_id, technician_id, asset_id, status, scheduled_date, address, warranty_claim_number)
+       VALUES (?, 'JOB-TECHA-1', ?, ?, ?, 'scheduled', '2026-06-20', '10 Alpha Way', 'WARR-ALPHA-100')`,
+      [jobAId, custAId, techAId, assetAId],
+    );
+    const quoteAId = randomUUID();
+    await run(
+      `INSERT INTO quotes (id, identifier, customer_id, job_id, title, status)
+       VALUES (?, 'Q-ALPHA-100', ?, ?, 'Alpha Scope Estimate', 'sent')`,
+      [quoteAId, custAId, jobAId],
+    );
+    const invAId = randomUUID();
+    await run(
+      `INSERT INTO invoices (id, identifier, customer_id, job_id, status, subtotal, tax_rate, tax_amount, total, due_date)
+       VALUES (?, 'INV-ALPHA-100', ?, ?, 'sent', 180, 0, 0, 180, '2026-07-10')`,
+      [invAId, custAId, jobAId],
+    );
+
+    // Seed Tech B's separate customer, site, asset, job, quote, invoice + standalone quote
+    const custBId = randomUUID();
+    await run(
+      `INSERT INTO customers (id, name, email, phone, address) VALUES (?, 'TechB SecretCust', 'custb@example.com', '555-999-8888', '99 Beta Blvd')`,
+      [custBId],
+    );
+    const siteBId = randomUUID();
+    await run(`INSERT INTO sites (id, customer_id, name, address) VALUES (?, ?, 'Beta Site', '99 Beta Blvd')`, [siteBId, custBId]);
+    const assetBId = randomUUID();
+    await run(
+      `INSERT INTO assets (id, customer_id, site_id, name, serial_number, manufacturer, model, status)
+       VALUES (?, ?, ?, 'Beta Unit', 'SN-BETA-999', 'Trane', 'MOD-BETA', 'in_service')`,
+      [assetBId, custBId, siteBId],
+    );
+    const jobBId = randomUUID();
+    await run(
+      `INSERT INTO jobs (id, identifier, customer_id, technician_id, asset_id, status, scheduled_date, address, warranty_claim_number)
+       VALUES (?, 'JOB-TECHB-9', ?, ?, ?, 'scheduled', '2026-06-21', '99 Beta Blvd', 'WARR-BETA-999')`,
+      [jobBId, custBId, techBId, assetBId],
+    );
+    const quoteBId = randomUUID();
+    await run(
+      `INSERT INTO quotes (id, identifier, customer_id, job_id, title, status)
+       VALUES (?, 'Q-BETA-999', ?, ?, 'Beta Secret Estimate', 'sent')`,
+      [quoteBId, custBId, jobBId],
+    );
+    const standaloneQuoteBId = randomUUID();
+    await run(
+      `INSERT INTO quotes (id, identifier, customer_id, job_id, title, status)
+       VALUES (?, 'Q-BETA-SOLO', ?, NULL, 'Beta Standalone Estimate', 'draft')`,
+      [standaloneQuoteBId, custBId],
+    );
+    const invBId = randomUUID();
+    await run(
+      `INSERT INTO invoices (id, identifier, customer_id, job_id, status, subtotal, tax_rate, tax_amount, total, due_date)
+       VALUES (?, 'INV-BETA-999', ?, ?, 'sent', 490, 0, 0, 490, '2026-07-15')`,
+      [invBId, custBId, jobBId],
+    );
+
+    // Also seed a job/asset/quote/invoice on custA (shared customer) assigned to Tech B to verify cross-tech isolation even on a shared customer
+    const sharedCustAssetBId = randomUUID();
+    await run(
+      `INSERT INTO assets (id, customer_id, site_id, name, serial_number, manufacturer, model, status)
+       VALUES (?, ?, ?, 'SharedCust TechB Unit', 'SN-SHARED-TECHB', 'Lennox', 'MOD-SHAREDB', 'in_service')`,
+      [sharedCustAssetBId, custAId, siteAId],
+    );
+    const sharedCustJobBId = randomUUID();
+    await run(
+      `INSERT INTO jobs (id, identifier, customer_id, technician_id, asset_id, status, scheduled_date, address, warranty_claim_number)
+       VALUES (?, 'JOB-SHARED-B', ?, ?, ?, 'scheduled', '2026-06-22', '10 Alpha Way', 'WARR-SHARED-B')`,
+      [sharedCustJobBId, custAId, techBId, sharedCustAssetBId],
+    );
+    await run(
+      `INSERT INTO quotes (id, identifier, customer_id, job_id, title, status)
+       VALUES (?, 'Q-SHARED-B', ?, ?, 'Shared Customer TechB Quote', 'sent')`,
+      [randomUUID(), custAId, sharedCustJobBId],
+    );
+    await run(
+      `INSERT INTO invoices (id, identifier, customer_id, job_id, status, subtotal, tax_rate, tax_amount, total, due_date)
+       VALUES (?, 'INV-SHARED-B', ?, ?, 'sent', 320, 0, 0, 320, '2026-07-18')`,
+      [randomUUID(), custAId, sharedCustJobBId],
+    );
+
+    // Tech A CAN see their own assigned job, customer, asset, quote, and invoice
+    const ownWarr = await reqJson("GET", "/api/search?q=WARR-ALPHA-100", undefined, techAToken);
+    assert.equal(ownWarr.status, 200);
+    assert.equal(ownWarr.data.counts.jobs, 1);
+    assert.equal(ownWarr.data.counts.quotes, 1);
+    assert.equal(ownWarr.data.counts.invoices, 1);
+    assert.ok(ownWarr.data.jobs.some((j) => j.id === jobAId));
+    assert.ok(ownWarr.data.quotes.some((q) => q.id === quoteAId));
+    assert.ok(ownWarr.data.invoices.some((i) => i.id === invAId));
+
+    const ownCust = await reqJson("GET", "/api/search?q=TechA%20Customer", undefined, techAToken);
+    assert.equal(ownCust.status, 200);
+    assert.equal(ownCust.data.counts.customers, 1);
+    assert.ok(ownCust.data.customers.some((c) => c.id === custAId));
+
+    const ownAsset = await reqJson("GET", "/api/search?q=SN-ALPHA-100", undefined, techAToken);
+    assert.equal(ownAsset.status, 200);
+    assert.equal(ownAsset.data.counts.assets, 1);
+    assert.ok(ownAsset.data.assets.some((a) => a.id === assetAId));
+
+    // Tech A CANNOT pull Tech B's records OR counts through jobs, customers, assets, quotes, or invoices
+    for (const leakedQuery of [
+      "WARR-BETA-999",
+      "TechB SecretCust",
+      "5559998888",
+      "SN-BETA-999",
+      "Q-BETA-999",
+      "Q-BETA-SOLO",
+      "INV-BETA-999",
+      "SN-SHARED-TECHB",
+      "WARR-SHARED-B",
+      "Q-SHARED-B",
+      "INV-SHARED-B",
+    ]) {
+      const leakRes = await reqJson("GET", `/api/search?q=${encodeURIComponent(leakedQuery)}`, undefined, techAToken);
+      assert.equal(leakRes.status, 200);
+      assert.equal(leakRes.data.jobs.length, 0, `Tech A must not see jobs for "${leakedQuery}"`);
+      assert.equal(leakRes.data.customers.length, 0, `Tech A must not see customers for "${leakedQuery}"`);
+      assert.equal(leakRes.data.assets.length, 0, `Tech A must not see assets for "${leakedQuery}"`);
+      assert.equal(leakRes.data.quotes.length, 0, `Tech A must not see quotes for "${leakedQuery}"`);
+      assert.equal(leakRes.data.invoices.length, 0, `Tech A must not see invoices for "${leakedQuery}"`);
+      assert.equal(leakRes.data.counts.jobs, 0, `Tech A counts.jobs must be 0 for "${leakedQuery}"`);
+      assert.equal(leakRes.data.counts.customers, 0, `Tech A counts.customers must be 0 for "${leakedQuery}"`);
+      assert.equal(leakRes.data.counts.assets, 0, `Tech A counts.assets must be 0 for "${leakedQuery}"`);
+      assert.equal(leakRes.data.counts.quotes, 0, `Tech A counts.quotes must be 0 for "${leakedQuery}"`);
+      assert.equal(leakRes.data.counts.invoices, 0, `Tech A counts.invoices must be 0 for "${leakedQuery}"`);
+    }
+
+    // Tech A passing techId=techB cannot pull Tech B's tickets
+    const techFilterProbe = await reqJson("GET", `/api/search?techId=${encodeURIComponent(techBId)}`, undefined, techAToken);
+    assert.equal(techFilterProbe.status, 200);
+    assert.equal(techFilterProbe.data.jobs.length, 0);
+    assert.equal(techFilterProbe.data.counts.jobs, 0);
   } finally {
     closeLocalDatabase();
     for (const [k, envKey] of [

@@ -31,6 +31,7 @@ import {
 import { ensureAiSchema } from "./lib/ai-provider.js";
 import { canViewWholesaleCosts, checkPermission, getSessionFromContext, redactWholesaleFields } from "./middleware/permissions.js";
 import { ensureCustomizationSchema, getEntityTagsMap } from "./fsm-customization.js";
+import { ensureOpsUpgradeSchema } from "./fsm-ops-upgrade.js";
 import { parseCustomFieldsJson } from "../shared/field-rules.js";
 import { isFieldScopedSession } from "../shared/permissions.js";
 import { computeEnhancedAnalytics, getKpiTargets, saveKpiTargets } from "./fsm-analytics.js";
@@ -4863,6 +4864,9 @@ fsmSuiteApp.openapi(
     const canReadMaterials =
       isAdminOrUnscoped || Boolean(perms?.["tab.inventory"] || perms?.["tab.boxes"] || perms?.["tab.rmas"]);
     const fieldScopedTechId = session && isFieldScopedSession(session) ? session.technicianId : null;
+    if (fieldScopedTechId || params.techId) {
+      await ensureOpsUpgradeSchema();
+    }
 
     const qLower = q.toLowerCase();
     const escapedLike = `%${escapeSearchLike(qLower)}%`;
@@ -4880,8 +4884,14 @@ fsmSuiteApp.openapi(
       material: new Map(),
     };
     for (const def of cfDefs) {
-      if (labelMaps[def.entity_type]) {
-        labelMaps[def.entity_type].set(def.field_key, def.display_label || def.field_key);
+      const normalizedEntity =
+        def.entity_type === "equipment"
+          ? "asset"
+          : def.entity_type === "inventory"
+            ? "material"
+            : def.entity_type;
+      if (labelMaps[normalizedEntity]) {
+        labelMaps[normalizedEntity].set(def.field_key, def.display_label || def.field_key);
       }
     }
 
@@ -4890,16 +4900,22 @@ fsmSuiteApp.openapi(
       params: clauses.flatMap((cl) => cl.params),
     });
 
+    const jobAssignedToTechSql = (jobAlias: string): string =>
+      `(${jobAlias}.technician_id = ? OR EXISTS (SELECT 1 FROM job_technicians jt_scope WHERE jt_scope.job_id = ${jobAlias}.id AND jt_scope.technician_id = ?))`;
+
     // ── 1. JOBS ───────────────────────────────────────────────────────
     const runJobsSearch = async () => {
       if (!canReadJobs) return { count: 0, rows: [] as Record<string, unknown>[] };
+      if (fieldScopedTechId && params.techId && params.techId !== fieldScopedTechId) {
+        return { count: 0, rows: [] as Record<string, unknown>[] };
+      }
 
       const whereParts: string[] = [];
       const whereParams: unknown[] = [];
 
       if (fieldScopedTechId) {
-        whereParts.push("j.technician_id = ?");
-        whereParams.push(fieldScopedTechId);
+        whereParts.push(jobAssignedToTechSql("j"));
+        whereParams.push(fieldScopedTechId, fieldScopedTechId);
       }
       if (params.status) {
         whereParts.push("LOWER(j.status) = LOWER(?)");
@@ -4909,9 +4925,9 @@ fsmSuiteApp.openapi(
         whereParts.push("j.service_type_id = ?");
         whereParams.push(params.serviceTypeId);
       }
-      if (params.techId) {
-        whereParts.push("j.technician_id = ?");
-        whereParams.push(params.techId);
+      if (params.techId && !fieldScopedTechId) {
+        whereParts.push(jobAssignedToTechSql("j"));
+        whereParams.push(params.techId, params.techId);
       }
       if (params.dispatchSource) {
         whereParts.push(
@@ -5175,6 +5191,13 @@ fsmSuiteApp.openapi(
       const whereParts: string[] = [];
       const whereParams: unknown[] = [];
 
+      if (fieldScopedTechId) {
+        whereParts.push(
+          `EXISTS (SELECT 1 FROM jobs j_scope WHERE j_scope.customer_id = customers.id AND ${jobAssignedToTechSql("j_scope")})`,
+        );
+        whereParams.push(fieldScopedTechId, fieldScopedTechId);
+      }
+
       if (customKey) {
         const pred = buildSpecificCustomFieldPredicate("custom_fields", customKey, qLower, escapedLike, normLike);
         whereParts.push(pred.sql);
@@ -5306,6 +5329,13 @@ fsmSuiteApp.openapi(
 
       const whereParts: string[] = [];
       const whereParams: unknown[] = [];
+
+      if (fieldScopedTechId) {
+        whereParts.push(
+          `(EXISTS (SELECT 1 FROM jobs j_scope WHERE j_scope.asset_id = a.id AND ${jobAssignedToTechSql("j_scope")}) OR (NOT EXISTS (SELECT 1 FROM jobs j_other WHERE j_other.asset_id = a.id) AND EXISTS (SELECT 1 FROM jobs j_cust WHERE j_cust.customer_id = a.customer_id AND ${jobAssignedToTechSql("j_cust")})))`,
+        );
+        whereParams.push(fieldScopedTechId, fieldScopedTechId, fieldScopedTechId, fieldScopedTechId);
+      }
 
       if (customKey) {
         const pred = buildSpecificCustomFieldPredicate("a.custom_fields", customKey, qLower, escapedLike, normLike);
@@ -5447,6 +5477,20 @@ fsmSuiteApp.openapi(
       const whereParts: string[] = [];
       const whereParams: unknown[] = [];
 
+      if (fieldScopedTechId) {
+        whereParts.push(
+          `((q.job_id IS NOT NULL AND EXISTS (SELECT 1 FROM jobs j_scope WHERE j_scope.id = q.job_id AND ${jobAssignedToTechSql("j_scope")})) OR (q.converted_job_id IS NOT NULL AND EXISTS (SELECT 1 FROM jobs j_scope WHERE j_scope.id = q.converted_job_id AND ${jobAssignedToTechSql("j_scope")})) OR (q.job_id IS NULL AND q.converted_job_id IS NULL AND EXISTS (SELECT 1 FROM jobs j_scope WHERE j_scope.customer_id = q.customer_id AND ${jobAssignedToTechSql("j_scope")})))`,
+        );
+        whereParams.push(
+          fieldScopedTechId,
+          fieldScopedTechId,
+          fieldScopedTechId,
+          fieldScopedTechId,
+          fieldScopedTechId,
+          fieldScopedTechId,
+        );
+      }
+
       if (rawField !== "any") {
         const orList: Array<{ sql: string; params: unknown[] }> = [];
         if (!qLower) {
@@ -5559,6 +5603,13 @@ fsmSuiteApp.openapi(
 
       const whereParts: string[] = [];
       const whereParams: unknown[] = [];
+
+      if (fieldScopedTechId) {
+        whereParts.push(
+          `EXISTS (SELECT 1 FROM jobs j_scope WHERE j_scope.id = i.job_id AND ${jobAssignedToTechSql("j_scope")})`,
+        );
+        whereParams.push(fieldScopedTechId, fieldScopedTechId);
+      }
 
       if (rawField !== "any") {
         const orList: Array<{ sql: string; params: unknown[] }> = [];

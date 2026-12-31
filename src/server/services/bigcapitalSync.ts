@@ -1241,6 +1241,13 @@ async function ensureSyncedCustomerIntegerId(customerId: string): Promise<number
 /**
  * Posts a paid invoice and its associated payment(s) to Bigcapital idempotently.
  */
+export function isInvoiceEligibleForBigcapitalSync(inv: {
+  status?: string | null;
+}): boolean {
+  const status = String(inv.status || "").trim().toLowerCase();
+  return status !== "" && status !== "draft" && status !== "cancelled";
+}
+
 export async function syncPaidInvoiceToBigcapital(
   invoiceId: string,
   options?: { forceSettingOverride?: boolean },
@@ -1253,8 +1260,6 @@ export async function syncPaidInvoiceToBigcapital(
     id: string;
     identifier: string;
     customer_id: string;
-    bill_to_type?: string;
-    auth_status?: string;
     status: string;
     subtotal: number;
     tax_rate: number;
@@ -1266,21 +1271,8 @@ export async function syncPaidInvoiceToBigcapital(
     created_at: string;
   }>("SELECT * FROM invoices WHERE id = ?", [invoiceId]);
 
-  if (!invoice) return false;
-  const billToType = String(invoice.bill_to_type || "customer").toLowerCase();
-  if (billToType === "payer") {
-    const authStatus = String(invoice.auth_status || "pending_estimate").toLowerCase();
-    if (
-      invoice.status === "draft" ||
-      invoice.status === "cancelled" ||
-      ["pending_estimate", "submitted", "approved_full", "approved_partial", "denied"].includes(authStatus)
-    ) {
-      return false;
-    }
-    if (invoice.status !== "paid") {
-      return syncPayerInvoiceToBigcapital(invoiceId, options);
-    }
-  } else if (invoice.status !== "paid") {
+  if (!invoice || !isInvoiceEligibleForBigcapitalSync(invoice)) return false;
+  if (invoice.status !== "paid") {
     return false;
   }
 
@@ -2060,138 +2052,6 @@ export async function retryFailedAccountingSyncs(): Promise<{
 }
 
 /**
- * Syncs a submitted/issued third-party Payer Invoice (`bill_to_type = 'payer'`)
- * to Bigcapital `/api/sale-invoices` under the payer's linked corporate customer (`invoice.customer_id`).
- * Strictly skips Draft, Pending Estimate, Submitted-for-Auth, Approved-but-Draft, Denied, and Cancelled payer invoices.
- */
-export async function syncPayerInvoiceToBigcapital(
-  invoiceId: string,
-  options?: { forceSettingOverride?: boolean },
-): Promise<boolean> {
-  const settings = await getAccountingSettingsRow();
-  if (Number(settings.enabled) !== 1 || !settings.bigcapital_url.trim()) return false;
-  if (!options?.forceSettingOverride && Number(settings.auto_sync_invoices) !== 1) return false;
-
-  const invoice = await get<{
-    id: string;
-    identifier: string;
-    customer_id: string;
-    bill_to_type?: string;
-    auth_status?: string;
-    status: string;
-    subtotal: number;
-    tax_rate: number;
-    tax_amount: number;
-    total: number;
-    notes: string;
-    due_date: string;
-    paid_date: string;
-    created_at: string;
-  }>("SELECT * FROM invoices WHERE id = ?", [invoiceId]);
-
-  if (!invoice) return false;
-  if (String(invoice.bill_to_type || "customer").toLowerCase() !== "payer") return false;
-  if (invoice.status === "draft" || invoice.status === "cancelled") return false;
-
-  const authStatus = String(invoice.auth_status || "pending_estimate").toLowerCase();
-  if (["pending_estimate", "submitted", "approved_full", "approved_partial", "denied"].includes(authStatus)) {
-    return false;
-  }
-
-  const existingInvMap = await get<AccountingSyncMapRow>(
-    "SELECT * FROM accounting_sync_map WHERE entity_type = 'invoice' AND local_id = ?",
-    [invoiceId],
-  );
-  if (existingInvMap?.sync_status === "synced" && parsePositiveIntId(existingInvMap.external_id) !== null) {
-    return true;
-  }
-
-  const externalCustomerIntId = await ensureSyncedCustomerIntegerId(invoice.customer_id);
-  if (externalCustomerIntId === null) {
-    await recordSyncMap({
-      entityType: "invoice",
-      localId: invoiceId,
-      externalId: "",
-      status: "failed",
-      errorMessage: "Parent corporate payer customer could not be synced to Bigcapital (missing integer customerId).",
-    });
-    return false;
-  }
-
-  const currencyCode = await resolveBigcapitalCurrencyCode(settings.bigcapital_url, settings.api_key);
-  const mappings = parseAccountMappings(settings.account_mappings_json);
-  const lines = await query<{
-    description: string;
-    quantity: number;
-    unit_price: number;
-    total: number;
-    source_type?: string;
-  }>(
-    "SELECT description, quantity, unit_price, total, COALESCE(source_type, '') AS source_type FROM invoice_lines WHERE invoice_id = ?",
-    [invoiceId],
-  );
-
-  const invoicePayload = buildBigcapitalSaleInvoicePayload({
-    customerId: externalCustomerIntId,
-    invoice,
-    lines,
-    mappings,
-    currencyCode,
-  });
-
-  try {
-    const invRes = await bigcapitalRequest({
-      baseUrl: settings.bigcapital_url,
-      apiKey: settings.api_key,
-      method: "POST",
-      path: BIGCAPITAL_API_PATHS.saleInvoices,
-      body: invoicePayload,
-      timeoutMs: 10_000,
-    });
-
-    if (!invRes.ok) {
-      await recordSyncMap({
-        entityType: "invoice",
-        localId: invoiceId,
-        externalId: "",
-        status: "failed",
-        errorMessage: invRes.errorText,
-      });
-      return false;
-    }
-
-    const externalInvoiceIntId = extractExternalIntegerId(invRes.data);
-    if (externalInvoiceIntId === null) {
-      await recordSyncMap({
-        entityType: "invoice",
-        localId: invoiceId,
-        externalId: "",
-        status: "failed",
-        errorMessage: "Bigcapital sale invoice response did not include a valid integer id.",
-      });
-      return false;
-    }
-
-    await recordSyncMap({
-      entityType: "invoice",
-      localId: invoiceId,
-      externalId: String(externalInvoiceIntId),
-      status: "synced",
-    });
-    return true;
-  } catch (err) {
-    await recordSyncMap({
-      entityType: "invoice",
-      localId: invoiceId,
-      externalId: "",
-      status: "failed",
-      errorMessage: err instanceof Error ? err.message : "Failed to reach Bigcapital",
-    });
-    return false;
-  }
-}
-
-/**
  * Non-blocking async background triggers safe to invoke with `void ...` from API routes.
  */
 export function triggerCustomerSync(customerId: string): void {
@@ -2200,10 +2060,6 @@ export function triggerCustomerSync(customerId: string): void {
 
 export function triggerPaidInvoiceSync(invoiceId: string): void {
   void syncPaidInvoiceToBigcapital(invoiceId).catch(() => undefined);
-}
-
-export function triggerPayerInvoiceSync(invoiceId: string): void {
-  void syncPayerInvoiceToBigcapital(invoiceId).catch(() => undefined);
 }
 
 export function triggerEstimateSync(quoteId: string): void {

@@ -320,11 +320,204 @@ export async function ensureCustomizationSchema(): Promise<void> {
       }
       await run("INSERT OR IGNORE INTO _meta (key, value) VALUES ('dispatch_source_dedup_migrated', '1')");
     }
+
+    // 9. Native Warranty # & Approval # columns on jobs + one-time idempotent backfill from legacy custom_fields
+    await ensureColumn("jobs", "warranty_claim_number", "TEXT NOT NULL DEFAULT ''");
+    await ensureColumn("jobs", "approval_number", "TEXT NOT NULL DEFAULT ''");
+    await run("CREATE INDEX IF NOT EXISTS idx_jobs_warranty_claim ON jobs(warranty_claim_number)");
+
+    const backfillDone = await get<{ value: string }>(
+      "SELECT value FROM _meta WHERE key = 'warranty_fields_backfilled_v1'",
+    );
+    if (!backfillDone) {
+      const defs = await query<{ field_key: string; display_label: string }>(
+        "SELECT field_key, display_label FROM custom_field_definitions WHERE entity_type = 'job'",
+      ).catch(() => [] as Array<{ field_key: string; display_label: string }>);
+
+      const warrantyKeys = new Set<string>(Array.from(WARRANTY_KEY_CANDIDATES));
+      const approvalKeys = new Set<string>(Array.from(APPROVAL_KEY_CANDIDATES));
+      for (const d of defs) {
+        if (isWarrantyLabelOrKey(d.field_key) || isWarrantyLabelOrKey(d.display_label)) {
+          warrantyKeys.add(d.field_key.toLowerCase());
+        }
+        if (isApprovalLabelOrKey(d.field_key) || isApprovalLabelOrKey(d.display_label)) {
+          approvalKeys.add(d.field_key.toLowerCase());
+        }
+      }
+
+      const jobsWithCf = await query<{
+        id: string;
+        custom_fields: string;
+        warranty_claim_number: string;
+        approval_number: string;
+      }>(
+        `SELECT id, COALESCE(custom_fields, '{}') AS custom_fields,
+                COALESCE(warranty_claim_number, '') AS warranty_claim_number,
+                COALESCE(approval_number, '') AS approval_number
+         FROM jobs
+         WHERE custom_fields IS NOT NULL AND custom_fields != '' AND custom_fields != '{}'`,
+      );
+
+      for (const j of jobsWithCf) {
+        let nextWarranty = (j.warranty_claim_number || "").trim();
+        let nextApproval = (j.approval_number || "").trim();
+        const parsed = parseCustomFieldsJson(j.custom_fields);
+        for (const [rawKey, rawVal] of Object.entries(parsed)) {
+          if (rawVal === undefined || rawVal === null) continue;
+          const val = String(rawVal).trim();
+          if (!val) continue;
+          const lk = rawKey.toLowerCase();
+          if (!nextWarranty && (warrantyKeys.has(lk) || isWarrantyLabelOrKey(rawKey))) {
+            nextWarranty = val.slice(0, 120);
+          }
+          if (!nextApproval && (approvalKeys.has(lk) || isApprovalLabelOrKey(rawKey))) {
+            nextApproval = val.slice(0, 120);
+          }
+        }
+        if (
+          nextWarranty !== (j.warranty_claim_number || "").trim() ||
+          nextApproval !== (j.approval_number || "").trim()
+        ) {
+          await run(
+            "UPDATE jobs SET warranty_claim_number = ?, approval_number = ? WHERE id = ?",
+            [nextWarranty, nextApproval, j.id],
+          );
+        }
+      }
+
+      await run("INSERT OR IGNORE INTO _meta (key, value) VALUES ('warranty_fields_backfilled_v1', '1')");
+    }
   })().catch((err) => {
     customizationSchemaPromise = null;
     throw err;
   });
   return customizationSchemaPromise;
+}
+
+// ════════════════════════════════════════════════════════════════════
+// LEGACY WARRANTY / APPROVAL / DISPATCH SOURCE EXTRACTION HELPERS
+// ════════════════════════════════════════════════════════════════════
+
+const WARRANTY_KEY_CANDIDATES = new Set([
+  "warranty_number",
+  "cf_warranty_number",
+  "warranty_claim_number",
+  "cf_warranty_claim_number",
+  "warranty_num",
+  "warranty#",
+  "warranty #",
+  "claim_number",
+  "cf_claim_number",
+  "dispatch_warranty_number",
+]);
+
+const APPROVAL_KEY_CANDIDATES = new Set([
+  "approval_number",
+  "cf_approval_number",
+  "approval_num",
+  "approval#",
+  "approval #",
+  "auth_number",
+  "cf_auth_number",
+  "authorization_number",
+  "cf_authorization_number",
+]);
+
+function normalizeLegacyFieldToken(raw: string): string {
+  return raw.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function isWarrantyLabelOrKey(keyOrLabel: string): boolean {
+  const norm = normalizeLegacyFieldToken(keyOrLabel);
+  if (!norm) return false;
+  if (WARRANTY_KEY_CANDIDATES.has(norm)) return true;
+  return (
+    norm === "warranty #" ||
+    norm === "warranty#" ||
+    norm === "warranty number" ||
+    norm === "warranty claim #"
+  );
+}
+
+function isApprovalLabelOrKey(keyOrLabel: string): boolean {
+  const norm = normalizeLegacyFieldToken(keyOrLabel);
+  if (!norm) return false;
+  if (APPROVAL_KEY_CANDIDATES.has(norm)) return true;
+  return (
+    norm === "approval #" ||
+    norm === "approval#" ||
+    norm === "approval number" ||
+    norm === "auth #" ||
+    norm === "authorization #"
+  );
+}
+
+export interface LegacyWarrantyExtractResult {
+  warranty_claim_number: string;
+  approval_number: string;
+}
+
+/**
+ * Extracts `Warranty #` and `Approval #` values from any legacy custom-field payload
+ * (checking both key names and active `custom_field_definitions` display labels case-insensitively).
+ */
+export async function extractLegacyWarrantyAndApprovalFromCustomFields(
+  customFields: Record<string, unknown> | string | null | undefined,
+): Promise<LegacyWarrantyExtractResult> {
+  const parsed =
+    typeof customFields === "string"
+      ? parseCustomFieldsJson(customFields)
+      : customFields && typeof customFields === "object"
+        ? customFields
+        : {};
+
+  let warranty = "";
+  let approval = "";
+
+  const defs = await query<{ field_key: string; display_label: string }>(
+    "SELECT field_key, display_label FROM custom_field_definitions WHERE entity_type = 'job'",
+  ).catch(() => [] as Array<{ field_key: string; display_label: string }>);
+
+  const labelByKey = new Map<string, string>();
+  for (const d of defs) {
+    labelByKey.set(d.field_key.toLowerCase(), d.display_label || "");
+  }
+
+  for (const [rawKey, rawVal] of Object.entries(parsed)) {
+    if (rawVal === undefined || rawVal === null) continue;
+    const strVal = String(rawVal).trim();
+    if (!strVal) continue;
+    const lowerKey = rawKey.toLowerCase();
+    const mappedLabel = labelByKey.get(lowerKey) || "";
+
+    if (!warranty && (isWarrantyLabelOrKey(rawKey) || isWarrantyLabelOrKey(mappedLabel))) {
+      warranty = strVal.slice(0, 120);
+    }
+    if (!approval && (isApprovalLabelOrKey(rawKey) || isApprovalLabelOrKey(mappedLabel))) {
+      approval = strVal.slice(0, 120);
+    }
+  }
+
+  return { warranty_claim_number: warranty, approval_number: approval };
+}
+
+export function extractDispatchSourceFromInput(
+  directValue: unknown,
+  customFields?: Record<string, unknown> | string | null,
+): string {
+  const direct = typeof directValue === "string" ? directValue.trim() : "";
+  if (direct) return direct;
+  const cf =
+    typeof customFields === "string"
+      ? parseCustomFieldsJson(customFields)
+      : customFields && typeof customFields === "object"
+        ? customFields
+        : {};
+  for (const key of ["dispatch_source", "cf_dispatch_source", "work_order_source", "lead_source", "source"]) {
+    const val = cf[key];
+    if (typeof val === "string" && val.trim()) return val.trim();
+  }
+  return "";
 }
 
 // ════════════════════════════════════════════════════════════════════
@@ -1112,19 +1305,8 @@ fsmCustomizationApp.openapi(
   }),
   async (c) => {
     c.header("Cache-Control", "no-store");
-    const [data, flagRow] = await Promise.all([
-      getCustomizationBootstrap(false),
-      get<{ value: string }>("SELECT value FROM app_settings WHERE key = 'warranty_billing_enabled'").catch(
-        () => undefined,
-      ),
-    ]);
-    return c.json(
-      {
-        ...data,
-        warranty_billing_enabled: flagRow?.value === "1" || flagRow?.value === "true",
-      },
-      200,
-    );
+    const data = await getCustomizationBootstrap(false);
+    return c.json(data, 200);
   },
 );
 

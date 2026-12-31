@@ -13,12 +13,8 @@ import {
 import { checkPermission } from "../middleware/permissions.js";
 import { buildZipArchive } from "../lib/zip-packager.js";
 import { ensureCustomizationSchema, getActiveCustomFieldDefinitions } from "../fsm-customization.js";
-import { geocodeAndPersistJobAddress } from "../fsm-extensions.js";
+import { ensureFsmMigrations, geocodeAndPersistJobAddress } from "../fsm-extensions.js";
 import { parseCustomFieldsJson, type CustomFieldDefinition } from "../../shared/field-rules.js";
-import {
-  applyAutoTriggerPayerForJob,
-  ensureMultiPayerSchema,
-} from "../lib/multi-payer-billing.js";
 
 const ErrorSchema = z.object({ error: z.string(), code: z.string().optional() });
 const IdParam = z.object({ id: z.string().uuid() });
@@ -1266,7 +1262,7 @@ bridgeApp.openapi(
       noteLines.push(`Arrival window: ${arrivalWindow}`);
     }
 
-    await ensureMultiPayerSchema();
+    await ensureFsmMigrations();
     const nativeWarrantyClaimNumber = (
       body.warrantyClaimNumber ||
       body.warrantyNumber ||
@@ -1320,15 +1316,6 @@ bridgeApp.openapi(
     const tagToApply = (body.defaultTag || profile?.default_tag || "").trim();
     const tagApplied = tagToApply ? await ensureAndAttachDefaultTag(jobId, tagToApply) : null;
 
-    // 5b. Auto-trigger matching Payer Profile (dispatch_source first, then warranty #) when enabled
-    const payerAutoMatch = await applyAutoTriggerPayerForJob({
-      jobId,
-      dispatchSource: effectiveDispatchSource,
-      warrantyClaimNumber: nativeWarrantyClaimNumber,
-      approvalNumber: nativeApprovalNumber,
-      actorName: "Browser Bridge",
-    });
-
     // 6. Auto-geocode the newly imported job address in the background so imports stay instant
     if (fullAddress) {
       void geocodeAndPersistJobAddress({
@@ -1348,9 +1335,6 @@ bridgeApp.openapi(
         tagApplied,
         warranty_claim_number: nativeWarrantyClaimNumber,
         approval_number: nativeApprovalNumber,
-        billing_mode: payerAutoMatch.billing_mode,
-        payer_id: payerAutoMatch.payer?.id ?? null,
-        payer_tags_applied: payerAutoMatch.tags_applied,
       },
       200,
     );

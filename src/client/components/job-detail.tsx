@@ -51,7 +51,6 @@ import { ServiceReportModal } from "./service-report-modal";
 import { ServiceReportCard } from "./service-report-card";
 import { PartsBoxesPanel, PartsBoxActionModal } from "./parts-boxes-panel";
 import { TicketPaymentSection, type TicketBillingSummary } from "./ticket-payment-section";
-import { PortalClaimPanel } from "./portal-claim-panel";
 import { BillingProgressStrip } from "./billing-progress-strip";
 import { QuoteBuilderModal, QuotePresentationModal } from "./quotes-view";
 import { AttachmentPreviewModal } from "./attachment-preview-modal";
@@ -64,11 +63,8 @@ import { PortalModal } from "./portal-modal";
 import { computeWrenchTimeMetrics, formatWrenchDuration } from "../utils/wrench-timer";
 import { applyOutboxToQuotes } from "../offline";
 import type {
-  BillingPayer,
   Job,
-  JobBillingMode,
   JobStatus,
-  PartBillingMode,
   PartsBox,
   PricebookItem,
   QuoteRecord,
@@ -178,10 +174,6 @@ export function JobDetail() {
   const [wrenchEditNote, setWrenchEditNote] = useState("");
   const [wrenchEditBusy, setWrenchEditBusy] = useState(false);
   const [wrenchEditError, setWrenchEditError] = useState<string | null>(null);
-  const [billingPayers, setBillingPayers] = useState<BillingPayer[]>([]);
-  const [savingBillingConfig, setSavingBillingConfig] = useState(false);
-  const [togglingMaterialId, setTogglingMaterialId] = useState<string | null>(null);
-  const [togglingLaborMode, setTogglingLaborMode] = useState(false);
   const [billingRefreshSignal, setBillingRefreshSignal] = useState(0);
   const [dispatchNotesDraft, setDispatchNotesDraft] = useState("");
   const [dispatchNotesBaseline, setDispatchNotesBaseline] = useState("");
@@ -230,7 +222,6 @@ export function JobDetail() {
     authStatus.user?.role === "admin" ||
     authStatus.user?.role === "dispatcher" ||
     canAssignDispatch;
-  const warrantyBillingEnabled = Boolean(workspace.warranty_billing_enabled);
   const warrantyMeta = getCoreFieldMeta("job", "warranty_claim_number");
   const approvalMeta = getCoreFieldMeta("job", "approval_number");
   const warrantyClaimBaseline = job?.warranty_claim_number || "";
@@ -354,95 +345,7 @@ export function JobDetail() {
     }
   }, [jobIdVal]);
 
-  useEffect(() => {
-    if (!warrantyBillingEnabled || !isAdminOrDispatcher) {
-      setBillingPayers([]);
-      return;
-    }
-    let active = true;
-    void api<{ payers: BillingPayer[] }>("GET", "/api/settings/billing/payers?include_inactive=false")
-      .then((res) => {
-        if (active) setBillingPayers(res.payers || []);
-      })
-      .catch(() => undefined);
-    return () => { active = false; };
-  }, [warrantyBillingEnabled, isAdminOrDispatcher]);
-
   if (!job) return null;
-
-  const jobBillingMode: JobBillingMode = job.billing_mode || "cod";
-  const isNonCodTicket = warrantyBillingEnabled && jobBillingMode !== "cod";
-  const defaultCoveredPartMode: PartBillingMode =
-    jobBillingMode === "oem_warranty"
-      ? "distributor_rma"
-      : jobBillingMode === "recall"
-        ? "no_charge"
-        : jobBillingMode === "home_warranty"
-          ? "payer_billable"
-          : "customer_billable";
-
-  const payerLabel = job.payer_name || (jobBillingMode === "oem_warranty" ? "OEM" : jobBillingMode === "recall" ? "Recall" : "Warranty");
-  const copayAmount = Number(job.customer_copay_amount || 0);
-  const copaySettled =
-    copayAmount > 0 &&
-    billingSummary.invoices.some(
-      (inv) => inv.status === "paid" || Number(inv.amount_paid_cents || 0) >= Math.round(copayAmount * 100),
-    );
-
-  const handleQuickBillingConfigChange = async (nextMode: JobBillingMode, nextPayerId: string | null) => {
-    if (savingBillingConfig || readOnly) return;
-    setSavingBillingConfig(true);
-    try {
-      await api("PATCH", `/api/jobs/${encodeURIComponent(job.id)}/billing/config`, {
-        billing_mode: nextMode,
-        payer_id: nextMode === "cod" ? null : nextPayerId,
-      });
-      await selectJob(job.id);
-      setBillingRefreshSignal((n) => n + 1);
-    } catch (err) {
-      setError((err as Error).message);
-    } finally {
-      setSavingBillingConfig(false);
-    }
-  };
-
-  const handleToggleMaterialBillingMode = async (materialLogId: string, currentMode?: PartBillingMode) => {
-    if (togglingMaterialId || readOnly || !isNonCodTicket) return;
-    const effectiveCurrent = currentMode || defaultCoveredPartMode;
-    const nextMode: PartBillingMode =
-      effectiveCurrent === "customer_billable" ? defaultCoveredPartMode : "customer_billable";
-    setTogglingMaterialId(materialLogId);
-    try {
-      await api(
-        "PATCH",
-        `/api/jobs/${encodeURIComponent(job.id)}/materials/${encodeURIComponent(materialLogId)}/billing-mode`,
-        { part_billing_mode: nextMode },
-      );
-      await selectJob(job.id);
-      setBillingRefreshSignal((n) => n + 1);
-    } catch (err) {
-      setError((err as Error).message);
-    } finally {
-      setTogglingMaterialId(null);
-    }
-  };
-
-  const handleToggleLaborBillingMode = async () => {
-    if (togglingLaborMode || readOnly || !isNonCodTicket) return;
-    const nextMode = job.labor_billing_mode === "customer_billable" ? "covered" : "customer_billable";
-    setTogglingLaborMode(true);
-    try {
-      await api("PATCH", `/api/jobs/${encodeURIComponent(job.id)}/labor-billing-mode`, {
-        billing_mode: nextMode,
-      });
-      await selectJob(job.id);
-      setBillingRefreshSignal((n) => n + 1);
-    } catch (err) {
-      setError((err as Error).message);
-    } finally {
-      setTogglingLaborMode(false);
-    }
-  };
 
   const jobQuotes = applyOutboxToQuotes(rawJobQuotes, outboxMutations, { customers: customerLookup }).filter(
     (q) => q.job_id === job.id || q.converted_job_id === job.id,
@@ -658,43 +561,6 @@ export function JobDetail() {
 
           <JobOperationalAlerts job={job} />
 
-          {/* High-Contrast Role-Scoped Collection Banner (Visible to ALL roles on non-COD tickets) */}
-          {isNonCodTicket && (
-            <div
-              role="status"
-              data-testid="warranty-collection-banner"
-              class={`mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-3 text-sm font-semibold ${
-                jobBillingMode === "home_warranty"
-                  ? copaySettled
-                    ? "border-emerald-300 bg-emerald-50 text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-200"
-                    : "border-amber-300 bg-amber-50 text-amber-950 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-100"
-                  : jobBillingMode === "oem_warranty"
-                    ? "border-blue-300 bg-blue-50 text-blue-950 dark:border-blue-800 dark:bg-blue-950/40 dark:text-blue-100"
-                    : "border-slate-300 bg-slate-100 text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-              }`}
-            >
-              <div class="flex items-center gap-2.5">
-                <ShieldCheck size={17} class="shrink-0" />
-                <span class="tabular-nums">
-                  {jobBillingMode === "home_warranty"
-                    ? copaySettled
-                      ? `HOME WARRANTY (${payerLabel}): Copay Paid`
-                      : copayAmount > 0
-                        ? `HOME WARRANTY (${payerLabel}): Collect $${copayAmount.toFixed(2)} Copay`
-                        : `HOME WARRANTY (${payerLabel}): Collect Customer Copay`
-                    : jobBillingMode === "oem_warranty"
-                      ? `OEM WARRANTY (${payerLabel}): $0.00 Collect from Customer`
-                      : "RECALL / NO-CHARGE: $0.00 Collect from Customer"}
-                </span>
-              </div>
-              {!warrantyMeta.is_hidden && job.warranty_claim_number && (
-                <span class="rounded-md border border-current/20 bg-white/70 px-2 py-0.5 font-mono text-xs dark:bg-slate-900/60">
-                  {warrantyMeta.label}: {job.warranty_claim_number}
-                </span>
-              )}
-            </div>
-          )}
-
           <div class="detail-meta-grid">
             <div class="detail-meta-item">
               <User size={14} />
@@ -748,9 +614,8 @@ export function JobDetail() {
                 </span>
               )}
             </div>
-            {warrantyBillingEnabled &&
-              ((!warrantyMeta.is_hidden && job.warranty_claim_number) ||
-                (!approvalMeta.is_hidden && job.approval_number)) && (
+            {((!warrantyMeta.is_hidden && job.warranty_claim_number) ||
+              (!approvalMeta.is_hidden && job.approval_number)) && (
                 <div class="detail-meta-item">
                   <ShieldCheck size={14} />
                   <span class="detail-meta-label">
@@ -899,7 +764,7 @@ export function JobDetail() {
                 </div>
               );
             })()}
-            {warrantyBillingEnabled && (!warrantyMeta.is_hidden || !approvalMeta.is_hidden) && (
+            {(!warrantyMeta.is_hidden || !approvalMeta.is_hidden) && (
               <div style={{ marginBottom: "14px" }}>
                 <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: "12px", maxWidth: "620px" }}>
                   {!warrantyMeta.is_hidden && (() => {
@@ -1004,8 +869,8 @@ export function JobDetail() {
                 warranty_claim_number: warrantyClaimDraft.trim(),
                 approval_number: approvalNumberDraft.trim(),
               }}
-              hasNativeWarrantyNumber={warrantyBillingEnabled && !warrantyMeta.is_hidden}
-              hasNativeApprovalNumber={warrantyBillingEnabled && !approvalMeta.is_hidden}
+              hasNativeWarrantyNumber={!warrantyMeta.is_hidden}
+              hasNativeApprovalNumber={!approvalMeta.is_hidden}
               assignedTags={job.tags || []}
               readOnly={editDisabled}
               title="Custom Fields"
@@ -1088,44 +953,6 @@ export function JobDetail() {
           <div class="detail-section">
             <h3><Package size={16} style={{ verticalAlign: "text-bottom" }} /> Materials Used &amp; Assigned Parts Boxes</h3>
             <PartsBoxesPanel jobId={job.id} compact onChanged={() => selectJob(job.id)} />
-            {isNonCodTicket && (
-              <div class="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-800/40">
-                <div class="flex flex-wrap items-center gap-2">
-                  <Wrench size={13} class="text-slate-500" />
-                  <span class="font-medium text-slate-900 dark:text-slate-100">
-                    {job.service_type_name || "Service Labor"}
-                  </span>
-                  <span class="tabular-nums text-slate-600 dark:text-slate-300">
-                    ${Number(job.price || 0).toFixed(2)}
-                  </span>
-                  <span
-                    class={`inline-flex items-center rounded border px-1.5 py-0.5 text-[11px] font-semibold ${
-                      job.labor_billing_mode === "customer_billable"
-                        ? "border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200"
-                        : "border-blue-200 bg-blue-50 text-blue-800 dark:border-blue-800 dark:bg-blue-950/40 dark:text-blue-200"
-                    }`}
-                  >
-                    {job.labor_billing_mode === "customer_billable"
-                      ? "Bill to Customer"
-                      : jobBillingMode === "recall"
-                        ? "No-Charge"
-                        : "Warranty"}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  disabled={readOnly || togglingLaborMode}
-                  onClick={() => void handleToggleLaborBillingMode()}
-                >
-                  {togglingLaborMode
-                    ? "Updating..."
-                    : job.labor_billing_mode === "customer_billable"
-                      ? "Mark Covered"
-                      : "Bill to Customer"}
-                </button>
-              </div>
-            )}
             {(job.job_materials || []).length > 0 && (
               <div class="table-scroll" style={{ marginBottom: 12 }}>
                 <table class="table">
@@ -1136,30 +963,12 @@ export function JobDetail() {
                       <th>Retail</th>
                       {hasPermission("action.view_part_cost") && <th>Unit Cost</th>}
                       <th>Line Total</th>
-                      {isNonCodTicket && <th>Billing</th>}
                       {isAgent && <th></th>}
                     </tr>
                   </thead>
                   <tbody>
                     {(job.job_materials || []).map((jm) => {
                       const retailPrice = jm.retail_price_snapshot ?? 0;
-                      const mode: PartBillingMode = jm.part_billing_mode || defaultCoveredPartMode;
-                      const badgeLabel =
-                        mode === "customer_billable"
-                          ? "Bill to Customer"
-                          : mode === "distributor_rma"
-                            ? "Distributor RMA"
-                            : mode === "no_charge"
-                              ? "No-Charge"
-                              : "Warranty";
-                      const badgeCls =
-                        mode === "customer_billable"
-                          ? "border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200"
-                          : mode === "distributor_rma"
-                            ? "border-indigo-200 bg-indigo-50 text-indigo-800 dark:border-indigo-800 dark:bg-indigo-950/40 dark:text-indigo-200"
-                            : mode === "no_charge"
-                              ? "border-slate-300 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
-                              : "border-blue-200 bg-blue-50 text-blue-800 dark:border-blue-800 dark:bg-blue-950/40 dark:text-blue-200";
                       return (
                         <tr key={jm.id} class="table-row">
                           <td>
@@ -1184,34 +993,6 @@ export function JobDetail() {
                           <td class="text-bold tabular-nums">
                             ${(jm.quantity * Number(retailPrice)).toFixed(2)}
                           </td>
-                          {isNonCodTicket && (
-                            <td>
-                              <div class="flex flex-wrap items-center gap-1.5">
-                                <span
-                                  class={`inline-flex items-center rounded border px-1.5 py-0.5 text-[11px] font-semibold ${badgeCls}`}
-                                >
-                                  {badgeLabel}
-                                </span>
-                                <button
-                                  type="button"
-                                  class="btn btn-sm"
-                                  disabled={readOnly || togglingMaterialId === jm.id || jm.id.startsWith("offline-")}
-                                  onClick={() => void handleToggleMaterialBillingMode(jm.id, mode)}
-                                  title={
-                                    mode === "customer_billable"
-                                      ? "Return this line to default warranty/covered billing"
-                                      : "Route this add-on line to a Customer invoice"
-                                  }
-                                >
-                                  {togglingMaterialId === jm.id
-                                    ? "..."
-                                    : mode === "customer_billable"
-                                      ? "Covered"
-                                      : "Bill to Customer"}
-                                </button>
-                              </div>
-                            </td>
-                          )}
                           {isAgent && (
                             <td><button class="btn-icon danger" disabled={readOnly || jm.id.startsWith("offline-")} onClick={() => deleteJobMaterial(jm.id)}><Trash2 size={12} /></button></td>
                           )}
@@ -1310,17 +1091,6 @@ export function JobDetail() {
               onSummaryLoaded={handleBillingSummaryLoaded}
               onPaymentsChanged={() => void refreshAll()}
             />
-            {isNonCodTicket && isAdminOrDispatcher && (
-              <PortalClaimPanel
-                job={job}
-                readOnly={readOnly}
-                refreshSignal={billingRefreshSignal}
-                onUpdated={async () => {
-                  setBillingRefreshSignal((n) => n + 1);
-                  await refreshAll();
-                }}
-              />
-            )}
           </div>
 
           {/* Gated Service Report PDF Controls */}
@@ -1647,62 +1417,6 @@ export function JobDetail() {
               ))}
             </div>
           </div>
-
-          {warrantyBillingEnabled && isAdminOrDispatcher && (
-            <div class="detail-sidebar-section">
-              <h4 style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                <ShieldCheck size={14} /> Billing &amp; Payer
-              </h4>
-              <div class="form-group" style={{ marginBottom: "10px" }}>
-                <label htmlFor="sidebar-billing-mode" style={{ fontSize: "12px" }}>
-                  Billing Mode
-                </label>
-                <select
-                  id="sidebar-billing-mode"
-                  disabled={readOnly || savingBillingConfig}
-                  value={jobBillingMode}
-                  onChange={(e) => {
-                    const nextMode = (e.target as HTMLSelectElement).value as JobBillingMode;
-                    void handleQuickBillingConfigChange(
-                      nextMode,
-                      nextMode === "cod" ? null : job.payer_id || null,
-                    );
-                  }}
-                >
-                  <option value="cod">COD (Customer Direct)</option>
-                  <option value="home_warranty">Home Warranty</option>
-                  <option value="oem_warranty">OEM Warranty</option>
-                  <option value="recall">Recall / No-Charge</option>
-                </select>
-              </div>
-              {jobBillingMode !== "cod" && (
-                <div class="form-group" style={{ marginBottom: 0 }}>
-                  <label htmlFor="sidebar-payer-profile" style={{ fontSize: "12px" }}>
-                    Payer Profile
-                  </label>
-                  <select
-                    id="sidebar-payer-profile"
-                    disabled={readOnly || savingBillingConfig}
-                    value={job.payer_id || ""}
-                    onChange={(e) => {
-                      const nextPayerId = (e.target as HTMLSelectElement).value || null;
-                      void handleQuickBillingConfigChange(jobBillingMode, nextPayerId);
-                    }}
-                  >
-                    <option value="">Select payer...</option>
-                    {job.payer_id && !billingPayers.some((p) => p.id === job.payer_id) && (
-                      <option value={job.payer_id}>{job.payer_name || "Current payer"}</option>
-                    )}
-                    {billingPayers.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
-            </div>
-          )}
 
           <div class="detail-sidebar-section">
             <h4 class="field-label-with-lock">

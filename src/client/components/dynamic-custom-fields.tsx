@@ -62,11 +62,10 @@ export function DynamicCustomFields({
   hasNativeWarrantyNumber = false,
   hasNativeApprovalNumber = false,
 }: DynamicCustomFieldsProps) {
-  const { getCustomFields, getArchivedCustomFields, canEditCustomField, workspace } = useApp();
+  const { getCustomFields, getArchivedCustomFields, canEditCustomField } = useApp();
   const filterLegacyWarrantyFields = (list: CustomFieldDefinition[]) => {
     if (
       entityType !== "job" ||
-      !workspace.warranty_billing_enabled ||
       (!hasNativeWarrantyNumber && !hasNativeApprovalNumber)
     ) {
       return list;
@@ -102,7 +101,6 @@ export function DynamicCustomFields({
     [
       getCustomFields,
       entityType,
-      workspace.warranty_billing_enabled,
       hasNativeWarrantyNumber,
       hasNativeApprovalNumber,
     ],
@@ -116,7 +114,6 @@ export function DynamicCustomFields({
     readOnly,
     getArchivedCustomFields,
     entityType,
-    workspace.warranty_billing_enabled,
     hasNativeWarrantyNumber,
     hasNativeApprovalNumber,
     values,

@@ -219,84 +219,6 @@ export interface WorkspaceSettings {
   app_icon_192_url?: string | null;
   app_icon_512_url?: string | null;
   accounting_enabled?: boolean;
-  warranty_billing_enabled?: boolean;
-}
-
-export type PayerType = "home_warranty" | "oem_warranty" | "recall" | "commercial_third_party";
-export type PartsPricingMode = "retail_pricebook" | "exact_distributor_cost" | "cost_plus_percent";
-export type TaxTreatment = "tax_inclusive_payout" | "tax_exempt_resale" | "standard_taxable";
-export type JobBillingMode = "cod" | "home_warranty" | "oem_warranty" | "recall";
-export type PartBillingMode = "customer_billable" | "payer_billable" | "distributor_rma" | "no_charge";
-export type InvoiceBillToType = "customer" | "payer";
-export type PayerAuthStatus =
-  | "none"
-  | "pending_estimate"
-  | "submitted"
-  | "approved_full"
-  | "approved_partial"
-  | "denied"
-  | "claim_submitted"
-  | "paid";
-
-export interface BillingPayer {
-  id: string;
-  name: string;
-  payer_type: PayerType;
-  linked_customer_id: string;
-  parts_pricing_mode: PartsPricingMode;
-  cost_markup_percent: number;
-  tax_treatment: TaxTreatment;
-  default_diagnostic_fee: number;
-  diagnostic_credits_toward_repair: boolean;
-  allow_variable_copay_split: boolean;
-  requires_pre_authorization: boolean;
-  suppress_auto_customer_invoice: boolean;
-  auto_apply_tags: string[];
-  match_dispatch_sources: string[];
-  match_when_warranty_number_present: boolean;
-  active: boolean;
-  email?: string;
-  phone?: string;
-  notes?: string;
-  created_at?: string;
-  updated_at?: string;
-}
-
-export interface JobBillingRmaUnit {
-  id: string;
-  unit_code: string;
-  part_number: string;
-  status: PartUnitStatus;
-  rma_reason: string;
-  distributor_name: string;
-  distributor_invoice_number: string;
-  rma_credit_amount: number;
-  rma_requested_at: string;
-}
-
-export interface JobBillingSummary {
-  warranty_billing_enabled: boolean;
-  job_id: string;
-  billing_mode: JobBillingMode;
-  payer_id: string | null;
-  payer: BillingPayer | null;
-  warranty_claim_number: string;
-  approval_number: string;
-  diagnostic_total_fee: number;
-  customer_copay_amount: number;
-  payer_diagnostic_share: number;
-  has_split_diagnostic_line?: boolean;
-  labor_billing_mode?: "customer_billable" | "covered";
-  customer_invoices: Invoice[];
-  payer_invoices: Invoice[];
-  materials: JobMaterial[];
-  rma_units?: JobBillingRmaUnit[];
-  estimated_contractor_tax_hint: {
-    applicable: boolean;
-    workspace_tax_rate: number;
-    estimated_implied_tax: number;
-    note: string;
-  } | null;
 }
 
 export type AccountingEntityType = "customer" | "invoice" | "payment" | "bill";
@@ -905,15 +827,8 @@ export interface Job {
   warranty_status?: WarrantyStatus;
   warranty_end?: string | null;
   warranty_provider?: string | null;
-  billing_mode?: JobBillingMode;
-  payer_id?: string | null;
-  payer_name?: string;
   warranty_claim_number?: string;
   approval_number?: string;
-  diagnostic_total_fee?: number;
-  customer_copay_amount?: number;
-  payer_diagnostic_share?: number;
-  labor_billing_mode?: "customer_billable" | "covered";
   repeat_repair_job?: RepeatRepairRef | null;
   sla_warning?: SlaWarningInfo;
   created_at: string;
@@ -1028,7 +943,6 @@ export interface Customer {
   email_opt_in?: number | boolean;
   sms_opt_in?: number | boolean;
   job_count?: number;
-  customer_kind?: "customer" | "billing_payer";
   custom_fields?: Record<string, unknown>;
   tags?: EntityTagBadge[];
   created_at: string;
@@ -1303,7 +1217,6 @@ export interface JobMaterial {
   unit_cost?: number;
   unit_cost_snapshot?: number;
   retail_price_snapshot?: number;
-  part_billing_mode?: PartBillingMode;
   stock_discrepancy?: number;
   pending?: boolean;
 }
@@ -1366,14 +1279,6 @@ export interface Invoice {
   identifier: string;
   customer_id: string;
   job_id: string | null;
-  bill_to_type?: InvoiceBillToType;
-  payer_id?: string | null;
-  claim_number?: string;
-  auth_number?: string;
-  auth_status?: PayerAuthStatus;
-  submitted_estimate_total?: number;
-  approved_payout_amount?: number;
-  claim_notes?: string;
   status: InvoiceStatus;
   subtotal: number;
   tax_rate: number;

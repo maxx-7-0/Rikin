@@ -166,7 +166,6 @@ async function fetchTicketPaymentsList(ticketId: string, invoiceIds: string[]): 
                WHERE a.payment_id = tp.id AND a.invoice_id IN (${placeholders})
              )
            )
-         AND COALESCE(inv.bill_to_type, 'customer') = 'customer'
        ORDER BY tp.collected_at DESC, tp.rowid DESC`,
       [ticketId, ...uniqueIds, ...uniqueIds],
     );
@@ -190,7 +189,6 @@ async function fetchTicketPaymentsList(ticketId: string, invoiceIds: string[]): 
        LEFT JOIN users u1 ON u1.id = tp.collected_by_user_id
        LEFT JOIN users u2 ON u2.id = tp.voided_by_user_id
        WHERE tp.ticket_id = ?
-         AND COALESCE(inv.bill_to_type, 'customer') = 'customer'
        ORDER BY tp.collected_at DESC, tp.rowid DESC`,
       [ticketId],
     );
@@ -264,45 +262,27 @@ ticketPaymentsApp.get("/api/tickets/:id/payments", async (c) => {
     customerCreditsRemainingCents = Math.max(0, Number(ccRow?.rem || 0));
   }
 
-  const isTechnicianSession = !agentBypass && isFieldScopedSession(session);
-  const payerInvoices = isTechnicianSession
-    ? undefined
-    : await query<Record<string, unknown>>(
-        `SELECT i.id, i.identifier, i.customer_id, c.name AS payer_customer_name,
-                i.payer_id, i.bill_to_type, i.claim_number, i.auth_number, i.auth_status,
-                i.submitted_estimate_total, i.approved_payout_amount, i.claim_notes,
-                i.submitted_at, i.approved_at, i.status, i.subtotal, i.tax_rate,
-                i.tax_amount, i.total, i.due_date, i.paid_date, i.created_at
-         FROM invoices i
-         LEFT JOIN customers c ON c.id = i.customer_id
-         WHERE i.job_id = ? AND i.bill_to_type = 'payer'
-         ORDER BY i.created_at DESC, i.rowid DESC`,
-        [ticketId],
-      );
-
-  const responsePayload: Record<string, unknown> = {
-    ...state,
-    job_identifier: jobMeta?.identifier || "",
-    customer_id: jobMeta?.customer_id || null,
-    customer_name: jobMeta?.customer_name || "",
-    customer_email: jobMeta?.customer_email || "",
-    currency_symbol: ws.currency_symbol || "$",
-    stripe_configured: Boolean(stripeCtx.stripe),
-    stripe_card_enabled: Boolean(stripeCtx.stripe && stripeCtx.publishableKey),
-    stripe_mode: stripeCtx.mode,
-    stripe_terminal_location_id: stripeCtx.terminalLocationId,
-    can_collect: canCollect,
-    can_void: canVoid,
-    can_external_payment: canVoid,
-    is_admin: isAdmin,
-    customer_credits_remaining_cents: customerCreditsRemainingCents,
-    payments,
-  };
-  if (payerInvoices !== undefined) {
-    responsePayload.payer_invoices = payerInvoices;
-  }
-
-  return c.json(responsePayload, 200);
+  return c.json(
+    {
+      ...state,
+      job_identifier: jobMeta?.identifier || "",
+      customer_id: jobMeta?.customer_id || null,
+      customer_name: jobMeta?.customer_name || "",
+      customer_email: jobMeta?.customer_email || "",
+      currency_symbol: ws.currency_symbol || "$",
+      stripe_configured: Boolean(stripeCtx.stripe),
+      stripe_card_enabled: Boolean(stripeCtx.stripe && stripeCtx.publishableKey),
+      stripe_mode: stripeCtx.mode,
+      stripe_terminal_location_id: stripeCtx.terminalLocationId,
+      can_collect: canCollect,
+      can_void: canVoid,
+      can_external_payment: canVoid,
+      is_admin: isAdmin,
+      customer_credits_remaining_cents: customerCreditsRemainingCents,
+      payments,
+    },
+    200,
+  );
 });
 
 // ── 2. POST /api/tickets/:id/payments/offline ────────────────────────

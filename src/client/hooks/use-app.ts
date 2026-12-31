@@ -107,7 +107,6 @@ export function useAppState(
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [customersPag, setCustomersPag] = useState<PaginatedState>({ page: 1, limit: 50, total: 0 });
   const [customersSearch, setCustomersSearch] = useState("");
-  const [customersKindFilter, setCustomersKindFilterState] = useState<"customer" | "billing_payer">("customer");
   const [customersTagFilter, setCustomersTagFilter] = useState<string[]>([]);
   const [customersTagMatch, setCustomersTagMatch] = useState<TagMatchMode>("any");
   const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(null);
@@ -122,18 +121,7 @@ export function useAppState(
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [invoicesPag, setInvoicesPag] = useState<PaginatedState>({ page: 1, limit: 50, total: 0 });
   const [invoicesStatusFilter, setInvoicesStatusFilter] = useState("");
-  const [invoicesBillToFilter, setInvoicesBillToFilterState] = useState<"customer" | "payer" | "all">("customer");
   const [selectedInvoice, setSelectedInvoice] = useState<Invoice | null>(null);
-
-  const setCustomersKindFilter = useCallback((k: "customer" | "billing_payer") => {
-    setCustomersKindFilterState(k);
-    setCustomersPag((p) => ({ ...p, page: 1 }));
-  }, []);
-
-  const setInvoicesBillToFilter = useCallback((v: "customer" | "payer" | "all") => {
-    setInvoicesBillToFilterState(v);
-    setInvoicesPag((p) => ({ ...p, page: 1 }));
-  }, []);
 
   // Schedule
   const [monday, sunday] = weekRange();
@@ -280,11 +268,9 @@ export function useAppState(
       search: string,
       tagIds: string[] = [],
       tagMatch: TagMatchMode = "any",
-      customerKind: "customer" | "billing_payer" = "customer",
     ) => {
       const params = new URLSearchParams({ page: String(pag.page), limit: String(pag.limit) });
       if (search) params.set("search", search);
-      if (customerKind) params.set("customer_kind", customerKind);
       if (tagIds.length > 0) {
         params.set("tag_ids", tagIds.join(","));
         params.set("tag_match", tagMatch);
@@ -312,10 +298,9 @@ export function useAppState(
   }, []);
 
   const fetchInvoices = useCallback(
-    async (pag: PaginatedState, status: string, billTo: "customer" | "payer" | "all" = "customer") => {
+    async (pag: PaginatedState, status: string) => {
       const params = new URLSearchParams({ page: String(pag.page), limit: String(pag.limit) });
       if (status) params.set("status", status);
-      if (billTo) params.set("bill_to_type", billTo);
       const data = await api<{ invoices: Invoice[]; total: number }>("GET", `/api/invoices?${params}`);
       setInvoices(data.invoices);
       setInvoicesPag((prev) => ({ ...prev, total: data.total }));
@@ -373,17 +358,15 @@ export function useAppState(
     search: customersSearch,
     tagIds: customersTagFilter,
     tagMatch: customersTagMatch,
-    kind: customersKindFilter,
   });
   customersQueryRef.current = {
     pag: customersPag,
     search: customersSearch,
     tagIds: customersTagFilter,
     tagMatch: customersTagMatch,
-    kind: customersKindFilter,
   };
-  const invoicesQueryRef = useRef({ pag: invoicesPag, status: invoicesStatusFilter, billTo: invoicesBillToFilter });
-  invoicesQueryRef.current = { pag: invoicesPag, status: invoicesStatusFilter, billTo: invoicesBillToFilter };
+  const invoicesQueryRef = useRef({ pag: invoicesPag, status: invoicesStatusFilter });
+  invoicesQueryRef.current = { pag: invoicesPag, status: invoicesStatusFilter };
   const scheduleRangeRef = useRef({ start: scheduleStart, end: scheduleEnd });
   scheduleRangeRef.current = { start: scheduleStart, end: scheduleEnd };
 
@@ -401,14 +384,6 @@ export function useAppState(
       }
     });
   }, [canAccessApi, normalizeBootstrap]);
-
-  // Reset payer filters back to pure customer mode whenever the master toggle is OFF
-  useEffect(() => {
-    if (!workspace.warranty_billing_enabled) {
-      setCustomersKindFilterState((prev) => (prev === "customer" ? prev : "customer"));
-      setInvoicesBillToFilterState((prev) => (prev === "customer" ? prev : "customer"));
-    }
-  }, [workspace.warranty_billing_enabled]);
 
   const loadAll = useCallback(async (showSpinner: boolean): Promise<boolean> => {
     if (!canAccessApi) {
@@ -433,7 +408,6 @@ export function useAppState(
           customersQueryRef.current.search,
           customersQueryRef.current.tagIds,
           customersQueryRef.current.tagMatch,
-          customersQueryRef.current.kind,
         ),
         fetchTechnicians(),
         fetchServiceTypes(),
@@ -441,7 +415,6 @@ export function useAppState(
         fetchInvoices(
           invoicesQueryRef.current.pag,
           invoicesQueryRef.current.status,
-          invoicesQueryRef.current.billTo,
         ),
         fetchLookups(),
         fetchWorkspace().catch(() => undefined),
@@ -559,14 +532,14 @@ export function useAppState(
   useEffect(() => {
     if (!canAccessApi) return;
     if (!didMountCustomers.current) { didMountCustomers.current = true; return; }
-    fetchCustomers(customersPag, customersSearch, customersTagFilter, customersTagMatch, customersKindFilter).catch((err) => setError((err as Error).message));
-  }, [canAccessApi, customersPag.page, customersSearch, customersTagFilter, customersTagMatch, customersKindFilter]); // eslint-disable-line react-hooks/exhaustive-deps
+    fetchCustomers(customersPag, customersSearch, customersTagFilter, customersTagMatch).catch((err) => setError((err as Error).message));
+  }, [canAccessApi, customersPag.page, customersSearch, customersTagFilter, customersTagMatch]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!canAccessApi) return;
     if (!didMountInvoices.current) { didMountInvoices.current = true; return; }
-    fetchInvoices(invoicesPag, invoicesStatusFilter, invoicesBillToFilter).catch((err) => setError((err as Error).message));
-  }, [canAccessApi, invoicesPag.page, invoicesStatusFilter, invoicesBillToFilter]); // eslint-disable-line react-hooks/exhaustive-deps
+    fetchInvoices(invoicesPag, invoicesStatusFilter).catch((err) => setError((err as Error).message));
+  }, [canAccessApi, invoicesPag.page, invoicesStatusFilter]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!canAccessApi) return;
@@ -585,8 +558,6 @@ export function useAppState(
     address?: string; lat?: number | null; lng?: number | null; place_id?: string;
     notes?: string; dispatch_notes?: string | null; priority?: Priority; is_recurring?: number; recurrence_interval?: string;
     attachment_id?: string | null;
-    billing_mode?: string;
-    payer_id?: string | null;
     warranty_claim_number?: string;
     approval_number?: string;
     dispatch_source?: string;
@@ -1129,10 +1100,10 @@ export function useAppState(
 
   const createInvoiceFromJob = useCallback(async (jobId: string) => {
     await api("POST", `/api/jobs/${jobId}/invoice`);
-    await fetchInvoices(invoicesPag, invoicesStatusFilter, invoicesBillToFilter);
+    await fetchInvoices(invoicesPag, invoicesStatusFilter);
     await fetchStats();
     navigate("/invoices");
-  }, [invoicesPag, invoicesStatusFilter, invoicesBillToFilter, navigate, fetchInvoices, fetchStats]);
+  }, [invoicesPag, invoicesStatusFilter, navigate, fetchInvoices, fetchStats]);
 
   // ── Customers CRUD ──
 
@@ -1140,14 +1111,14 @@ export function useAppState(
 
   const addCustomer = useCallback(async (data: Partial<Customer> & { tag_ids?: string[] }) => {
     const created = await api<Customer>("POST", "/api/customers", data);
-    await fetchCustomers(customersPag, customersSearch, customersTagFilter, customersTagMatch, customersKindFilter);
+    await fetchCustomers(customersPag, customersSearch, customersTagFilter, customersTagMatch);
     await Promise.all([fetchStats(), fetchLookups()]);
     return created;
-  }, [customersPag, customersSearch, customersTagFilter, customersTagMatch, customersKindFilter, fetchCustomers, fetchStats, fetchLookups]);
+  }, [customersPag, customersSearch, customersTagFilter, customersTagMatch, fetchCustomers, fetchStats, fetchLookups]);
 
   const updateCustomer = useCallback(async (id: string, data: Partial<Customer>) => {
     await api("PUT", `/api/customers/${id}`, data);
-    await fetchCustomers(customersPag, customersSearch, customersTagFilter, customersTagMatch, customersKindFilter);
+    await fetchCustomers(customersPag, customersSearch, customersTagFilter, customersTagMatch);
     await fetchLookups();
     if (selectedCustomer && selectedCustomer.id === id) {
       const res = await api<{ customer: Customer; jobs: Job[] }>("GET", `/api/customers/${id}`);
@@ -1162,7 +1133,7 @@ export function useAppState(
       fetchJobs(jobsPag, jobsSearch, jobsStatusFilter, jobsTagFilter, jobsTagMatch),
       fetchSchedule(scheduleStart, scheduleEnd),
     ]).catch(() => undefined);
-  }, [customersPag, customersSearch, customersTagFilter, customersTagMatch, customersKindFilter, selectedCustomer, selectedJob?.customer_id, jobsPag, jobsSearch, jobsStatusFilter, jobsTagFilter, jobsTagMatch, scheduleStart, scheduleEnd, fetchCustomers, fetchLookups, fetchJobs, fetchSchedule]);
+  }, [customersPag, customersSearch, customersTagFilter, customersTagMatch, selectedCustomer, selectedJob?.customer_id, jobsPag, jobsSearch, jobsStatusFilter, jobsTagFilter, jobsTagMatch, scheduleStart, scheduleEnd, fetchCustomers, fetchLookups, fetchJobs, fetchSchedule]);
 
   const deleteCustomer = useCallback(async (id: string) => {
     await api("DELETE", `/api/customers/${id}`);
@@ -1171,9 +1142,9 @@ export function useAppState(
       setSelectedCustomerJobs([]);
       navigate("/customers");
     }
-    await fetchCustomers(customersPag, customersSearch, customersTagFilter, customersTagMatch, customersKindFilter);
+    await fetchCustomers(customersPag, customersSearch, customersTagFilter, customersTagMatch);
     await Promise.all([fetchStats(), fetchLookups()]);
-  }, [customersPag, customersSearch, customersTagFilter, customersTagMatch, customersKindFilter, selectedCustomer, navigate, fetchCustomers, fetchStats, fetchLookups]);
+  }, [customersPag, customersSearch, customersTagFilter, customersTagMatch, selectedCustomer, navigate, fetchCustomers, fetchStats, fetchLookups]);
 
   const selectCustomer = useCallback(async (id: string | null) => {
     if (id === null) { setSelectedCustomer(null); setSelectedCustomerJobs([]); return; }
@@ -1254,20 +1225,20 @@ export function useAppState(
 
   const addInvoice = useCallback(async (data: { customer_id: string; job_id?: string | null; tax_rate?: number; notes?: string; due_date?: string; lines?: { description: string; quantity: number; unit_price: number }[] }) => {
     const created = await api<Invoice>("POST", "/api/invoices", { ...data, lines: data.lines ?? [] });
-    await fetchInvoices(invoicesPag, invoicesStatusFilter, invoicesBillToFilter);
+    await fetchInvoices(invoicesPag, invoicesStatusFilter);
     await fetchStats();
     return created || null;
-  }, [invoicesPag, invoicesStatusFilter, invoicesBillToFilter, fetchInvoices, fetchStats]);
+  }, [invoicesPag, invoicesStatusFilter, fetchInvoices, fetchStats]);
 
   const updateInvoice = useCallback(async (id: string, data: Partial<Invoice>) => {
     await api("PUT", `/api/invoices/${id}`, data);
-    await fetchInvoices(invoicesPag, invoicesStatusFilter, invoicesBillToFilter);
+    await fetchInvoices(invoicesPag, invoicesStatusFilter);
     if (selectedInvoice && selectedInvoice.id === id) {
       const res = await api<{ invoice: Invoice }>("GET", `/api/invoices/${id}`);
       setSelectedInvoice(res.invoice);
     }
     await fetchStats();
-  }, [invoicesPag, invoicesStatusFilter, invoicesBillToFilter, selectedInvoice, fetchInvoices, fetchStats]);
+  }, [invoicesPag, invoicesStatusFilter, selectedInvoice, fetchInvoices, fetchStats]);
 
   const deleteInvoice = useCallback(async (id: string, options?: { unlinkUsedParts?: boolean; skipApi?: boolean }) => {
     if (!options?.skipApi) {
@@ -1275,9 +1246,9 @@ export function useAppState(
       await api("DELETE", `/api/invoices/${id}${qs}`);
     }
     if (selectedInvoice && selectedInvoice.id === id) { setSelectedInvoice(null); navigate("/invoices"); }
-    await fetchInvoices(invoicesPag, invoicesStatusFilter, invoicesBillToFilter);
+    await fetchInvoices(invoicesPag, invoicesStatusFilter);
     await fetchStats();
-  }, [invoicesPag, invoicesStatusFilter, invoicesBillToFilter, selectedInvoice, navigate, fetchInvoices, fetchStats]);
+  }, [invoicesPag, invoicesStatusFilter, selectedInvoice, navigate, fetchInvoices, fetchStats]);
 
   const selectInvoice = useCallback(async (id: string | null) => {
     if (id === null) { setSelectedInvoice(null); return; }
@@ -1290,23 +1261,23 @@ export function useAppState(
     payload: { amount: number; method: PaymentMethod; reference?: string; notes?: string; paid_date?: string },
   ) => {
     await api("POST", `/api/invoices/${invoiceId}/payments`, payload);
-    await fetchInvoices(invoicesPag, invoicesStatusFilter, invoicesBillToFilter);
+    await fetchInvoices(invoicesPag, invoicesStatusFilter);
     if (selectedInvoice && selectedInvoice.id === invoiceId) {
       const res = await api<{ invoice: Invoice }>("GET", `/api/invoices/${invoiceId}`);
       setSelectedInvoice(res.invoice);
     }
     await fetchStats();
-  }, [invoicesPag, invoicesStatusFilter, invoicesBillToFilter, selectedInvoice, fetchInvoices, fetchStats]);
+  }, [invoicesPag, invoicesStatusFilter, selectedInvoice, fetchInvoices, fetchStats]);
 
   const deleteInvoicePayment = useCallback(async (invoiceId: string, paymentId: string) => {
     await api("DELETE", `/api/invoice-payments/${paymentId}`);
-    await fetchInvoices(invoicesPag, invoicesStatusFilter, invoicesBillToFilter);
+    await fetchInvoices(invoicesPag, invoicesStatusFilter);
     if (selectedInvoice && selectedInvoice.id === invoiceId) {
       const res = await api<{ invoice: Invoice }>("GET", `/api/invoices/${invoiceId}`);
       setSelectedInvoice(res.invoice);
     }
     await fetchStats();
-  }, [invoicesPag, invoicesStatusFilter, invoicesBillToFilter, selectedInvoice, fetchInvoices, fetchStats]);
+  }, [invoicesPag, invoicesStatusFilter, selectedInvoice, fetchInvoices, fetchStats]);
 
   // ── Schedule ──
 
@@ -1500,7 +1471,6 @@ export function useAppState(
     addJobMaterial, deleteJobMaterial, addJobPhoto, deleteJobPhoto,
     saveJobSignature, clearJobSignature, createInvoiceFromJob,
     customers, customersPag, setCustomersPage, customersSearch, setCustomersSearch,
-    customersKindFilter, setCustomersKindFilter,
     customersTagFilter, setCustomersTagFilter, customersTagMatch, setCustomersTagMatch,
     addCustomer, updateCustomer, deleteCustomer,
     selectedCustomer, selectedCustomerJobs, selectCustomer,
@@ -1509,7 +1479,6 @@ export function useAppState(
     addServiceTypeChecklistItem, deleteServiceTypeChecklistItem,
     materials, refreshMaterials: fetchMaterials, addMaterial, updateMaterial, deleteMaterial,
     invoices, invoicesPag, setInvoicesPage, invoicesStatusFilter, setInvoicesStatusFilter,
-    invoicesBillToFilter, setInvoicesBillToFilter,
     selectedInvoice, selectInvoice, addInvoice, updateInvoice, deleteInvoice,
     addInvoicePayment, deleteInvoicePayment,
     scheduleJobs: effectiveScheduleJobs, scheduleStart, scheduleEnd, setScheduleRange,

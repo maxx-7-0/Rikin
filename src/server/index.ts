@@ -125,7 +125,6 @@ import {
   ensureAccountingSchema,
   triggerCustomerSync,
   triggerPaidInvoiceSync,
-  triggerPayerInvoiceSync,
 } from "./services/bigcapitalSync.js";
 import { ensureMobileSchema, mobileApp } from "./routes/mobile.js";
 import { emitRealtimeEvent, ensureRealtimeSchema, realtimeEventsApp } from "./lib/realtime-bus.js";
@@ -142,14 +141,9 @@ import { partsQueueUpgradeApp } from "./routes/parts-queue-upgrade.js";
 import { partsAutomationApp } from "./routes/parts-automation.js";
 import { ensureInAppNotificationsSchema, inAppNotificationsApp } from "./routes/in-app-notifications.js";
 import {
-  applyAutoTriggerPayerForJob,
-  defaultPartBillingModeForJob,
-  ensureMultiPayerSchema,
   extractDispatchSourceFromInput,
   extractLegacyWarrantyAndApprovalFromCustomFields,
-  type JobBillingMode,
-} from "./lib/multi-payer-billing.js";
-import { multiPayerBillingApp } from "./routes/multi-payer-billing.js";
+} from "./fsm-customization.js";
 import { canViewPartCost, findUnauthorizedCostWriteFields } from "./middleware/permissions.js";
 
 type Env = { Bindings: DBEnv };
@@ -222,7 +216,6 @@ app.use("*", async (c, next) => {
     await ensureBillingPipelineSchema();
     await ensureTicketPaymentsSchema();
     await ensureInAppNotificationsSchema();
-    await ensureMultiPayerSchema();
     startupSchemaDbRef = currentDb;
   }
 
@@ -289,7 +282,6 @@ app.route("/", serviceReportsApp);
 app.route("/", partsQueueUpgradeApp);
 app.route("/", partsAutomationApp);
 app.route("/", inAppNotificationsApp);
-app.route("/", multiPayerBillingApp);
 app.route("/", fsmAdminUsersApp);
 app.route("/", fsmCustomizationApp);
 app.route("/", fsmCommsApp);
@@ -734,7 +726,7 @@ const getJob = createRoute({
 });
 
 app.openapi(getJob, async (c) => {
-  await Promise.all([ensureServiceReportSchema(), ensureMultiPayerSchema(), ensureDispatchNotesSchema()]);
+  await Promise.all([ensureServiceReportSchema(), ensureDispatchNotesSchema()]);
   const { id } = c.req.valid("param");
   const job = await get<z.infer<typeof JobSchema>>(
     `SELECT j.*,
@@ -748,20 +740,10 @@ app.openapi(getJob, async (c) => {
        a.name as asset_name, a.serial_number as asset_serial_number,
        a.manufacturer as asset_manufacturer, a.model as asset_model,
        s.name as site_name, s.access_instructions as site_access_instructions, s.safety_notes as site_safety_notes,
-       COALESCE(bp.name, '') as payer_name,
-       CASE WHEN EXISTS (
-         SELECT 1 FROM invoice_lines il
-         JOIN invoices i ON i.id = il.invoice_id
-         WHERE i.job_id = j.id
-           AND COALESCE(i.bill_to_type, 'customer') = 'customer'
-           AND i.status != 'cancelled'
-           AND il.source_type = 'job_labor_addon'
-       ) THEN 'customer_billable' ELSE 'covered' END as labor_billing_mode,
        (SELECT COUNT(*) FROM jobs customer_jobs WHERE customer_jobs.customer_id = j.customer_id) as customer_job_count,
        (SELECT COALESCE(SUM(customer_invoices.total), 0) FROM invoices customer_invoices
         WHERE customer_invoices.customer_id = j.customer_id
-          AND customer_invoices.status = 'paid'
-          AND COALESCE(customer_invoices.bill_to_type, 'customer') = 'customer') as customer_lifetime_revenue,
+          AND customer_invoices.status = 'paid') as customer_lifetime_revenue,
        last_service.id as customer_last_service_id,
        last_service.identifier as customer_last_service_identifier,
        last_service.scheduled_date as customer_last_service_date,
@@ -773,7 +755,6 @@ app.openapi(getJob, async (c) => {
      LEFT JOIN service_types st ON j.service_type_id = st.id
      LEFT JOIN assets a ON j.asset_id = a.id
      LEFT JOIN sites s ON a.site_id = s.id
-     LEFT JOIN billing_payers bp ON j.payer_id = bp.id
      LEFT JOIN document_attachments da ON da.id = j.attachment_id
      LEFT JOIN jobs last_service ON last_service.id = (
        SELECT previous_job.id
@@ -913,9 +894,6 @@ const createJob = createRoute({
         warranty_claim_number: z.string().trim().max(120).optional(),
         approval_number: z.string().trim().max(120).optional(),
         dispatch_source: z.string().trim().max(120).optional(),
-        billing_mode: z.enum(["cod", "home_warranty", "oem_warranty", "third_party_commercial", "recall"]).optional(),
-        payer_id: z.string().uuid().nullable().optional(),
-        diagnostic_total_fee: z.number().min(0).optional(),
         custom_fields: z.record(z.string(), z.any()).optional(),
         tag_ids: z.array(z.string().uuid()).max(50).optional(),
       }) } },
@@ -968,16 +946,16 @@ app.openapi(createJob, async (c) => {
   const canAssignTags = !session || session.effectivePermissions["action.tags.assign"] === true;
   const pendingTagIds = canAssignTags && Array.isArray(data.tag_ids) ? data.tag_ids : [];
   const incomingCustomFields: Record<string, unknown> = { ...(data.custom_fields || {}) };
-  if (data.dispatch_source && !incomingCustomFields.dispatch_source) {
-    incomingCustomFields.dispatch_source = data.dispatch_source.trim();
-  }
-  const legacyWarranty = await extractLegacyWarrantyAndApprovalFromCustomFields(incomingCustomFields);
-  const nativeWarrantyClaimNumber = (data.warranty_claim_number ?? legacyWarranty.warranty_claim_number ?? "").trim();
-  const nativeApprovalNumber = (data.approval_number ?? legacyWarranty.approval_number ?? "").trim();
   const effectiveDispatchSource = extractDispatchSourceFromInput(
     data.dispatch_source,
     incomingCustomFields,
   );
+  if (effectiveDispatchSource && !incomingCustomFields.dispatch_source) {
+    incomingCustomFields.dispatch_source = effectiveDispatchSource;
+  }
+  const legacyWarranty = await extractLegacyWarrantyAndApprovalFromCustomFields(incomingCustomFields);
+  const nativeWarrantyClaimNumber = (data.warranty_claim_number ?? legacyWarranty.warranty_claim_number ?? "").trim();
+  const nativeApprovalNumber = (data.approval_number ?? legacyWarranty.approval_number ?? "").trim();
 
   const cfCheck = await validateAndPrepareEntityCustomFields("job", incomingCustomFields, {
     coreValues: data as unknown as Record<string, unknown>,
@@ -1035,8 +1013,8 @@ app.openapi(createJob, async (c) => {
   await run(
     `INSERT INTO jobs (identifier, customer_id, asset_id, technician_id, service_type_id, status, status_id, version, priority,
        scheduled_date, scheduled_time, duration, price, address, lat, lng, place_id, geocoded_at, notes, dispatch_notes, is_recurring, recurrence_interval, attachment_id, custom_fields,
-       warranty_claim_number, approval_number, diagnostic_total_fee)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       warranty_claim_number, approval_number)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       identifier,
       data.customer_id,
@@ -1063,11 +1041,10 @@ app.openapi(createJob, async (c) => {
       cfCheck.sanitizedJson,
       nativeWarrantyClaimNumber,
       nativeApprovalNumber,
-      Math.max(0, Number(data.diagnostic_total_fee || 0)),
     ]
   );
 
-  let job = await get<Record<string, unknown>>(
+  const job = await get<Record<string, unknown>>(
     `SELECT j.*, c.name as customer_name, c.phone as customer_phone,
        t.name as technician_name, t.color as technician_color,
        st.name as service_type_name, st.color as service_type_color
@@ -1092,34 +1069,6 @@ app.openapi(createJob, async (c) => {
     if (pendingTagIds.length > 0) {
       const tagRes = await assignTagIdsToEntity("job", jobId, pendingTagIds, actor.actorName);
       if (tagRes.ok) assignedTags = tagRes.tags;
-    }
-
-    // Auto-trigger matching Payer Profile (dispatch_source first, then warranty #) when enabled
-    const autoTrigger = await applyAutoTriggerPayerForJob({
-      jobId,
-      dispatchSource: effectiveDispatchSource,
-      warrantyClaimNumber: nativeWarrantyClaimNumber,
-      approvalNumber: nativeApprovalNumber,
-      explicitBillingMode: (data.billing_mode as JobBillingMode | undefined) ?? null,
-      explicitPayerId: data.payer_id ?? null,
-      actorName: actor.actorName,
-    });
-    if (autoTrigger.matched || autoTrigger.billing_mode !== "cod") {
-      const refreshedJob = await get<Record<string, unknown>>(
-        `SELECT j.*, c.name as customer_name, c.phone as customer_phone,
-           t.name as technician_name, t.color as technician_color,
-           st.name as service_type_name, st.color as service_type_color
-         FROM jobs j
-         LEFT JOIN customers c ON j.customer_id = c.id
-         LEFT JOIN technicians t ON j.technician_id = t.id
-         LEFT JOIN service_types st ON j.service_type_id = st.id
-         WHERE j.id = ?`,
-        [jobId],
-      );
-      if (refreshedJob) job = refreshedJob;
-      if (autoTrigger.tags_applied.length > 0) {
-        assignedTags = await getEntityTags("job", jobId);
-      }
     }
 
     await seedJobChecklistFromServiceType(jobId, data.service_type_id);
@@ -1480,22 +1429,6 @@ app.openapi(updateJob, async (c) => {
     fields.push("version = COALESCE(version, 1) + 1");
     fields.push("updated_at = datetime('now')");
     await run(`UPDATE jobs SET ${fields.join(", ")} WHERE id = ?`, [...vals, id]);
-    if (payload.warranty_claim_number !== undefined || payload.approval_number !== undefined) {
-      const nextClaim =
-        payload.warranty_claim_number !== undefined
-          ? String(payload.warranty_claim_number || "").trim()
-          : String(existing.warranty_claim_number || "").trim();
-      const nextAuth =
-        payload.approval_number !== undefined
-          ? String(payload.approval_number || "").trim()
-          : String(existing.approval_number || "").trim();
-      await run(
-        `UPDATE invoices
-         SET claim_number = ?, auth_number = ?, updated_at = datetime('now')
-         WHERE job_id = ? AND COALESCE(bill_to_type, 'customer') = 'payer' AND status != 'cancelled'`,
-        [nextClaim, nextAuth, id],
-      );
-    }
     if (payload.status === "completed") {
       const stopAt = String(payload.completed_at || existing.completed_at || nowIso);
       await closeOpenTicketTimers(id, stopAt, "Auto-stopped on job completion");
@@ -1718,8 +1651,6 @@ const listCustomers = createRoute({
       search: z.string().optional(),
       tag_ids: z.string().optional(),
       tag_match: z.enum(["any", "all"]).optional(),
-      customer_kind: z.enum(["customer", "billing_payer", "all"]).optional(),
-      include_payers: z.string().optional(),
     }),
   },
   responses: {
@@ -1738,12 +1669,6 @@ app.openapi(listCustomers, async (c) => {
 
   let where = "WHERE 1=1";
   const params: unknown[] = [];
-  const kindFilter = q.customer_kind || (q.include_payers === "true" ? "all" : "customer");
-  if (kindFilter === "customer") {
-    where += " AND COALESCE(c.customer_kind, 'customer') = 'customer'";
-  } else if (kindFilter === "billing_payer") {
-    where += " AND COALESCE(c.customer_kind, 'customer') = 'billing_payer'";
-  }
   if (q.search) {
     where += " AND (c.name LIKE ? OR c.email LIKE ? OR c.phone LIKE ? OR c.address LIKE ?)";
     const s = `%${q.search}%`;
@@ -1777,12 +1702,6 @@ app.openapi(listCustomers, async (c) => {
 const listAllCustomers = createRoute({
   method: "get",
   path: "/api/customers/all",
-  request: {
-    query: z.object({
-      customer_kind: z.enum(["customer", "billing_payer", "all"]).optional(),
-      include_payers: z.string().optional(),
-    }),
-  },
   responses: {
     200: {
       description: "All customers (for dropdowns)",
@@ -1792,16 +1711,8 @@ const listAllCustomers = createRoute({
 });
 
 app.openapi(listAllCustomers, async (c) => {
-  const q = c.req.valid("query");
-  const kindFilter = q.customer_kind || (q.include_payers === "true" ? "all" : "customer");
-  const where =
-    kindFilter === "customer"
-      ? "WHERE COALESCE(customer_kind, 'customer') = 'customer'"
-      : kindFilter === "billing_payer"
-        ? "WHERE COALESCE(customer_kind, 'customer') = 'billing_payer'"
-        : "";
   const customers = await query<Pick<z.infer<typeof CustomerSchema>, "id" | "name" | "address">>(
-    `SELECT id, name, address FROM customers ${where} ORDER BY name ASC`,
+    "SELECT id, name, address FROM customers ORDER BY name ASC",
   );
   return c.json({ customers }, 200);
 });
@@ -2038,7 +1949,15 @@ app.openapi(deleteCustomer, async (c) => {
   if (await get("SELECT id FROM sites WHERE customer_id = ? LIMIT 1", [id])) {
     return c.json({ error: "This customer has sites or equipment. Keep the customer to preserve equipment history." }, 409);
   }
-  await run("DELETE FROM customers WHERE id = ?", [id]);
+  runInTransactionSync((db) => {
+    const legacyPayerTable = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'billing_payers'")
+      .get() as { name: string } | undefined;
+    if (legacyPayerTable) {
+      db.prepare(`DELETE FROM "${legacyPayerTable.name}" WHERE linked_customer_id = ?`).run(id);
+    }
+    db.prepare("DELETE FROM customers WHERE id = ?").run(id);
+  });
   return c.json({ ok: true }, 200);
 });
 
@@ -2892,7 +2811,6 @@ const addJobMaterial = createRoute({
       quantity: z.number(),
       unit_cost: z.number().optional(),
       retail_price: z.number().min(0).optional(),
-      part_billing_mode: z.enum(["customer_billable", "payer_billable", "distributor_rma", "no_charge"]).optional(),
     }) } } },
   },
   responses: {
@@ -2911,11 +2829,6 @@ app.openapi(addJobMaterial, async (c) => {
   if (badCostFields.length > 0) {
     return c.json({ error: `Permission denied: cannot set restricted cost field(s): ${badCostFields.join(", ")}` }, 403);
   }
-  const jobBilling = await get<{ billing_mode: string }>(
-    "SELECT COALESCE(billing_mode, 'cod') AS billing_mode FROM jobs WHERE id = ?",
-    [id],
-  );
-  const partBillingMode = data.part_billing_mode || defaultPartBillingModeForJob(jobBilling?.billing_mode || "cod");
   const mat = await get<{ name: string; unit: string; unit_cost: number; retail_price: number }>(
     "SELECT name, unit, unit_cost, COALESCE(retail_price, 0) AS retail_price FROM materials WHERE id = ?",
     [data.material_id],
@@ -2927,8 +2840,8 @@ app.openapi(addJobMaterial, async (c) => {
       ? data.retail_price
       : baseRetail;
   const insertedJm = await get<{ id: string }>(
-    "INSERT INTO job_materials (job_id, material_id, quantity, unit_cost, unit_cost_snapshot, retail_price_snapshot, part_billing_mode, occurred_at, synced_at) VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now')) RETURNING id",
-    [id, data.material_id, data.quantity, cost, cost, retail, partBillingMode],
+    "INSERT INTO job_materials (job_id, material_id, quantity, unit_cost, unit_cost_snapshot, retail_price_snapshot, occurred_at, synced_at) VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now')) RETURNING id",
+    [id, data.material_id, data.quantity, cost, cost, retail],
   );
   // Automatically deduct logged quantity from technician's assigned van stock (or Main Warehouse fallback)
   await deductTechnicianVanStock(id, data.material_id, data.quantity);
@@ -2940,7 +2853,6 @@ app.openapi(addJobMaterial, async (c) => {
     quantity: data.quantity,
     unitPrice: retail,
     unitCost: cost,
-    partBillingMode,
     sourcePartLogId: insertedJm?.id ?? null,
   });
   const actor = await resolveActorFromContext(c);
@@ -3013,7 +2925,6 @@ const listInvoices = createRoute({
       limit: z.string().optional(),
       status: z.string().optional(),
       search: z.string().optional(),
-      bill_to_type: z.enum(["customer", "payer", "all"]).optional(),
     }),
   },
   responses: {
@@ -3044,12 +2955,8 @@ app.openapi(listInvoices, async (c) => {
     params.push(s, s);
   }
   if (isFieldScopedSession(session)) {
-    where += " AND COALESCE(i.bill_to_type, 'customer') = 'customer'";
     where += " AND EXISTS (SELECT 1 FROM jobs j2 WHERE j2.id = i.job_id AND j2.technician_id = ?)";
     params.push(session!.technicianId);
-  } else if (q.bill_to_type === "customer" || q.bill_to_type === "payer") {
-    where += " AND COALESCE(i.bill_to_type, 'customer') = ?";
-    params.push(q.bill_to_type);
   }
 
   const countRow = await get<{ count: number }>(
@@ -3098,12 +3005,8 @@ const getInvoice = createRoute({
 
 app.openapi(getInvoice, async (c) => {
   const { id } = c.req.valid("param");
-  const session = await resolveAuthSession(c);
   const invoice = await loadEnrichedInvoiceDetail(id);
   if (!invoice) return c.json({ error: "Invoice not found" }, 404);
-  if (isFieldScopedSession(session) && String((invoice as Record<string, unknown>).bill_to_type || "customer") === "payer") {
-    return c.json({ error: "Forbidden: payer claims are managed by office staff." }, 403);
-  }
   return c.json({ invoice }, 200);
 });
 
@@ -3192,7 +3095,7 @@ const updateInvoice = createRoute({
 });
 
 app.openapi(updateInvoice, async (c) => {
-  const { session, errorResponse } = await checkPermission(c, "action.quotes.create_send");
+  const { errorResponse } = await checkPermission(c, "action.quotes.create_send");
   if (errorResponse) return errorResponse as never;
   const { id } = c.req.valid("param");
   const data = c.req.valid("json");
@@ -3203,16 +3106,11 @@ app.openapi(updateInvoice, async (c) => {
     status: string;
     total: number;
     due_date: string;
-    bill_to_type: string;
-    auth_status: string;
   }>(
-    "SELECT identifier, customer_id, job_id, status, total, due_date, COALESCE(bill_to_type, 'customer') AS bill_to_type, COALESCE(auth_status, 'none') AS auth_status FROM invoices WHERE id = ?",
+    "SELECT identifier, customer_id, job_id, status, total, due_date FROM invoices WHERE id = ?",
     [id],
   );
   if (!existing) return c.json({ error: "Invoice not found" }, 404);
-  if (existing.bill_to_type === "payer" && isFieldScopedSession(session)) {
-    return c.json({ error: "Forbidden: payer claims are managed by office staff." }, 403) as never;
-  }
 
   // Enforce Part 7 ledger-driven status: block direct manual overrides to paid/partial/unpaid/cancelled
   if (data.status !== undefined && data.status !== existing.status) {
@@ -3245,10 +3143,6 @@ app.openapi(updateInvoice, async (c) => {
   for (const [k, v] of Object.entries(data)) {
     if (v !== undefined) { fields.push(`${k} = ?`); vals.push(v); }
   }
-  if (existing.bill_to_type === "payer" && data.status === "sent" && existing.status !== "sent") {
-    fields.push("auth_status = 'claim_submitted'");
-    fields.push("submitted_at = CASE WHEN COALESCE(submitted_at, '') = '' THEN datetime('now') ELSE submitted_at END");
-  }
   if (fields.length > 0) {
     fields.push("updated_at = datetime('now')");
     await run(`UPDATE invoices SET ${fields.join(", ")} WHERE id = ?`, [...vals, id]);
@@ -3256,41 +3150,28 @@ app.openapi(updateInvoice, async (c) => {
   if (data.tax_rate !== undefined) {
     await recalculateInvoiceTotals(id);
   }
-  if (existing.job_id && data.status === "sent" && existing.status === "draft" && existing.bill_to_type === "customer") {
+  if (existing.job_id && data.status === "sent" && existing.status === "draft") {
     await recalculateTicketPaymentState(existing.job_id);
   }
 
   const reqOrigin = new URL(c.req.url).origin;
-  if (data.status === "sent" && existing.status !== "sent") {
-    if (existing.bill_to_type === "payer") {
-      // Zero outbound customer/payer communications for payer invoices: internal AR + Bigcapital only.
-      triggerPayerInvoiceSync(id);
-    } else if (existing.job_id) {
-      const jobBilling = await get<{ billing_mode: string }>(
-        "SELECT COALESCE(billing_mode, 'cod') AS billing_mode FROM jobs WHERE id = ?",
-        [existing.job_id],
-      );
-      const suppressZeroNonCod =
-        (jobBilling?.billing_mode || "cod") !== "cod" && Number(existing.total || 0) <= 0.001;
-      if (!suppressZeroNonCod) {
-        const ws = await getWorkspaceSettings();
-        const cur = ws.currency_symbol || "$";
-        void triggerCustomerNotification({
-          jobId: existing.job_id,
-          templateKey: "invoice_sent",
-          amountDue: `${cur}${Number(existing.total || 0).toFixed(2)}`,
-          origin: reqOrigin,
-          triggeredBy: "system",
-          onlyIfAutoEnabled: true,
-          postToPortalThread: true,
-        });
-        await scheduleReviewRequestForInvoice({
-          invoiceId: id,
-          triggerEvent: "invoice_sent",
-          origin: resolveRequestPublicOrigin(c),
-        });
-      }
-    }
+  if (data.status === "sent" && existing.status !== "sent" && existing.job_id) {
+    const ws = await getWorkspaceSettings();
+    const cur = ws.currency_symbol || "$";
+    void triggerCustomerNotification({
+      jobId: existing.job_id,
+      templateKey: "invoice_sent",
+      amountDue: `${cur}${Number(existing.total || 0).toFixed(2)}`,
+      origin: reqOrigin,
+      triggeredBy: "system",
+      onlyIfAutoEnabled: true,
+      postToPortalThread: true,
+    });
+    await scheduleReviewRequestForInvoice({
+      invoiceId: id,
+      triggerEvent: "invoice_sent",
+      origin: resolveRequestPublicOrigin(c),
+    });
   }
   if (data.status === "overdue" && existing.status !== "overdue") {
     void emitWebhookEvent("invoice.overdue", {
@@ -3436,23 +3317,23 @@ app.openapi(invoiceFromJob, async (c) => {
   );
   if (!job) return c.json({ error: "Job not found" }, 404);
 
-  // Check if an open unquoted Customer Draft invoice already exists on this job
+  // Check if an open unquoted Draft invoice already exists on this job
   // (e.g. auto-spawned by syncUsedPartToDraftInvoice when parts were logged).
   const openDraft = await get<{ id: string; identifier: string }>(
     `SELECT id, identifier FROM invoices
-     WHERE job_id = ? AND status = 'draft' AND COALESCE(bill_to_type, 'customer') = 'customer' AND (source_quote_id IS NULL OR source_quote_id = '')
+     WHERE job_id = ? AND status = 'draft' AND (source_quote_id IS NULL OR source_quote_id = '')
      ORDER BY created_at DESC, rowid DESC
      LIMIT 1`,
     [id],
   );
 
-  // Gather customer-billable materials used (bill customer using retail_price_snapshot / material retail_price)
+  // Gather materials used (bill customer using retail_price_snapshot / material retail_price)
   const mats = await query<Record<string, unknown>>(
     `SELECT jm.*, m.name as material_name, COALESCE(m.retail_price, 0) as material_retail_price,
        COALESCE(m.unit_cost, 0) as material_unit_cost
      FROM job_materials jm
      LEFT JOIN materials m ON jm.material_id = m.id
-     WHERE jm.job_id = ? AND COALESCE(jm.part_billing_mode, 'customer_billable') = 'customer_billable'`, [id]
+     WHERE jm.job_id = ?`, [id]
   );
 
   const alreadyBilled = runInTransactionSync((db) => getAlreadyBilledPartRefsSync(db, id));

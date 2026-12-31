@@ -519,6 +519,11 @@ export async function ensureTicketWorkflowSchema(): Promise<void> {
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_parts_orders_mutation ON parts_orders(client_mutation_id) WHERE client_mutation_id IS NOT NULL AND client_mutation_id != ''",
   );
 
+  // Native Warranty # and Approval # core columns on jobs
+  await ensureColumn("jobs", "warranty_claim_number", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn("jobs", "approval_number", "TEXT NOT NULL DEFAULT ''");
+  await run("CREATE INDEX IF NOT EXISTS idx_jobs_warranty_claim ON jobs(warranty_claim_number)");
+
   // 9. One-time / idempotent repair of legacy paired start+stop timers and orphaned open timers on completed jobs
   repairAllOrphanedTicketTimersSync(db);
 

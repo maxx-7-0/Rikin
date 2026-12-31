@@ -2264,7 +2264,6 @@ fsmCommsApp.post("/api/invoices/:id/remind", async (c) => {
     identifier: string;
     customer_id: string;
     job_id: string | null;
-    bill_to_type?: string;
     status: string;
     total: number;
     due_date: string | null;
@@ -2272,34 +2271,22 @@ fsmCommsApp.post("/api/invoices/:id/remind", async (c) => {
     customer_name: string | null;
     customer_phone: string | null;
     customer_email: string | null;
-    job_billing_mode?: string | null;
   }>(
-    `SELECT i.id, i.identifier, i.customer_id, i.job_id, COALESCE(i.bill_to_type, 'customer') AS bill_to_type,
+    `SELECT i.id, i.identifier, i.customer_id, i.job_id,
        i.status, i.total, i.due_date, i.created_at,
-       c.name AS customer_name, c.phone AS customer_phone, c.email AS customer_email,
-       COALESCE(j.billing_mode, 'cod') AS job_billing_mode
+       c.name AS customer_name, c.phone AS customer_phone, c.email AS customer_email
      FROM invoices i
      LEFT JOIN customers c ON c.id = i.customer_id
-     LEFT JOIN jobs j ON j.id = i.job_id
      WHERE i.id = ?`,
     [invoiceId],
   );
   if (!inv) return c.json({ error: "Invoice not found" }, 404);
-  if (String(inv.bill_to_type || "customer").toLowerCase() === "payer") {
-    return c.json(
-      { error: "Outbound payment reminders and Customer Portal links are disabled for third-party payer invoices." },
-      400,
-    );
-  }
   if (inv.status === "paid" || inv.status === "cancelled") {
     return c.json({ error: `Cannot send payment reminder for a ${inv.status} invoice.` }, 400);
   }
 
   const paySummary = await getInvoicePaymentSummary(inv.id, Number(inv.total || 0), inv.status);
   const balanceDue = paySummary.balance_due;
-  if (balanceDue <= 0.005 && String(inv.job_billing_mode || "cod").toLowerCase() !== "cod") {
-    return c.json({ error: "Cannot send customer payment reminder when customer balance due is $0.00." }, 400);
-  }
   const amountDueStr = `$${balanceDue.toFixed(2)}`;
   const dueRef = inv.due_date || inv.created_at.slice(0, 10);
   const dueMs = Date.parse(`${dueRef}T00:00:00Z`);

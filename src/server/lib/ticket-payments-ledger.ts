@@ -260,12 +260,9 @@ export async function ensureTicketPaymentsSchema(): Promise<void> {
   await ensureSuiteMigrations();
   await ensureBillingPipelineSchema();
 
-  // Additive columns on jobs, invoices & materials for demo isolation, retail fallback, multi-payer safety, and payment status display
+  // Additive columns on jobs & materials for demo isolation, retail fallback, and payment status display
   await ensureColumn("jobs", "is_demo", "INTEGER NOT NULL DEFAULT 0");
   await ensureColumn("jobs", "payment_status", "TEXT NOT NULL DEFAULT 'unpaid'");
-  await ensureColumn("jobs", "billing_mode", "TEXT NOT NULL DEFAULT 'cod'");
-  await ensureColumn("jobs", "payer_id", "TEXT");
-  await ensureColumn("invoices", "bill_to_type", "TEXT NOT NULL DEFAULT 'customer'");
   await ensureColumn("materials", "retail_price", "REAL NOT NULL DEFAULT 0");
   await ensureColumn("job_materials", "retail_price_snapshot", "REAL NOT NULL DEFAULT 0");
 
@@ -1032,7 +1029,6 @@ export async function ensureTicketInvoice(ticketId: string): Promise<{
     `SELECT id, identifier, customer_id, job_id, total, status, paid_date
      FROM invoices
      WHERE job_id = ?
-       AND COALESCE(bill_to_type, 'customer') = 'customer'
        AND status NOT IN ('cancelled', 'draft')
      ORDER BY created_at ASC, rowid ASC`,
     [ticketId],
@@ -1053,32 +1049,16 @@ export async function ensureTicketInvoice(ticketId: string): Promise<{
     customer_id: string;
     price: number;
     notes: string;
-    billing_mode?: string;
-    payer_id?: string | null;
-    suppress_auto_customer_invoice?: number | null;
     service_type_name: string | null;
   }>(
     `SELECT j.id, j.identifier, j.customer_id, COALESCE(j.price, 0) AS price, COALESCE(j.notes, '') AS notes,
-       COALESCE(j.billing_mode, 'cod') AS billing_mode, j.payer_id,
-       bp.suppress_auto_customer_invoice,
        st.name AS service_type_name
      FROM jobs j
-     LEFT JOIN billing_payers bp ON bp.id = j.payer_id
      LEFT JOIN service_types st ON st.id = j.service_type_id
      WHERE j.id = ?`,
     [ticketId],
   );
   if (!job) return null;
-
-  // Suppress automatic customer invoice generation on non-COD tickets when payer suppresses auto customer invoicing
-  if (
-    String(job.billing_mode || "cod").toLowerCase() !== "cod" &&
-    (job.suppress_auto_customer_invoice === null ||
-      job.suppress_auto_customer_invoice === undefined ||
-      Number(job.suppress_auto_customer_invoice) === 1)
-  ) {
-    return null;
-  }
 
   const ws = await getWorkspaceSettings();
   const identifier = await nextInvoiceIdentifier();
@@ -1198,12 +1178,11 @@ export async function resolveTargetInvoiceForCollection(
       identifier: string;
       customer_id: string;
       job_id: string;
-      bill_to_type?: string;
       total: number;
       status: string;
       paid_date: string;
     }>(
-      `SELECT id, identifier, customer_id, job_id, COALESCE(bill_to_type, 'customer') AS bill_to_type,
+      `SELECT id, identifier, customer_id, job_id,
               total, status, paid_date
        FROM invoices
        WHERE id = ? AND job_id = ?`,
@@ -1211,12 +1190,6 @@ export async function resolveTargetInvoiceForCollection(
     );
     if (!inv) {
       return { error: "Selected invoice does not belong to this ticket.", status: 404 };
-    }
-    if (String(inv.bill_to_type || "customer").toLowerCase() === "payer") {
-      return {
-        error: "Third-party payer invoices cannot be charged through customer payment channels.",
-        status: 400,
-      };
     }
     if (inv.status === "cancelled" || inv.status === "draft") {
       return {
@@ -1265,8 +1238,8 @@ export async function computeTicketPaymentState(ticketId: string): Promise<Ticke
   await ensureTicketPaymentsSchema();
   await expireStalePendingStripePayments({ ticketId });
 
-  const job = await get<{ id: string; price: number; is_demo: number; billing_mode?: string }>(
-    "SELECT id, COALESCE(price, 0) AS price, COALESCE(is_demo, 0) AS is_demo, COALESCE(billing_mode, 'cod') AS billing_mode FROM jobs WHERE id = ?",
+  const job = await get<{ id: string; price: number; is_demo: number }>(
+    "SELECT id, COALESCE(price, 0) AS price, COALESCE(is_demo, 0) AS is_demo FROM jobs WHERE id = ?",
     [ticketId],
   );
   if (!job) return null;
@@ -1292,7 +1265,6 @@ export async function computeTicketPaymentState(ticketId: string): Promise<Ticke
               COALESCE(created_at, '') AS created_at
        FROM invoices
        WHERE job_id = ?
-         AND COALESCE(bill_to_type, 'customer') = 'customer'
          AND status NOT IN ('cancelled', 'draft')
        ORDER BY created_at ASC, rowid ASC`,
       [ticketId],
@@ -1312,7 +1284,6 @@ export async function computeTicketPaymentState(ticketId: string): Promise<Ticke
               COALESCE(due_date, '') AS due_date, COALESCE(created_at, '') AS created_at
        FROM invoices
        WHERE job_id = ?
-         AND COALESCE(bill_to_type, 'customer') = 'customer'
          AND status = 'draft'
        ORDER BY created_at DESC, rowid DESC`,
       [ticketId],
@@ -1453,10 +1424,8 @@ export async function computeTicketPaymentState(ticketId: string): Promise<Ticke
     };
   }
 
-  // Zero non-cancelled customer invoices fallback:
-  // On non-COD tickets (home_warranty / oem_warranty / recall), customer owes $0.00 until a customer invoice is issued.
-  const isNonCodTicket = String(job.billing_mode || "cod").toLowerCase() !== "cod";
-  const ticketTotalCents = isNonCodTicket ? 0 : Math.max(0, Math.round(Number(job.price || 0) * 100));
+  // Zero non-cancelled invoices fallback:
+  const ticketTotalCents = Math.max(0, Math.round(Number(job.price || 0) * 100));
 
   const paidRow = await get<{ paid_cents: number }>(
     `SELECT COALESCE(SUM(amount_cents), 0) AS paid_cents
@@ -1660,20 +1629,16 @@ export async function reconcileUnifiedInvoiceBalance(
     status: string;
     due_date: string;
     paid_date: string;
-    bill_to_type: string;
   }>(
     `SELECT id, job_id, total, status,
             COALESCE(due_date, '') AS due_date,
-            COALESCE(paid_date, '') AS paid_date,
-            COALESCE(bill_to_type, 'customer') AS bill_to_type
+            COALESCE(paid_date, '') AS paid_date
      FROM invoices WHERE id = ?`,
     [invoiceId],
   );
   if (!inv) return null;
 
-  const isPayerInvoice = String(inv.bill_to_type || "customer").toLowerCase() === "payer";
-
-  if (inv.job_id && !isPayerInvoice) {
+  if (inv.job_id) {
     await recalculateTicketPaymentState(inv.job_id, { latestPaidDate });
     const refreshed = await get<{ total: number; status: string }>(
       "SELECT total, status FROM invoices WHERE id = ?",
@@ -1699,17 +1664,10 @@ export async function reconcileUnifiedInvoiceBalance(
     if (summary.payment_status === "paid" && Math.round(Number(inv.total || 0) * 100) > 0) {
       nextStatus = "paid";
       const pd = latestPaidDate || inv.paid_date || todayIso;
-      if (isPayerInvoice) {
-        await run(
-          "UPDATE invoices SET status = 'paid', auth_status = 'paid', paid_date = ?, updated_at = datetime('now') WHERE id = ?",
-          [pd, invoiceId],
-        );
-      } else {
-        await run("UPDATE invoices SET status = 'paid', paid_date = ?, updated_at = datetime('now') WHERE id = ?", [
-          pd,
-          invoiceId,
-        ]);
-      }
+      await run("UPDATE invoices SET status = 'paid', paid_date = ?, updated_at = datetime('now') WHERE id = ?", [
+        pd,
+        invoiceId,
+      ]);
     } else if (summary.payment_status === "partial") {
       nextStatus = "partial";
       await run("UPDATE invoices SET status = 'partial', paid_date = '', updated_at = datetime('now') WHERE id = ?", [

@@ -106,6 +106,11 @@ export async function ensureFsmMigrations(): Promise<void> {
     await ensureColumn("jobs", "drive_minutes", "INTEGER DEFAULT 0");
     await ensureColumn("jobs", "route_order", "INTEGER DEFAULT 0");
 
+    // Native Warranty # and Approval # core columns on jobs
+    await ensureColumn("jobs", "warranty_claim_number", "TEXT NOT NULL DEFAULT ''");
+    await ensureColumn("jobs", "approval_number", "TEXT NOT NULL DEFAULT ''");
+    await run("CREATE INDEX IF NOT EXISTS idx_jobs_warranty_claim ON jobs(warranty_claim_number)");
+
     // Barcode/SKU lookup column on materials
     await ensureColumn("materials", "sku", "TEXT DEFAULT ''");
 

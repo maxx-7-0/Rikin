@@ -10,11 +10,6 @@ import {
   recordPartUnitEvent,
   syncLocationAndMaterialStock,
 } from "./fsm-part-units.js";
-import {
-  defaultPartBillingModeForJob,
-  ensureMultiPayerSchema,
-  maybeStageOemAutoRmaForPartUnit,
-} from "./lib/multi-payer-billing.js";
 
 const UUID_DEFAULT_EXPR =
   "(lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-' || substr('89ab', abs(random() % 4) + 1, 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6))))";
@@ -699,15 +694,6 @@ fsmPartsBoxesApp.openapi(
       const deltaUsed = Math.max(0, nextUsed - Number(current.qty_used || 0));
       const labelCode = current.unit_code || current.part_code || "";
 
-      await ensureMultiPayerSchema();
-      const boxJobBilling = box.job_id
-        ? await get<{ billing_mode: string }>(
-            "SELECT COALESCE(billing_mode, 'cod') AS billing_mode FROM jobs WHERE id = ?",
-            [box.job_id],
-          )
-        : null;
-      const defaultPartMode = defaultPartBillingModeForJob(boxJobBilling?.billing_mode || "cod");
-
       if (current.part_unit_id) {
         const pu = await get<{ id: string; unit_code: string; unit_cost: number; location_id: string | null }>(
           "SELECT id, unit_code, unit_cost, location_id FROM part_units WHERE id = ?",
@@ -722,8 +708,8 @@ fsmPartsBoxesApp.openapi(
           const retailPrice = Number(mat?.retail_price || 0) > 0 ? Number(mat?.retail_price) : unitCost;
           if (box.job_id) {
             const jmRow = await get<{ id: string }>(
-              "INSERT INTO job_materials (job_id, material_id, quantity, unit_cost, unit_cost_snapshot, retail_price_snapshot, part_unit_id, unit_code, part_billing_mode) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
-              [box.job_id, current.material_id, deltaUsed, unitCost, unitCost, retailPrice, current.part_unit_id, pu?.unit_code || labelCode, defaultPartMode],
+              "INSERT INTO job_materials (job_id, material_id, quantity, unit_cost, unit_cost_snapshot, retail_price_snapshot, part_unit_id, unit_code) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+              [box.job_id, current.material_id, deltaUsed, unitCost, unitCost, retailPrice, current.part_unit_id, pu?.unit_code || labelCode],
             );
             await syncUsedPartToDraftInvoice({
               jobId: box.job_id,
@@ -732,7 +718,6 @@ fsmPartsBoxesApp.openapi(
               quantity: deltaUsed,
               unitPrice: retailPrice,
               unitCost,
-              partBillingMode: defaultPartMode,
               sourcePartLogId: jmRow?.id ?? null,
               sourceBoxId: box.id,
             });
@@ -762,14 +747,6 @@ fsmPartsBoxesApp.openapi(
             summary: `Confirmed USED from Box ${box.identifier}${linkedJob ? ` on ${linkedJob.identifier}` : ""}`,
             details: current.part_number ? `${current.part_number} · ${current.part_name}` : current.part_name,
           });
-          if (box.job_id) {
-            await maybeStageOemAutoRmaForPartUnit({
-              partUnitId: current.part_unit_id,
-              jobId: box.job_id,
-              partBillingMode: defaultPartMode,
-              actorName: actor.actorName,
-            });
-          }
         } else if (nextUnused > 0) {
           await run(
             "UPDATE part_units SET status = 'awaiting_return', updated_at = datetime('now') WHERE id = ?",
@@ -795,8 +772,8 @@ fsmPartsBoxesApp.openapi(
         const retailPrice = Number(mat?.retail_price || 0) > 0 ? Number(mat?.retail_price) : unitCost;
         if (box.job_id) {
           const jmRow = await get<{ id: string }>(
-            "INSERT INTO job_materials (job_id, material_id, quantity, unit_cost, unit_cost_snapshot, retail_price_snapshot, part_billing_mode) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
-            [box.job_id, current.material_id, deltaUsed, unitCost, unitCost, retailPrice, defaultPartMode],
+            "INSERT INTO job_materials (job_id, material_id, quantity, unit_cost, unit_cost_snapshot, retail_price_snapshot) VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+            [box.job_id, current.material_id, deltaUsed, unitCost, unitCost, retailPrice],
           );
           await deductTechnicianVanStock(box.job_id, current.material_id, deltaUsed);
           await syncUsedPartToDraftInvoice({
@@ -806,7 +783,6 @@ fsmPartsBoxesApp.openapi(
             quantity: deltaUsed,
             unitPrice: retailPrice,
             unitCost,
-            partBillingMode: defaultPartMode,
             sourcePartLogId: jmRow?.id ?? null,
             sourceBoxId: box.id,
           });

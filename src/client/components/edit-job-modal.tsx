@@ -89,6 +89,9 @@ export function EditJobModal({
   const approvalMeta = getCoreFieldMeta("job", "approval_number");
   const canAssignDispatch = hasPermission("action.jobs.assign_dispatch");
   const canManageDispatchNotes = hasPermission("action.jobs.dispatch_notes");
+  const dispatchSourceValue = String(
+    customFields.dispatch_source ?? customFields.cf_dispatch_source ?? "",
+  ).trim();
   const selectedServiceType = serviceTypes.find((st) => st.id === serviceTypeId);
 
   const handleSubmit = async (e: Event) => {

@@ -372,7 +372,7 @@ test("Settings nav registry has 9 flat horizontal tabs, enforces RBAC visibility
     preferences: 0,
     account: 0,
     company: 0,
-    billing: 4,
+    billing: 3,
     workflow: 2,
     "fields-tags": 0, // FieldsTagsManager owns its native 2 sub-tabs
     communications: 3,

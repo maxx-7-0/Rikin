@@ -20,7 +20,7 @@ test("Multi-payer removal: native Warranty #/Approval # persist, no payer schema
   delete process.env.ADMIN_PASSWORD;
   delete process.env.ADMIN_PIN;
 
-  const { closeLocalDatabase, initDB, openLocalDatabase, get, all, run } = await import("../src/server/db.ts");
+  const { closeLocalDatabase, initDB, openLocalDatabase, get, query, run } = await import("../src/server/db.ts");
   try {
     const { default: app } = await import("../src/server/index.ts");
     const { ensureFsmMigrations } = await import("../src/server/fsm-extensions.ts");
@@ -53,7 +53,7 @@ test("Multi-payer removal: native Warranty #/Approval # persist, no payer schema
     // ── (a) Fresh DB: no billing_payers, native columns + index present ──
     const payerTable = await get("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", ["billing_" + "payers"]);
     assert.equal(payerTable, undefined, "fresh DB must not create the legacy payer table");
-    const jobCols = (await all("PRAGMA table_info(jobs)")).map((r) => r.name);
+    const jobCols = (await query("PRAGMA table_info(jobs)")).map((r) => r.name);
     assert.ok(jobCols.includes("warranty_claim_number"));
     assert.ok(jobCols.includes("approval_number"));
     for (const retired of ["billing_mode", "payer_id", "diagnostic_total_fee", "customer_copay_amount", "payer_diagnostic_share"]) {
@@ -133,7 +133,7 @@ test("Multi-payer removal: native Warranty #/Approval # persist, no payer schema
     const invRes = await reqJson("POST", `/api/jobs/${jobId}/invoice`, {}, token);
     assert.equal(invRes.status, 201);
     assert.equal(invRes.data.status, "draft");
-    const invCols = (await all("PRAGMA table_info(invoices)")).map((r) => r.name);
+    const invCols = (await query("PRAGMA table_info(invoices)")).map((r) => r.name);
     for (const retired of ["bill_to_type", "payer_id", "auth_status", "claim_number"]) {
       assert.ok(!invCols.includes(retired), `invoices.${retired} must not be created on fresh DBs`);
     }

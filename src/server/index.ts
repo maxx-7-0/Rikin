@@ -1669,6 +1669,11 @@ const listCustomers = createRoute({
 
 app.openapi(listCustomers, async (c) => {
   const q = c.req.valid("query");
+  const session = await resolveAuthSession(c);
+  const fieldScopedTechId = isFieldScopedSession(session) ? session!.technicianId : null;
+  if (fieldScopedTechId) {
+    await ensureOpsUpgradeSchema();
+  }
   const page = parseInt(q.page || "1", 10);
   const limit = parseInt(q.limit || "50", 10);
   const offset = (page - 1) * limit;
@@ -1680,6 +1685,20 @@ app.openapi(listCustomers, async (c) => {
     const s = `%${q.search}%`;
     params.push(s, s, s, s);
   }
+  if (fieldScopedTechId) {
+    where += ` AND EXISTS (
+      SELECT 1 FROM jobs j_scope
+      WHERE j_scope.customer_id = c.id
+        AND (
+          j_scope.technician_id = ?
+          OR EXISTS (
+            SELECT 1 FROM job_technicians jt_scope
+            WHERE jt_scope.job_id = j_scope.id AND jt_scope.technician_id = ?
+          )
+        )
+    )`;
+    params.push(fieldScopedTechId, fieldScopedTechId);
+  }
   const tagFilter = buildEntityTagFilterSql("customer", "c.id", q.tag_ids, q.tag_match);
   if (tagFilter.clause) {
     where += tagFilter.clause;
@@ -1687,14 +1706,25 @@ app.openapi(listCustomers, async (c) => {
   }
 
   const countRow = await get<{ count: number }>(`SELECT COUNT(*) as count FROM customers c ${where}`, params);
+  const jobCountSubquery = fieldScopedTechId
+    ? `SELECT j_cnt.customer_id, COUNT(DISTINCT j_cnt.id) as cnt
+       FROM jobs j_cnt
+       WHERE j_cnt.technician_id = ?
+          OR EXISTS (
+            SELECT 1 FROM job_technicians jt_cnt
+            WHERE jt_cnt.job_id = j_cnt.id AND jt_cnt.technician_id = ?
+          )
+       GROUP BY j_cnt.customer_id`
+    : `SELECT customer_id, COUNT(*) as cnt FROM jobs GROUP BY customer_id`;
+  const jobCountParams = fieldScopedTechId ? [fieldScopedTechId, fieldScopedTechId] : [];
   const rawCustomers = await query<Record<string, unknown>>(
     `SELECT c.*, COALESCE(jc.cnt, 0) as job_count
      FROM customers c
-     LEFT JOIN (SELECT customer_id, COUNT(*) as cnt FROM jobs GROUP BY customer_id) jc ON jc.customer_id = c.id
+     LEFT JOIN (${jobCountSubquery}) jc ON jc.customer_id = c.id
      ${where}
      ORDER BY c.name ASC
      LIMIT ? OFFSET ?`,
-    [...params, limit, offset]
+    [...jobCountParams, ...params, limit, offset]
   );
   const tagMap = await getEntityTagsMap("customer", rawCustomers.map((row) => String(row.id)));
   const customers = rawCustomers.map((row) => ({
@@ -1717,6 +1747,29 @@ const listAllCustomers = createRoute({
 });
 
 app.openapi(listAllCustomers, async (c) => {
+  const session = await resolveAuthSession(c);
+  if (isFieldScopedSession(session)) {
+    await ensureOpsUpgradeSchema();
+    const techId = session!.technicianId;
+    const customers = await query<Pick<z.infer<typeof CustomerSchema>, "id" | "name" | "address">>(
+      `SELECT c.id, c.name, c.address
+       FROM customers c
+       WHERE EXISTS (
+         SELECT 1 FROM jobs j_scope
+         WHERE j_scope.customer_id = c.id
+           AND (
+             j_scope.technician_id = ?
+             OR EXISTS (
+               SELECT 1 FROM job_technicians jt_scope
+               WHERE jt_scope.job_id = j_scope.id AND jt_scope.technician_id = ?
+             )
+           )
+       )
+       ORDER BY c.name ASC`,
+      [techId, techId],
+    );
+    return c.json({ customers }, 200);
+  }
   const customers = await query<Pick<z.infer<typeof CustomerSchema>, "id" | "name" | "address">>(
     "SELECT id, name, address FROM customers ORDER BY name ASC",
   );
@@ -1729,6 +1782,7 @@ const getCustomer = createRoute({
   request: { params: IdParam },
   responses: {
     200: { description: "Customer detail", content: { "application/json": { schema: z.object({ customer: CustomerSchema, jobs: z.array(JobSchema) }) } } },
+    403: { description: "Forbidden for role", content: { "application/json": { schema: ErrorSchema } } },
     404: { description: "Not found", content: { "application/json": { schema: ErrorSchema } } },
   },
 });
@@ -1736,18 +1790,53 @@ const getCustomer = createRoute({
 app.openapi(getCustomer, async (c) => {
   await ensureDispatchNotesSchema();
   const { id } = c.req.valid("param");
+  const session = await resolveAuthSession(c);
   const rawCustomer = await get<Record<string, unknown>>("SELECT * FROM customers WHERE id = ?", [id]);
   if (!rawCustomer) return c.json({ error: "Customer not found" }, 404);
+
+  const fieldScopedTechId = isFieldScopedSession(session) ? session!.technicianId : null;
+  if (fieldScopedTechId) {
+    await ensureOpsUpgradeSchema();
+    const assigned = await get<{ id: string }>(
+      `SELECT j.id FROM jobs j
+       WHERE j.customer_id = ?
+         AND (
+           j.technician_id = ?
+           OR EXISTS (
+             SELECT 1 FROM job_technicians jt_scope
+             WHERE jt_scope.job_id = j.id AND jt_scope.technician_id = ?
+           )
+         )
+       LIMIT 1`,
+      [id, fieldScopedTechId, fieldScopedTechId],
+    );
+    if (!assigned) {
+      return c.json({ error: "Access denied: this customer is not assigned to your field schedule." }, 403);
+    }
+  }
+
+  const jobsWhere = fieldScopedTechId
+    ? `WHERE j.customer_id = ?
+       AND (
+         j.technician_id = ?
+         OR EXISTS (
+           SELECT 1 FROM job_technicians jt_scope
+           WHERE jt_scope.job_id = j.id AND jt_scope.technician_id = ?
+         )
+       )`
+    : "WHERE j.customer_id = ?";
+  const jobsParams = fieldScopedTechId ? [id, fieldScopedTechId, fieldScopedTechId] : [id];
+
   const rawJobs = await query<Record<string, unknown>>(
     `SELECT j.*, t.name as technician_name, t.color as technician_color,
        st.name as service_type_name, st.color as service_type_color
      FROM jobs j
      LEFT JOIN technicians t ON j.technician_id = t.id
      LEFT JOIN service_types st ON j.service_type_id = st.id
-     WHERE j.customer_id = ?
+     ${jobsWhere}
      ORDER BY j.scheduled_date DESC
      LIMIT 50`,
-    [id]
+    jobsParams
   );
   const [custTags, jobTagMap, allowDispatchNotes] = await Promise.all([
     getEntityTags("customer", id),
@@ -2961,8 +3050,19 @@ app.openapi(listInvoices, async (c) => {
     params.push(s, s);
   }
   if (isFieldScopedSession(session)) {
-    where += " AND EXISTS (SELECT 1 FROM jobs j2 WHERE j2.id = i.job_id AND j2.technician_id = ?)";
-    params.push(session!.technicianId);
+    await ensureOpsUpgradeSchema();
+    where += ` AND EXISTS (
+      SELECT 1 FROM jobs j2
+      WHERE j2.id = i.job_id
+        AND (
+          j2.technician_id = ?
+          OR EXISTS (
+            SELECT 1 FROM job_technicians jt_scope
+            WHERE jt_scope.job_id = j2.id AND jt_scope.technician_id = ?
+          )
+        )
+    )`;
+    params.push(session!.technicianId, session!.technicianId);
   }
 
   const countRow = await get<{ count: number }>(
@@ -3011,8 +3111,32 @@ const getInvoice = createRoute({
 
 app.openapi(getInvoice, async (c) => {
   const { id } = c.req.valid("param");
+  const session = await resolveAuthSession(c);
   const invoice = await loadEnrichedInvoiceDetail(id);
   if (!invoice) return c.json({ error: "Invoice not found" }, 404);
+  if (isFieldScopedSession(session)) {
+    const jobId = typeof invoice.job_id === "string" ? invoice.job_id.trim() : "";
+    if (!jobId) {
+      return c.json({ error: "Access denied: this invoice is not assigned to your field schedule." }, 403);
+    }
+    await ensureOpsUpgradeSchema();
+    const assigned = await get<{ id: string }>(
+      `SELECT j.id FROM jobs j
+       WHERE j.id = ?
+         AND (
+           j.technician_id = ?
+           OR EXISTS (
+             SELECT 1 FROM job_technicians jt_scope
+             WHERE jt_scope.job_id = j.id AND jt_scope.technician_id = ?
+           )
+         )
+       LIMIT 1`,
+      [jobId, session!.technicianId, session!.technicianId],
+    );
+    if (!assigned) {
+      return c.json({ error: "Access denied: this invoice is not assigned to your field schedule." }, 403);
+    }
+  }
   return c.json({ invoice }, 200);
 });
 

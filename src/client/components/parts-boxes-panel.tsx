@@ -430,7 +430,8 @@ export function PartsBoxesPanel({
   compact?: boolean;
   onChanged?: () => Promise<void> | void;
 }) {
-  const { materials, jobs, technicianLookup, canAdminDelete, outboxMutations, setError } = useApp();
+  const { materials, jobs, technicianLookup, canAdminDelete, outboxMutations, setError, hasPermission } = useApp();
+  const canManageBoxes = hasPermission("action.inventory.manage_boxes");
   const [rawBoxes, setRawBoxes] = useState<PartsBox[]>([]);
   const [locations, setLocations] = useState<StockLocation[]>([]);
   const [availableUnits, setAvailableUnits] = useState<PartUnit[]>([]);
@@ -708,9 +709,11 @@ export function PartsBoxesPanel({
               ))}
             </div>
           )}
-          <button type="button" class="btn btn-sm btn-primary" onClick={openPackModal}>
-            <Plus size={14} /> Pack Parts Box
-          </button>
+          {canManageBoxes && (
+            <button type="button" class="btn btn-sm btn-primary" onClick={openPackModal}>
+              <Plus size={14} /> Pack Parts Box
+            </button>
+          )}
         </div>
       </div>
 
@@ -874,7 +877,7 @@ export function PartsBoxesPanel({
                 <X size={18} />
               </button>
             </div>
-            <form class="modal-body parts-box-pack-body" onSubmit={(e) => void handleCreateBox(e)}>
+            <form class="modal-body" onSubmit={(e) => void handleCreateBox(e)}>
               <p class="text-muted" style={{ fontSize: "12.5px", margin: "0 0 12px" }}>
                 Assigns a sequential <strong>BO-xxxx</strong> ID and QR label. Select or scan exact <strong>P-xxxx</strong> units below. Stock counts are <strong>not deducted</strong> when packed — unconfirmed items display in <span class="text-danger text-bold">red</span> until confirmed used or scanned back at the warehouse.
               </p>

@@ -1,6 +1,8 @@
 import { OpenAPIHono, createRoute, z } from "./app-factory.js";
 import { query, get, run } from "./db.js";
 import { getActorAttribution, getSessionFromContext } from "./middleware/permissions.js";
+import { ensureOpsUpgradeSchema } from "./fsm-ops-upgrade.js";
+import { isFieldScopedSession } from "../shared/permissions.js";
 import {
   assertFieldEditPermissions,
   assignTagIdsToEntity,
@@ -9,6 +11,29 @@ import {
   validateAndPrepareEntityCustomFields,
 } from "./fsm-customization.js";
 import { parseCustomFieldsJson } from "../shared/field-rules.js";
+
+async function canFieldSessionAccessCustomer(
+  session: Awaited<ReturnType<typeof getSessionFromContext>>,
+  customerId: string,
+): Promise<boolean> {
+  if (!session || !isFieldScopedSession(session)) return true;
+  if (!session.technicianId) return false;
+  await ensureOpsUpgradeSchema();
+  const match = await get<{ id: string }>(
+    `SELECT j.id FROM jobs j
+     WHERE j.customer_id = ?
+       AND (
+         j.technician_id = ?
+         OR EXISTS (
+           SELECT 1 FROM job_technicians jt_scope
+           WHERE jt_scope.job_id = j.id AND jt_scope.technician_id = ?
+         )
+       )
+     LIMIT 1`,
+    [customerId, session.technicianId, session.technicianId],
+  );
+  return Boolean(match);
+}
 
 export const equipmentApp = new OpenAPIHono({
   defaultHook: (result, c) => {
@@ -86,7 +111,11 @@ equipmentApp.openapi(createRoute({
   responses: { 200: { description: "Customer sites", content: json(z.object({ sites: z.array(siteSchema) })) }, ...errors },
 }), async (c) => {
   const { id } = c.req.valid("param");
+  const session = await getSessionFromContext(c);
   if (!await get("SELECT id FROM customers WHERE id = ?", [id])) return c.json({ error: "Customer not found" }, 404);
+  if (!(await canFieldSessionAccessCustomer(session, id))) {
+    return c.json({ error: "Access denied: this customer is not assigned to your field schedule." }, 403);
+  }
   return c.json({ sites: await query<Site>("SELECT * FROM sites WHERE customer_id = ? ORDER BY name, id", [id]) }, 200);
 });
 
@@ -117,7 +146,11 @@ equipmentApp.openapi(createRoute({
 }), async (c) => {
   const { id } = c.req.valid("param");
   const { page, search } = c.req.valid("query");
+  const session = await getSessionFromContext(c);
   if (!await get("SELECT id FROM customers WHERE id = ?", [id])) return c.json({ error: "Customer not found" }, 404);
+  if (!(await canFieldSessionAccessCustomer(session, id))) {
+    return c.json({ error: "Access denied: this customer is not assigned to your field schedule." }, 403);
+  }
   const where = " WHERE a.customer_id = ? AND (a.name LIKE ? OR a.serial_number LIKE ? OR a.model LIKE ?)";
   const values = [id, ...Array(3).fill(`%${search}%`)];
   const total = await get<{ n: number }>("SELECT COUNT(*) AS n FROM assets a" + where, values);

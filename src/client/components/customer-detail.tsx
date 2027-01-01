@@ -1,4 +1,4 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { useApp } from "../context";
 import { CustomerEquipment } from "./customer-equipment";
 import { AddressAutocomplete } from "./address-autocomplete";
@@ -22,9 +22,15 @@ export function CustomerDetail() {
     deleteCustomer,
     setError,
     getCoreFieldMeta,
+    hasPermission,
   } = useApp();
+  const canDeleteCustomer = hasPermission("action.jobs.delete");
   const [editing, setEditing] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
+  const [deletingCustomer, setDeletingCustomer] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const deleteInFlightRef = useRef(false);
   const [portalPath, setPortalPath] = useState<string | null>(null);
   const [copiedPortal, setCopiedPortal] = useState(false);
   const [credits, setCredits] = useState<CustomerCreditRecord[]>([]);
@@ -159,6 +165,24 @@ export function CustomerDetail() {
     }
   };
 
+  const handleConfirmDeleteCustomer = async () => {
+    if (deleteInFlightRef.current || !customer) return;
+    deleteInFlightRef.current = true;
+    setDeletingCustomer(true);
+    setDeleteError(null);
+    try {
+      await deleteCustomer(customer.id);
+      setShowDeleteConfirm(false);
+    } catch (err) {
+      const msg = (err as Error).message || "Could not delete customer.";
+      setDeleteError(msg);
+      setError(msg);
+    } finally {
+      deleteInFlightRef.current = false;
+      setDeletingCustomer(false);
+    }
+  };
+
   return (
     <div class="page">
       <div class="page-header">
@@ -175,11 +199,66 @@ export function CustomerDetail() {
             <>
               <button class="btn" onClick={() => void handlePortalLink()}><Link2 size={14} /> Customer Portal</button>
               <button class="btn btn-primary" onClick={startEdit}><Edit3 size={14} /> Edit Customer</button>
-              <button class="btn btn-danger" onClick={() => deleteCustomer(customer.id).catch((err) => setError(err.message))}><Trash2 size={14} /> Delete</button>
+              {canDeleteCustomer && (
+                <button
+                  type="button"
+                  class="btn btn-danger"
+                  disabled={deletingCustomer}
+                  onClick={() => {
+                    setDeleteError(null);
+                    setShowDeleteConfirm(true);
+                  }}
+                >
+                  <Trash2 size={14} /> Delete
+                </button>
+              )}
             </>
           )}
         </div>
       </div>
+
+      <PortalModal
+        open={showDeleteConfirm}
+        onClose={() => {
+          if (!deletingCustomer) {
+            setShowDeleteConfirm(false);
+            setDeleteError(null);
+          }
+        }}
+        title="Delete Customer"
+        size="sm"
+        busy={deletingCustomer}
+        error={deleteError}
+        testId="delete-customer-modal"
+        footer={
+          <>
+            <button
+              type="button"
+              class="btn"
+              disabled={deletingCustomer}
+              onClick={() => {
+                setShowDeleteConfirm(false);
+                setDeleteError(null);
+              }}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              class="btn btn-danger"
+              disabled={deletingCustomer}
+              onClick={() => void handleConfirmDeleteCustomer()}
+            >
+              <Trash2 size={14} /> {deletingCustomer ? "Deleting..." : "Delete Customer"}
+            </button>
+          </>
+        }
+      >
+        <p style={{ margin: 0 }}>
+          Permanently delete <strong>{customer.name}</strong>? This action cannot be undone. Customers with existing
+          sites or equipment cannot be deleted until those records are removed.
+        </p>
+      </PortalModal>
 
       {portalPath && (
         <div class="portal-share-bar" role="status">

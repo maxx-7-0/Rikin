@@ -60,6 +60,8 @@
   --row-pad-y: 0.625rem;
   --row-pad-x: 0.875rem;
   --control-height: 2.125rem;
+  --modal-body-pad-y: 1rem;
+  --modal-body-pad-x: 1.25rem;
 
   /* Fonts */
   --font: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
@@ -176,6 +178,8 @@
   --row-pad-y: 0.4375rem;
   --row-pad-x: 0.75rem;
   --control-height: 1.875rem;
+  --modal-body-pad-y: 0.75rem;
+  --modal-body-pad-x: 1rem;
 }
 
 /* Accent Color Presets — Light */

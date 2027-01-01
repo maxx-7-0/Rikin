@@ -737,6 +737,36 @@ async function writeQuoteOptions(
   }
 }
 
+async function canFieldSessionAccessQuote(
+  session: Awaited<ReturnType<typeof resolveAuthSession>>,
+  quote: { job_id?: unknown; converted_job_id?: unknown },
+): Promise<boolean> {
+  if (!session || !isFieldScopedSession(session)) return true;
+  if (!session.technicianId) return false;
+  const linkedJobIds = [quote.job_id, quote.converted_job_id]
+    .map((v) => (typeof v === "string" ? v.trim() : ""))
+    .filter(Boolean);
+  if (linkedJobIds.length === 0) return false;
+  await ensureOpsUpgradeSchema();
+  for (const jobId of linkedJobIds) {
+    const match = await get<{ id: string }>(
+      `SELECT j.id FROM jobs j
+       WHERE j.id = ?
+         AND (
+           j.technician_id = ?
+           OR EXISTS (
+             SELECT 1 FROM job_technicians jt_scope
+             WHERE jt_scope.job_id = j.id AND jt_scope.technician_id = ?
+           )
+         )
+       LIMIT 1`,
+      [jobId, session.technicianId, session.technicianId],
+    );
+    if (match) return true;
+  }
+  return false;
+}
+
 fsmSuiteApp.openapi(
   createRoute({
     method: "get",
@@ -746,6 +776,7 @@ fsmSuiteApp.openapi(
         customer_id: z.string().uuid().optional(),
         job_id: z.string().uuid().optional(),
         status: z.string().optional(),
+        search: z.string().trim().max(120).optional(),
       }),
     },
     responses: { 200: { description: "Quotes list", content: json(z.any()) } },
@@ -769,11 +800,41 @@ fsmSuiteApp.openapi(
       params.push(q.status);
     }
     if (isFieldScopedSession(session)) {
-      where += " AND (q.job_id IS NULL OR EXISTS (SELECT 1 FROM jobs j2 WHERE j2.id = q.job_id AND j2.technician_id = ?))";
-      params.push(session!.technicianId);
+      await ensureOpsUpgradeSchema();
+      where += ` AND EXISTS (
+        SELECT 1 FROM jobs j2
+        WHERE (j2.id = q.job_id OR j2.id = q.converted_job_id)
+          AND (
+            j2.technician_id = ?
+            OR EXISTS (
+              SELECT 1 FROM job_technicians jt_scope
+              WHERE jt_scope.job_id = j2.id AND jt_scope.technician_id = ?
+            )
+          )
+      )`;
+      params.push(session!.technicianId, session!.technicianId);
+    }
+    const search = (q.search || "").trim().toLowerCase();
+    if (search) {
+      const like = `%${escapeSearchLike(search)}%`;
+      where += ` AND (
+        lower(q.identifier) LIKE ? ESCAPE '\\'
+        OR lower(COALESCE(q.title, '')) LIKE ? ESCAPE '\\'
+        OR lower(COALESCE(c.name, '')) LIKE ? ESCAPE '\\'
+        OR lower(COALESCE(j.identifier, '')) LIKE ? ESCAPE '\\'
+        OR lower(COALESCE(j.warranty_claim_number, '')) LIKE ? ESCAPE '\\'
+        OR lower(COALESCE(j.approval_number, '')) LIKE ? ESCAPE '\\'
+      )`;
+      params.push(like, like, like, like, like, like);
     }
     const rows = await query<{ id: string }>(
-      `SELECT q.id FROM quotes q ${where} ORDER BY q.created_at DESC LIMIT 100`,
+      `SELECT q.id
+       FROM quotes q
+       LEFT JOIN customers c ON c.id = q.customer_id
+       LEFT JOIN jobs j ON j.id = COALESCE(q.job_id, q.converted_job_id)
+       ${where}
+       ORDER BY q.created_at DESC
+       LIMIT 100`,
       params,
     );
     const quotes = [];
@@ -792,13 +853,18 @@ fsmSuiteApp.openapi(
     request: { params: IdParam },
     responses: {
       200: { description: "Quote detail", content: json(z.any()) },
+      403: { description: "Forbidden", content: json(ErrorSchema) },
       404: { description: "Not found", content: json(ErrorSchema) },
     },
   }),
   async (c) => {
     const { id } = c.req.valid("param");
+    const session = await resolveAuthSession(c);
     const quote = await loadQuoteWithOptions(id, !(await canViewWholesaleCosts(c)));
     if (!quote) return c.json({ error: "Quote not found" }, 404);
+    if (!(await canFieldSessionAccessQuote(session, quote))) {
+      return c.json({ error: "Access denied: this quote is not assigned to your field schedule." }, 403);
+    }
     const token = await getOrCreatePortalToken(String(quote.customer_id), (quote.job_id as string | null) ?? null);
     return c.json({ quote, portal_url: `/portal/${token}`, portal_token: token }, 200);
   },
@@ -875,13 +941,14 @@ fsmSuiteApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await checkPermission(c, "action.quotes.create_send");
+    const { session, errorResponse } = await checkPermission(c, "action.quotes.create_send");
     if (errorResponse) return errorResponse as never;
     const { id } = c.req.valid("param");
     const existing = await get<{
       id: string;
       customer_id: string;
       job_id: string | null;
+      converted_job_id: string | null;
       asset_id: string | null;
       title: string;
       tax_rate: number;
@@ -889,6 +956,9 @@ fsmSuiteApp.openapi(
       status: string;
     }>("SELECT * FROM quotes WHERE id = ?", [id]);
     if (!existing) return c.json({ error: "Quote not found" }, 404);
+    if (!(await canFieldSessionAccessQuote(session, existing))) {
+      return c.json({ error: "Access denied: this quote is not assigned to your field schedule." }, 403) as never;
+    }
     if (existing.status === "converted") {
       return c.json({ error: "Converted quotes cannot be modified." }, 400);
     }
@@ -945,11 +1015,14 @@ fsmSuiteApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await checkPermission(c, "action.quotes.create_send");
+    const { session, errorResponse } = await checkPermission(c, "action.quotes.create_send");
     if (errorResponse) return errorResponse as never;
     const { id } = c.req.valid("param");
     const quote = await loadQuoteWithOptions(id, true);
     if (!quote) return c.json({ error: "Quote not found" }, 404);
+    if (!(await canFieldSessionAccessQuote(session, quote))) {
+      return c.json({ error: "Access denied: this quote is not assigned to your field schedule." }, 403) as never;
+    }
 
     // Never regress an already approved or converted quote back to 'sent'
     if (quote.status === "draft" || quote.status === "declined") {
@@ -1008,8 +1081,15 @@ fsmSuiteApp.openapi(
     await ensureBillingPipelineSchema();
     const { id } = c.req.valid("param");
     const { option_id } = c.req.valid("json");
-    const existingQuote = await get<{ id: string; status: string }>("SELECT id, status FROM quotes WHERE id = ?", [id]);
+    const session = await resolveAuthSession(c);
+    const existingQuote = await get<{ id: string; status: string; job_id: string | null; converted_job_id: string | null }>(
+      "SELECT id, status, job_id, converted_job_id FROM quotes WHERE id = ?",
+      [id],
+    );
     if (!existingQuote) return c.json({ error: "Quote not found" }, 404);
+    if (!(await canFieldSessionAccessQuote(session, existingQuote))) {
+      return c.json({ error: "Access denied: this quote is not assigned to your field schedule." }, 403) as never;
+    }
     if (existingQuote.status === "converted") {
       return c.json({ error: "This estimate has already been converted." }, 409) as never;
     }
@@ -1066,7 +1146,7 @@ fsmSuiteApp.openapi(
     },
   }),
   async (c) => {
-    const { errorResponse } = await checkPermission(c, "action.quotes.create_send");
+    const { session, errorResponse } = await checkPermission(c, "action.quotes.create_send");
     if (errorResponse) return errorResponse as never;
     await ensurePartUnitsSchema();
     const { id } = c.req.valid("param");
@@ -1075,6 +1155,9 @@ fsmSuiteApp.openapi(
 
     const quote = await get<Record<string, unknown>>("SELECT * FROM quotes WHERE id = ?", [id]);
     if (!quote) return c.json({ error: "Quote not found" }, 404);
+    if (!(await canFieldSessionAccessQuote(session, quote))) {
+      return c.json({ error: "Access denied: this quote is not assigned to your field schedule." }, 403) as never;
+    }
 
     const chosenOptionId = body.option_id || (quote.approved_option_id as string | null);
     if (!chosenOptionId) {
@@ -1605,9 +1688,16 @@ fsmSuiteApp.openapi(
     responses: { 200: { description: "Deleted", content: json(OkSchema) } },
   }),
   async (c) => {
-    const { errorResponse } = await checkPermission(c, ["action.jobs.delete", "action.quotes.create_send"]);
+    const { session, errorResponse } = await checkPermission(c, ["action.jobs.delete", "action.quotes.create_send"]);
     if (errorResponse) return errorResponse as never;
     const { id } = c.req.valid("param");
+    const existing = await get<{ id: string; job_id: string | null; converted_job_id: string | null }>(
+      "SELECT id, job_id, converted_job_id FROM quotes WHERE id = ?",
+      [id],
+    );
+    if (existing && !(await canFieldSessionAccessQuote(session, existing))) {
+      return c.json({ error: "Access denied: this quote is not assigned to your field schedule." }, 403) as never;
+    }
     await run("DELETE FROM quotes WHERE id = ?", [id]);
     return c.json({ ok: true }, 200);
   },

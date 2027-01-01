@@ -1,8 +1,9 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { CalendarSync, CheckCircle2, Pause, Play, Plus, RefreshCw, Trash2, X } from "lucide-preact";
 import { api } from "../api";
 import { useApp } from "../context";
 import { useBackLayer } from "../hooks/use-back-layer";
+import { PortalModal } from "./portal-modal";
 import type { RecurringSchedule } from "../types";
 
 const INTERVAL_LABELS: Record<RecurringSchedule["interval"], string> = {
@@ -13,12 +14,17 @@ const INTERVAL_LABELS: Record<RecurringSchedule["interval"], string> = {
 };
 
 export function RecurringView() {
-  const { customerLookup, serviceTypes, technicianLookup, navigate, setError, refresh } = useApp();
+  const { customerLookup, serviceTypes, technicianLookup, navigate, setError, refresh, hasPermission } = useApp();
+  const canDeleteRecurring = hasPermission("action.jobs.delete") || hasPermission("action.jobs.create_edit");
   const [schedules, setSchedules] = useState<RecurringSchedule[]>([]);
   const [loading, setLoading] = useState(true);
   const [generating, setGenerating] = useState(false);
   const [banner, setBanner] = useState<string | null>(null);
   const [showCreate, setShowCreate] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<RecurringSchedule | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const deleteInFlightRef = useRef(false);
 
   useBackLayer({
     open: showCreate,
@@ -127,12 +133,23 @@ export function RecurringView() {
     }
   };
 
-  const handleDelete = async (id: string) => {
+  const handleConfirmDelete = async () => {
+    if (deleteInFlightRef.current || !deleteTarget) return;
+    deleteInFlightRef.current = true;
+    const targetId = deleteTarget.id;
+    setDeletingId(targetId);
+    setDeleteError(null);
     try {
-      await api("DELETE", `/api/recurring/${id}`);
-      setSchedules((prev) => prev.filter((s) => s.id !== id));
+      await api("DELETE", `/api/recurring/${targetId}`);
+      setSchedules((prev) => prev.filter((s) => s.id !== targetId));
+      setDeleteTarget(null);
     } catch (err) {
-      setError((err as Error).message);
+      const msg = (err as Error).message || "Could not delete recurring schedule.";
+      setDeleteError(msg);
+      setError(msg);
+    } finally {
+      deleteInFlightRef.current = false;
+      setDeletingId(null);
     }
   };
 
@@ -229,14 +246,20 @@ export function RecurringView() {
                         >
                           {s.active === 1 ? <Pause size={13} /> : <Play size={13} />}
                         </button>
-                        <button
-                          type="button"
-                          class="btn-icon danger"
-                          title="Delete schedule"
-                          onClick={() => void handleDelete(s.id)}
-                        >
-                          <Trash2 size={14} />
-                        </button>
+                        {canDeleteRecurring && (
+                          <button
+                            type="button"
+                            class="btn-icon danger"
+                            title="Delete schedule"
+                            disabled={deletingId === s.id}
+                            onClick={() => {
+                              setDeleteError(null);
+                              setDeleteTarget(s);
+                            }}
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -385,6 +408,50 @@ export function RecurringView() {
           </div>
         </div>
       )}
+
+      <PortalModal
+        open={Boolean(deleteTarget)}
+        onClose={() => {
+          if (!deletingId) {
+            setDeleteTarget(null);
+            setDeleteError(null);
+          }
+        }}
+        title="Delete Recurring Schedule"
+        size="sm"
+        busy={Boolean(deletingId)}
+        error={deleteError}
+        testId="delete-recurring-modal"
+        footer={
+          <>
+            <button
+              type="button"
+              class="btn"
+              disabled={Boolean(deletingId)}
+              onClick={() => {
+                setDeleteTarget(null);
+                setDeleteError(null);
+              }}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              class="btn btn-danger"
+              disabled={Boolean(deletingId)}
+              onClick={() => void handleConfirmDelete()}
+            >
+              <Trash2 size={14} /> {deletingId ? "Deleting..." : "Delete Schedule"}
+            </button>
+          </>
+        }
+      >
+        <p style={{ margin: 0 }}>
+          Permanently delete recurring schedule <strong>{deleteTarget?.title}</strong>
+          {deleteTarget?.customer_name ? ` for ${deleteTarget.customer_name}` : ""}? Future maintenance jobs will no
+          longer be generated from this schedule.
+        </p>
+      </PortalModal>
     </div>
   );
 }

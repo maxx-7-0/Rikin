@@ -1,5 +1,5 @@
 import { Fragment } from "preact";
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { useApp } from "../context";
 import { useConnectivity } from "../hooks/use-connectivity";
 import { isOfflineReadUnavailable } from "../offline";
@@ -265,6 +265,8 @@ export function MaterialList() {
     to_location_id: "",
     qty: "1",
   });
+  const [transferring, setTransferring] = useState(false);
+  const transferInFlightRef = useRef(false);
 
   const loadStockMatrix = async () => {
     try {
@@ -530,11 +532,14 @@ export function MaterialList() {
 
   const handleTransfer = async (e: Event) => {
     e.preventDefault();
+    if (transferInFlightRef.current) return;
     if (!transferModal || !transferForm.from_location_id || !transferForm.to_location_id) return;
     if (transferForm.from_location_id === transferForm.to_location_id) {
       setError("Choose two different stock locations to transfer between.");
       return;
     }
+    transferInFlightRef.current = true;
+    setTransferring(true);
     try {
       await api("PUT", "/api/inventory/stock", {
         material_id: transferModal.item.id,
@@ -547,6 +552,9 @@ export function MaterialList() {
       await Promise.all([loadStockMatrix(), refresh()]);
     } catch (err) {
       setError((err as Error).message);
+    } finally {
+      transferInFlightRef.current = false;
+      setTransferring(false);
     }
   };
 
@@ -2237,11 +2245,17 @@ export function MaterialList() {
 
       {/* Stock Transfer Modal */}
       {transferModal && (
-        <div class="modal-overlay" onClick={() => setTransferModal(null)}>
+        <div class="modal-overlay" onClick={() => { if (!transferring) setTransferModal(null); }}>
           <div class="modal" onClick={(e) => e.stopPropagation()}>
             <div class="modal-header">
               <h2>Transfer Stock — {transferModal.item.part_number || transferModal.item.name}</h2>
-              <button type="button" class="btn-icon" onClick={() => setTransferModal(null)} aria-label="Close">
+              <button
+                type="button"
+                class="btn-icon"
+                disabled={transferring}
+                onClick={() => { if (!transferring) setTransferModal(null); }}
+                aria-label="Close"
+              >
                 <X size={16} />
               </button>
             </div>
@@ -2250,6 +2264,7 @@ export function MaterialList() {
                 <div class="form-group">
                   <label>From Location</label>
                   <select
+                    disabled={transferring}
                     value={transferForm.from_location_id}
                     onChange={(e) =>
                       setTransferForm({ ...transferForm, from_location_id: (e.target as HTMLSelectElement).value })
@@ -2265,6 +2280,7 @@ export function MaterialList() {
                 <div class="form-group">
                   <label>To Location</label>
                   <select
+                    disabled={transferring}
                     value={transferForm.to_location_id}
                     onChange={(e) =>
                       setTransferForm({ ...transferForm, to_location_id: (e.target as HTMLSelectElement).value })
@@ -2284,15 +2300,23 @@ export function MaterialList() {
                     min="0.1"
                     step="0.1"
                     required
+                    disabled={transferring}
                     value={transferForm.qty}
                     onInput={(e) => setTransferForm({ ...transferForm, qty: (e.target as HTMLInputElement).value })}
                   />
                 </div>
               </div>
               <div class="modal-footer">
-                <button type="button" class="btn" onClick={() => setTransferModal(null)}>Cancel</button>
-                <button type="submit" class="btn btn-primary">
-                  <ArrowRightLeft size={14} /> Transfer Stock
+                <button
+                  type="button"
+                  class="btn"
+                  disabled={transferring}
+                  onClick={() => { if (!transferring) setTransferModal(null); }}
+                >
+                  Cancel
+                </button>
+                <button type="submit" class="btn btn-primary" disabled={transferring}>
+                  <ArrowRightLeft size={14} /> {transferring ? "Transferring..." : "Transfer Stock"}
                 </button>
               </div>
             </form>

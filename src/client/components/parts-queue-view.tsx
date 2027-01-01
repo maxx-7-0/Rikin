@@ -118,6 +118,18 @@ export function PartsQueueView() {
   const { jobs, materials, navigate, setError, refresh, hasPermission } = useApp();
   const { isOffline } = useConnectivity();
   const canViewPartCost = hasPermission("action.view_part_cost");
+  const canPullFromStock =
+    hasPermission("action.inventory.receive_mint") ||
+    hasPermission("action.inventory.manage_boxes") ||
+    hasPermission("action.jobs.assign_dispatch");
+  const canMarkOrdered =
+    hasPermission("action.inventory.receive_mint") || hasPermission("action.jobs.assign_dispatch");
+  const canMarkReceived = hasPermission("action.inventory.receive_mint");
+  const canCancelOrder = hasPermission("action.inventory.receive_mint");
+  const canRequestPart =
+    hasPermission("action.jobs.create_edit") ||
+    hasPermission("action.inventory.scan_use") ||
+    hasPermission("tab.jobs");
 
   const [activeTab, setActiveTab] = useState<"requests" | "purchase-orders">("requests");
   const [orders, setOrders] = useState<PartsOrder[]>([]);
@@ -842,7 +854,7 @@ export function PartsQueueView() {
           <button type="button" class="btn" onClick={() => navigate("/materials")}>
             <Package size={15} /> Multi-Location Stock
           </button>
-          {activeTab === "requests" && (
+          {activeTab === "requests" && canRequestPart && (
             <button
               type="button"
               class="btn btn-primary"
@@ -898,14 +910,16 @@ export function PartsQueueView() {
                   <button type="button" class="btn btn-sm btn-primary" onClick={() => navigate("/dispatch")}>
                     Schedule Return Visit
                   </button>
-                  <button
-                    type="button"
-                    class="btn btn-sm"
-                    disabled={busyId === o.id}
-                    onClick={() => void handleUpdateOrder(o, { acknowledge_dispatch: true })}
-                  >
-                    Dismiss Alert
-                  </button>
+                  {canCancelOrder && (
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      disabled={busyId === o.id}
+                      onClick={() => void handleUpdateOrder(o, { acknowledge_dispatch: true })}
+                    >
+                      Dismiss Alert
+                    </button>
+                  )}
                 </div>
               </div>
             ))}
@@ -987,7 +1001,7 @@ export function PartsQueueView() {
               </button>
             </div>
             <div class="action-btns">
-              {selectableSelectedCount > 0 && (
+              {selectableSelectedCount > 0 && canMarkReceived && (
                 <button type="button" class="btn btn-sm btn-primary" onClick={handleBundleIntoPo}>
                   <FileSpreadsheet size={14} /> Create PO ({selectableSelectedCount})
                 </button>
@@ -1003,9 +1017,11 @@ export function PartsQueueView() {
           ) : orders.length === 0 ? (
             <div class="empty-state">
               <p>No parts orders match this filter.</p>
-              <button type="button" class="btn btn-primary" onClick={() => setShowNew(true)}>
-                <Plus size={15} /> Log Part Request
-              </button>
+              {canRequestPart && (
+                <button type="button" class="btn btn-primary" onClick={() => setShowNew(true)}>
+                  <Plus size={15} /> Log Part Request
+                </button>
+              )}
             </div>
           ) : (
             <>
@@ -1029,7 +1045,7 @@ export function PartsQueueView() {
                       return (
                         <tr key={order.id} class="table-row">
                           <td>
-                            {order.status === "requested" ? (
+                            {order.status === "requested" && canMarkReceived ? (
                               <input
                                 type="checkbox"
                                 aria-label={`Select ${order.part_name} for purchase order`}
@@ -1129,7 +1145,7 @@ export function PartsQueueView() {
                           </td>
                           <td>
                             <div class="action-btns" style={{ flexWrap: "wrap" }}>
-                              {order.status === "requested" && (
+                              {order.status === "requested" && canPullFromStock && (
                                 <button
                                   type="button"
                                   class={`btn btn-sm${liveStockLabel ? " pq-pull-btn-ready" : ""}`}
@@ -1139,7 +1155,7 @@ export function PartsQueueView() {
                                   <Warehouse size={13} /> Pull from Stock
                                 </button>
                               )}
-                              {order.status === "requested" && (
+                              {order.status === "requested" && canMarkOrdered && (
                                 <button
                                   type="button"
                                   class="btn btn-sm"
@@ -1151,19 +1167,21 @@ export function PartsQueueView() {
                               )}
                               {(order.status === "requested" ||
                                 order.status === "ordered" ||
-                                order.status === "partially_received") && (
-                                <button
-                                  type="button"
-                                  class="btn btn-sm btn-primary"
-                                  disabled={busyId === order.id}
-                                  onClick={() => openReceiveModal(order)}
-                                >
-                                  <Truck size={13} /> Mark Received
-                                </button>
-                              )}
+                                order.status === "partially_received") &&
+                                canMarkReceived && (
+                                  <button
+                                    type="button"
+                                    class="btn btn-sm btn-primary"
+                                    disabled={busyId === order.id}
+                                    onClick={() => openReceiveModal(order)}
+                                  >
+                                    <Truck size={13} /> Mark Received
+                                  </button>
+                                )}
                               {order.status !== "received" &&
                                 order.status !== "fulfilled_from_stock" &&
-                                order.status !== "cancelled" && (
+                                order.status !== "cancelled" &&
+                                canCancelOrder && (
                                   <button
                                     type="button"
                                     class="btn btn-sm"
@@ -1220,7 +1238,7 @@ export function PartsQueueView() {
                         </div>
                       )}
                       <div class="mobile-record-actions" style={{ flexWrap: "wrap" }}>
-                        {order.status === "requested" && (
+                        {order.status === "requested" && canPullFromStock && (
                           <button
                             type="button"
                             class="btn btn-sm"
@@ -1230,7 +1248,7 @@ export function PartsQueueView() {
                             <Warehouse size={13} /> Pull Stock
                           </button>
                         )}
-                        {order.status === "requested" && (
+                        {order.status === "requested" && canMarkOrdered && (
                           <button
                             type="button"
                             class="btn btn-sm"
@@ -1242,16 +1260,17 @@ export function PartsQueueView() {
                         )}
                         {(order.status === "requested" ||
                           order.status === "ordered" ||
-                          order.status === "partially_received") && (
-                          <button
-                            type="button"
-                            class="btn btn-sm btn-primary"
-                            disabled={busyId === order.id}
-                            onClick={() => openReceiveModal(order)}
-                          >
-                            <Truck size={13} /> Received
-                          </button>
-                        )}
+                          order.status === "partially_received") &&
+                          canMarkReceived && (
+                            <button
+                              type="button"
+                              class="btn btn-sm btn-primary"
+                              disabled={busyId === order.id}
+                              onClick={() => openReceiveModal(order)}
+                            >
+                              <Truck size={13} /> Received
+                            </button>
+                          )}
                       </div>
                     </div>
                   );

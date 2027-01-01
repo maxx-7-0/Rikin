@@ -19685,27 +19685,45 @@ body.rikin-scroll-locked {
   color: var(--text-muted);
 }
 
-/* Scoped padding for Pack New Parts Box (BO) modal body (never alters global .modal-body) */
-.parts-box-pack-body {
-  padding: 16px 20px;
+/* Global modal body padding backed by tokens.css (--modal-body-pad-y / --modal-body-pad-x) */
+.modal-body {
+  min-width: 0;
+  padding: var(--modal-body-pad-y) var(--modal-body-pad-x);
 }
 
-.parts-box-pack-body > .form-grid {
+.modal-body .form-grid {
   padding: 0;
 }
 
+.modal-body .modal-footer {
+  margin: var(--modal-body-pad-y) calc(-1 * var(--modal-body-pad-x)) calc(-1 * var(--modal-body-pad-y));
+  padding: 16px var(--modal-body-pad-x) max(16px, env(safe-area-inset-bottom));
+}
+
+.modal-body .table-wrap,
+.modal-body .table-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.modal-body .suite-filter-tabs {
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+
 @media (max-width: 640px) {
-  .parts-box-pack-body {
-    padding: 14px 16px;
+  :root {
+    --modal-body-pad-y: 0.875rem;
+    --modal-body-pad-x: 1rem;
   }
 }
 
-/* Scoped vertical spacing for New Draft Invoice modal form */
+/* Scoped vertical spacing for New Draft Invoice modal form (inherits horizontal/vertical padding from .modal-body) */
 .new-draft-invoice-form {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  padding: 4px 0;
+  padding: 0;
 }
 
 .new-draft-invoice-form .form-field {
@@ -19726,10 +19744,6 @@ body.rikin-scroll-locked {
   justify-content: flex-end;
   gap: 8px;
   margin-top: 6px;
-}
-
-:root[data-density="compact"] .parts-box-pack-body {
-  padding: 12px 16px;
 }
 
 :root[data-density="compact"] .new-draft-invoice-form {

@@ -593,7 +593,7 @@ export function VansTab({
                           type="button"
                           class="fleet-stock-link mono-num"
                           onClick={() => navigate(`/materials?location=${encodeURIComponent(v.id)}`)}
-                          title="Open this van's stock in Materials & Vans"
+                          title="Open this van's stock in Inventory"
                         >
                           <Package size={14} />
                           <span>{formatStockLabel(v)}</span>
@@ -961,7 +961,7 @@ export function WarehousesTab({
                           type="button"
                           class="fleet-stock-link mono-num"
                           onClick={() => navigate(`/materials?location=${encodeURIComponent(w.id)}`)}
-                          title="Open this warehouse's stock in Materials & Vans"
+                          title="Open this warehouse's stock in Inventory"
                         >
                           <Package size={14} />
                           <span>{formatStockLabel(w)}</span>

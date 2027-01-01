@@ -7,6 +7,8 @@ import {
   getWorkspaceSettings,
 } from "../fsm-auth-webhooks.js";
 import { checkPermission } from "../middleware/permissions.js";
+import { ensureOpsUpgradeSchema } from "../fsm-ops-upgrade.js";
+import { isFieldScopedSession } from "../../shared/permissions.js";
 import { triggerCustomerNotification } from "../fsm-comms.js";
 import { resolveRequestPublicOrigin, scheduleReviewRequestForInvoice } from "./reviews.js";
 import {
@@ -816,7 +818,7 @@ billingPipelineApp.post("/api/invoices/:id/cancel", async (c) => {
 
 // ── 9. GET /api/customers/:id/credits ─────────────────────────────────────
 billingPipelineApp.get("/api/customers/:id/credits", async (c) => {
-  const { errorResponse } = await checkPermission(c, [
+  const { session, errorResponse } = await checkPermission(c, [
     "tab.customers",
     "tab.jobs",
     "action.payments.collect",
@@ -826,6 +828,26 @@ billingPipelineApp.get("/api/customers/:id/credits", async (c) => {
 
   const customerId = c.req.param("id");
   if (!UUID_RE.test(customerId)) return c.json({ error: "Invalid customer id." }, 400);
+
+  if (isFieldScopedSession(session)) {
+    await ensureOpsUpgradeSchema();
+    const assigned = await get<{ id: string }>(
+      `SELECT j.id FROM jobs j
+       WHERE j.customer_id = ?
+         AND (
+           j.technician_id = ?
+           OR EXISTS (
+             SELECT 1 FROM job_technicians jt_scope
+             WHERE jt_scope.job_id = j.id AND jt_scope.technician_id = ?
+           )
+         )
+       LIMIT 1`,
+      [customerId, session!.technicianId, session!.technicianId],
+    );
+    if (!assigned) {
+      return c.json({ error: "Access denied: this customer is not assigned to your field schedule." }, 403);
+    }
+  }
 
   await ensureBillingPipelineSchema();
   const credits = await query<Record<string, unknown>>(

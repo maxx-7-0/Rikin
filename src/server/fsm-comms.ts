@@ -14,6 +14,8 @@ import {
 } from "./fsm-auth-webhooks.js";
 import { isObviousPlaceholder } from "./lib/first-boot-provision.js";
 import { getOrCreatePortalToken } from "./fsm-suite.js";
+import { ensureOpsUpgradeSchema } from "./fsm-ops-upgrade.js";
+import { isFieldScopedSession } from "../shared/permissions.js";
 import {
   checkPermission,
   getActorAttribution,
@@ -946,6 +948,33 @@ export async function triggerCustomerNotification(params: {
 
 // ── Staff Summary & Unread Counts ──────────────────────────────────
 
+function escapeCommsLike(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_");
+}
+
+async function canFieldSessionAccessJob(
+  session: Awaited<ReturnType<typeof getSessionFromContext>>,
+  jobId: string,
+): Promise<boolean> {
+  if (!session || !isFieldScopedSession(session)) return true;
+  if (!session.technicianId) return false;
+  await ensureOpsUpgradeSchema();
+  const match = await get<{ id: string }>(
+    `SELECT j.id FROM jobs j
+     WHERE j.id = ?
+       AND (
+         j.technician_id = ?
+         OR EXISTS (
+           SELECT 1 FROM job_technicians jt_scope
+           WHERE jt_scope.job_id = j.id AND jt_scope.technician_id = ?
+         )
+       )
+     LIMIT 1`,
+    [jobId, session.technicianId, session.technicianId],
+  );
+  return Boolean(match);
+}
+
 fsmCommsApp.get("/api/comms/summary", async (c) => {
   await ensureCommsSchema();
   const session = await getSessionFromContext(c);
@@ -954,6 +983,29 @@ fsmCommsApp.get("/api/comms/summary", async (c) => {
   }
   const userId = session?.userId || "agent";
   const username = (session?.username || "").toLowerCase();
+  const fieldScoped = Boolean(session && isFieldScopedSession(session));
+  if (fieldScoped) {
+    await ensureOpsUpgradeSchema();
+  }
+
+  const summaryParams: unknown[] = [username, username ? `%"${username}"%` : "", userId, userId];
+  let summaryScopeSql = "";
+  if (fieldScoped) {
+    summaryScopeSql = `
+       AND m.job_id IS NOT NULL
+       AND EXISTS (
+         SELECT 1 FROM jobs j_scope
+         WHERE j_scope.id = m.job_id
+           AND (
+             j_scope.technician_id = ?
+             OR EXISTS (
+               SELECT 1 FROM job_technicians jt_scope
+               WHERE jt_scope.job_id = j_scope.id AND jt_scope.technician_id = ?
+             )
+           )
+       )`;
+    summaryParams.push(session!.technicianId, session!.technicianId);
+  }
 
   const rows = await query<{
     job_id: string;
@@ -970,9 +1022,9 @@ fsmCommsApp.get("/api/comms/summary", async (c) => {
      LEFT JOIN message_reads r
        ON r.user_id = ? AND r.job_id = m.job_id AND r.audience = m.audience
      WHERE (m.sender_user_id IS NULL OR m.sender_user_id != ?)
-       AND (r.last_read_at IS NULL OR m.created_at > r.last_read_at)
+       AND (r.last_read_at IS NULL OR m.created_at > r.last_read_at)${summaryScopeSql}
      GROUP BY m.job_id, m.audience`,
-    [username, username ? `%"${username}"%` : "", userId, userId],
+    summaryParams,
   );
 
   let internalUnread = 0;
@@ -1017,6 +1069,50 @@ fsmCommsApp.get("/api/comms/inbox", async (c) => {
   const filter = (c.req.query("filter") || "all").toLowerCase();
   const search = (c.req.query("search") || "").trim().toLowerCase();
 
+  const fieldScoped = Boolean(session && isFieldScopedSession(session));
+  if (fieldScoped) {
+    await ensureOpsUpgradeSchema();
+  }
+
+  const inboxParams: unknown[] = [
+    userId,
+    userId,
+    userId,
+    userId,
+    userId,
+    username,
+    username ? `%"${username}"%` : "",
+    userId,
+  ];
+  let whereExtra = "";
+  if (fieldScoped) {
+    whereExtra += `
+       AND j.id IS NOT NULL
+       AND (
+         j.technician_id = ?
+         OR EXISTS (
+           SELECT 1 FROM job_technicians jt_scope
+           WHERE jt_scope.job_id = j.id AND jt_scope.technician_id = ?
+         )
+       )`;
+    inboxParams.push(session!.technicianId, session!.technicianId);
+  }
+  if (search) {
+    const like = `%${escapeCommsLike(search)}%`;
+    whereExtra += `
+       AND (
+         lower(j.identifier) LIKE ? ESCAPE '\\'
+         OR lower(COALESCE(c.name, '')) LIKE ? ESCAPE '\\'
+         OR lower(COALESCE(t.name, '')) LIKE ? ESCAPE '\\'
+         OR lower(COALESCE(j.warranty_claim_number, '')) LIKE ? ESCAPE '\\'
+         OR EXISTS (
+           SELECT 1 FROM job_messages ms
+           WHERE ms.job_id = j.id AND lower(COALESCE(ms.body, '')) LIKE ? ESCAPE '\\'
+         )
+       )`;
+    inboxParams.push(like, like, like, like, like);
+  }
+
   const rawThreads = await query<Record<string, unknown>>(
     `SELECT
        j.id AS job_id,
@@ -1055,19 +1151,10 @@ fsmCommsApp.get("/api/comms/inbox", async (c) => {
      FROM jobs j
      JOIN customers c ON c.id = j.customer_id
      LEFT JOIN technicians t ON t.id = j.technician_id
-     WHERE EXISTS (SELECT 1 FROM job_messages m WHERE m.job_id = j.id)
+     WHERE EXISTS (SELECT 1 FROM job_messages m WHERE m.job_id = j.id AND m.job_id IS NOT NULL)${whereExtra}
      ORDER BY last_message_at DESC
      LIMIT 100`,
-    [
-      userId,
-      userId,
-      userId,
-      userId,
-      userId,
-      username,
-      username ? `%"${username}"%` : "",
-      userId,
-    ],
+    inboxParams,
   );
 
   const threads = rawThreads
@@ -1103,10 +1190,6 @@ fsmCommsApp.get("/api/comms/inbox", async (c) => {
       if (filter === "internal" && t.internal_count === 0) return false;
       if (filter === "customer" && t.customer_count === 0) return false;
       if (filter === "mentions" && t.mention_unread === 0) return false;
-      if (search) {
-        const hay = `${t.job_identifier} ${t.customer_name} ${t.technician_name || ""} ${t.last_message_body}`.toLowerCase();
-        if (!hay.includes(search)) return false;
-      }
       return true;
     });
 
@@ -1140,6 +1223,9 @@ fsmCommsApp.get("/api/jobs/:id/messages", async (c) => {
     [jobId],
   );
   if (!job) return c.json({ error: "Job not found" }, 404);
+  if (!(await canFieldSessionAccessJob(session, jobId))) {
+    return c.json({ error: "Access denied: this job thread is not assigned to your field schedule." }, 403);
+  }
 
   const rawRows = await query<Record<string, unknown>>(
     `SELECT * FROM job_messages WHERE job_id = ? ORDER BY created_at ASC, rowid ASC`,
@@ -1228,6 +1314,9 @@ fsmCommsApp.post("/api/jobs/:id/messages", async (c) => {
     [jobId],
   );
   if (!job) return c.json({ error: "Job not found" }, 404);
+  if (!(await canFieldSessionAccessJob(session, jobId))) {
+    return c.json({ error: "Access denied: this job thread is not assigned to your field schedule." }, 403);
+  }
 
   // Idempotent deduplication for offline outbox retries
   if (data.client_msg_id) {

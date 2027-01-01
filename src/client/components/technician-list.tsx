@@ -381,7 +381,7 @@ export function TechnicianList() {
         <div>
           <h1>Team &amp; Fleet</h1>
           <div class="fleet-page-subtitle">
-            Connected roster of technicians, service vans, and home warehouses synced with Materials &amp; Vans.
+            Connected roster of technicians, service vans, and home warehouses synced with Inventory.
           </div>
         </div>
         {activeTab === "technicians" && canManageTechnicians && (

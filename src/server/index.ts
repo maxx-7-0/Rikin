@@ -3115,7 +3115,8 @@ app.openapi(getInvoice, async (c) => {
   const invoice = await loadEnrichedInvoiceDetail(id);
   if (!invoice) return c.json({ error: "Invoice not found" }, 404);
   if (isFieldScopedSession(session)) {
-    const jobId = typeof invoice.job_id === "string" ? invoice.job_id.trim() : "";
+    const rawJobId = (invoice as Record<string, unknown>).job_id;
+    const jobId = typeof rawJobId === "string" ? rawJobId.trim() : "";
     if (!jobId) {
       return c.json({ error: "Access denied: this invoice is not assigned to your field schedule." }, 403);
     }

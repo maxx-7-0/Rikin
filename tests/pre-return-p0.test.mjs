@@ -59,8 +59,8 @@ test("Pre-Return P0 regressions: comms inbox/thread RBAC + >100 search, quotes s
     // ── Seed users & sessions (Admin, Tech A, Tech Helper, Restricted Read-Only) ──
     const adminUser = await get("SELECT id FROM users WHERE username = 'admin' LIMIT 1");
     assert.ok(adminUser?.id, "admin user must exist");
-    const adminSession = await createUserSession(adminUser.id, "test-admin", "127.0.0.1");
-    const adminToken = adminSession.token;
+    const adminSession = await createUserSession({ userId: adminUser.id, userAgent: "test-admin", ipAddress: "127.0.0.1" });
+    const adminToken = adminSession.rawToken;
 
     const techRole = await get("SELECT id FROM roles WHERE name = 'Technician' LIMIT 1");
     assert.ok(techRole?.id, "Technician role must exist");
@@ -84,23 +84,28 @@ test("Pre-Return P0 regressions: comms inbox/thread RBAC + >100 search, quotes s
        VALUES (?, 'tech_helper', 'Tech Helper', 'hash', ?, ?, 1)`,
       [techHelperUserId, techRole.id, techHelperId],
     );
-    const techAToken = (await createUserSession(techAUserId, "test-tech-a", "127.0.0.1")).token;
-    const techHelperToken = (await createUserSession(techHelperUserId, "test-tech-helper", "127.0.0.1")).token;
+    const techAToken = (await createUserSession({ userId: techAUserId, userAgent: "test-tech-a", ipAddress: "127.0.0.1" })).rawToken;
+    const techHelperToken = (await createUserSession({ userId: techHelperUserId, userAgent: "test-tech-helper", ipAddress: "127.0.0.1" })).rawToken;
 
     // Restricted role lacking action.jobs.delete and action.jobs.create_edit
     const restrictedRoleId = randomUUID();
     const restrictedUserId = randomUUID();
     await run(
-      `INSERT INTO roles (id, name, description, permissions_json, is_system)
-       VALUES (?, 'ReadOnlyClerk', 'No delete/create perms', ?, 0)`,
-      [restrictedRoleId, JSON.stringify({ "tab.customers": true, "tab.jobs": true })],
+      `INSERT INTO roles (id, name, description, is_system)
+       VALUES (?, 'ReadOnlyClerk', 'No delete/create perms', 0)`,
+      [restrictedRoleId],
+    );
+    await run(
+      `INSERT INTO role_permissions (role_id, permission_key, enabled)
+       VALUES (?, 'tab.customers', 1), (?, 'tab.jobs', 1)`,
+      [restrictedRoleId, restrictedRoleId],
     );
     await run(
       `INSERT INTO users (id, username, display_name, password_hash, role_id, is_active)
        VALUES (?, 'clerk_ro', 'Read Only Clerk', 'hash', ?, 1)`,
       [restrictedUserId, restrictedRoleId],
     );
-    const restrictedToken = (await createUserSession(restrictedUserId, "test-ro", "127.0.0.1")).token;
+    const restrictedToken = (await createUserSession({ userId: restrictedUserId, userAgent: "test-ro", ipAddress: "127.0.0.1" })).rawToken;
 
     // ── Seed customers & jobs ──
     const custId = randomUUID();

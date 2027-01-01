@@ -903,6 +903,8 @@ export interface IntakeExtractedDocument {
   };
   dispatch?: {
     warranty_number?: string;
+    warranty_claim_number?: string;
+    approval_number?: string;
     dispatch_source?: string;
     service_type?: string;
     complaint_or_notes?: string;
@@ -1807,6 +1809,8 @@ export interface ParsedDispatchResponse {
     work_order_source?: string | null;
     external_reference_id: string | null;
     dispatch_warranty_number?: string | null;
+    warranty_claim_number?: string | null;
+    approval_number?: string | null;
     scheduled_date: string | null;
     arrival_window: string | null;
     scheduled_time_window?: string | null;

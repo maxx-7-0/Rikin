@@ -739,7 +739,7 @@ async function writeQuoteOptions(
 
 async function canFieldSessionAccessQuote(
   session: Awaited<ReturnType<typeof resolveAuthSession>>,
-  quote: { job_id?: unknown; converted_job_id?: unknown },
+  quote: Record<string, unknown> | { job_id?: unknown; converted_job_id?: unknown },
 ): Promise<boolean> {
   if (!session || !isFieldScopedSession(session)) return true;
   if (!session.technicianId) return false;

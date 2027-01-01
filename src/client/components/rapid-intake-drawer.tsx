@@ -89,6 +89,14 @@ function readFileAsBase64(file: File): Promise<string> {
   });
 }
 
+function matchConfiguredOption(raw: unknown, options: readonly string[]): string {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) return "";
+  const lower = trimmed.toLowerCase();
+  const matched = options.find((opt) => opt.trim().toLowerCase() === lower);
+  return matched ?? trimmed;
+}
+
 export function RapidIntakeDrawer({
   initialFile,
   onCreated,
@@ -159,6 +167,8 @@ export function RapidIntakeDrawer({
   const [priority, setPriority] = useState<Priority>("normal");
   const [notes, setNotes] = useState("");
   const [dispatchNotes, setDispatchNotes] = useState("");
+  const [warrantyClaimNumber, setWarrantyClaimNumber] = useState("");
+  const [approvalNumber, setApprovalNumber] = useState("");
   const [templates, setTemplates] = useState<JobTemplate[]>([]);
   const [templateId, setTemplateId] = useState("");
   const [jobCustomFields, setJobCustomFields] = useState<Record<string, unknown>>({});
@@ -204,11 +214,24 @@ export function RapidIntakeDrawer({
   const jPriorityMeta = getCoreFieldMeta("job", "priority");
   const jDateMeta = getCoreFieldMeta("job", "scheduled_date");
   const jTimeMeta = getCoreFieldMeta("job", "scheduled_time");
+  const jDurationMeta = getCoreFieldMeta("job", "duration");
   const jPriceMeta = getCoreFieldMeta("job", "price");
   const jNotesMeta = getCoreFieldMeta("job", "notes");
   const jAddressMeta = getCoreFieldMeta("job", "address");
+  const jDispatchSourceMeta = getCoreFieldMeta("job", "dispatch_source");
+  const jWarrantyMeta = getCoreFieldMeta("job", "warranty_claim_number");
+  const jApprovalMeta = getCoreFieldMeta("job", "approval_number");
   const canAssignDispatch = hasPermission("action.jobs.assign_dispatch");
   const canManageDispatchNotes = hasPermission("action.jobs.dispatch_notes");
+  const rawDispatchSource = String(
+    jobCustomFields.dispatch_source ?? jobCustomFields.cf_dispatch_source ?? "",
+  ).trim();
+  const dispatchSourceValue = matchConfiguredOption(rawDispatchSource, jDispatchSourceMeta.options);
+  const hasMatchedDispatchSourceOption =
+    !dispatchSourceValue ||
+    jDispatchSourceMeta.options.some(
+      (opt) => opt.trim().toLowerCase() === dispatchSourceValue.toLowerCase(),
+    );
 
   const applyTemplate = (id: string) => {
     setTemplateId(id);
@@ -216,11 +239,30 @@ export function RapidIntakeDrawer({
     if (!tpl) return;
     if (tpl.service_type_id && jServiceMeta.can_edit) setServiceTypeId(tpl.service_type_id);
     if (tpl.default_priority && jPriorityMeta.can_edit) setPriority(tpl.default_priority);
-    if (tpl.default_duration) setDuration(String(tpl.default_duration));
+    if (tpl.default_duration && jDurationMeta.can_edit) setDuration(String(tpl.default_duration));
     if (typeof tpl.default_price === "number" && jPriceMeta.can_edit) setPrice(String(tpl.default_price));
     if (tpl.default_notes && !notes.trim() && jNotesMeta.can_edit) setNotes(tpl.default_notes);
     if (tpl.custom_fields && Object.keys(tpl.custom_fields).length > 0) {
-      setJobCustomFields((prev) => ({ ...prev, ...tpl.custom_fields }));
+      const tplFields: Record<string, unknown> = { ...tpl.custom_fields };
+      const tplDispatchSource = matchConfiguredOption(
+        tplFields.dispatch_source ?? tplFields.cf_dispatch_source,
+        jDispatchSourceMeta.options,
+      );
+      if (tplDispatchSource && jDispatchSourceMeta.can_edit && !jDispatchSourceMeta.is_hidden) {
+        tplFields.dispatch_source = tplDispatchSource;
+      } else {
+        delete tplFields.dispatch_source;
+        delete tplFields.cf_dispatch_source;
+      }
+      const tplWarranty = String(tplFields.warranty_claim_number ?? "").trim();
+      if (tplWarranty && jWarrantyMeta.can_edit && !jWarrantyMeta.is_hidden) {
+        setWarrantyClaimNumber(tplWarranty);
+      }
+      const tplApproval = String(tplFields.approval_number ?? "").trim();
+      if (tplApproval && jApprovalMeta.can_edit && !jApprovalMeta.is_hidden) {
+        setApprovalNumber(tplApproval);
+      }
+      setJobCustomFields((prev) => ({ ...prev, ...tplFields }));
     }
     if (tpl.tag_ids && tpl.tag_ids.length > 0 && hasPermission("action.tags.assign")) {
       setSelectedTagIds((prev) => Array.from(new Set([...prev, ...tpl.tag_ids])));
@@ -344,12 +386,26 @@ export function RapidIntakeDrawer({
       const extractedWarrantyEnd = (unit?.warranty_end ?? equip?.warranty_end ?? "").trim();
 
       const extractedWarrantyNum = (
+        disp?.warranty_claim_number ??
         disp?.warranty_number ??
+        structured?.warranty_claim_number ??
         structured?.dispatch_warranty_number ??
         structured?.external_reference_id ??
         ""
       ).trim();
       setExtractedDispatchRef(extractedWarrantyNum);
+      if (extractedWarrantyNum && jWarrantyMeta.can_edit && !jWarrantyMeta.is_hidden) {
+        setWarrantyClaimNumber(extractedWarrantyNum);
+      }
+
+      const extractedApprovalNum = (
+        disp?.approval_number ??
+        structured?.approval_number ??
+        ""
+      ).trim();
+      if (extractedApprovalNum && jApprovalMeta.can_edit && !jApprovalMeta.is_hidden) {
+        setApprovalNumber(extractedApprovalNum);
+      }
 
       const hasUnitInfo = Boolean(
         extractedUnitName ||
@@ -425,19 +481,39 @@ export function RapidIntakeDrawer({
 
       if (res?.matched_service_type_id) {
         const st = serviceTypes.find((s) => s.id === res.matched_service_type_id);
-        setServiceTypeId(res.matched_service_type_id);
+        if (jServiceMeta.can_edit) setServiceTypeId(res.matched_service_type_id);
         if (st) {
-          setDuration(String(st.default_duration));
-          setPrice(String(st.default_price));
+          if (jDurationMeta.can_edit) setDuration(String(st.default_duration));
+          if (jPriceMeta.can_edit) setPrice(String(st.default_price));
         }
       }
 
       let suggestedTotal = 0;
-      if (res?.suggested_custom_fields && Object.keys(res.suggested_custom_fields).length > 0) {
+      const nextSuggestedCustom: Record<string, unknown> = {
+        ...(res?.suggested_custom_fields || {}),
+      };
+      const extractedDispatchSourceRaw =
+        nextSuggestedCustom.dispatch_source ??
+        nextSuggestedCustom.cf_dispatch_source ??
+        disp?.dispatch_source ??
+        structured?.dispatch_source ??
+        structured?.work_order_source ??
+        "";
+      const normalizedExtractedSource = matchConfiguredOption(
+        extractedDispatchSourceRaw,
+        jDispatchSourceMeta.options,
+      );
+      if (normalizedExtractedSource && jDispatchSourceMeta.can_edit && !jDispatchSourceMeta.is_hidden) {
+        nextSuggestedCustom.dispatch_source = normalizedExtractedSource;
+      } else {
+        delete nextSuggestedCustom.dispatch_source;
+        delete nextSuggestedCustom.cf_dispatch_source;
+      }
+      if (Object.keys(nextSuggestedCustom).length > 0) {
         // Refresh customization definitions in case Dispatch Source or Product auto-appended a new dropdown option
         void refreshCustomization();
-        setJobCustomFields((prev) => ({ ...prev, ...res.suggested_custom_fields }));
-        suggestedTotal += Object.keys(res.suggested_custom_fields).length;
+        setJobCustomFields((prev) => ({ ...prev, ...nextSuggestedCustom }));
+        suggestedTotal += Object.keys(nextSuggestedCustom).length;
       }
       if (Array.isArray(res?.suggested_tags) && res.suggested_tags.length > 0 && hasPermission("action.tags.assign")) {
         const nextTagIds = res.suggested_tags.map((t) => t.id).filter(Boolean);
@@ -523,15 +599,29 @@ export function RapidIntakeDrawer({
         resolvedAssetId = await registerAutofilledUnit(customerId);
       }
 
+      const submitCustomFields: Record<string, unknown> = { ...jobCustomFields };
+      if (jDispatchSourceMeta.can_edit && !jDispatchSourceMeta.is_hidden) {
+        if (dispatchSourceValue) {
+          submitCustomFields.dispatch_source = dispatchSourceValue;
+        } else {
+          delete submitCustomFields.dispatch_source;
+        }
+      } else {
+        delete submitCustomFields.dispatch_source;
+        delete submitCustomFields.cf_dispatch_source;
+      }
+
       const jobPayload: Record<string, unknown> = {
         customer_id: customerId,
         asset_id: resolvedAssetId,
         template_id: templateId || null,
-        duration: parseInt(duration, 10) || 60,
         attachment_id: attachment?.id || null,
-        custom_fields: jobCustomFields,
+        custom_fields: submitCustomFields,
         tag_ids: selectedTagIds,
       };
+      if (jDurationMeta.can_edit) {
+        jobPayload.duration = parseInt(duration, 10) || 60;
+      }
       if (jServiceMeta.can_edit) jobPayload.service_type_id = serviceTypeId || null;
       if (canAssignDispatch) jobPayload.technician_id = technicianId || null;
       if (jDateMeta.can_edit) jobPayload.scheduled_date = scheduledDate;
@@ -540,6 +630,15 @@ export function RapidIntakeDrawer({
       if (jPriorityMeta.can_edit) jobPayload.priority = priority;
       if (jAddressMeta.can_edit) jobPayload.address = address.trim();
       if (jNotesMeta.can_edit) jobPayload.notes = notes.trim();
+      if (jDispatchSourceMeta.can_edit && !jDispatchSourceMeta.is_hidden && dispatchSourceValue) {
+        jobPayload.dispatch_source = dispatchSourceValue;
+      }
+      if (jWarrantyMeta.can_edit && !jWarrantyMeta.is_hidden && warrantyClaimNumber.trim()) {
+        jobPayload.warranty_claim_number = warrantyClaimNumber.trim();
+      }
+      if (jApprovalMeta.can_edit && !jApprovalMeta.is_hidden && approvalNumber.trim()) {
+        jobPayload.approval_number = approvalNumber.trim();
+      }
       if (canManageDispatchNotes && dispatchNotes.trim()) {
         jobPayload.dispatch_notes = dispatchNotes.trim();
       }
@@ -786,22 +885,32 @@ export function RapidIntakeDrawer({
                 />
               </div>
             )}
-            <div class="form-group">
-              <label class="field-label-with-lock">
-                <span>Service Address</span>
-                {!(selectedMatch ? jAddressMeta.can_edit : (cAddressMeta.can_edit || jAddressMeta.can_edit)) && (
-                  <span class="field-lock-hint"><Lock size={11} /> Read-only</span>
-                )}
-              </label>
-              <input
-                type="text"
-                class={!(selectedMatch ? jAddressMeta.can_edit : (cAddressMeta.can_edit || jAddressMeta.can_edit)) ? "is-field-locked" : undefined}
-                disabled={selectedMatch ? !jAddressMeta.can_edit : (!cAddressMeta.can_edit && !jAddressMeta.can_edit)}
-                value={address}
-                onInput={(e) => setAddress((e.target as HTMLInputElement).value)}
-                placeholder="Street, City, State"
-              />
-            </div>
+            {!(selectedMatch ? jAddressMeta.is_hidden : cAddressMeta.is_hidden && jAddressMeta.is_hidden) && (
+              <div class="form-group">
+                <label class="field-label-with-lock">
+                  <span>
+                    {jAddressMeta.label || "Service Address"}
+                    {jAddressMeta.is_required ? " *" : ""}
+                  </span>
+                  {!(selectedMatch ? jAddressMeta.can_edit : (cAddressMeta.can_edit || jAddressMeta.can_edit)) && (
+                    <span class="field-lock-hint"><Lock size={11} /> Read-only</span>
+                  )}
+                </label>
+                <input
+                  type="text"
+                  class={!(selectedMatch ? jAddressMeta.can_edit : (cAddressMeta.can_edit || jAddressMeta.can_edit)) ? "is-field-locked" : undefined}
+                  required={
+                    jAddressMeta.is_required &&
+                    !jAddressMeta.is_hidden &&
+                    (selectedMatch ? jAddressMeta.can_edit : (cAddressMeta.can_edit || jAddressMeta.can_edit))
+                  }
+                  disabled={selectedMatch ? !jAddressMeta.can_edit : (!cAddressMeta.can_edit && !jAddressMeta.can_edit)}
+                  value={address}
+                  onInput={(e) => setAddress((e.target as HTMLInputElement).value)}
+                  placeholder={jAddressMeta.placeholder || "Street, City, State"}
+                />
+              </div>
+            )}
 
             {!selectedMatch && (
               <div class="form-group full-width">
@@ -958,19 +1067,20 @@ export function RapidIntakeDrawer({
             {!jServiceMeta.is_hidden && (
               <div class="form-group">
                 <label class="field-label-with-lock">
-                  <span>{jServiceMeta.label}</span>
+                  <span>{jServiceMeta.label}{jServiceMeta.is_required ? " *" : ""}</span>
                   {!jServiceMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
                 </label>
                 <select
                   class={!jServiceMeta.can_edit ? "is-field-locked" : undefined}
                   disabled={!jServiceMeta.can_edit}
+                  required={jServiceMeta.is_required && jServiceMeta.can_edit && !jServiceMeta.is_hidden}
                   value={serviceTypeId}
                   onChange={(e) => {
                     const id = (e.target as HTMLSelectElement).value;
                     const st = serviceTypes.find((s) => s.id === id);
                     setServiceTypeId(id);
                     if (st) {
-                      setDuration(String(st.default_duration));
+                      if (jDurationMeta.can_edit) setDuration(String(st.default_duration));
                       if (jPriceMeta.can_edit) setPrice(String(st.default_price));
                     }
                   }}
@@ -985,12 +1095,13 @@ export function RapidIntakeDrawer({
             {!jPriorityMeta.is_hidden && (
               <div class="form-group">
                 <label class="field-label-with-lock">
-                  <span>{jPriorityMeta.label}</span>
+                  <span>{jPriorityMeta.label}{jPriorityMeta.is_required ? " *" : ""}</span>
                   {!jPriorityMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
                 </label>
                 <select
                   class={!jPriorityMeta.can_edit ? "is-field-locked" : undefined}
                   disabled={!jPriorityMeta.can_edit}
+                  required={jPriorityMeta.is_required && jPriorityMeta.can_edit && !jPriorityMeta.is_hidden}
                   value={priority}
                   onChange={(e) => setPriority((e.target as HTMLSelectElement).value as Priority)}
                 >
@@ -1003,7 +1114,7 @@ export function RapidIntakeDrawer({
             )}
             <div class="form-group">
               <label class="field-label-with-lock">
-                <span>{jDateMeta.label}</span>
+                <span>{jDateMeta.label} *</span>
                 {!jDateMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
               </label>
               <input
@@ -1018,13 +1129,13 @@ export function RapidIntakeDrawer({
             {!jTimeMeta.is_hidden && (
               <div class="form-group">
                 <label class="field-label-with-lock">
-                  <span>{jTimeMeta.label}</span>
+                  <span>{jTimeMeta.label}{jTimeMeta.is_required ? " *" : ""}</span>
                   {!jTimeMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
                 </label>
                 <input
                   type="time"
                   class={!jTimeMeta.can_edit ? "is-field-locked" : undefined}
-                  required={jTimeMeta.is_required && jTimeMeta.can_edit}
+                  required={jTimeMeta.is_required && jTimeMeta.can_edit && !jTimeMeta.is_hidden}
                   disabled={!jTimeMeta.can_edit}
                   value={scheduledTime}
                   onChange={(e) => setScheduledTime((e.target as HTMLInputElement).value)}
@@ -1048,10 +1159,29 @@ export function RapidIntakeDrawer({
                 ))}
               </select>
             </div>
+            {!jDurationMeta.is_hidden && (
+              <div class="form-group">
+                <label class="field-label-with-lock">
+                  <span>{jDurationMeta.label}{jDurationMeta.is_required ? " *" : ""}</span>
+                  {!jDurationMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+                </label>
+                <input
+                  type="number"
+                  min="1"
+                  step="1"
+                  class={!jDurationMeta.can_edit ? "is-field-locked" : undefined}
+                  disabled={!jDurationMeta.can_edit}
+                  required={jDurationMeta.is_required && jDurationMeta.can_edit && !jDurationMeta.is_hidden}
+                  placeholder={jDurationMeta.placeholder || "60"}
+                  value={duration}
+                  onInput={(e) => setDuration((e.target as HTMLInputElement).value)}
+                />
+              </div>
+            )}
             {!jPriceMeta.is_hidden && (
               <div class="form-group">
                 <label class="field-label-with-lock">
-                  <span>{jPriceMeta.label}</span>
+                  <span>{jPriceMeta.label}{jPriceMeta.is_required ? " *" : ""}</span>
                   {!jPriceMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
                 </label>
                 <input
@@ -1060,21 +1190,87 @@ export function RapidIntakeDrawer({
                   step="0.01"
                   class={!jPriceMeta.can_edit ? "is-field-locked" : undefined}
                   disabled={!jPriceMeta.can_edit}
+                  required={jPriceMeta.is_required && jPriceMeta.can_edit && !jPriceMeta.is_hidden}
+                  placeholder={jPriceMeta.placeholder || "0.00"}
                   value={price}
                   onInput={(e) => setPrice((e.target as HTMLInputElement).value)}
+                />
+              </div>
+            )}
+            {!jDispatchSourceMeta.is_hidden && (
+              <div class="form-group">
+                <label class="field-label-with-lock">
+                  <span>{jDispatchSourceMeta.label}{jDispatchSourceMeta.is_required ? " *" : ""}</span>
+                  {!jDispatchSourceMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+                </label>
+                <select
+                  class={!jDispatchSourceMeta.can_edit ? "is-field-locked" : undefined}
+                  disabled={!jDispatchSourceMeta.can_edit}
+                  required={jDispatchSourceMeta.is_required && jDispatchSourceMeta.can_edit && !jDispatchSourceMeta.is_hidden}
+                  value={dispatchSourceValue}
+                  onChange={(e) => {
+                    const val = (e.target as HTMLSelectElement).value;
+                    setJobCustomFields((prev) => ({
+                      ...prev,
+                      dispatch_source: val,
+                    }));
+                  }}
+                >
+                  <option value="">{jDispatchSourceMeta.placeholder || "Select dispatch source..."}</option>
+                  {!hasMatchedDispatchSourceOption && (
+                    <option value={dispatchSourceValue}>{dispatchSourceValue}</option>
+                  )}
+                  {jDispatchSourceMeta.options.map((opt) => (
+                    <option key={opt} value={opt}>{opt}</option>
+                  ))}
+                </select>
+              </div>
+            )}
+            {!jWarrantyMeta.is_hidden && (
+              <div class="form-group">
+                <label class="field-label-with-lock">
+                  <span>{jWarrantyMeta.label}{jWarrantyMeta.is_required ? " *" : ""}</span>
+                  {!jWarrantyMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+                </label>
+                <input
+                  type="text"
+                  class={!jWarrantyMeta.can_edit ? "is-field-locked" : undefined}
+                  disabled={!jWarrantyMeta.can_edit}
+                  required={jWarrantyMeta.is_required && jWarrantyMeta.can_edit && !jWarrantyMeta.is_hidden}
+                  placeholder={jWarrantyMeta.placeholder || "Claim / Dispatch #"}
+                  value={warrantyClaimNumber}
+                  onInput={(e) => setWarrantyClaimNumber((e.target as HTMLInputElement).value)}
+                />
+              </div>
+            )}
+            {!jApprovalMeta.is_hidden && (
+              <div class="form-group">
+                <label class="field-label-with-lock">
+                  <span>{jApprovalMeta.label}{jApprovalMeta.is_required ? " *" : ""}</span>
+                  {!jApprovalMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
+                </label>
+                <input
+                  type="text"
+                  class={!jApprovalMeta.can_edit ? "is-field-locked" : undefined}
+                  disabled={!jApprovalMeta.can_edit}
+                  required={jApprovalMeta.is_required && jApprovalMeta.can_edit && !jApprovalMeta.is_hidden}
+                  placeholder={jApprovalMeta.placeholder || "Authorization #"}
+                  value={approvalNumber}
+                  onInput={(e) => setApprovalNumber((e.target as HTMLInputElement).value)}
                 />
               </div>
             )}
             {!jNotesMeta.is_hidden && (
               <div class="form-group full-width">
                 <label class="field-label-with-lock">
-                  <span>{jNotesMeta.label}</span>
+                  <span>{jNotesMeta.label}{jNotesMeta.is_required ? " *" : ""}</span>
                   {!jNotesMeta.can_edit && <span class="field-lock-hint"><Lock size={11} /> Read-only</span>}
                 </label>
                 <textarea
                   rows={2}
                   class={!jNotesMeta.can_edit ? "is-field-locked" : undefined}
                   disabled={!jNotesMeta.can_edit}
+                  required={jNotesMeta.is_required && jNotesMeta.can_edit && !jNotesMeta.is_hidden}
                   placeholder={jNotesMeta.placeholder || "No cooling, breaker tripped, gate code..."}
                   value={notes}
                   onInput={(e) => setNotes((e.target as HTMLTextAreaElement).value)}
@@ -1133,7 +1329,12 @@ export function RapidIntakeDrawer({
               duration,
               price,
               notes,
+              dispatch_source: dispatchSourceValue,
+              warranty_claim_number: warrantyClaimNumber.trim(),
+              approval_number: approvalNumber.trim(),
             }}
+            hasNativeWarrantyNumber={!jWarrantyMeta.is_hidden}
+            hasNativeApprovalNumber={!jApprovalMeta.is_hidden}
             assignedTags={getAllowedTags("job").filter((t) => selectedTagIds.includes(t.id))}
           />
 

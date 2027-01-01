@@ -26,9 +26,14 @@ test("Sidebar and branding rename Technicians nav item to Team & Fleet while pre
   assert.ok(techListSrc.includes('hasPermission("action.fleet.manage_vans")'));
   assert.ok(techListSrc.includes('hasPermission("action.fleet.manage_warehouses")'));
 
+  const fleetTabsSrc = readFileSync(new URL("../src/client/components/fleet-locations-tabs.tsx", import.meta.url), "utf8");
+  assert.ok(fleetTabsSrc.includes("/api/inventory/locations"), "Team & Fleet must manage van and warehouse creation");
+  assert.ok(!techListSrc.includes("Materials &amp; Vans"), "Team & Fleet subtitle should use Inventory copy");
+  assert.ok(!fleetTabsSrc.includes("Materials &amp; Vans"), "Team & Fleet stock link should use Inventory copy");
+
   const materialListSrc = readFileSync(new URL("../src/client/components/material-list.tsx", import.meta.url), "utf8");
-  assert.ok(materialListSrc.includes('hasPermission("action.fleet.manage_vans")'));
-  assert.ok(materialListSrc.includes('hasPermission("action.fleet.manage_warehouses")'));
+  assert.ok(!materialListSrc.includes("Add Van / Warehouse"), "Inventory must not render redundant Add Van / Warehouse button");
+  assert.ok(!materialListSrc.includes("Add Warehouse or Service Van"), "Inventory must not render redundant Add Location modal");
 });
 
 test("Team & Fleet unified Vans & Warehouses API and granular RBAC permissions (Admin default, non-Admin default deny, per-section grants, user override, no Admin PIN required)", async () => {

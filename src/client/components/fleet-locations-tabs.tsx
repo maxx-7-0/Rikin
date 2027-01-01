@@ -381,7 +381,7 @@ export function FleetDeleteModal({ location, onClose, onDone, onError }: FleetDe
                     navigate(`/materials?location=${encodeURIComponent(location.id)}`);
                   }}
                 >
-                  <Package size={14} /> Open Stock in Materials &amp; Vans
+                  <Package size={14} /> Open Stock in Inventory
                 </button>
               )}
             </div>

@@ -97,7 +97,6 @@ function formatShortDate(raw?: string): string {
 export function MaterialList() {
   const {
     materials,
-    technicianLookup,
     addMaterial,
     updateMaterial,
     deleteMaterial,
@@ -108,7 +107,6 @@ export function MaterialList() {
     liveDataLoaded,
     navigate,
     refresh,
-    refreshTechnicians,
     getCoreFieldMeta,
     getAllowedTags,
     getCustomFields,
@@ -120,9 +118,6 @@ export function MaterialList() {
   const canViewBoxes = hasPermission("tab.boxes");
   const canViewRmas = hasPermission("tab.rmas");
   const canManageRmas = hasPermission("action.inventory.manage_rmas");
-  const canManageVans = hasPermission("action.fleet.manage_vans");
-  const canManageWarehouses = hasPermission("action.fleet.manage_warehouses");
-  const canAddAnyLocation = canManageVans || canManageWarehouses;
 
   const initialSearchParams =
     typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
@@ -166,7 +161,6 @@ export function MaterialList() {
   // Modals
   const [showCreate, setShowCreate] = useState(false);
   const [showScanner, setShowScanner] = useState(false);
-  const [showNewLoc, setShowNewLoc] = useState(false);
   const [matchConfirmState, setMatchConfirmState] = useState<{
     mode: "invoice_upload" | "manual" | "scanned_unit";
     presetMaterial?: Material | null;
@@ -202,12 +196,6 @@ export function MaterialList() {
       window.removeEventListener("rikin:route-change", syncFromUrl);
     };
   }, [canViewBoxes, canViewRmas]);
-
-  useBackLayer({
-    open: showNewLoc,
-    id: "inventory-new-location-modal",
-    onClose: () => setShowNewLoc(false),
-  });
 
   useBackLayer({
     open: Boolean(transferModal),
@@ -249,15 +237,6 @@ export function MaterialList() {
     reorder_point: 5,
     custom_fields: {} as Record<string, unknown>,
     tag_ids: [] as string[],
-  });
-
-  const [locForm, setLocForm] = useState({
-    name: "",
-    type: "van" as "warehouse" | "van",
-    technician_id: "",
-    warehouse_id: "",
-    address: "",
-    notes: "",
   });
 
   const [transferForm, setTransferForm] = useState({
@@ -497,26 +476,6 @@ export function MaterialList() {
     }
   };
 
-  const handleCreateLocation = async (e: Event) => {
-    e.preventDefault();
-    if (!locForm.name.trim()) return;
-    try {
-      await api("POST", "/api/inventory/locations", {
-        name: locForm.name.trim(),
-        type: locForm.type,
-        technician_id: locForm.type === "van" ? locForm.technician_id || null : null,
-        warehouse_id: locForm.type === "van" ? locForm.warehouse_id || null : null,
-        address: locForm.type === "warehouse" ? locForm.address.trim() : undefined,
-        notes: locForm.notes.trim() || undefined,
-      });
-      setLocForm({ name: "", type: "van", technician_id: "", warehouse_id: "", address: "", notes: "" });
-      setShowNewLoc(false);
-      await Promise.all([loadStockMatrix(), refreshTechnicians()]);
-    } catch (err) {
-      setError((err as Error).message);
-    }
-  };
-
   const handleLocationQtyUpdate = async (materialId: string, locationId: string, quantity: number) => {
     try {
       await api("PUT", "/api/inventory/stock", {
@@ -687,27 +646,6 @@ export function MaterialList() {
           <button type="button" class="btn" disabled={readOnly} onClick={() => setShowScanner(true)}>
             <QrCode size={15} /> Scan Unit / Box
           </button>
-          {!assignedLocId && activeView === "stock" && canAddAnyLocation && (
-            <button
-              type="button"
-              class="btn"
-              disabled={readOnly}
-              onClick={() => {
-                setLocForm((prev) => ({
-                  ...prev,
-                  type: canManageVans ? "van" : "warehouse",
-                }));
-                setShowNewLoc(true);
-              }}
-            >
-              <Truck size={15} />{" "}
-              {canManageVans && canManageWarehouses
-                ? "Add Van / Warehouse"
-                : canManageVans
-                  ? "Add Van"
-                  : "Add Warehouse"}
-            </button>
-          )}
           {canAiImport && (
             <button
               type="button"
@@ -2151,96 +2089,6 @@ export function MaterialList() {
             ]);
           }}
         />
-      )}
-
-      {/* Add Location Modal */}
-      {showNewLoc && canAddAnyLocation && (
-        <div class="modal-overlay" onClick={() => setShowNewLoc(false)}>
-          <div class="modal" onClick={(e) => e.stopPropagation()}>
-            <div class="modal-header">
-              <h2>
-                {canManageVans && canManageWarehouses
-                  ? "Add Warehouse or Service Van"
-                  : canManageVans
-                    ? "Add Service Van"
-                    : "Add Warehouse"}
-              </h2>
-              <button type="button" class="btn-icon" onClick={() => setShowNewLoc(false)} aria-label="Close">
-                <X size={16} />
-              </button>
-            </div>
-            <form class="modal-body" onSubmit={(e) => void handleCreateLocation(e)}>
-              <div class="form-grid">
-                <div class="form-group full-width">
-                  <label>Location Name *</label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="e.g. Van 3 — North Route or East Warehouse"
-                    value={locForm.name}
-                    onInput={(e) => setLocForm({ ...locForm, name: (e.target as HTMLInputElement).value })}
-                  />
-                </div>
-                <div class="form-group">
-                  <label>Type</label>
-                  <select
-                    value={locForm.type}
-                    onChange={(e) =>
-                      setLocForm({ ...locForm, type: (e.target as HTMLSelectElement).value as "warehouse" | "van" })
-                    }
-                  >
-                    {canManageVans && <option value="van">Technician Service Van</option>}
-                    {canManageWarehouses && <option value="warehouse">Warehouse / Shop</option>}
-                  </select>
-                </div>
-                {locForm.type === "van" ? (
-                  <>
-                    <div class="form-group">
-                      <label>Assigned Technician</label>
-                      <select
-                        value={locForm.technician_id}
-                        onChange={(e) => setLocForm({ ...locForm, technician_id: (e.target as HTMLSelectElement).value })}
-                      >
-                        <option value="">Unassigned van</option>
-                        {technicianLookup.map((t) => (
-                          <option key={t.id} value={t.id}>{t.name}</option>
-                        ))}
-                      </select>
-                    </div>
-                    <div class="form-group full-width">
-                      <label>Home Warehouse</label>
-                      <select
-                        value={locForm.warehouse_id}
-                        onChange={(e) => setLocForm({ ...locForm, warehouse_id: (e.target as HTMLSelectElement).value })}
-                      >
-                        <option value="">No home warehouse</option>
-                        {locations
-                          .filter((l) => l.type === "warehouse")
-                          .map((w) => (
-                            <option key={w.id} value={w.id}>{w.name}</option>
-                          ))}
-                      </select>
-                    </div>
-                  </>
-                ) : (
-                  <div class="form-group full-width">
-                    <label>Address / Location</label>
-                    <input
-                      type="text"
-                      placeholder="e.g., 420 Industrial Pkwy, Austin, TX 78701"
-                      value={locForm.address}
-                      onInput={(e) => setLocForm({ ...locForm, address: (e.target as HTMLInputElement).value })}
-                    />
-                  </div>
-                )}
-              </div>
-              <div class="modal-footer">
-                <button type="button" class="btn" onClick={() => setShowNewLoc(false)}>Cancel</button>
-                <button type="submit" class="btn btn-primary">Add Location</button>
-              </div>
-            </form>
-          </div>
-        </div>
       )}
 
       {/* Stock Transfer Modal */}

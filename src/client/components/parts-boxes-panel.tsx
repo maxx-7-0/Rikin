@@ -467,7 +467,7 @@ export function PartsBoxesPanel({
         customer_name: j.customer_name,
         technician_id: j.technician_id,
         technician_name: j.technician_name || technicianLookup.find((t) => t.id === j.technician_id)?.name || "",
-        service_type_name: j.service_type_name,
+        service_type_name: j.service_type_name || undefined,
       })),
     [jobs, technicianLookup],
   );

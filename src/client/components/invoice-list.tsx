@@ -99,8 +99,8 @@ export function InvoiceList() {
       customer_id: j.customer_id,
       customer_name: j.customer_name,
       technician_id: j.technician_id,
-      technician_name: j.technician_name,
-      service_type_name: j.service_type_name,
+      technician_name: j.technician_name || undefined,
+      service_type_name: j.service_type_name || undefined,
     }));
   }, [jobs, newCustomerId]);
 

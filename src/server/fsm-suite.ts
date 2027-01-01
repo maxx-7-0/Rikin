@@ -4811,6 +4811,7 @@ fsmSuiteApp.openapi(
         serviceTypeId: z.string().trim().max(80).optional().default(""),
         dispatchSource: z.string().trim().max(120).optional().default(""),
         techId: z.string().trim().max(80).optional().default(""),
+        customerId: z.string().trim().max(80).optional().default(""),
         dateFrom: z.string().trim().max(32).optional().default(""),
         dateTo: z.string().trim().max(32).optional().default(""),
         limit: z.coerce.number().int().min(1).max(50).optional().default(12),
@@ -4840,7 +4841,13 @@ fsmSuiteApp.openapi(
     }
 
     const hasTicketFilters = Boolean(
-      params.status || params.serviceTypeId || params.dispatchSource || params.techId || params.dateFrom || params.dateTo,
+      params.status ||
+        params.serviceTypeId ||
+        params.dispatchSource ||
+        params.techId ||
+        params.customerId ||
+        params.dateFrom ||
+        params.dateTo,
     );
     const hasStructuredFilter = hasTicketFilters || rawField !== "any";
 
@@ -4928,6 +4935,10 @@ fsmSuiteApp.openapi(
       if (params.techId && !fieldScopedTechId) {
         whereParts.push(jobAssignedToTechSql("j"));
         whereParams.push(params.techId, params.techId);
+      }
+      if (params.customerId) {
+        whereParts.push("j.customer_id = ?");
+        whereParams.push(params.customerId);
       }
       if (params.dispatchSource) {
         whereParts.push(
@@ -5051,6 +5062,7 @@ fsmSuiteApp.openapi(
         LEFT JOIN customers c ON c.id = j.customer_id
         LEFT JOIN service_types st ON st.id = j.service_type_id
         LEFT JOIN assets a ON a.id = j.asset_id
+        LEFT JOIN technicians t ON t.id = j.technician_id
       `;
       const whereSql = whereParts.length > 0 ? `WHERE ${whereParts.join(" AND ")}` : "";
 
@@ -5062,6 +5074,7 @@ fsmSuiteApp.openapi(
 
       const rawRows = await query<Record<string, unknown>>(
         `SELECT j.id, j.identifier, j.status, j.scheduled_date, j.created_at, j.address,
+                j.customer_id, j.technician_id, t.name AS technician_name,
                 j.warranty_claim_number, j.approval_number, j.serial_number AS job_serial_number,
                 j.model_number AS job_model_number, j.notes, j.completion_notes, j.custom_fields,
                 c.name AS customer_name, c.phone AS customer_phone, c.email AS customer_email,
@@ -5166,7 +5179,10 @@ fsmSuiteApp.openapi(
           address: r.address,
           warranty_claim_number: r.warranty_claim_number || "",
           approval_number: r.approval_number || "",
+          customer_id: r.customer_id || "",
           customer_name: r.customer_name || "",
+          technician_id: r.technician_id ?? null,
+          technician_name: r.technician_name || "",
           service_type_name: r.service_type_name || "",
           ...(matchedField ? { matchedField, matchedValue } : {}),
         };

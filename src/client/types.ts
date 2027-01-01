@@ -1390,7 +1390,10 @@ export interface GlobalSearchResults {
     address: string;
     warranty_claim_number?: string;
     approval_number?: string;
+    customer_id?: string;
     customer_name?: string;
+    technician_id?: string | null;
+    technician_name?: string;
     service_type_name?: string;
     matchedField?: string;
     matchedValue?: string;

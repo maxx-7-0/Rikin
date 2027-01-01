@@ -1,4 +1,4 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useMemo, useState } from "preact/hooks";
 import {
   AlertTriangle,
   Box,
@@ -17,6 +17,7 @@ import { applyOutboxToBoxes } from "../offline";
 import type { Material, PartsBox, PartUnit, StockLocation } from "../types";
 import { useBackLayer } from "../hooks/use-back-layer";
 import { QrLabelModal } from "./qr-label-modal";
+import { EntitySearchCombobox, type EntitySearchJobOption } from "./entity-search-combobox";
 
 interface DraftBoxLine {
   material_id: string;
@@ -449,7 +450,43 @@ export function PartsBoxesPanel({
 
   // Pack New Box form (exact P-xxxx units + optional fallback catalog rows)
   const [packJobId, setPackJobId] = useState(jobId || "");
+  const [packJobLabel, setPackJobLabel] = useState("");
+  const [packJobTechName, setPackJobTechName] = useState("");
   const [packTechId, setPackTechId] = useState("");
+
+  const recentJobOptions = useMemo<EntitySearchJobOption[]>(
+    () =>
+      jobs.slice(0, 8).map((j) => ({
+        kind: "job",
+        id: j.id,
+        identifier: j.identifier,
+        status: j.status,
+        scheduled_date: j.scheduled_date,
+        address: j.address || "",
+        customer_id: j.customer_id,
+        customer_name: j.customer_name,
+        technician_id: j.technician_id,
+        technician_name: j.technician_name || technicianLookup.find((t) => t.id === j.technician_id)?.name || "",
+        service_type_name: j.service_type_name,
+      })),
+    [jobs, technicianLookup],
+  );
+
+  const resolvedPackJobLabel = useMemo(() => {
+    if (packJobLabel) return packJobLabel;
+    if (!packJobId) return "";
+    const found = jobs.find((j) => j.id === packJobId);
+    if (!found) return packJobId;
+    return `${found.identifier}${found.customer_name ? ` — ${found.customer_name}` : ""}${found.scheduled_date ? ` (${found.scheduled_date})` : ""}`;
+  }, [packJobLabel, packJobId, jobs]);
+
+  const resolvedPackJobTechName = useMemo(() => {
+    if (packJobTechName) return packJobTechName;
+    if (!packJobId) return "";
+    const found = jobs.find((j) => j.id === packJobId);
+    if (!found?.technician_id) return "";
+    return found.technician_name || technicianLookup.find((t) => t.id === found.technician_id)?.name || "";
+  }, [packJobTechName, packJobId, jobs, technicianLookup]);
   const [packLocId, setPackLocId] = useState("");
   const [packTitle, setPackTitle] = useState("");
   const [packNotes, setPackNotes] = useState("");
@@ -837,41 +874,60 @@ export function PartsBoxesPanel({
                 <X size={18} />
               </button>
             </div>
-            <form class="modal-body" onSubmit={(e) => void handleCreateBox(e)}>
+            <form class="modal-body parts-box-pack-body" onSubmit={(e) => void handleCreateBox(e)}>
               <p class="text-muted" style={{ fontSize: "12.5px", margin: "0 0 12px" }}>
                 Assigns a sequential <strong>BO-xxxx</strong> ID and QR label. Select or scan exact <strong>P-xxxx</strong> units below. Stock counts are <strong>not deducted</strong> when packed — unconfirmed items display in <span class="text-danger text-bold">red</span> until confirmed used or scanned back at the warehouse.
               </p>
               <div class="form-grid">
                 <div class="form-group">
-                  <label>Assigned Job Ticket</label>
-                  <select
+                  <label htmlFor="pack-box-job-combobox">Assigned Job Ticket</label>
+                  <EntitySearchCombobox
+                    id="pack-box-job-combobox"
+                    mode="job"
                     value={packJobId}
+                    selectedLabel={resolvedPackJobLabel}
+                    emptyOptionLabel="General / Unassigned Kit"
+                    recentItems={recentJobOptions}
                     disabled={Boolean(jobId)}
-                    onChange={(e) => {
-                      const val = (e.target as HTMLSelectElement).value;
-                      setPackJobId(val);
-                      const found = jobs.find((j) => j.id === val);
-                      if (found?.technician_id) setPackTechId(found.technician_id);
+                    ariaLabel="Assigned Job Ticket"
+                    onSelect={(item) => {
+                      if (!item || item.kind !== "job") {
+                        setPackJobId("");
+                        setPackJobLabel("");
+                        setPackJobTechName("");
+                        return;
+                      }
+                      setPackJobId(item.id);
+                      setPackJobLabel(
+                        `${item.identifier}${item.customer_name ? ` — ${item.customer_name}` : ""}${item.scheduled_date ? ` (${item.scheduled_date})` : ""}`,
+                      );
+                      const techName =
+                        item.technician_name ||
+                        technicianLookup.find((t) => t.id === item.technician_id)?.name ||
+                        "";
+                      setPackJobTechName(techName);
                     }}
-                  >
-                    <option value="">General / Unassigned Kit</option>
-                    {jobs.map((j) => (
-                      <option key={j.id} value={j.id}>
-                        {j.identifier} — {j.customer_name || "Customer"} ({j.scheduled_date})
-                      </option>
-                    ))}
-                  </select>
+                  />
                 </div>
                 <div class="form-group">
                   <label>Technician Carrying Box</label>
                   <select value={packTechId} onChange={(e) => setPackTechId((e.target as HTMLSelectElement).value)}>
-                    <option value="">Auto from job / Unassigned</option>
+                    <option value="">
+                      {resolvedPackJobTechName
+                        ? `Auto from job (${resolvedPackJobTechName})`
+                        : "Auto from job / Unassigned"}
+                    </option>
                     {technicianLookup.map((t) => (
                       <option key={t.id} value={t.id}>
                         {t.name}
                       </option>
                     ))}
                   </select>
+                  {!packTechId && resolvedPackJobTechName && (
+                    <span class="entity-combobox-field-hint">
+                      Auto-assigned from ticket: <strong>{resolvedPackJobTechName}</strong>
+                    </span>
+                  )}
                 </div>
                 <div class="form-group">
                   <label>Source Warehouse / Location</label>

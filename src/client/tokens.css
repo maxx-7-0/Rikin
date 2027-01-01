@@ -82,6 +82,7 @@
   --z-modal: 1300;
   --z-modal-elevated: 1350;
   --z-modal-portal: 1400;
+  --z-combobox-popover: 1450;
   --z-toast: 1500;
   --z-signature-fullscreen: 9999;
 }

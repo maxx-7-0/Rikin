@@ -1,16 +1,20 @@
-import { useEffect, useState } from "preact/hooks";
+import { useMemo, useState } from "preact/hooks";
 import { Plus, Trash2 } from "lucide-preact";
-import { api } from "../api";
 import { StatusBadge } from "./status-badge";
 import { OfflineUnavailable } from "./offline-unavailable";
 import { PortalModal } from "./portal-modal";
 import { DraftDeleteDialog } from "./draft-delete-dialog";
+import {
+  EntitySearchCombobox,
+  type EntitySearchCustomerOption,
+  type EntitySearchJobOption,
+} from "./entity-search-combobox";
 import { useApp } from "../context";
 import { useConnectivity } from "../hooks/use-connectivity";
 import { isOfflineReadUnavailable } from "../offline";
 import { Pagination } from "./pagination";
 import { formatCurrency, formatLocalDateTime } from "../utils/billing-format";
-import type { Invoice, Job } from "../types";
+import type { Invoice } from "../types";
 
 const STATUSES: { value: string; label: string }[] = [
   { value: "", label: "All" },
@@ -39,6 +43,7 @@ export function InvoiceList() {
     addInvoice,
     deleteInvoice,
     customerLookup,
+    jobs,
     authStatus,
     liveDataLoaded,
     setError,
@@ -48,12 +53,14 @@ export function InvoiceList() {
   const [deleteTarget, setDeleteTarget] = useState<Invoice | null>(null);
   const [showNewDraftModal, setShowNewDraftModal] = useState(false);
   const [newCustomerId, setNewCustomerId] = useState("");
+  const [newCustomerLabel, setNewCustomerLabel] = useState("");
   const [newJobId, setNewJobId] = useState("");
+  const [newJobLabel, setNewJobLabel] = useState("");
+  const [newJobCustomerId, setNewJobCustomerId] = useState("");
+  const [draftFormError, setDraftFormError] = useState<string | null>(null);
   const [newDueDate, setNewDueDate] = useState(() =>
     computeDefaultDueDate(workspace.default_payment_terms_days),
   );
-  const [customerJobs, setCustomerJobs] = useState<Job[]>([]);
-  const [loadingCustomerJobs, setLoadingCustomerJobs] = useState(false);
   const [creatingDraft, setCreatingDraft] = useState(false);
 
   const cur = workspace.currency_symbol || "$";
@@ -66,44 +73,57 @@ export function InvoiceList() {
     !readOnly &&
     (!authStatus.rbacEnabled || isSystemAdmin || Boolean(perms?.["action.jobs.delete"]));
 
-  useEffect(() => {
-    if (!showNewDraftModal || !newCustomerId) {
-      setCustomerJobs([]);
-      return;
-    }
-    let cancelled = false;
-    setLoadingCustomerJobs(true);
-    api<{ jobs?: Job[]; data?: Job[] }>(
-      "GET",
-      `/api/jobs?customer_id=${encodeURIComponent(newCustomerId)}&limit=50`,
-    )
-      .then((res) => {
-        if (!cancelled) {
-          const list = Array.isArray(res.jobs) ? res.jobs : Array.isArray(res.data) ? res.data : [];
-          setCustomerJobs(list.filter((j) => j.customer_id === newCustomerId));
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setCustomerJobs([]);
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingCustomerJobs(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [showNewDraftModal, newCustomerId]);
+  const recentCustomerOptions = useMemo<EntitySearchCustomerOption[]>(
+    () =>
+      customerLookup.slice(0, 8).map((c) => ({
+        kind: "customer",
+        id: c.id,
+        name: c.name,
+        phone: "",
+        email: "",
+        address: c.address || "",
+        city: "",
+      })),
+    [customerLookup],
+  );
+
+  const recentJobOptions = useMemo<EntitySearchJobOption[]>(() => {
+    const source = newCustomerId ? jobs.filter((j) => j.customer_id === newCustomerId) : jobs;
+    return source.slice(0, 8).map((j) => ({
+      kind: "job",
+      id: j.id,
+      identifier: j.identifier,
+      status: j.status,
+      scheduled_date: j.scheduled_date,
+      address: j.address || "",
+      customer_id: j.customer_id,
+      customer_name: j.customer_name,
+      technician_id: j.technician_id,
+      technician_name: j.technician_name,
+      service_type_name: j.service_type_name,
+    }));
+  }, [jobs, newCustomerId]);
 
   const openNewDraftModal = () => {
-    setNewCustomerId(customerLookup[0]?.id || "");
+    const firstCustomer = customerLookup[0];
+    setNewCustomerId(firstCustomer?.id || "");
+    setNewCustomerLabel(firstCustomer?.name || "");
     setNewJobId("");
+    setNewJobLabel("");
+    setNewJobCustomerId("");
+    setDraftFormError(null);
     setNewDueDate(computeDefaultDueDate(workspace.default_payment_terms_days));
     setShowNewDraftModal(true);
   };
 
   const handleCreateQuickDraft = async (e: Event) => {
     e.preventDefault();
-    if (!newCustomerId || creatingDraft) return;
+    if (creatingDraft) return;
+    if (!newCustomerId) {
+      setDraftFormError("Please select a customer before creating a draft invoice.");
+      return;
+    }
+    setDraftFormError(null);
     setCreatingDraft(true);
     try {
       const created = await addInvoice({
@@ -368,51 +388,81 @@ export function InvoiceList() {
         title="New Draft Invoice"
         subtitle="Create a Draft invoice and add line items on the next screen"
         size="sm"
+        error={draftFormError}
         onClose={() => {
           if (!creatingDraft) setShowNewDraftModal(false);
         }}
       >
-        <form onSubmit={handleCreateQuickDraft} class="form-stack">
+        <form onSubmit={handleCreateQuickDraft} class="form-stack new-draft-invoice-form">
           <div class="form-field">
             <label htmlFor="new-draft-customer">Customer *</label>
-            <select
+            <EntitySearchCombobox
               id="new-draft-customer"
-              class="input"
+              mode="customer"
               value={newCustomerId}
-              onChange={(e) => {
-                setNewCustomerId((e.target as HTMLSelectElement).value);
-                setNewJobId("");
-              }}
+              selectedLabel={newCustomerLabel || customerLookup.find((c) => c.id === newCustomerId)?.name || ""}
+              recentItems={recentCustomerOptions}
               required
-            >
-              <option value="">Select customer...</option>
-              {customerLookup.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name}
-                </option>
-              ))}
-            </select>
+              ariaLabel="Customer"
+              placeholder="Search customer by name, phone, email, address..."
+              onSelect={(item) => {
+                if (!item || item.kind !== "customer") {
+                  setNewCustomerId("");
+                  setNewCustomerLabel("");
+                  if (newJobId) {
+                    setNewJobId("");
+                    setNewJobLabel("");
+                    setNewJobCustomerId("");
+                  }
+                  return;
+                }
+                setNewCustomerId(item.id);
+                setNewCustomerLabel(item.name);
+                setDraftFormError(null);
+                if (newJobId && newJobCustomerId && newJobCustomerId !== item.id) {
+                  setNewJobId("");
+                  setNewJobLabel("");
+                  setNewJobCustomerId("");
+                }
+              }}
+            />
           </div>
 
           <div class="form-field">
             <label htmlFor="new-draft-job">Link to Job (optional)</label>
-            <select
+            <EntitySearchCombobox
               id="new-draft-job"
-              class="input"
+              mode="job"
               value={newJobId}
-              disabled={!newCustomerId || loadingCustomerJobs}
-              onChange={(e) => setNewJobId((e.target as HTMLSelectElement).value)}
-            >
-              <option value="">
-                {loadingCustomerJobs ? "Loading customer jobs..." : "Standalone invoice (no job)"}
-              </option>
-              {customerJobs.map((j) => (
-                <option key={j.id} value={j.id}>
-                  {j.identifier} — {j.service_type_name || j.status}
-                  {j.scheduled_date ? ` (${j.scheduled_date})` : ""}
-                </option>
-              ))}
-            </select>
+              selectedLabel={newJobLabel}
+              emptyOptionLabel="Standalone invoice (no job)"
+              customerId={newCustomerId || undefined}
+              recentItems={recentJobOptions}
+              ariaLabel="Link to Job"
+              placeholder="Search ticket #, warranty #, approval #, or serial #..."
+              onSelect={(item) => {
+                if (!item || item.kind !== "job") {
+                  setNewJobId("");
+                  setNewJobLabel("");
+                  setNewJobCustomerId("");
+                  return;
+                }
+                setNewJobId(item.id);
+                setNewJobLabel(
+                  `${item.identifier}${item.service_type_name ? ` — ${item.service_type_name}` : item.status ? ` — ${item.status.replace(/_/g, " ")}` : ""}${item.scheduled_date ? ` (${item.scheduled_date})` : ""}`,
+                );
+                setNewJobCustomerId(item.customer_id || "");
+                if (item.customer_id) {
+                  setNewCustomerId(item.customer_id);
+                  setNewCustomerLabel(
+                    item.customer_name ||
+                      customerLookup.find((c) => c.id === item.customer_id)?.name ||
+                      item.customer_id,
+                  );
+                  setDraftFormError(null);
+                }
+              }}
+            />
           </div>
 
           <div class="form-field">

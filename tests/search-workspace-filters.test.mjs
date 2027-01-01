@@ -480,6 +480,55 @@ test("Search Workspace: warranty #, approval #, serial/model #, custom fields, f
     assert.equal(techFilterProbe.status, 200);
     assert.equal(techFilterProbe.data.jobs.length, 0);
     assert.equal(techFilterProbe.data.counts.jobs, 0);
+
+    // 12. Optional customerId filter on scope=jobs (empty q browse + historical statuses + metadata + field-tech isolation)
+    const custBrowseAdmin = await reqJson(
+      "GET",
+      `/api/search?scope=jobs&customerId=${encodeURIComponent(customerId)}`,
+      undefined,
+      adminToken,
+    );
+    assert.equal(custBrowseAdmin.status, 200, "Empty q with customerId must return 200");
+    assert.equal(custBrowseAdmin.data.jobs.length, 3, "Must include scheduled, completed, and cancelled tickets");
+    assert.ok(custBrowseAdmin.data.jobs.some((j) => j.id === completedJobId && j.status === "completed"));
+    assert.ok(custBrowseAdmin.data.jobs.some((j) => j.id === cancelledJobId && j.status === "cancelled"));
+    for (const j of custBrowseAdmin.data.jobs) {
+      assert.equal(j.customer_id, customerId);
+      assert.equal(j.customer_name, "Morgan Ellis");
+      assert.ok("technician_id" in j);
+      assert.ok("technician_name" in j);
+    }
+
+    // Shared customer custAId: Admin sees both Tech A's and Tech B's jobs with technician_id & technician_name
+    const sharedCustAdmin = await reqJson(
+      "GET",
+      `/api/search?scope=jobs&customerId=${encodeURIComponent(custAId)}`,
+      undefined,
+      adminToken,
+    );
+    assert.equal(sharedCustAdmin.status, 200);
+    const adminJobA = sharedCustAdmin.data.jobs.find((j) => j.id === jobAId);
+    const adminJobSharedB = sharedCustAdmin.data.jobs.find((j) => j.id === sharedCustJobBId);
+    assert.ok(adminJobA, "Admin sees Tech A job on shared customer");
+    assert.equal(adminJobA.customer_id, custAId);
+    assert.equal(adminJobA.technician_id, techAId);
+    assert.ok(adminJobA.technician_name && adminJobA.technician_name.length > 0, "technician_name must be populated");
+    assert.ok(adminJobSharedB, "Admin sees Tech B job on shared customer");
+    assert.equal(adminJobSharedB.technician_id, techBId);
+
+    // Shared customer custAId: Field-scoped Tech A ONLY sees jobAId and NEVER sharedCustJobBId
+    const sharedCustTechA = await reqJson(
+      "GET",
+      `/api/search?scope=jobs&customerId=${encodeURIComponent(custAId)}`,
+      undefined,
+      techAToken,
+    );
+    assert.equal(sharedCustTechA.status, 200);
+    assert.equal(sharedCustTechA.data.jobs.length, 1, "Tech A must only see own job on shared customer");
+    assert.equal(sharedCustTechA.data.counts.jobs, 1);
+    assert.equal(sharedCustTechA.data.jobs[0].id, jobAId);
+    assert.equal(sharedCustTechA.data.jobs[0].technician_id, techAId);
+    assert.ok(!sharedCustTechA.data.jobs.some((j) => j.id === sharedCustJobBId));
   } finally {
     closeLocalDatabase();
     for (const [k, envKey] of [
